@@ -1,0 +1,174 @@
+# The pull request's tier: checks the workspace is formatted, type-checks and
+# lints without a warning, and passes its unit tests and doc examples, on
+# Linux, macOS and Windows, and that the tests cover enough of each package —
+# on every push to master and every pull request. Nothing here needs a GPU:
+# what draws is tested on Platform's Null backend.
+#
+# A pull request tests only the packages its change reaches
+# (tools/members.py), and in those only the tests and doc examples it reaches
+# (sable test --affected). It is stopped at 15 minutes, which is all it may
+# take on the slowest runner (#6). master tests everything.
+#
+# A test tagged "nightly" is left out here and run by nightly.yml.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Which packages to test, as options for 'sable test': empty for all of
+  # them, on master and when dispatched. 'any' is false when a pull request
+  # reaches none, as one that changes only the README.
+  select:
+    name: select
+    runs-on: ubuntu-latest
+    outputs:
+      members: ${{ steps.select.outputs.members }}
+      any: ${{ steps.select.outputs.any }}
+    steps:
+      # The whole history: the merge base with the target is needed.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - id: select
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: |
+          members=""
+          any=true
+          if [ -n "$BASE" ]; then
+            members=$(python3 -I tools/members.py "$BASE")
+            [ -n "$members" ] || any=false
+          fi
+          echo "members=$members" >> "$GITHUB_OUTPUT"
+          echo "any=$any" >> "$GITHUB_OUTPUT"
+          echo "packages to test: $([ "$any" = false ] && echo none || echo "${members:-all}")"
+
+  test:
+    name: test (${{ matrix.os }})
+    needs: select
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 15 || 60 }}
+    env:
+      MEMBERS: ${{ needs.select.outputs.members }}
+      AFFECTED: ${{ github.event_name == 'pull_request' && format('--affected origin/{0}', github.base_ref) || '' }}
+      # Windows runners name the interpreter python, not python3.
+      PYTHON: ${{ matrix.os == 'windows-latest' && 'python' || 'python3' }}
+    steps:
+      # The whole history on a pull request: --affected needs the merge base.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      # The version comes from the sable-toolchain pin at the root.
+      - uses: Rikarin/Sable@v0.24.0
+
+      # tools/check.py starts sable from Python, which on Windows finds a
+      # sable.exe and neither of the scripts the action puts on the path: this
+      # adds the toolchain's own directory.
+      - name: sable.exe on the path
+        if: runner.os == 'Windows'
+        run: |
+          bin="$SABLE_HOME/toolchains/$(tr -d '\r\n' < "$SABLE_HOME/default-toolchain")"
+          cygpath -w "$bin" >> "$GITHUB_PATH"
+          "$bin/sable.exe" --version
+
+      # A type declared in another type's file and named from elsewhere
+      # (AGENTS.md: one public type per file).
+      - name: one type per file
+        run: $PYTHON -I tools/check-type-files.py
+
+      - name: format
+        run: sable fmt --check
+
+      # Every package's every target: its library, tests and benchmarks. Any
+      # warning in this repository's files fails here, and so does a
+      # sable.lock that does not match the manifests.
+      - name: check and lint
+        run: $PYTHON -I tools/check.py --locked
+
+      - name: build
+        run: sable build --locked
+
+      # What was selected and why, for the log. A file under a package's
+      # tests/ that it lists as unmapped is one a test reads that package.sb
+      # does not name (`tests: TestSelection`), so that a change to it alone
+      # would run nothing: it fails here until it is mapped.
+      - name: the tests the change reaches
+        if: github.event_name == 'pull_request' && needs.select.outputs.any == 'true'
+        run: |
+          list=$(sable test $AFFECTED $MEMBERS --list)
+          echo "$list"
+          unmapped=$(sed -n '/^unmapped/,$p' <<<"$list" | grep -E '^  (packages/[^/]+/)?tests/' || true)
+          if [ -n "$unmapped" ]; then
+            echo "::error::a file the tests read is not in its package.sb's tests: TestSelection:"
+            echo "$unmapped"
+            exit 1
+          fi
+
+      - name: test
+        if: needs.select.outputs.any == 'true'
+        run: sable test $AFFECTED $MEMBERS --filter '!tag:nightly'
+
+      - name: doc examples
+        if: needs.select.outputs.any == 'true'
+        run: sable test --doc $AFFECTED $MEMBERS --filter '!tag:nightly'
+
+      # A failed comparison with a stored file attaches what was made, what
+      # was expected and where they differ.
+      - name: what a failed comparison attached
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-attachments-${{ matrix.os }}
+          path: target/test-attachments
+          if-no-files-found: ignore
+
+  # Every unit test of the packages the change reaches, on one platform: a
+  # share of a whole package means nothing over the few tests a change
+  # reaches.
+  coverage:
+    name: coverage
+    needs: select
+    if: needs.select.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 15 || 60 }}
+    env:
+      MEMBERS: ${{ needs.select.outputs.members }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Rikarin/Sable@v0.24.0
+
+      - name: test with coverage
+        run: sable test --coverage $MEMBERS --filter '!tag:nightly'
+
+      - name: at least 85% of lines and 70% of branches in each package
+        run: python3 -I tools/check-coverage.py
+
+      - name: the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: target/coverage/lcov.info
+          if-no-files-found: ignore
