@@ -5,6 +5,7 @@
 | Where | What |
 |---|---|
 | `workspace.sb` | the workspace: every directory under `packages/` is a member |
+| `layout.toml` | the packages there may be, and which way they depend |
 | `sable-toolchain` | the toolchain version this repository is built with |
 | `sable.lock` | the commit of every other repository used, written by `sable` and committed |
 | `packages/<package>/package.sb` | a package's manifest: its modules, their tiers and its dependencies |
@@ -15,6 +16,7 @@
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests`, in the folder mirroring the type's under `src/` |
 | `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
 | `tools/check.py` | `sable check`, failing on any warning in this repository's files |
+| `tools/check-layout.py` | fails on a package or a dependency `layout.toml` does not allow |
 | `tools/members.py` | the packages a change reaches, as options for `sable test` |
 | `tools/check-type-files.py` | fails on a type used outside the file of another type it is declared in |
 | `tools/check-coverage.py` | fails when a package's tests cover too little of it |
@@ -25,6 +27,10 @@
 
 ```bash
 python3 -I tools/check.py
+```
+
+```bash
+python3 -I tools/check-layout.py
 ```
 
 ```bash
@@ -74,13 +80,14 @@ A test too slow for a pull request is `@test(tags: ["nightly"])`.
 ## Adding a package
 
 1. Make `packages/<package>/` with a `package.sb` like the others'. The
-   workspace finds it by its glob. Its name and what it may depend on come
-   from [#2](https://github.com/SableLang/Engine/issues/2).
+   workspace finds it by its glob. Its name and what it may depend on are in
+   `layout.toml`; one that is not there has to be decided first, as in
+   [#2](https://github.com/SableLang/Engine/issues/2).
 2. Give it a root module with an index file `src/lib.sb` holding the module's
    comment and no declarations.
 3. Write a package it needs from here as `.path("<name>", "../<name>")`.
 4. Run `sable check`, which adds it to `sable.lock`, and commit that too.
-5. Add a row to the table in [README.md](README.md).
+5. Name it in [README.md](README.md), where it says which there are so far.
 
 ## Moving a pin
 
@@ -103,6 +110,7 @@ ported, and put the license's text in the package, as
 
 ## Before opening a pull request
 
-- `sable fmt --check` and `python3 -I tools/check.py` pass, and so do the
-  tests and doc examples the change reaches.
+- `sable fmt --check`, `python3 -I tools/check.py` and
+  `python3 -I tools/check-layout.py` pass, and so do the tests and doc
+  examples the change reaches.
 - Anything not run or not verified is said plainly in the description.

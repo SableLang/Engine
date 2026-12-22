@@ -12,9 +12,16 @@ is what to hold to while changing things. The plan is
 - **A feature is a package, and optional.** The renderer names none of them;
   each registers with it. No package depends on an optional feature unless it
   is a bridge between two or a feature built on it. The list and the
-  direction of every dependency are
-  [#2](https://github.com/SableLang/Engine/issues/2)'s to decide: do not add
-  a package it does not name.
+  direction of every dependency are in [layout.toml](layout.toml), as
+  [#2](https://github.com/SableLang/Engine/issues/2) decided them, and
+  `python3 -I tools/check-layout.py`, run by CI, holds the packages to it.
+  Changing the layout is a decision: say why in the commit, and do not widen
+  it only to make the check pass.
+- **Simulation and drawing are separate packages.** `terrain` names no GPU
+  type and `terrain-renderer` draws it, so a server builds no GPU code. Only
+  a package with `gpu = true` in the layout imports `Platform.Graphics`.
+- **A bridge is a package of its own,** named after what it joins
+  (`audio-physics`). Neither side knows of it.
 - **`ecs` depends on nothing but the toolchain.** Networking needs it and
   nothing else from here.
 - **Animation produces poses only.** It never references the renderer.
@@ -53,6 +60,7 @@ is what to hold to while changing things. The plan is
 ```bash
 sable fmt --check
 python3 -I tools/check.py
+python3 -I tools/check-layout.py
 sable test --affected origin/master
 sable test --doc --affected origin/master
 ```

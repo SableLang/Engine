@@ -29,14 +29,90 @@ order it has to happen.
 
 ## The packages
 
-| Package | Module | What it is | Ported from | State | Issue |
-|---|---|---|---|---|---|
-| `ecs` | `Ecs` | worlds, archetypes, queries, change versions and command buffers | `Vixen.Ecs` | planned | [#10](https://github.com/SableLang/Engine/issues/10) |
-| `engine-pins` | `EnginePins` | not for programs: the repositories the engine is built on, each pinned to a commit and tried by a test | none | written | [#6](https://github.com/SableLang/Engine/issues/6) |
+A package is what a game or a server can leave out. This is the whole list,
+as decided in [#2](https://github.com/SableLang/Engine/issues/2); a package is
+made when its issue starts. So far there is `ecs`, which is empty, and
+`engine-pins`, which is not for programs: it pins the four repositories above
+and tries each with a test. None is published (`publish: false` in each
+`package.sb`).
 
-The rest of the list, and which way the packages depend, is being decided in
-[#2](https://github.com/SableLang/Engine/issues/2). None is published
-(`publish: false` in each `package.sb`).
+- **The core never needs a feature.** A feature built on another one says so.
+- **Simulation and drawing are separate,** so a server builds no GPU code:
+  only the rendering core, `app`, XR and what draws may name a GPU type.
+- **A bridge is a package of its own,** and neither side knows of it.
+
+[layout.toml](layout.toml) says the same for `tools/check-layout.py`, with
+which CI fails on a package or a dependency that is not allowed.
+
+**Base**
+
+| Package | What it is | May depend on | Issues |
+|---|---|---|---|
+| `ecs` | worlds, archetypes, queries, command buffers, systems and the schedule | nothing | [#10](https://github.com/SableLang/Engine/issues/10), [#11](https://github.com/SableLang/Engine/issues/11) |
+| `content` | asset identity, the virtual file system and storage | nothing | [#7](https://github.com/SableLang/Engine/issues/7) |
+| `models` | the records of meshes, skeletons, clips and morph targets | `content` | [#9](https://github.com/SableLang/Engine/issues/9) |
+| `assets` | the catalog, bundles and handles | `content` | [#16](https://github.com/SableLang/Engine/issues/16) |
+| `input` | action maps, bindings and rebinding | Platform | [#14](https://github.com/SableLang/Engine/issues/14) |
+| `engine` | the frame loop, transforms, scenes, behaviours, cameras, diagnostics | `ecs`, `content`, `input` | [#11](https://github.com/SableLang/Engine/issues/11), [#12](https://github.com/SableLang/Engine/issues/12), [#13](https://github.com/SableLang/Engine/issues/13), [#15](https://github.com/SableLang/Engine/issues/15), [#17](https://github.com/SableLang/Engine/issues/17) |
+
+**Rendering core**
+
+| Package | What it is | May depend on | Issues |
+|---|---|---|---|
+| `textures` | block compression, KTX2, DDS, EXR and environment maps | Platform | [#8](https://github.com/SableLang/Engine/issues/8) |
+| `shaders` | effects, permutations and the effect cache, over Raven | Platform, Raven | [#18](https://github.com/SableLang/Engine/issues/18) |
+| `renderer` | extraction, the compositor, meshes, materials, lights and shadows | `shaders`, `textures`, `models`; Platform | [#19](https://github.com/SableLang/Engine/issues/19), [#20](https://github.com/SableLang/Engine/issues/20), [#21](https://github.com/SableLang/Engine/issues/21), [#22](https://github.com/SableLang/Engine/issues/22) |
+| `world-renderer` | from the ECS and assets to a frame | `ecs`, `engine`, `assets`, `models`, `textures`, `shaders`, `renderer`; Platform | [#23](https://github.com/SableLang/Engine/issues/23), [#17](https://github.com/SableLang/Engine/issues/17) |
+
+**Features that name no GPU type**
+
+| Package | What it is | May depend on | Issues |
+|---|---|---|---|
+| `animation` | clips, state machines, blending, IK: poses only | `ecs`, `engine`, `content`, `models` | [#31](https://github.com/SableLang/Engine/issues/31), [#32](https://github.com/SableLang/Engine/issues/32) |
+| `physics` | rigid bodies and characters, on Jolt | `ecs`, `engine`, `content` | [#33](https://github.com/SableLang/Engine/issues/33) |
+| `audio` | the mixer, effects, spatial sound, music | `ecs`, `engine`, `content`; Platform | [#34](https://github.com/SableLang/Engine/issues/34) |
+| `navigation` | paths, crowds and tile caches | `ecs`, `engine`, `content`; Geometry | [#36](https://github.com/SableLang/Engine/issues/36) |
+| `ai` | behaviour trees, utility and GOAP | `ecs`, `engine`, `content` | [#43](https://github.com/SableLang/Engine/issues/43) |
+| `terrain` | heights and layers | `ecs`, `engine`, `content` | [#37](https://github.com/SableLang/Engine/issues/37) |
+| `foliage` | scattering plants | `ecs`, `engine`, `content` | [#38](https://github.com/SableLang/Engine/issues/38) |
+| `water` | bodies of water and their waves | `ecs`, `engine`, `content`, `terrain` | [#39](https://github.com/SableLang/Engine/issues/39) |
+| `vfx` | particle graphs on the CPU | `ecs`, `engine`, `content` | [#35](https://github.com/SableLang/Engine/issues/35) |
+| `video` | playback | `ecs`, `engine`, `content`, `audio` | [#40](https://github.com/SableLang/Engine/issues/40) |
+
+**What draws them**
+
+| Package | What it is | May depend on | Issues |
+|---|---|---|---|
+| `terrain-renderer` | draws `terrain` | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `terrain`; Platform | [#37](https://github.com/SableLang/Engine/issues/37) |
+| `foliage-renderer` | draws `foliage`, and grass | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `foliage`, `terrain`, `terrain-renderer`; Platform | [#38](https://github.com/SableLang/Engine/issues/38) |
+| `water-renderer` | draws `water` | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `water`, `terrain`, `terrain-renderer`; Platform | [#39](https://github.com/SableLang/Engine/issues/39) |
+| `vfx-renderer` | draws `vfx`, and runs it on the GPU | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `vfx`; Platform | [#35](https://github.com/SableLang/Engine/issues/35) |
+| `video-renderer` | draws `video` | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `video`; Platform | [#40](https://github.com/SableLang/Engine/issues/40) |
+
+**Features that only draw, and XR**
+
+| Package | What it is | May depend on | Issues |
+|---|---|---|---|
+| `gpu-culling` | culling, occlusion and indirect drawing on the device | `shaders`, `textures`, `models`, `renderer`; Platform | [#24](https://github.com/SableLang/Engine/issues/24) |
+| `virtual-shadows` | one large, sparse shadow map | `shaders`, `textures`, `models`, `renderer`; Platform | [#25](https://github.com/SableLang/Engine/issues/25) |
+| `post-effects` | screen effects and the standard frame | `shaders`, `textures`, `renderer`; Platform | [#26](https://github.com/SableLang/Engine/issues/26) |
+| `distance-fields` | distance fields and irradiance fields | `content`, `shaders`, `textures`, `models`, `renderer`; Platform, Geometry | [#27](https://github.com/SableLang/Engine/issues/27) |
+| `global-illumination` | the surface cache, screen probes and reflections | `shaders`, `textures`, `models`, `renderer`, `distance-fields`; Platform | [#28](https://github.com/SableLang/Engine/issues/28) |
+| `virtual-geometry` | dense meshes as clusters | `content`, `shaders`, `textures`, `models`, `renderer`; Platform, Geometry | [#29](https://github.com/SableLang/Engine/issues/29) |
+| `ray-tracing` | ray tracing on the hardware | `shaders`, `textures`, `models`, `renderer`; Platform | [#30](https://github.com/SableLang/Engine/issues/30) |
+| `ui-renderer` | Anbu's draw list on the GPU | `shaders`, `textures`, `renderer`; Platform, Anbu | [#42](https://github.com/SableLang/Engine/issues/42) |
+| `xr` | tracking, and rendering to a headset | `ecs`, `engine`, `input`, `renderer`, `world-renderer`; Platform | [#41](https://github.com/SableLang/Engine/issues/41) |
+
+**Bridges, and starting a game**
+
+| Package | What it is | May depend on | Issues |
+|---|---|---|---|
+| `animation-renderer` | skinning from poses | `ecs`, `engine`, `models`, `animation`, `renderer`, `world-renderer`; Platform | [#21](https://github.com/SableLang/Engine/issues/21), [#31](https://github.com/SableLang/Engine/issues/31) |
+| `audio-physics` | sound blocked by bodies | `ecs`, `engine`, `audio`, `physics` | [#34](https://github.com/SableLang/Engine/issues/34) |
+| `terrain-physics` | terrain to stand on | `ecs`, `engine`, `terrain`, `physics` | [#37](https://github.com/SableLang/Engine/issues/37) |
+| `water-physics` | what floats | `ecs`, `engine`, `water`, `physics` | [#39](https://github.com/SableLang/Engine/issues/39) |
+| `ai-nodes` | perception, and nodes that move, animate and sound | `ecs`, `engine`, `ai`, `animation`, `audio`, `navigation`, `physics` | [#43](https://github.com/SableLang/Engine/issues/43) |
+| `app` | from `main` to a running game | `ecs`, `engine`, `content`, `assets`, `input`, `renderer`, `world-renderer`; Platform | [#44](https://github.com/SableLang/Engine/issues/44) |
 
 Not here: networking and gameplay
 ([Rikarin/Sable#362](https://github.com/Rikarin/Sable/issues/362)), and the
@@ -54,6 +130,10 @@ sable build
 
 ```bash
 python3 -I tools/check.py
+```
+
+```bash
+python3 -I tools/check-layout.py
 ```
 
 ```bash
