@@ -1,0 +1,168 @@
+module DescriptorBindingsTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Testing
+import Shaders
+import TestFrames
+
+let cull: EffectData = effectData("Cull", [.Compute], bindings: [
+    EffectBinding(name: "lights", binding: 0, kind: .StorageBuffer, stages: .Compute),
+    EffectBinding(name: "clusters", binding: 1, kind: .StorageBuffer, stages: .Compute),
+])
+
+// A dispatch that reads the lights and writes the clusters, and what reads them.
+fn culling(_ bindings: ResourceBinding[]) throws -> (TestFrame, ComputeRenderer, GraphicsCompositor) {
+    let frame = try TestFrame([], [cull])
+    let node = ComputeRenderer(frame.resources, "Cull")
+    node.bufferReads = ["SceneLights"]
+    node.bufferWrites = ["Clusters"]
+    node.descriptors.bindings = bindings
+    let compositor = frame.compositor(node, reader(buffer: "Clusters"))
+    compositor.bufferImports["SceneLights"] = try frame.imported("SceneLights", bytes: 4096, usage: .Storage)
+    compositor.buffers = [RenderBufferAsset(name: "Clusters", size: 4096)]
+    return (frame, node, compositor)
+}
+
+let lights: ResourceBinding = ResourceBinding("lights", .Resource(name: "SceneLights"))
+let clusters: ResourceBinding = ResourceBinding("clusters", .Resource(name: "Clusters"))
+
+@test
+fn aNodeBindsWhatItDeclaredByTheShadersNames() throws {
+    let (frame, _, compositor) = try culling([lights, clusters])
+    try frame.draw(compositor)
+    let bind = commands(frame.device, .BindDescriptorSet)
+    expect(bind.count == 1 && bind[0].a == DescriptorSetSlot.PerMaterial as Int)
+    expect(commands(frame.device, .BindPipeline)[0].sequence < bind[0].sequence)
+    expect(bind[0].sequence < commands(frame.device, .Dispatch)[0].sequence)
+    let writes = frame.device.recordedWrites!
+    expect(writes.map { $0.binding } == [0, 1])
+    expect(writes[0].buffer == compositor.bufferImports["SceneLights"]!.buffer)
+    expect(writes[1].buffer.isValid && writes[1].buffer != writes[0].buffer)
+}
+
+@test
+fn theSameBindingsTheNextFrameAreTheSameSet() throws {
+    let (frame, _, compositor) = try culling([lights, clusters])
+    try frame.draw(compositor)
+    let written = frame.resources.descriptors.writeCount
+    for _ in 0..<4 {
+        try frame.draw(compositor)
+    }
+
+    expect(commands(frame.device, .BindDescriptorSet).count == 5)
+    expect(frame.resources.descriptors.writeCount <= written * 2)
+}
+
+@test
+fn aBindingCanBePlacedByNumber() throws {
+    let (frame, _, compositor) = try culling([
+        ResourceBinding(.At(binding: 0, kind: .StorageBuffer), .Resource(name: "SceneLights"), offset: 256, size: 512), clusters,
+    ])
+    try frame.draw(compositor)
+    let write = frame.device.recordedWrites![0]
+    expect(write.offset == 256 && write.size == 512)
+}
+
+@test(arguments: [
+    (ResourceBinding("clusters", .Resource(name: "Undeclared")), "the node 'Cull' uses the buffer 'Undeclared', which it binds and does not say it reads or writes"),
+    (ResourceBinding("cluster", .Resource(name: "Clusters")), "the node 'Cull' uses the binding 'cluster', which its shader does not have in that set"),
+])
+fn whatCannotBeBoundIsAnErrorThatNamesIt(binding: ResourceBinding, reason: String) throws {
+    let (frame, _, compositor) = try culling([lights, binding])
+    compositor.bufferImports["Undeclared"] = try frame.imported("Undeclared", bytes: 64, usage: .Storage)
+    expect(frame.refusal(compositor)?.description() == reason)
+}
+
+@test
+fn aSetIsWrittenWhole() throws {
+    let (frame, _, compositor) = try culling([lights])
+    expect(frame.refusal(compositor)?.description() == "the node 'Cull' uses the shader 'Cull', and binds nothing to its clusters")
+}
+
+@test
+fn aPassBindsBeforeWhatIsInItDraws() throws {
+    let frame = try TestFrame()
+    let opaque = frame.stage("Opaque")
+    frame.add(10, opaque)
+    let layout = try frame.device.createDescriptorSetLayout(DescriptorSetLayoutDescription(
+        slot: .PerView,
+        bindings: [
+            DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Fragment), DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment),
+            DescriptorBinding(binding: 2, kind: .SampledTexture, stages: .Fragment),
+        ],
+        name: "View"))
+    let passes = ["First", "Second"].map { name in
+        let pass = frame.pass(name, ["Colour"], SingleStageRenderer(frame.view, opaque))
+        pass.bufferReads = ["Lights"]
+        pass.reads = ["Shadows"]
+        pass.descriptors.layout = layout
+        pass.descriptors.bindings = [
+            ResourceBinding(.At(binding: 0, kind: .StorageBuffer), .Resource(name: "Lights")),
+            ResourceBinding(.At(binding: 1, kind: .Sampler), .Described(sampler: .linearClamp)),
+            ResourceBinding(.At(binding: 2, kind: .SampledTexture), .Resource(name: "Shadows")),
+        ]
+        return pass
+    }
+
+    let compositor = frame.compositor(passes[0], passes[1])
+    compositor.imports["Colour"] = try frame.imported("Colour")
+    compositor.imports["Shadows"] = try frame.imported("Shadows")
+    compositor.bufferImports["Lights"] = try frame.imported("Lights", bytes: 4096, usage: .Storage)
+    try frame.draw(compositor)
+    let binds = commands(frame.device, .BindDescriptorSet)
+    expect(binds.count == 2 && binds.allSatisfy { $0.a == DescriptorSetSlot.PerView as Int })
+    expect(binds[0].sequence < commands(frame.device, .Draw)[0].sequence)
+    // Two passes that read the same share a set, and a sampler described the
+    // same is one sampler.
+    expect(frame.resources.descriptors.writeCount == 1 && frame.resources.descriptors.reuseCount == 1)
+    expect(frame.resources.samplers.count == 1)
+
+    // A layout alone has no names.
+    passes[0].descriptors.bindings[1] = ResourceBinding("shadowSampler", .Described(sampler: .linearClamp))
+    expect(frame.refusal(compositor)?.description() == "the node 'First' uses the binding 'shadowSampler', which its shader does not have in that set")
+    passes[0].descriptors.bindings[1] = ResourceBinding(.At(binding: 1, kind: .SampledTexture), .Resource(name: "Missing"))
+    expect(frame.refusal(compositor)?.description() == "the node 'First' uses the texture 'Missing', which it binds and does not say it reads or writes")
+}
+
+@test
+fn whatTheProgramHoldsIsBoundAsItIs() throws {
+    let data = effectData("Mix", [.Compute], bindings: [
+        EffectBinding(name: "plane", binding: 0, kind: .SampledTexture, stages: .Compute),
+        EffectBinding(name: "pick", binding: 1, kind: .Sampler, stages: .Compute),
+        EffectBinding(name: "table", binding: 2, kind: .StorageBuffer, stages: .Compute),
+    ])
+    let frame = try TestFrame([], [data])
+    let plane = try frame.imported("Plane")
+    let table = try frame.imported("Table", bytes: 64, usage: .Storage)
+    let sampler = try frame.device.createSampler(.pointClamp)
+    let node = ComputeRenderer(frame.resources, "Mix")
+    node.bufferWrites = ["Out"]
+    node.descriptors.bindings = [
+        ResourceBinding("plane", .View(view: plane.view)), ResourceBinding("pick", .Sampler(sampler: sampler)), ResourceBinding("table", .Buffer(buffer: table.buffer)),
+    ]
+    let compositor = frame.compositor(node, reader(buffer: "Out"))
+    compositor.buffers = [RenderBufferAsset(name: "Out", size: 16)]
+    try frame.draw(compositor)
+    let writes = frame.device.recordedWrites!
+    expect(writes[0].textureView == plane.view && writes[1].sampler == sampler && writes[2].buffer == table.buffer)
+}
+
+@test
+fn aSamplerTheDeviceRefusesIsTheNodesError() throws {
+    let data = effectData("Pick", [.Compute], bindings: [EffectBinding(name: "pick", binding: 0, kind: .Sampler, stages: .Compute)])
+    let frame = try TestFrame([], [data])
+    let node = ComputeRenderer(frame.resources, "Pick")
+    node.descriptors.bindings = [ResourceBinding("pick", .Described(sampler: .pointClamp))]
+    let compositor = frame.compositor(node)
+    // Its pipeline is there, and nothing more is made.
+    _ = try frame.resources.computePipelines.getOrCreate(frame.resources.effects.resolve(EffectKey("Pick"))!)
+    frame.device.refuseAfter = 0
+    guard case .Device(let name, _) = require(frame.refusal(compositor)) else {
+        fail("another error")
+        return
+    }
+
+    expect(name == "Pick")
+}

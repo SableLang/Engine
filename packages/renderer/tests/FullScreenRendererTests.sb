@@ -1,0 +1,149 @@
+module FullScreenRendererTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+
+let curve: PermutationKey<I32> = PermutationKey("Tonemap.Operator", default: 0)
+
+struct Tonemaps: EffectSource {
+    fn data(for key: EffectKey) throws(EffectError) -> EffectData? {
+        if key.shaderName != "Tonemap" {
+            return none
+        }
+
+        var made = effectData("Tonemap", bindings: [
+            EffectBinding(name: "constants", binding: 0, kind: .UniformBuffer, stages: .Fragment, byteCount: 8),
+            EffectBinding(name: "source", binding: 1, kind: .SampledTexture, stages: .Fragment),
+            EffectBinding(name: "sourceSampler", binding: 2, kind: .Sampler, stages: .Fragment),
+        ], values: [EffectValue(name: "Tonemap.exposure", kind: .Float, offset: 0, byteCount: 4), EffectValue(name: "Tonemap.whitePoint", kind: .Float, offset: 4, byteCount: 4)])
+        made.permutations = key.values.map { EffectPermutation(name: $0.name, value: $0.value, kind: .Int, defaultValue: "0") }
+        return made
+    }
+}
+
+fn tonemapping(imported: Bool = true) throws -> (TestFrame, FullScreenRenderer, GraphicsCompositor) {
+    let frame = try TestFrame()
+    frame.resources.effects.add(Tonemaps())
+    let node = FullScreenRenderer(frame.resources, "Tonemap")
+    node.permutationKeys = [curve.any]
+    node.colourTargets = ["Display"]
+    node.reads = ["Colour"]
+    node.descriptors.bindings = [ResourceBinding("source", .Resource(name: "Colour")), ResourceBinding("sourceSampler", .Described(sampler: .linearClamp))]
+    let compositor = frame.compositor(node)
+    compositor.imports["Colour"] = try frame.imported("Colour", .Rgba16Float)
+    if imported {
+        compositor.imports["Display"] = try frame.imported("Display")
+    } else {
+        compositor.textures = [RenderResourceAsset(name: "Display")]
+    }
+
+    return (frame, node, compositor)
+}
+
+@test
+fn itDrawsThreeVerticesFromNoBuffer() throws {
+    let (frame, _, compositor) = try tonemapping()
+    try frame.draw(compositor)
+    let draws = commands(frame.device, .Draw)
+    expect(draws.count == 1 && draws[0].a == 3 && draws[0].b == 1)
+    expect(commands(frame.device, .BindVertexBuffer).isEmpty && commands(frame.device, .BindIndexBuffer).isEmpty)
+    expect(passes(frame.device) == ["Tonemap"])
+}
+
+@test
+fn itsPlaneItsSamplerAndItsBlockAreOneSet() throws {
+    let (frame, _, compositor) = try tonemapping()
+    try frame.draw(compositor)
+    expect(commands(frame.device, .BindDescriptorSet).count == 1)
+    let writes = frame.device.recordedWrites!
+    expect(writes.map { $0.kind } == [.SampledTexture, .Sampler, .UniformBuffer])
+    expect(writes[0].textureView == compositor.imports["Colour"]!.view)
+    expect(writes[2].size == 8)
+}
+
+@test
+fn itsPipelineIsMadeOnceForAVariantAFormatAndABlend() throws {
+    let (frame, node, compositor) = try tonemapping()
+    try frame.draw(compositor)
+    let made = frame.device.liveResourceCount
+    for _ in 0..<4 {
+        try frame.draw(compositor)
+    }
+
+    let pipelines = { commands(frame.device, .BindPipeline).map { $0.a } }
+    expect(pipelines().count == 5 && pipelines().allSatisfy { $0 == pipelines()[0] })
+    expect(frame.device.liveResourceCount <= made + 1)
+
+    node.parameters.set(curve, 2)
+    try frame.draw(compositor)
+    node.blend = .additive
+    try frame.draw(compositor)
+    compositor.imports["Display"] = try frame.imported("Display", .Bgra8UNorm)
+    try frame.draw(compositor)
+    let last = pipelines().suffix(4)
+    expect(last.enumerated().allSatisfy { index, one in !last.dropFirst(index + 1).contains(one) })
+}
+
+@test
+fn whatNothingReadsIsNotDrawn() throws {
+    let (frame, _, compositor) = try tonemapping(imported: false)
+    try frame.draw(compositor)
+    expect(commands(frame.device, .Draw).isEmpty)
+}
+
+@test
+fn withoutItsEffectItSaysSoAndIsLeftOut() throws {
+    let frame = try TestFrame()
+    let node = FullScreenRenderer(frame.resources, "Absent")
+    let compositor = frame.compositor(node)
+    try frame.draw(compositor)
+    expect(frame.graph.passCount == 0)
+    expect(compositor.degradations.count == 1)
+    expect(compositor.degradations[0].reason.hasPrefix("there is no effect 'Absent"))
+    expect(frame.resources.effects.misses == [EffectKey("Absent")])
+
+    // A placeholder is of another shape, and would draw the wrong thing.
+    frame.resources.effects.placeholder = try frame.resources.effects.loader.load(effectData("Placeholder")).asPlaceholder()
+    try frame.draw(compositor)
+    expect(node.degraded != none && frame.graph.passCount == 0)
+}
+
+@test
+fn itReadsBuffersAndDrawsIntoAPartOfItsTarget() throws {
+    let (frame, node, compositor) = try tonemapping()
+    node.bufferReads = ["Lights"]
+    node.viewport = Viewport(x: 8, y: 0, width: 8, height: 16)
+    node.load = .Load
+    compositor.bufferImports["Lights"] = try frame.imported("Lights", bytes: 64, usage: .Storage)
+    try frame.draw(compositor)
+    expect(rectangles(frame.device, .SetScissor) == [[8, 16, 8, 0]])
+}
+
+@test
+fn itGivesBackWhatItMade() throws {
+    let (frame, _, compositor) = try tonemapping()
+    try frame.draw(compositor)
+    let live = frame.device.liveResourceCount
+    // The node goes with the tree: its pipeline and the buffer of its block.
+    compositor.game = none
+    expect(frame.device.liveResourceCount == live)
+}
+
+@test
+fn aPipelineTheDeviceRefusesIsTheNodesError() throws {
+    let (frame, node, compositor) = try tonemapping()
+    _ = frame.resources.effects.resolve(EffectKey("Tonemap", node.parameters, using: node.permutationKeys[0...]))
+    frame.device.refuseAfter = 0
+    node.name = "Curve"
+    guard case .Device(let name, _) = require(frame.refusal(compositor)) else {
+        fail("another error")
+        return
+    }
+
+    expect(name == "Curve")
+}

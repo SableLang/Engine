@@ -1,0 +1,374 @@
+module Rendering
+
+import Platform.Graphics
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Serialize.Cbor
+
+/// The standard frame as it is put together.
+///
+/// The renderer draws what is opaque, joins the light, draws what is seen
+/// through and brings it to the output. Each package adds its own nodes at a
+/// point of that (`RenderSetup.part`), and is given this to do it with. At a
+/// point, packages go in the order the program lists them.
+///
+/// A part may be asked more than once for one frame, so that what one needs
+/// late changes what is drawn early. It only says what it adds, and keeps
+/// nothing.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+///
+/// struct Glow: RenderPackage {
+///     var name: String => "glow"
+///
+///     fn register(in setup: RenderSetup) throws(FrameError) {
+///         setup.part(at: .Post) { frame in
+///             frame.declare(RenderResourceAsset(name: "Glowing", format: Spelled(.Rgba16Float), scale: frame.renderScale))
+///             try frame.add("Glow", "FullScreen", FullScreenAsset(shader: "Glow", colourTargets: ["Glowing"], reads: [frame.colour]))
+///             frame.colour = "Glowing"
+///         }
+///     }
+/// }
+/// assert(try! RenderSetup(NullDevice(), [Glow()]).packages.count == 1)
+/// ```
+public final class StandardFrame {
+    static const kind = "StandardFrame"
+
+    let builder: CompositorBuilder
+    let asset: StandardFrameAsset
+
+    public let tier: QualityTier
+
+    /// How much of the output's size the scene has.
+    public private(set) var renderScale: F32 = 1
+
+    /// The texture with the picture so far, in light until something brings it
+    /// to the output. A part that draws another sets it to that.
+    public var colour: String = "SceneHdr"
+
+    /// Whether a part drew what is behind the scene into `colour`, so that
+    /// the main pass keeps it.
+    public var hasBackground: Bool = false
+
+    // By point, what was added there.
+    var nodes: [FramePoint: SceneRendererAsset[]] = [:]
+    var stages: RenderStageAsset[] = []
+    var resources: RenderResourceAsset[] = []
+    var buffers: RenderBufferAsset[] = []
+    var planes: [FramePlane: SpelledFlags<TextureUsage>] = [:]
+    var lights: [LightPlane: (texture: String, owner: String, hasBentNormal: Bool)] = [:]
+    var pyramids: HiZReduction[] = []
+
+    // Who is adding, and where; and whose settings were read.
+    var owner: String = RenderSetup.ownName
+    var point: FramePoint = .BeforeScene
+    var read: String[] = []
+
+    init(_ builder: CompositorBuilder, _ asset: StandardFrameAsset, _ planes: [FramePlane: SpelledFlags<TextureUsage>]) {
+        self.builder = builder
+        self.asset = asset
+        self.planes = planes
+        tier = asset.quality ?? builder.quality
+    }
+
+    /// The view the frame is drawn from, by name.
+    public var view: String => asset.view
+
+    /// Where the picture has to be in the end. A part that brings it there
+    /// sets `colour` to this; if none does, a plain curve does it.
+    public var output: String => asset.output
+
+    // ---- What a part says ------------------------------------------------
+
+    /// Adds a node, after those there are at the point.
+    public fn add<A: Serializable>(_ name: String, _ kind: String, _ asset: A, children: SceneRendererAsset[] = []) throws(FrameError) {
+        add(try SceneRendererAsset(name, kind, asset, children: children))
+    }
+
+    public fn add(_ node: SceneRendererAsset) {
+        nodes[point, default: []].append(node)
+    }
+
+    public fn declare(_ stage: RenderStageAsset) {
+        stages.append(stage)
+    }
+
+    public fn declare(_ texture: RenderResourceAsset) {
+        resources.append(texture)
+    }
+
+    public fn declare(_ buffer: RenderBufferAsset) {
+        buffers.append(buffer)
+    }
+
+    /// Asks for a plane, and says what the frame calls it. One that nobody
+    /// asks for is not written. `usage` is what else it is for than being
+    /// read by a shader.
+    @discardable
+    public fn needs(_ plane: FramePlane, usage: TextureUsage[] = []) -> String {
+        planes[plane] = joined(plane, usage)
+        return plane.texture
+    }
+
+    /// Asks for a pyramid of the frame's depth, built after the main pass.
+    public fn needs(_ pyramid: HiZReduction) {
+        if !pyramids.contains(pyramid) {
+            pyramids.append(pyramid)
+        }
+    }
+
+    /// Gives the pass that joins the light one of its planes. Two packages
+    /// that give the same are an error. `hasBentNormal` is of contact
+    /// occlusion that has the most open direction with it.
+    public fn light(_ plane: LightPlane, _ texture: String, hasBentNormal: Bool = false) throws(FrameError) {
+        if let taken = lights[plane] {
+            throw .SlotTaken(slot: "\(plane)", by: taken.owner, and: owner)
+        }
+
+        lights[plane] = (texture: texture, owner: owner, hasBentNormal: hasBentNormal)
+        // It is joined with what the surface is.
+        needs(.Normals)
+    }
+
+    /// The settings of the package that asks: what it has for the tier, with
+    /// what the project changes, and then the frame.
+    public fn settings<T: Serializable>(_ values: (QualityTier) -> T) throws(FrameError) -> T {
+        if !read.contains(owner) {
+            read.append(owner)
+        }
+
+        do {
+            var tree = try Strict.tree(values(tier))
+            for layer in [builder.projectQuality[tier][owner], asset.settings[owner]] {
+                if let layer {
+                    tree = Strict.layer(layer, over: tree)
+                }
+            }
+
+            return try Strict.read(T.self, tree)
+        } catch {
+            throw .BadSettings(package: owner, reason: error.description())
+        }
+    }
+
+    // ---- Putting it together ---------------------------------------------
+
+    // The one standard frame in a document.
+    static fn find(in root: SceneRendererAsset) throws(FrameError) -> SceneRendererAsset? {
+        var found: SceneRendererAsset[] = []
+        try find(root, false, &found)
+        if found.count > 1 {
+            throw .BadNode(node: found[1].label, kind: kind, reason: "it is a whole frame, and the document has one already")
+        }
+
+        return found.first
+    }
+
+    static fn find(_ node: SceneRendererAsset, _ isNested: Bool, _ found: inout SceneRendererAsset[]) throws(FrameError) {
+        if node.kind == kind {
+            if isNested {
+                throw .BadNode(node: node.label, kind: kind, reason: "it is a whole frame, and can only be in a Sequence")
+            }
+
+            if !node.children.isEmpty {
+                throw .BadNode(node: node.label, kind: kind, reason: "it takes no children")
+            }
+
+            found.append(node)
+        }
+
+        for child in node.children {
+            try find(child, isNested || node.kind != "Sequence", &found)
+        }
+    }
+
+    // The document with the frame written out where its node was.
+    static fn expand(_ document: GraphicsCompositorAsset, _ node: SceneRendererAsset, _ asset: StandardFrameAsset, _ builder: CompositorBuilder) throws(FrameError) -> GraphicsCompositorAsset {
+        var frame = StandardFrame(builder, asset, [:])
+        var root = try frame.assemble(node)
+        // What a late part needs may change what the early ones are given.
+        while true {
+            let next = StandardFrame(builder, asset, frame.planes)
+            root = try next.assemble(node)
+            if next.planes == frame.planes {
+                frame = next
+                break
+            }
+
+            frame = next
+        }
+
+        try frame.checkSettings()
+        var expanded = document
+        expanded.stages = try merge(document.stages, frame.stages, "stage") { $0.name }
+        expanded.resources = try merge(document.resources, frame.resources, "texture") { $0.name }
+        expanded.buffers = try merge(document.buffers, frame.buffers, "buffer") { $0.name }
+        expanded.game = replace(document.game!, root)
+        return expanded
+    }
+
+    static fn replace(_ node: SceneRendererAsset, _ root: SceneRendererAsset) -> SceneRendererAsset {
+        if node.kind == kind {
+            return root
+        }
+
+        var copy = node
+        copy.children = node.children.map { replace($0, root) }
+        return copy
+    }
+
+    // What the document declares too has to be the same: the frame counts on
+    // what it says of its own names.
+    static fn merge<T: Equatable>(_ document: T[], _ added: T[], _ what: String, _ name: (T) -> String) throws(FrameError) -> T[] {
+        var all = document
+        for one in added {
+            if let other = all.first(where: { name($0) == name(one) }) {
+                if other != one {
+                    throw .BadDocument(reason: "the \(what) '\(name(one))' is declared in two ways, and one is the standard frame's")
+                }
+            } else {
+                all.append(one)
+            }
+        }
+
+        return all
+    }
+
+    fn run(_ point: FramePoint) throws(FrameError) {
+        self.point = point
+        for part in builder.setup.parts where part.point == point {
+            owner = part.owner
+            try part.make(self)
+        }
+
+        owner = RenderSetup.ownName
+    }
+
+    fn at(_ point: FramePoint) -> SceneRendererAsset[] => nodes[point] ?? []
+
+    fn assemble(_ node: SceneRendererAsset) throws(FrameError) -> SceneRendererAsset {
+        renderScale = try settings({ _ in RendererQuality() }).renderScale
+        for point in [FramePoint.BeforeScene, .Shadows, .Scene, .AfterScene, .Lighting] {
+            try run(point)
+        }
+
+        let direct = "SceneHdr"
+        var joining: SceneRendererAsset[] = []
+        let isSplit = planes.contains(where: { $0.0.isLight })
+        if isSplit {
+            joining.append(try combine(direct))
+        }
+
+        if asset.transparent {
+            joining.append(try transparent())
+        }
+
+        try run(.Motion)
+        try run(.Post)
+        var last: SceneRendererAsset[] = []
+        if colour != output {
+            last.append(try SceneRendererAsset("Tonemap", "PlainTonemap", PlainTonemapAsset(source: colour, output: output)))
+            colour = output
+        }
+
+        try run(.BeforeUi)
+        declareScene(direct, isSplit)
+
+        var all = at(.BeforeScene)
+        all.append(contentsOf: at(.Shadows))
+        all.append(try main(direct, isSplit))
+        if planes[.Motion] != none {
+            all.append(try velocity())
+        }
+
+        for reduction in pyramids {
+            all.append(try SceneRendererAsset("Pyramid.\(reduction)", "HiZ", HiZAsset(depth: FramePlane.Depth.texture, reduction: reduction)))
+        }
+
+        for group in [at(.AfterScene), at(.Lighting), joining, at(.Motion), at(.Post), last, at(.BeforeUi)] {
+            all.append(contentsOf: group)
+        }
+
+        var root = try SceneRendererAsset(node.name.isEmpty ? "Frame" : node.name, "Sequence", SequenceAsset(), children: all)
+        root.enabled = node.enabled
+        return root
+    }
+
+    fn drawing(_ name: String, _ stage: String) throws(FrameError) -> SceneRendererAsset => try SceneRendererAsset(name, "SingleStage", SingleStageAsset(view: view, stage: stage))
+
+    fn main(_ direct: String, _ isSplit: Bool) throws(FrameError) -> SceneRendererAsset {
+        let targets = isSplit ? [direct, FramePlane.Albedo.texture, FramePlane.Normals.texture, FramePlane.Specular.texture] : [direct]
+        // The planes are cleared to nothing: where there is no surface, there
+        // is no normal, which is how the pass that joins the light knows.
+        let pass = RenderPassAsset(
+            colourTargets: targets, depthTarget: FramePlane.Depth.texture, loaded: hasBackground ? [direct] : [],
+            clearColour: Vector4(0, 0, 0, 0), clearColours: [direct: asset.clearColour])
+        var children = [try drawing("Opaque", "Opaque")]
+        children.append(contentsOf: at(.Scene))
+        return try SceneRendererAsset("Main", "RenderPass", pass, children: children)
+    }
+
+    fn velocity() throws(FrameError) -> SceneRendererAsset {
+        stages.append(RenderStageAsset(name: "Motion", draws: SpelledFlags([.Opaque]), depth: .TestOnly, shader: "MotionVectors"))
+        let pass = RenderPassAsset(
+            colourTargets: [FramePlane.Motion.texture], depthTarget: FramePlane.Depth.texture, clearColour: Vector4(0, 0, 0, 0), depthLoad: Spelled(.Load), readOnlyDepth: true)
+        return try SceneRendererAsset("Velocity", "RenderPass", pass, children: [try drawing("MotionVectors", "Motion")])
+    }
+
+    fn transparent() throws(FrameError) -> SceneRendererAsset {
+        stages.append(RenderStageAsset(name: "Transparent", sortMode: .BackToFront, draws: SpelledFlags([.Transparent]), blend: .PremultipliedAlpha, depth: .TestOnly))
+        let pass = RenderPassAsset(colourTargets: [colour], depthTarget: FramePlane.Depth.texture, load: Spelled(.Load), depthLoad: Spelled(.Load), readOnlyDepth: true)
+        return try SceneRendererAsset("Transparent", "RenderPass", pass, children: [try drawing("SeenThrough", "Transparent")])
+    }
+
+    fn combine(_ direct: String) throws(FrameError) -> SceneRendererAsset {
+        let texture = { (plane: LightPlane) in lights[plane]?.texture ?? "" }
+        colour = "SceneCombined"
+        return try SceneRendererAsset("Combine", "AmbientCombine", AmbientCombineAsset(
+            direct: direct, albedo: FramePlane.Albedo.texture, normals: FramePlane.Normals.texture, output: colour, specular: FramePlane.Specular.texture,
+            irradiance: texture(.Irradiance), occlusion: texture(.Occlusion), contactOcclusion: texture(.ContactOcclusion),
+            contactBentNormal: lights[.ContactOcclusion]?.hasBentNormal ?? false, reflections: texture(.Reflections), depth: FramePlane.Depth.texture, view: view))
+    }
+
+    fn declareScene(_ direct: String, _ isSplit: Bool) {
+        let light: TextureUsage[] = [.ColourTarget, .Sampled, .Storage]
+        stages.insert(RenderStageAsset(name: "Opaque", draws: SpelledFlags([.Opaque])), at: 0)
+        resources.append(RenderResourceAsset(name: output, format: Spelled(.Bgra8UNormSrgb)))
+        resources.append(RenderResourceAsset(name: direct, format: Spelled(.Rgba16Float), usage: SpelledFlags(light), scale: renderScale))
+        plane(.Depth, .Depth32Float, .DepthStencilTarget)
+        if isSplit {
+            plane(.Albedo, .Rgba16Float, .ColourTarget)
+            plane(.Normals, .Rgba16Float, .ColourTarget)
+            plane(.Specular, .Rgba16Float, .ColourTarget)
+            resources.append(RenderResourceAsset(name: "SceneCombined", format: Spelled(.Rgba16Float), usage: SpelledFlags(light), scale: renderScale))
+        }
+
+        if planes[.Motion] != none {
+            plane(.Motion, .Rg16Float, .ColourTarget)
+        }
+    }
+
+    fn joined(_ plane: FramePlane, _ usage: TextureUsage[]) -> SpelledFlags<TextureUsage> {
+        var flags = planes[plane]?.flags ?? []
+        flags.append(contentsOf: usage)
+        return SpelledFlags(flags)
+    }
+
+    fn plane(_ plane: FramePlane, _ format: PixelFormat, _ target: TextureUsage) {
+        let usage = joined(plane, [target, .Sampled])
+        resources.append(RenderResourceAsset(name: plane.texture, format: Spelled(format), usage: usage, scale: renderScale))
+    }
+
+    // Sections nobody read. In the frame's own document that is a mistake;
+    // the project's is shared by programs with other packages.
+    fn checkSettings() throws(FrameError) {
+        for (package, _) in asset.settings where !read.contains(package) {
+            throw .BadSettings(package: package, reason: "it has no settings")
+        }
+
+        for (package, _) in builder.projectQuality[tier] where !read.contains(package) {
+            builder.notes.append("the project's quality for '\(package)' is not used: \(builder.setup.has(package) ? "it has no settings" : "this program does not have it")")
+        }
+    }
+}

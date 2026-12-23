@@ -1,0 +1,134 @@
+module Rendering
+
+import Platform.Graphics
+import Sable.Math.Geometry
+import Shaders
+
+/// A depth buffer reduced by halves down to one texel.
+///
+/// Its first level is half the depth's size. A `HiZ` node of the frame builds
+/// it, and what reads it asks for it (`RenderResources.pyramid`).
+///
+/// ```sable
+/// import Platform.Graphics.Null
+///
+/// let pyramid = HiZPyramid(NullDevice(), .Furthest)
+/// assert(!pyramid.isBuilt && pyramid.levels == 0)
+/// ```
+public final class HiZPyramid {
+    // The shader's workgroup, in texels.
+    static const groupSize = 8
+
+    let device: any GraphicsDevice
+
+    public let reduction: HiZReduction
+
+    /// The size of the first level.
+    public private(set) var size: Int2 = Int2(0, 0)
+
+    public private(set) var texture: TextureHandle = .null
+
+    /// All the levels.
+    public private(set) var view: TextureViewHandle = .null
+
+    /// Whether there is a depth in it.
+    public private(set) var isBuilt: Bool = false
+
+    // Each level alone, and what state it was left in.
+    var single: TextureViewHandle[] = []
+    var states: ResourceState[] = []
+
+    public init(_ device: any GraphicsDevice, _ reduction: HiZReduction) {
+        self.device = device
+        self.reduction = reduction
+    }
+
+    deinit {
+        clear()
+    }
+
+    public var levels: Int => single.count
+
+    var shaderName: String => reduction == .Nearest ? "NearestReduce" : "HiZReduce"
+
+    /// The size of a level.
+    public fn size(of level: Int) -> Int2 => Int2((size.x >> I32(level)).max(other: 1), (size.y >> I32(level)).max(other: 1))
+
+    /// Reduces a depth buffer. False when its shader is not there yet, or the
+    /// device runs no compute; what the pyramid had then stays.
+    public fn build(_ commands: any CommandList, _ depth: TextureViewHandle, _ depthSize: Int2, _ resources: RenderResources) throws -> Bool {
+        guard device.features.hasCompute, let variant = resources.effects.resolve(EffectKey(shaderName)), !variant.isPlaceholder else {
+            return false
+        }
+
+        guard let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+            return false
+        }
+
+        let source = try variant.binding(named: "source")
+        let target = try variant.binding(named: "target")
+        try reserve(Int2((depthSize.x / 2).max(other: 1), (depthSize.y / 2).max(other: 1)))
+        commands.bindPipeline(pipeline)
+        for level in 0..<levels {
+            let writes = [
+                DescriptorWrite(binding: source.binding, kind: source.kind, textureView: level == 0 ? depth : single[level - 1]),
+                DescriptorWrite(binding: target.binding, kind: target.kind, textureView: single[level]),
+            ]
+            let length = size(of: level)
+            transition(commands, level, .ShaderWrite)
+            commands.bindDescriptorSet(target.slot, try resources.descriptors.allocate(variant.setLayouts[target.slot as Int], writes[0...]))
+            commands.dispatch(HiZPyramid.groups(length.x), HiZPyramid.groups(length.y))
+            transition(commands, level, .ShaderRead)
+        }
+
+        isBuilt = true
+        return true
+    }
+
+    /// Lets go of the texture.
+    public fn clear() {
+        for one in single {
+            device.destroy(one)
+        }
+
+        if view.isValid {
+            device.destroy(view)
+        }
+
+        if texture.isValid {
+            device.destroy(texture)
+        }
+
+        single.removeAll()
+        states.removeAll()
+        view = .null
+        texture = .null
+        size = Int2(0, 0)
+        isBuilt = false
+    }
+
+    static fn groups(_ texels: I32) -> Int => (Int(texels) + groupSize - 1) / groupSize
+
+    fn transition(_ commands: any CommandList, _ level: Int, _ next: ResourceState) {
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: states[level], after: next, baseMipLevel: level, mipLevelCount: 1)]))
+        states[level] = next
+    }
+
+    fn reserve(_ wanted: Int2) throws(GraphicsError) {
+        if texture.isValid && wanted == size {
+            return
+        }
+
+        clear()
+        let count = PixelFormat.mipLevelCount(width: Int(wanted.x), height: Int(wanted.y))
+        texture = try device.createTexture(TextureDescription(
+            format: .R32Float, width: Int(wanted.x), height: Int(wanted.y),
+            usage: TextureUsage.Sampled | .Storage | .CopySource, mipLevels: count, name: "HiZ.\(reduction)"))
+        size = wanted
+        view = try device.createTextureView(texture, format: .Undefined, baseMipLevel: 0, mipLevelCount: count, baseArrayLayer: 0, arrayLayerCount: 1)
+        for level in 0..<count {
+            single.append(try device.createTextureView(texture, format: .Undefined, baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1))
+            states.append(.Undefined)
+        }
+    }
+}

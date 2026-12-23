@@ -1,0 +1,165 @@
+module Rendering
+
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Sable.Math.Geometry
+
+/// Puts frames together: a tree of nodes, the textures and buffers they
+/// share, and the scene they draw.
+///
+/// `CompositorBuilder` makes one from a document. Each frame, `build` puts
+/// its passes on a graph, and the frame it returns records them.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let compositor = GraphicsCompositor(RenderSystem(), RenderResources(device, EffectSystem(EffectLoader(device))))
+/// assert(compositor.game == none)
+/// ```
+public final class GraphicsCompositor {
+    public let system: RenderSystem
+
+    public let resources: RenderResources
+
+    /// The first node; none for a frame of nothing.
+    public var game: SceneRenderer? = none
+
+    /// What the program gives the frame, by the name it has there. It wins
+    /// over a declaration of that name, so that one document draws to a
+    /// window in a game and to a texture in a test.
+    public var imports: [String: ImportedTexture] = [:]
+    public var bufferImports: [String: ImportedBuffer] = [:]
+
+    /// What the frame declares.
+    public var textures: RenderResourceAsset[] = []
+    public var buffers: RenderBufferAsset[] = []
+
+    /// In pixels. `resize` changes it between frames.
+    public var frameSize: Int2 = Int2(1, 1)
+
+    /// The views that were drawn last.
+    public private(set) var views: RenderView[] = []
+
+    public init(_ system: RenderSystem, _ resources: RenderResources) {
+        self.system = system
+        self.resources = resources
+    }
+
+    /// Draws a view, though in no stage yet: what a node's `collect` says.
+    public fn use(_ view: RenderView) {
+        if !views.contains(where: { $0 === view }) {
+            // The first to use it this frame: what the last one drew is over.
+            view.stages = .empty
+            views.append(view)
+        }
+    }
+
+    /// Draws a stage of a view.
+    public fn use(_ view: RenderView, _ stage: RenderStage) {
+        use(view)
+        view.stages = view.stages | stage.mask
+    }
+
+    /// Asks the nodes which views they draw, and tells the system.
+    public fn collect() {
+        guard let game, game.isEnabled else {
+            return
+        }
+
+        views.removeAll()
+        game.collect(self)
+        system.setViews(views)
+    }
+
+    /// Puts a frame on a graph, which was reset: culls and sorts the scene
+    /// and has each node add its passes.
+    public fn build(_ graph: RenderGraph) throws(FrameError) -> CompositorFrame {
+        let frame = CompositorFrame(graph, resources, frameSize)
+        do {
+            for (name, one) in imports {
+                frame.add(name, try graph.importTexture(one.texture, view: one.view, one.description, entry: one.entry, exit: one.exit))
+            }
+
+            for (name, one) in bufferImports {
+                frame.add(name, try graph.importBuffer(one.buffer, one.description, entry: one.entry, exit: one.exit), one.description)
+            }
+
+            for declared in textures where !frame.hasTexture(declared.name) {
+                frame.add(declared.name, try graph.createTexture(declared.description(in: frameSize)))
+            }
+
+            for declared in buffers where !frame.hasBuffer(declared.name) {
+                let description = declared.description
+                frame.add(declared.name, try graph.createBuffer(description), description)
+            }
+        } catch {
+            throw .Graph(node: "the frame", reason: error.message)
+        }
+
+        if let game, game.isEnabled {
+            collect()
+            do {
+                try system.draw()
+            } catch {
+                throw .Drawing(node: "the scene", reason: "\(error)")
+            }
+
+            try game.build(self, frame)
+        }
+
+        return frame
+    }
+
+    /// Changes the frame's size. Nodes that keep something of that size let
+    /// go of it, those that are disabled too, once `idle` has waited for the
+    /// device; it is not called when there are none. Says how many there were.
+    @discardable
+    public fn resize(_ size: Int2, idle: () -> Void) -> Int {
+        if size == frameSize {
+            return 0
+        }
+
+        frameSize = size
+        let targets = all(of: game, enabled: false).compactMap { $0 as? any ResizeTarget }
+        if !targets.isEmpty {
+            idle()
+        }
+
+        for target in targets {
+            target.reset()
+        }
+
+        return targets.count
+    }
+
+    /// Each enabled node that gave the last frame less than it was asked for,
+    /// and why.
+    public var degradations: (node: String, reason: String)[] {
+        get {
+            var found: (node: String, reason: String)[] = []
+            for node in all(of: game, enabled: true) {
+                if let reason = node.degraded {
+                    found.append((node: node.description(), reason: reason))
+                }
+            }
+
+            return found
+        }
+    }
+
+    // A node and all in it; those under a disabled one only when all are wanted.
+    fn all(of node: SceneRenderer?, enabled: Bool) -> SceneRenderer[] {
+        guard let node, node.isEnabled || !enabled else {
+            return []
+        }
+
+        var found = [node]
+        for child in node.nested() {
+            found.append(contentsOf: all(of: child, enabled: enabled))
+        }
+
+        return found
+    }
+}

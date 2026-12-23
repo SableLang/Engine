@@ -1,0 +1,117 @@
+module Rendering
+
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Shaders
+
+/// The set a node binds, by names: of the shader's on one side, of the
+/// frame's on the other.
+///
+/// ```sable
+/// let bindings = DescriptorBindings(.PerMaterial, [ResourceBinding("source", .Resource(name: "SceneHdr"))])
+/// assert(bindings.bindings.count == 1)
+/// ```
+public struct DescriptorBindings {
+    public var slot: DescriptorSetSlot
+
+    public var bindings: ResourceBinding[]
+
+    /// The set's layout, for a node that has no effect to ask. With neither,
+    /// nothing is bound.
+    public var layout: DescriptorSetLayoutHandle = .null
+
+    public init(_ slot: DescriptorSetSlot, _ bindings: ResourceBinding[] = []) {
+        self.slot = slot
+        self.bindings = bindings
+    }
+
+    // Finds what each name stands for. A resource the node did not declare is
+    // refused: the graph would put no barrier before its use.
+    fn resolve(for node: SceneRenderer, _ declared: DeclaredResources, _ variant: Effect?, _ resources: RenderResources, constants: DescriptorWrite? = none) throws(FrameError) -> BoundBindings? {
+        var layout = layout
+        if let variant, variant.setLayouts.count > (slot as Int) {
+            layout = variant.setLayouts[slot as Int]
+        }
+
+        if !layout.isValid || (bindings.isEmpty && constants == none) {
+            return none
+        }
+
+        var bound: BoundBinding[] = []
+        for one in bindings {
+            let write = try place(one.place, variant, node)
+            bound.append(try fill(write, one, node, declared, resources))
+        }
+
+        if let variant {
+            try check(variant, bound, node)
+        }
+
+        if let constants {
+            bound.append(.Fixed(write: constants))
+        }
+
+        return BoundBindings(slot: slot, layout: layout, bindings: bound)
+    }
+
+    fn place(_ place: BindingPlace, _ variant: Effect?, _ node: SceneRenderer) throws(FrameError) -> DescriptorWrite {
+        match place {
+            case .At(let binding, let kind):
+                return DescriptorWrite(binding: binding, kind: kind)
+            case .Named(let name):
+                guard let found = variant?.data.bindings.first(where: { $0.name == name && $0.slot == slot }) else {
+                    throw .Unbound(node: node.description(), what: "the binding", name: name, reason: "which its shader does not have in that set")
+                }
+
+                return DescriptorWrite(binding: found.binding, kind: found.kind)
+        }
+    }
+
+    fn fill(_ place: DescriptorWrite, _ one: ResourceBinding, _ node: SceneRenderer, _ declared: DeclaredResources, _ resources: RenderResources) throws(FrameError) -> BoundBinding {
+        var write = place
+        write.offset = one.offset
+        write.size = one.size
+        match one.source {
+            case .Described(let description):
+                do {
+                    write.sampler = try resources.samplers.getOrCreate(description)
+                } catch {
+                    throw .Device(node: node.description(), reason: error.message)
+                }
+            case .Sampler(let sampler):
+                write.sampler = sampler
+            case .View(let view):
+                write.textureView = view
+            case .Buffer(let buffer):
+                write.buffer = buffer
+            case .Resource(let name):
+                if write.kind == .SampledTexture || write.kind == .StorageTexture {
+                    guard let texture = declared.textures[name] else {
+                        throw .Unbound(node: node.description(), what: "the texture", name: name, reason: "which it binds and does not say it reads or writes")
+                    }
+
+                    return .Texture(write: write, texture: texture)
+                }
+
+                guard let buffer = declared.buffers[name] else {
+                    throw .Unbound(node: node.description(), what: "the buffer", name: name, reason: "which it binds and does not say it reads or writes")
+                }
+
+                return .Buffer(write: write, buffer: buffer)
+        }
+
+        return .Fixed(write: write)
+    }
+
+    // A set is written whole: what is left out is read as whatever was there.
+    fn check(_ variant: Effect, _ bound: BoundBinding[], _ node: SceneRenderer) throws(FrameError) {
+        let missing = variant.data.bindings.filter { one in
+            one.slot == slot && !one.isBlock && one.count == 1 && !bound.contains(where: { $0.binding == one.binding })
+        }
+
+        if !missing.isEmpty {
+            let names = missing.map { $0.name }.joined(separator: ", ")
+            throw .Unbound(node: node.description(), what: "the shader", name: variant.key.shaderName, reason: "and binds nothing to its \(names)")
+        }
+    }
+}

@@ -1,0 +1,168 @@
+module Rendering
+
+import Platform.Graphics
+
+/// Makes a compositor of a frame's document.
+///
+/// Every node is read before any is made: a document that names a package the
+/// program lacks, a kind its package lacks or a value its kind does not take
+/// throws, and says where.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let setup = try! RenderSetup(device, [])
+/// let builder = CompositorBuilder(setup, RenderResources(device, EffectSystem(EffectLoader(device))))
+/// builder.views["Camera"] = RenderView("Camera")
+/// let compositor = try! builder.build(try! GraphicsCompositorAsset.parse("game: { kind: StandardFrame }"))
+/// assert(!compositor.textures.isEmpty)
+/// ```
+public final class CompositorBuilder {
+    public let setup: RenderSetup
+
+    public let resources: RenderResources
+
+    /// What nodes name as their view.
+    public var views: [String: RenderView] = [:]
+
+    /// The tier of a frame that names none.
+    public var quality: QualityTier = .High
+
+    /// What the project spends otherwise, by tier.
+    public var projectQuality: RenderQualityAsset = RenderQualityAsset()
+
+    /// The nodes made last, by name, for what the program sets on them.
+    public private(set) var nodes: [String: SceneRenderer] = [:]
+
+    /// What was passed over in the last document, to be logged.
+    public internal(set) var notes: String[] = []
+
+    public init(_ setup: RenderSetup, _ resources: RenderResources) {
+        self.setup = setup
+        self.resources = resources
+    }
+
+    /// The node of a name, if it is of the type.
+    public fn node<N: SceneRenderer>(_ name: String, _ _type: N.Type) -> N? => nodes[name] as? N
+
+    /// Makes the compositor. A stage the renderer has already is changed to
+    /// what the document says, and keeps its place.
+    public fn build(_ document: GraphicsCompositorAsset) throws(FrameError) -> GraphicsCompositor {
+        let whole = try expand(document)
+        var game: ReadNode? = none
+        if let node = whole.game {
+            game = try read(node, in: .Frame)
+        }
+
+        // Nothing was touched until here.
+        for declared in whole.stages {
+            declared.configure(setup.system.stage(named: declared.name) ?? setup.system.add(RenderStage(declared.name)))
+        }
+
+        nodes.removeAll()
+        let compositor = GraphicsCompositor(setup.system, resources)
+        compositor.textures = whole.resources
+        compositor.buffers = whole.buffers
+        if let game {
+            compositor.game = try make(game)
+        }
+
+        return compositor
+    }
+
+    /// The document with every node the packages make up written out, as
+    /// `build` takes it: what an editor shows of a `StandardFrame`.
+    public fn expand(_ document: GraphicsCompositorAsset) throws(FrameError) -> GraphicsCompositorAsset {
+        if document.version != GraphicsCompositorAsset.supportedVersion {
+            throw .Version(found: document.version, supported: GraphicsCompositorAsset.supportedVersion)
+        }
+
+        notes.removeAll()
+        guard let game = document.game else {
+            return document
+        }
+
+        var needed: [String: String[]] = [:]
+        missing(game, &needed)
+        let standard = try StandardFrame.find(in: game)
+        let asset = try standard?.read(StandardFrameAsset.self)
+        if let node = standard, let given = asset {
+            for (package, _) in given.settings where !setup.has(package) {
+                needed[package, default: []].append("the settings of \(node.label)")
+            }
+        }
+
+        if !needed.isEmpty {
+            throw .MissingPackages(needed: needed)
+        }
+
+        if let node = standard, let given = asset {
+            return try StandardFrame.expand(document, node, given, self)
+        }
+
+        return document
+    }
+
+    // The packages the program lacks, and which nodes need each.
+    fn missing(_ node: SceneRendererAsset, _ needed: inout [String: String[]]) {
+        if let package = node.package, !setup.has(package) {
+            needed[package, default: []].append(node.label)
+        }
+
+        for child in node.children {
+            missing(child, &needed)
+        }
+    }
+
+    fn read(_ node: SceneRendererAsset, in place: SceneRendererPlace) throws(FrameError) -> ReadNode {
+        guard let kind = setup.kinds[node.kind] else {
+            throw .NoKind(node: node.label, kind: node.kind, known: setup.kinds(of: node.package))
+        }
+
+        if kind.place != .Either && kind.place != place {
+            let reason = place == .Pass ? "it adds a pass of its own, and is in one" : "it draws into a render pass, and is in none"
+            throw .BadNode(node: node.label, kind: node.kind, reason: reason)
+        }
+
+        if kind.children == none && !node.children.isEmpty {
+            throw .BadNode(node: node.label, kind: node.kind, reason: "it takes no children")
+        }
+
+        let maker = try kind.read(node)
+        var children: ReadNode[] = []
+        for child in node.children {
+            children.append(try read(child, in: kind.children == .Pass ? .Pass : place))
+        }
+
+        return ReadNode(asset: node, maker: maker, children: children)
+    }
+
+    fn make(_ node: ReadNode) throws(FrameError) -> SceneRenderer {
+        var children: SceneRenderer[] = []
+        for child in node.children {
+            children.append(try make(child))
+        }
+
+        let made = try node.maker(SceneRendererContext(builder: self, asset: node.asset, children: children))
+        made.name = node.asset.name
+        made.isEnabled = node.asset.enabled
+        if !made.name.isEmpty {
+            if nodes[made.name] != none {
+                throw .BadNode(node: made.name, kind: node.asset.kind, reason: "another node has its name")
+            }
+
+            nodes[made.name] = made
+        }
+
+        return made
+    }
+}
+
+// A node whose values were read, and what is in it.
+struct ReadNode {
+    let asset: SceneRendererAsset
+    let maker: SceneRendererMaker
+    let children: ReadNode[]
+}

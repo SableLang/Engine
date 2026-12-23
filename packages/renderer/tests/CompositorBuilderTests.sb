@@ -1,0 +1,332 @@
+module CompositorBuilderTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Testing
+import TestFrames
+
+let document: String = """
+    version: 2
+    resources:
+      - name: SceneColour
+        format: Rgba16Float
+      - name: SceneDepth
+        format: Depth32Float
+        usage: [DepthStencilTarget, Sampled]
+    stages:
+      - name: Opaque
+        draws: [Opaque]
+      - name: Transparent
+        sortMode: BackToFront
+        draws: [Transparent]
+        blend: AlphaBlend
+        depth: TestOnly
+    game:
+      kind: Sequence
+      name: Frame
+      children:
+        - kind: RenderPass
+          name: Main
+          colourTargets: [SceneColour]
+          depthTarget: SceneDepth
+          children:
+            - {kind: SingleStage, name: OpaqueDraw, view: Camera, stage: Opaque}
+            - {kind: SingleStage, name: TransparentDraw, view: Camera, stage: Transparent}
+        - kind: Copy
+          name: Snapshot
+          enabled: false
+          source: SceneColour
+          destination: Copy
+    """
+
+// What a node of a package holds of the device.
+@derive(Serializable)
+struct FogAsset {
+    var amount: F32
+
+    @serialize(defaulted)
+    var steps: Int = 8
+}
+
+final class FogRenderer: SceneRenderer {
+    let device: any GraphicsDevice
+    let asset: FogAsset
+    let table: BufferHandle
+
+    init(_ device: any GraphicsDevice, _ asset: FogAsset) throws(GraphicsError) {
+        self.device = device
+        self.asset = asset
+        table = try device.createBuffer(BufferDescription(size: 64, usage: .Storage))
+        super.init()
+    }
+
+    deinit { device.destroy(table) }
+}
+
+struct Fog: RenderPackage {
+    let name: String = "fog"
+
+    fn register(in setup: RenderSetup) throws(FrameError) {
+        _ = try setup.stage("Fog", draws: .None)
+        try setup.node("Volume", FogAsset.self) { asset, context in
+            do {
+                return try FogRenderer(context.resources.device, asset)
+            } catch {
+                throw .Device(node: context.asset.name, reason: error.message)
+            }
+        }
+
+        try setup.node("Seen", SingleStageAsset.self, at: .Pass) { asset, context in SingleStageRenderer(try context.view(asset.view), try context.stage("Fog")) }
+    }
+}
+
+fn single(_ node: String) -> String => "version: 2\ngame: {\(node)}\n"
+
+fn refusal(_ frame: TestFrame, _ yaml: String) -> String? {
+    do {
+        _ = try frame.builder.build(try GraphicsCompositorAsset.parse(yaml))
+        return none
+    } catch {
+        return error.description()
+    }
+}
+
+// ---- Building -------------------------------------------------------------
+
+@test
+fn aDocumentIsTheTreeItSays() throws {
+    let frame = try TestFrame()
+    let compositor = try frame.builder.build(try GraphicsCompositorAsset.parse(document))
+    let root = require(compositor.game as? SceneRendererSequence)
+    let main = require(root.children[0] as? RenderPassRenderer)
+    expect(root.name == "Frame" && main.name == "Main" && main.children.count == 2)
+    expect(main.colourTargets == ["SceneColour"] && main.depthTarget == "SceneDepth")
+    let draw = require(main.children[1] as? SingleStageRenderer)
+    expect(draw.view === frame.view && draw.stage === frame.system.stage(named: "Transparent"))
+    expect(frame.builder.node("Snapshot", TextureCopyRenderer.self)?.isEnabled == false)
+    expect(frame.builder.node("Snapshot", ComputeRenderer.self) == none && frame.builder.node("Nowhere", SceneRenderer.self) == none)
+
+    let glass = require(frame.system.stage(named: "Transparent"))
+    expect(glass.sortMode == .BackToFront && glass.draws == .Transparent && glass.blend == .alphaBlend && glass.depthStencil == .testOnly)
+}
+
+@test
+fn aDocumentDrawsAFrame() throws {
+    let frame = try TestFrame()
+    let compositor = try frame.builder.build(try GraphicsCompositorAsset.parse(document))
+    compositor.frameSize = Int2(16, 16)
+    compositor.imports["SceneColour"] = try frame.imported("SceneColour")
+    let stages = frame.system.stages(for: .Opaque) | frame.system.stages(for: .Transparent)
+    _ = frame.system.objects.add(RenderObject(BoundingSphere(Vector3(0, 0, 10), 1), stages: stages, featureIndex: frame.triangles.index))
+    try frame.draw(compositor)
+    expect(passes(frame.device) == ["Main"] && commands(frame.device, .Draw).count == 2)
+    // The stages' states are two pipelines.
+    expect(frame.triangles.pipelines.count == 2)
+}
+
+@test
+fn everyKindOfTheRenderersIsReadWithItsValues() throws {
+    let frame = try TestFrame()
+    let yaml = """
+        version: 2
+        buffers: [{name: Scratch, size: 256, usage: [Storage, CopySource, CopyDestination]}]
+        game:
+          kind: Sequence
+          children:
+            - kind: FullScreen
+              name: Blur
+              shader: Blur
+              colourTargets: [Bloom]
+              reads: [SceneColour]
+              bufferReads: [Scratch]
+              blend: Additive
+              load: Load
+              slot: PerView
+              bindings:
+                - {name: source, resource: SceneColour}
+                - {name: sourceSampler, sampler: LinearClamp}
+                - {name: lights, resource: Scratch, offset: 64, size: 128}
+            - kind: Compute
+              name: Cull
+              shader: Cull
+              reads: [Depth]
+              writes: [Mask]
+              bufferReads: [Lights]
+              bufferWrites: [Clusters]
+              groupsX: 4
+              groupsY: 3
+              groupsZ: 6
+              bindings: [{name: lights, resource: Lights}]
+            - {kind: Upload, name: Seed, buffer: Scratch, offset: 32}
+            - {kind: Readback, name: Answer, buffer: Scratch, offset: 8, size: 16, latency: 2}
+            - {kind: Copy, name: Snapshot, source: A, destination: B}
+            - {kind: HiZ, name: Pyramid, depth: Depth, reduction: Nearest}
+            - {kind: AmbientCombine, name: Combine, direct: A, albedo: B, normals: C, output: D, view: Camera, intensity: 0.5}
+            - {kind: PlainTonemap, name: Curve, source: A, output: B, exposure: 2}
+            - kind: RenderPass
+              name: Main
+              colourTargets: [Samples]
+              sampleCount: 4
+              reads: [Shadows]
+              bufferReads: [Lights]
+              load: Load
+              loaded: [Samples]
+              clearColour: {x: 0.1, y: 0.2, z: 0.3, w: 1}
+              clearColours: {Samples: {x: 1, y: 0, z: 0, w: 1}}
+              depthLoad: Load
+              clearDepth: 1
+              readOnlyDepth: true
+              depthResolveMode: Min
+              resolveTargets: [{target: Samples, into: SceneColour}]
+        """
+    let compositor = try frame.builder.build(try GraphicsCompositorAsset.parse(yaml))
+    let find = frame.builder
+    expect(compositor.buffers.count == 1 && compositor.buffers[0].description.size == 256)
+    let blur = require(find.node("Blur", FullScreenRenderer.self))
+    expect(blur.shaderName == "Blur" && blur.colourTargets == ["Bloom"] && blur.reads == ["SceneColour"] && blur.bufferReads == ["Scratch"])
+    expect(blur.blend == .additive && blur.load == .Load && blur.descriptors.slot == .PerView)
+    expect(blur.descriptors.bindings == [
+        ResourceBinding("source", .Resource(name: "SceneColour")), ResourceBinding("sourceSampler", .Described(sampler: .linearClamp)),
+        ResourceBinding("lights", .Resource(name: "Scratch"), offset: 64, size: 128),
+    ])
+    let cull = require(find.node("Cull", ComputeRenderer.self))
+    expect(cull.reads == ["Depth"] && cull.writes == ["Mask"] && cull.bufferReads == ["Lights"] && cull.bufferWrites == ["Clusters"])
+    expect(cull.groups == Int3(4, 3, 6) && cull.descriptors.bindings.count == 1)
+    let seed = require(find.node("Seed", BufferUploadRenderer.self))
+    expect(seed.buffer == "Scratch" && seed.offset == 32)
+    let answer = require(find.node("Answer", BufferReadbackRenderer.self))
+    expect(answer.offset == 8 && answer.size == 16 && answer.latency == 2)
+    let copy = require(find.node("Snapshot", TextureCopyRenderer.self))
+    expect(copy.source == "A" && copy.destination == "B")
+    expect(find.node("Pyramid", HiZRenderer.self)?.pyramid === frame.resources.pyramid(.Nearest))
+    let combine = require(find.node("Combine", AmbientCombineRenderer.self))
+    expect(combine.view === frame.view && combine.asset.intensity == 0.5)
+    expect(find.node("Curve", PlainTonemapRenderer.self)?.exposure == 2)
+    let main = require(find.node("Main", RenderPassRenderer.self))
+    expect(main.sampleCount == 4 && main.reads == ["Shadows"] && main.bufferReads == ["Lights"] && main.load == .Load && main.loaded == ["Samples"])
+    expect(main.clearColour == Vector4(0.1, 0.2, 0.3, 1) && main.clearColours == ["Samples": Vector4(1, 0, 0, 1)])
+    expect(main.depthTarget == none && main.depthLoad == .Load && main.clearDepth == 1 && main.readOnlyDepth && main.depthResolveMode == .Min)
+    expect(main.resolveTargets == ["Samples": "SceneColour"])
+}
+
+@test
+fn aNodeOfAPackageIsMadeByIt() throws {
+    let frame = try TestFrame([Fog()])
+    let yaml = """
+        version: 2
+        game:
+          kind: Sequence
+          children:
+            - {kind: fog/Volume, name: Fog, amount: 0.5}
+            - {kind: RenderPass, name: Main, colourTargets: [Colour], children: [{kind: fog/Seen, view: Camera, stage: ""}]}
+        """
+    _ = try frame.builder.build(try GraphicsCompositorAsset.parse(yaml))
+    let fog = require(frame.builder.node("Fog", FogRenderer.self))
+    expect(fog.asset.amount == 0.5 && fog.asset.steps == 8)
+}
+
+@test
+fn buildingAgainKeepsTheStagesAndForgetsTheNodes() throws {
+    let frame = try TestFrame()
+    let asset = try GraphicsCompositorAsset.parse(document)
+    _ = try frame.builder.build(asset)
+    let opaque = require(frame.system.stage(named: "Opaque"))
+    _ = try frame.builder.build(asset)
+    expect(frame.system.stages.count == 2 && frame.system.stage(named: "Opaque") === opaque)
+    _ = try frame.builder.build(GraphicsCompositorAsset())
+    expect(frame.builder.nodes.isEmpty)
+}
+
+@test
+fn whatTheNodesTookOfTheDeviceGoesWithTheTree() throws {
+    let frame = try TestFrame([Fog()])
+    let before = frame.device.liveResourceCount
+    let yaml = single("kind: fog/Volume, name: Fog, amount: 1")
+    for _ in 0..<12 {
+        _ = try frame.builder.build(try GraphicsCompositorAsset.parse(yaml))
+        expect(frame.device.liveResourceCount == before + 1)
+    }
+
+    _ = try frame.builder.build(GraphicsCompositorAsset())
+    expect(frame.device.liveResourceCount == before)
+
+    // One that fails halfway leaves nothing either.
+    let broken = "version: 2\ngame: {kind: Sequence, children: [{kind: fog/Volume, amount: 1}, {kind: RenderPass, children: [{kind: SingleStage, view: Camera, stage: Nowhere}]}]}"
+    expect(refusal(frame, broken) == "the node 'SingleStage' uses the stage 'Nowhere', which neither the frame nor a package has")
+    expect(frame.device.liveResourceCount == before)
+}
+
+// ---- What is wrong with a document ------------------------------------------
+
+@test
+fn everyPackageThatIsAbsentIsNamedWithItsNodes() throws {
+    let frame = try TestFrame()
+    let yaml = """
+        version: 2
+        game:
+          kind: Sequence
+          children:
+            - {kind: gpu-culling/Cull, name: Culling}
+            - {kind: post-effects/Bloom, name: Glow, levels: 5}
+            - {kind: post-effects/Vignette}
+        """
+    let error = expectThrows(FrameError.self) { _ = try frame.builder.build(try GraphicsCompositorAsset.parse(yaml)) }
+    expect(error == .MissingPackages(needed: ["gpu-culling": ["Culling"], "post-effects": ["Glow", "post-effects/Vignette"]]))
+    expect(error?.description() == "the frame needs packages this program does not have: gpu-culling (nodes Culling); post-effects (nodes Glow, post-effects/Vignette)")
+}
+
+@test(arguments: [
+    ("kind: Bloom, name: Glow", "the node 'Glow': no kind 'Bloom'; the renderer has AmbientCombine, Compute, Copy, FullScreen, HiZ, PlainTonemap, Readback, RenderPass, Sequence, SingleStage, Upload"),
+    ("kind: fog/Mist", "the node 'fog/Mist': no kind 'fog/Mist'; the package has fog/Seen, fog/Volume"),
+    ("kind: fog/Volume, name: Fog, amount: 1, colour: 2", "the node 'Fog' (fog/Volume): $: 'colour' is not a member of the type"),
+    ("kind: SingleStage, view: Camera, stage: Opaque", "the node 'SingleStage' (SingleStage): it draws into a render pass, and is in none"),
+    ("kind: Copy, name: A, source: B, destination: C, children: [{kind: Sequence}]", "the node 'A' (Copy): it takes no children"),
+    (
+        "kind: RenderPass, name: Main, children: [{kind: Sequence, children: [{kind: Copy, name: Inner, source: A, destination: B}]}]",
+        "the node 'Inner' (Copy): it adds a pass of its own, and is in one",
+    ),
+    ("kind: Sequence, children: [{kind: Sequence, name: Twice}, {kind: Sequence, name: Twice}]", "the node 'Twice' (Sequence): another node has its name"),
+    ("kind: RenderPass, children: [{kind: SingleStage, name: Draw, view: Mirror, stage: Opaque}]", "the node 'Draw' uses the view 'Mirror', which the program does not give"),
+])
+fn aNodeThatCannotBeMadeIsNamedWithTheReason(node: String, reason: String) throws {
+    let frame = try TestFrame([Fog()])
+    expect(refusal(frame, single(node)) == reason)
+}
+
+@test
+fn aNodeThatLacksAValueSaysWhich() throws {
+    let frame = try TestFrame([Fog()])
+    let reason = require(refusal(frame, single("kind: fog/Volume, name: Fog")))
+    expect(reason.hasPrefix("the node 'Fog' (fog/Volume): ") && reason.contains("amount"))
+}
+
+@test
+fn aDocumentThatCannotBeReadChangesNoStage() throws {
+    let frame = try TestFrame()
+    let yaml = "version: 2\nstages: [{name: Opaque}]\ngame: {kind: Sequence, children: [{kind: Copy, source: A}]}"
+    expect(refusal(frame, yaml) != none)
+    expect(frame.system.stages.isEmpty)
+    var later = GraphicsCompositorAsset()
+    later.version = 3
+    expect(expectThrows(FrameError.self) { _ = try frame.builder.build(later) } == .Version(found: 3, supported: 2))
+}
+
+@test
+fn aPackageAddsAKindOnceAndCannotTakeTheRenderersName() {
+    struct Twice: RenderPackage {
+        let name: String
+
+        fn register(in setup: RenderSetup) throws(FrameError) {
+            for _ in 0..<2 {
+                try setup.node("Volume", FogAsset.self) { _, _ in SceneRenderer() }
+            }
+        }
+    }
+
+    let error = expectThrows(FrameError.self) { _ = try RenderSetup(NullDevice(), [Twice(name: "mist")]) }
+    expect(error?.description() == "the kind of node 'mist/Volume' is added twice")
+    expect(expectThrows(FrameError.self) { _ = try RenderSetup(NullDevice(), [Twice(name: "renderer")]) } == .PackageTwice(name: "renderer"))
+}

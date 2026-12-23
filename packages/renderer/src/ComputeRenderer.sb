@@ -1,0 +1,109 @@
+module Rendering
+
+import Platform.Graphics
+import Sable.Math.Geometry
+import Shaders
+
+/// A dispatch.
+public final class ComputeRenderer: SceneRenderer {
+    let resources: RenderResources
+
+    public let shaderName: String
+
+    public let parameters: ParameterCollection = ParameterCollection()
+
+    public var permutationKeys: AnyParameterKey[] = []
+
+    public var composition: ShaderComposition = .empty
+
+    public var reads: String[] = []
+    public var writes: String[] = []
+    public var bufferReads: String[] = []
+    public var bufferWrites: String[] = []
+
+    /// How many workgroups. With none of any, nothing is dispatched.
+    public var groups: Int3 = Int3(1, 1, 1)
+
+    public var descriptors: DescriptorBindings = DescriptorBindings(.PerMaterial)
+
+    /// Called as it is recorded, before the dispatch.
+    public var binding: ((ComputeDispatch) throws -> Void)? = none
+
+    var constants: EffectConstants? = none
+
+    public init(_ resources: RenderResources, _ shaderName: String) {
+        self.resources = resources
+        self.shaderName = shaderName
+        super.init()
+    }
+
+    override fn unnamed() -> String => shaderName
+
+    public override fn build(_ _compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        if groups.x <= 0 || groups.y <= 0 || groups.z <= 0 {
+            degraded = "it has \(groups.x) by \(groups.y) by \(groups.z) groups, so that nothing was dispatched"
+            return
+        }
+
+        let key = EffectKey(shaderName, parameters, using: permutationKeys[0...], composition: composition)
+        guard let variant = resources.effects.resolve(key), !variant.isPlaceholder else {
+            degraded = "there is no effect '\(key)', so that nothing was dispatched"
+            return
+        }
+
+        let pipeline: PipelineHandle
+        let filled: DescriptorWrite?
+        do {
+            guard let made = try resources.computePipelines.getOrCreate(variant) else {
+                degraded = "the effect '\(key)' has no compute stage"
+                return
+            }
+
+            pipeline = made
+            let constants = constants ?? EffectConstants(resources.device, "\(description()).Constants")
+            self.constants = constants
+            filled = try constants.update(variant, in: descriptors.slot, parameters)
+        } catch {
+            throw .Device(node: description(), reason: error.message)
+        }
+
+        var declared = DeclaredResources()
+        for names in [reads, writes] {
+            for name in names {
+                declared.textures[name] = try frame.texture(name, for: self)
+            }
+        }
+
+        for names in [bufferReads, bufferWrites] {
+            for name in names {
+                declared.buffers[name] = try frame.buffer(name, for: self)
+            }
+        }
+
+        let bound = try descriptors.resolve(for: self, declared, variant, resources, constants: filled)
+        try frame.addPass(for: self, { pass in
+            pass.kind = .Compute
+            for name in reads {
+                try pass.reads(declared.textures[name]!)
+            }
+
+            for name in writes {
+                try pass.writes(declared.textures[name]!)
+            }
+
+            for name in bufferReads {
+                try pass.reads(declared.buffers[name]!)
+            }
+
+            for name in bufferWrites {
+                try pass.writes(declared.buffers[name]!)
+            }
+        }, { graph in
+            graph.commandList.bindPipeline(pipeline)
+            try bound?.bind(graph, self.resources.descriptors)
+            try self.binding?(ComputeDispatch(context: graph, declared: declared, variant: variant))
+            graph.commandList.dispatch(Int(self.groups.x), Int(self.groups.y), Int(self.groups.z))
+        })
+    }
+}

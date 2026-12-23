@@ -1,0 +1,121 @@
+module ComputeRendererTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+
+let strength: ParameterKey<F32> = ParameterKey("Blur.strength", default: 4)
+
+let blur: EffectData = effectData("Blur", [.Compute], bindings: [
+    EffectBinding(name: "constants", binding: 0, kind: .UniformBuffer, stages: .Compute, byteCount: 4),
+    EffectBinding(name: "source", binding: 1, kind: .SampledTexture, stages: .Compute),
+    EffectBinding(name: "target", binding: 2, kind: .StorageTexture, stages: .Compute),
+], values: [EffectValue(name: "Blur.strength", kind: .Float, offset: 0, byteCount: 4)])
+
+fn blurring() throws -> (TestFrame, ComputeRenderer, GraphicsCompositor) {
+    let frame = try TestFrame([], [blur])
+    let node = ComputeRenderer(frame.resources, "Blur")
+    node.reads = ["Colour"]
+    node.writes = ["Blurred"]
+    node.groups = Int3(4, 3, 6)
+    node.descriptors.bindings = [ResourceBinding("source", .Resource(name: "Colour")), ResourceBinding("target", .Resource(name: "Blurred"))]
+    let compositor = frame.compositor(node, reader(texture: "Blurred"))
+    compositor.imports["Colour"] = try frame.imported("Colour")
+    compositor.textures = [RenderResourceAsset(name: "Blurred", usage: SpelledFlags([.Storage, .Sampled]))]
+    return (frame, node, compositor)
+}
+
+@test
+fn itDispatchesWithItsPlanesAndItsBlock() throws {
+    let (frame, node, compositor) = try blurring()
+    node.parameters.set(strength, 2)
+    try frame.draw(compositor)
+    let dispatches = commands(frame.device, .Dispatch)
+    expect(dispatches.count == 2 && dispatches[0].a == 4 && dispatches[0].b == 3 && dispatches[0].c == 6)
+    let writes = frame.device.recordedWrites!
+    expect(writes.map { $0.kind } == [.SampledTexture, .StorageTexture, .UniformBuffer])
+    expect(writes[0].textureView == compositor.imports["Colour"]!.view)
+    expect(node.degraded == none)
+}
+
+@test
+fn whatNothingReadsIsNotDispatched() throws {
+    let (frame, node, compositor) = try blurring()
+    compositor.game = node
+    try frame.draw(compositor)
+    expect(commands(frame.device, .Dispatch).isEmpty)
+}
+
+@test
+fn withoutItsEffectItSaysSoAndIsLeftOut() throws {
+    let frame = try TestFrame([], [effectData("Drawn")])
+    let node = ComputeRenderer(frame.resources, "Absent")
+    let compositor = frame.compositor(node)
+    try frame.draw(compositor)
+    expect(node.degraded?.hasPrefix("there is no effect 'Absent") == true)
+
+    // One that only draws has nothing to dispatch.
+    let drawn = ComputeRenderer(frame.resources, "Drawn")
+    compositor.game = drawn
+    try frame.draw(compositor)
+    expect(drawn.degraded?.hasSuffix("has no compute stage") == true)
+
+    let idle = ComputeRenderer(frame.resources, "Drawn")
+    idle.groups = Int3(0, 1, 1)
+    compositor.game = idle
+    try frame.draw(compositor)
+    expect(idle.degraded == "it has 0 by 1 by 1 groups, so that nothing was dispatched")
+    expect(commands(frame.device, .Dispatch).isEmpty)
+}
+
+@test
+fn theProgramBindsWhatNoNameCanSay() throws {
+    let frame = try TestFrame([], [effectData("Own", [.Compute])])
+    let node = ComputeRenderer(frame.resources, "Own")
+    node.bufferWrites = ["Out"]
+    var seen: BufferHandle = .null
+    var shader = ""
+    node.binding = { dispatch in
+        seen = dispatch.buffer("Out")
+        shader = dispatch.variant.key.shaderName
+        dispatch.commands.insertDebugMarker("by hand")
+    }
+
+    let compositor = frame.compositor(node, reader(buffer: "Out"))
+    let written = try frame.imported("Out", bytes: 16, usage: .Storage)
+    compositor.bufferImports["Out"] = written
+    try frame.draw(compositor)
+    expect(seen == written.buffer && shader == "Own")
+    expect(commands(frame.device, .InsertDebugMarker)[0].sequence < commands(frame.device, .Dispatch)[0].sequence)
+}
+
+@test
+fn aBufferItDoesNotDeclareIsAMistakeOfTheProgram() throws {
+    let frame = try TestFrame([], [effectData("Own", [.Compute])])
+    let node = ComputeRenderer(frame.resources, "Own")
+    node.bufferWrites = ["Out"]
+    node.binding = { dispatch in _ = dispatch.buffer("Other") }
+    let compositor = frame.compositor(node, reader(buffer: "Out"))
+    compositor.bufferImports["Out"] = try frame.imported("Out", bytes: 16, usage: .Storage)
+    expectPanic("neither reads nor writes a buffer 'Other'") { try! frame.draw(compositor) }
+}
+
+@test
+fn aPipelineTheDeviceRefusesIsTheNodesError() throws {
+    let (frame, _, compositor) = try blurring()
+    let blurred = try frame.imported("Blurred", usage: TextureUsage.Storage | .Sampled)
+    frame.device.refuseAfter = 0
+    let node = require(compositor.game!.nested().first)
+    compositor.textures = []
+    compositor.imports["Blurred"] = blurred
+    guard case .Device(let name, _) = require(frame.refusal(compositor)) else {
+        fail("another error: \(frame.refusal(compositor)?.description() ?? "")")
+        return
+    }
+
+    expect(name == node.description())
+}

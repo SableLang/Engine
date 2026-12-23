@@ -1,0 +1,213 @@
+module TestFrames
+
+// A small renderer that draws frames on a device that only writes down what
+// it is told: a feature whose objects are three vertices each, effects made
+// up here, and the shaders of this package read from their files.
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import Rendering
+import Sable.IO
+import Sable.Math.Geometry
+import Shaders
+import TestScenes
+
+/// The commands of a kind.
+public fn commands(_ device: NullDevice, _ kind: RecordedCommandKind) -> RecordedCommand[] => device.recorder!.ofKind(kind)
+
+/// The render passes that began, by name.
+public fn passes(_ device: NullDevice) -> String[] => commands(device, .BeginRenderPass).map { $0.text ?? "" }
+
+/// What each viewport or scissor was set to.
+public fn rectangles(_ device: NullDevice, _ kind: RecordedCommandKind) -> Int[][] => commands(device, kind).map { [$0.a, $0.b, $0.c, $0.d] }
+
+/// The names of the features' effect and a full-screen one, and so on: the
+/// stages of an effect that binds nothing.
+public fn effectData(_ name: String, _ stages: ShaderStage[] = [.Vertex, .Fragment], bindings: EffectBinding[] = [], values: EffectValue[] = []) -> EffectData {
+    return EffectData(shaderName: name, target: "spirv", stages: stages.map { EffectStage(stage: $0, bytecode: [1, 2, 3, 4]) }, bindings: bindings, values: values)
+}
+
+/// An effect as a shader's file declares it: every texture, sampler and
+/// number, with the file's names. A node that binds what the shader does not
+/// have, or leaves something out, fails with it.
+public fn effectData(ofShader name: String, at path: String) -> EffectData {
+    var bindings = [EffectBinding(name: "constants", binding: 0, kind: .UniformBuffer, stages: .Fragment)]
+    var values: EffectValue[] = []
+    var size = 0
+    let sizes: [String: (Int, ParameterKind)] = ["float": (4, .Float), "float2": (8, .Float2), "mat4": (64, .Matrix4x4)]
+    for line in try! File.read("packages/renderer/shaders/\(path)").split("\n") {
+        // Of the shader itself, and no variable of a function.
+        guard line.hasPrefix("    var "), let colon = line.firstIndex(of: ':') else {
+            continue
+        }
+
+        let member = line[..<colon].toString().replacing("    var ", with: "")
+        let type = String(line[colon...].dropFirst(2).prefix(while: { $0 != ' ' && $0 != '\r' }))
+        if type == "Texture2D" || type == "Sampler" {
+            let kind: DescriptorKind = type == "Sampler" ? .Sampler : .SampledTexture
+            bindings.append(EffectBinding(name: member, binding: U32(bindings.count), kind: kind, stages: .Fragment))
+        } else if let (bytes, kind) = sizes[type] {
+            values.append(EffectValue(name: "\(name).\(member)", kind: kind, offset: size, byteCount: bytes))
+            size += bytes
+        }
+    }
+
+    bindings[0].byteCount = size
+    return effectData(name, bindings: bindings, values: values)
+}
+
+/// A feature that draws three vertices for each object.
+public final class Triangles: RootRenderFeature {
+    let resources: RenderResources
+    public let pipelines: PipelineCache
+
+    /// What it draws with.
+    public var shader: String = "Lit"
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        pipelines = PipelineCache(resources.device)
+        super.init("Triangles")
+    }
+
+    public override fn draw(_ _system: RenderSystem, _ context: RenderDrawContext, _ nodes: RenderNode[:]) throws {
+        let stage = context.stage!
+        guard let variant = context.effects.resolve(EffectKey(shader)) else {
+            return
+        }
+
+        let output = context.output
+        let pipeline = try pipelines.getOrCreate(PipelineKey(variant, stage, vertexLayout: 0, output)) { () throws(GraphicsError) in
+            try self.resources.modules.describe(variant, stage, output, vertexLayout: 0)
+        }
+
+        context.commands.bindPipeline(pipeline)
+        for _ in nodes {
+            context.commands.draw(3)
+        }
+    }
+}
+
+/// A device, a renderer and what draws its frames.
+public final class TestFrame {
+    public let device: NullDevice
+    public let resources: RenderResources
+    public let setup: RenderSetup
+    public let builder: CompositorBuilder
+    public let graph: RenderGraph
+    public let triangles: Triangles
+
+    /// At the origin, looking down +z.
+    public let view: RenderView = camera(.empty)
+
+    public init(_ packages: (any RenderPackage)[] = [], _ effects: EffectData[] = []) throws {
+        device = NullDevice(NullDeviceOptions(record: true))
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        setup = try RenderSetup(device, packages)
+        builder = CompositorBuilder(setup, resources)
+        graph = RenderGraph(device)
+        triangles = setup.system.add(Triangles(resources))
+        builder.views["Camera"] = view
+        for data in [effectData("Lit")] {
+            resources.effects.add(try resources.effects.loader.load(data))
+        }
+
+        for data in effects {
+            resources.effects.add(try resources.effects.loader.load(data))
+        }
+    }
+
+    public var system: RenderSystem => setup.system
+
+    /// A stage by its name, made when it is not there.
+    public fn stage(_ name: String, _ sortMode: RenderSortMode = .FrontToBack) -> RenderStage => system.stage(named: name) ?? system.add(RenderStage(name, sortMode))
+
+    /// Puts something so far ahead of the camera.
+    public fn add(_ z: F32 = 10, _ stages: RenderStage...) {
+        var mask = RenderStageMask.empty
+        for stage in stages {
+            mask = mask | stage.mask
+        }
+
+        _ = system.objects.add(at(z, mask, feature: triangles.index))
+    }
+
+    /// A frame of 16 by 16 with these nodes one after the other.
+    public fn compositor(_ nodes: SceneRenderer...) -> GraphicsCompositor {
+        let made = GraphicsCompositor(system, resources)
+        made.frameSize = Int2(16, 16)
+        made.game = SceneRendererSequence(nodes.toArray())
+        return made
+    }
+
+    /// A texture of the program's, which what draws into it is drawn for.
+    public fn imported(_ name: String, _ format: PixelFormat = .Rgba8UNorm, size: Int = 16, usage: TextureUsage = TextureUsage.ColourTarget | .Sampled) throws -> ImportedTexture {
+        let description = TextureDescription(format: format, width: size, height: size, usage: usage, name: name)
+        let texture = try device.createTexture(description)
+        return ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description)
+    }
+
+    /// A buffer of the program's.
+    public fn imported(_ name: String, bytes: Int, usage: BufferUsage) throws -> ImportedBuffer {
+        let description = BufferDescription(size: bytes, usage: usage, name: name)
+        return ImportedBuffer(buffer: try device.createBuffer(description), description: description)
+    }
+
+    /// Draws one frame.
+    @discardable
+    public fn draw(_ compositor: GraphicsCompositor) throws -> CompositorFrame {
+        let commands = device.beginCommandList()
+        resources.beginFrame()
+        graph.reset()
+        let frame = try compositor.build(graph)
+        try frame.execute(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        return frame
+    }
+
+    /// The error of a frame that cannot be drawn.
+    public fn refusal(_ compositor: GraphicsCompositor) -> FrameError? {
+        do {
+            try draw(compositor)
+            return none
+        } catch {
+            return error as? FrameError
+        }
+    }
+
+    /// A render pass into these, with these in it.
+    public fn pass(_ name: String, _ targets: String[], _ children: SceneRenderer...) -> RenderPassRenderer {
+        let made = RenderPassRenderer(resources, children.toArray())
+        made.name = name
+        made.colourTargets = targets
+        return made
+    }
+}
+
+/// A node that dispatches once and reads a buffer or a texture, so that what
+/// makes it is not dropped.
+public fn reader(buffer: String = "", texture: String = "") -> SceneRenderer {
+    let made = DelegateSceneRenderer(building: { _, frame throws(FrameError) in
+        let node = DelegateSceneRenderer()
+        node.name = "Reader"
+        let source = buffer.isEmpty ? none : try frame.buffer(buffer, for: node)
+        let plane = texture.isEmpty ? none : try frame.texture(texture, for: node)
+        try frame.addPass(for: node, { pass in
+            pass.kind = .Compute
+            if let source {
+                try pass.reads(source)
+            }
+
+            if let plane {
+                try pass.reads(plane)
+            }
+
+            pass.sideEffect()
+        }, { graph in graph.commandList.dispatch(1, 1, 1) })
+    })
+
+    made.name = "Reader"
+    return made
+}

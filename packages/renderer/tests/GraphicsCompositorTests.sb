@@ -1,0 +1,215 @@
+module GraphicsCompositorTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import TestFrames
+
+// A node of a size of its own, which goes with the frame's.
+final class Lattice: SceneRenderer, ResizeTarget {
+    var resets: Int = 0
+
+    init() { super.init("Lattice") }
+
+    fn reset() { resets += 1 }
+}
+
+// A node that says what it goes without.
+final class Fussy: SceneRenderer {
+    let children: SceneRenderer[]
+
+    init(_ name: String, _ reason: String? = none, _ children: SceneRenderer[] = []) {
+        self.children = children
+        super.init(name)
+        degraded = reason
+    }
+
+    override fn nested() -> SceneRenderer[] => children
+}
+
+// ---- What is collected ----------------------------------------------------
+
+@test
+fn theStagesOfAViewAreWhatTheTreeDraws() throws {
+    let frame = try TestFrame()
+    let opaque = frame.stage("Opaque")
+    let glass = frame.stage("Transparent", .BackToFront)
+    let unused = RenderView("probe")
+    let through = SingleStageRenderer(frame.view, glass)
+    let compositor = frame.compositor(frame.pass("Main", ["Colour"], SingleStageRenderer(frame.view, opaque), through))
+    compositor.collect()
+    expect(frame.view.stages == (opaque.mask | glass.mask))
+    expect(compositor.views.count == 1 && compositor.views[0] === frame.view)
+    expect(!frame.system.views.contains(where: { $0 === unused }))
+
+    // What is not drawn any more is not collected either.
+    through.isEnabled = false
+    compositor.collect()
+    expect(frame.view.stages == opaque.mask)
+}
+
+@test
+fn aDisabledNodeNeitherCollectsNorDraws() throws {
+    let frame = try TestFrame()
+    let opaque = frame.stage("Opaque")
+    frame.add(10, opaque)
+    let draw = SingleStageRenderer(frame.view, opaque)
+    draw.isEnabled = false
+    let compositor = frame.compositor(frame.pass("Main", ["Colour"], draw))
+    compositor.imports["Colour"] = try frame.imported("Colour")
+    try frame.draw(compositor)
+    expect(frame.view.stages.isEmpty)
+    expect(commands(frame.device, .Draw).isEmpty)
+    expect(passes(frame.device) == ["Main"])
+}
+
+@test
+fn aViewOfThisFrameIsCulledAndDrawnInIt() throws {
+    let frame = try TestFrame()
+    let opaque = frame.stage("Opaque")
+    frame.add(10, opaque)
+    frame.add(-10, opaque)
+    let compositor = frame.compositor(frame.pass("Main", ["Colour"], SingleStageRenderer(frame.view, opaque)))
+    compositor.imports["Colour"] = try frame.imported("Colour")
+    try frame.draw(compositor)
+    expect(commands(frame.device, .Draw).count == 1)
+}
+
+// ---- The graph ------------------------------------------------------------
+
+@test
+fn aPassThatReadsAnotherRunsAfterItBehindABarrier() throws {
+    let frame = try TestFrame()
+    let opaque = frame.stage("Opaque")
+    frame.add(10, opaque)
+    let offscreen = frame.pass("Offscreen", ["Offscreen"], SingleStageRenderer(frame.view, opaque))
+    let present = frame.pass("Present", ["Colour"], SingleStageRenderer(frame.view, opaque))
+    present.reads = ["Offscreen"]
+    let compositor = frame.compositor(offscreen, present)
+    compositor.textures = [RenderResourceAsset(name: "Offscreen")]
+    compositor.imports["Colour"] = try frame.imported("Colour")
+    try frame.draw(compositor)
+    expect(passes(frame.device) == ["Offscreen", "Present"])
+    let ends = commands(frame.device, .EndRenderPass)
+    let begins = commands(frame.device, .BeginRenderPass)
+    expect(commands(frame.device, .Barrier).contains(where: { $0.sequence > ends[0].sequence && $0.sequence < begins[1].sequence }))
+}
+
+@test
+fn aPassNothingReadsIsNotDrawn() throws {
+    let frame = try TestFrame()
+    let opaque = frame.stage("Opaque")
+    frame.add(10, opaque)
+    let compositor = frame.compositor(
+        frame.pass("Orphan", ["Unread"], SingleStageRenderer(frame.view, opaque)), frame.pass("Present", ["Colour"], SingleStageRenderer(frame.view, opaque)))
+    compositor.textures = [RenderResourceAsset(name: "Unread")]
+    compositor.imports["Colour"] = try frame.imported("Colour")
+    try frame.draw(compositor)
+    expect(frame.graph.passCount == 2 && frame.graph.survivingPassCount == 1)
+    expect(passes(frame.device) == ["Present"])
+    expect(commands(frame.device, .Draw).count == 1)
+}
+
+@test
+fn whatIsDeclaredFollowsTheFrameAndWhatIsImportedReplacesIt() throws {
+    let frame = try TestFrame()
+    let compositor = frame.compositor()
+    compositor.frameSize = Int2(1280, 720)
+    compositor.textures = [RenderResourceAsset(name: "Half", format: Spelled(.Rgba16Float), scale: 0.5), RenderResourceAsset(name: "Colour")]
+    compositor.buffers = [RenderBufferAsset(name: "Lights", size: 64), RenderBufferAsset(name: "Scratch", size: 32)]
+    compositor.imports["Colour"] = try frame.imported("Colour", .Bgra8UNorm, size: 64)
+    compositor.bufferImports["Lights"] = try frame.imported("Lights", bytes: 4096, usage: .Storage)
+    let built = try compositor.build(frame.graph)
+    let node = SceneRenderer("test")
+    expect(built.size == Int2(1280, 720))
+    expect(try built.textureSize("Half", for: node) == Int2(640, 360))
+    expect(try built.describeTexture("Half", for: node).format == .Rgba16Float)
+    expect(try built.describeTexture("Colour", for: node).format == .Bgra8UNorm)
+    expect(try built.describeBuffer("Lights", for: node).size == 4096)
+    expect(try built.describeBuffer("Scratch", for: node).size == 32)
+    expect(built.hasTexture("Half") && !built.hasTexture("Lights") && built.hasBuffer("Lights") && !built.hasBuffer("Half"))
+    expect(frame.graph.resourceCount == 4)
+}
+
+@test
+fn aFrameWithNothingInItDrawsNothing() throws {
+    let frame = try TestFrame()
+    let compositor = frame.compositor()
+    try frame.draw(compositor)
+    compositor.game = none
+    try frame.draw(compositor)
+    compositor.collect()
+    expect(passes(frame.device).isEmpty && compositor.views.isEmpty)
+    expect(compositor.degradations.isEmpty)
+}
+
+// ---- Resizing -------------------------------------------------------------
+
+@test
+fn onlyWhatHasASizeOfItsOwnWaitsForTheDevice() throws {
+    let frame = try TestFrame()
+    let lattice = Lattice()
+    let hidden = Lattice()
+    hidden.isEnabled = false
+    let compositor = frame.compositor(lattice, SceneRendererSequence([hidden]))
+    var idles = 0
+    // Unchanged is no resize.
+    expect(compositor.resize(Int2(16, 16)) { idles += 1 } == 0)
+    expect(idles == 0 && lattice.resets == 0)
+    // One that is off comes back with the size it had, so it is told as well.
+    expect(compositor.resize(Int2(640, 360)) { idles += 1 } == 2)
+    expect(idles == 1 && lattice.resets == 1 && hidden.resets == 1)
+    expect(compositor.frameSize == Int2(640, 360))
+
+    let plain = frame.compositor(DelegateSceneRenderer())
+    expect(plain.resize(Int2(640, 360)) { idles += 1 } == 0)
+    expect(idles == 1 && plain.frameSize == Int2(640, 360))
+}
+
+@test
+fn aResizedFrameIsDrawnAtItsNewSize() throws {
+    let frame = try TestFrame()
+    let compositor = frame.compositor(frame.pass("Main", ["Colour"]), reader(texture: "Colour"))
+    compositor.textures = [RenderResourceAsset(name: "Colour")]
+    let node = SceneRenderer("test")
+    for size in [Int2(320, 180), Int2(672, 354), Int2(320, 180)] {
+        compositor.resize(size) { frame.device.waitIdle() }
+        expect(try frame.draw(compositor).textureSize("Colour", for: node) == size)
+    }
+}
+
+// ---- What is gone without -------------------------------------------------
+
+@test
+fn whatANodeGoesWithoutIsReportedInTreeOrder() throws {
+    let frame = try TestFrame()
+    let second = Fussy("Second", "two")
+    let compositor = frame.compositor(Fussy("First", "one", [second]), Fussy("Fine"), Fussy("Third", "three"))
+    expect(compositor.degradations.map { "\($0.node): \($0.reason)" } == ["First: one", "Second: two", "Third: three"])
+    second.degraded = none
+    expect(compositor.degradations.map { $0.node } == ["First", "Third"])
+}
+
+@test
+fn aNodeThatIsOffIsNotReportedNorWhatIsInIt() throws {
+    let frame = try TestFrame()
+    let outer = Fussy("Outer", "one", [Fussy("Inner", "two")])
+    let compositor = frame.compositor(outer)
+    outer.isEnabled = false
+    expect(compositor.degradations.isEmpty)
+}
+
+@test
+fn aFeatureThatGoesWithoutIsReportedWhereItIsDrawn() throws {
+    let frame = try TestFrame()
+    let opaque = frame.stage("Opaque")
+    let glass = frame.stage("Transparent")
+    frame.add(10, opaque)
+    frame.triangles.degraded = "no materials."
+    let compositor = frame.compositor(frame.pass("Main", ["Colour"], SingleStageRenderer(frame.view, opaque), SingleStageRenderer(frame.view, glass)))
+    compositor.imports["Colour"] = try frame.imported("Colour")
+    try frame.draw(compositor)
+    expect(compositor.degradations.map { "\($0.node): \($0.reason)" } == ["camera/Opaque: Triangles: no materials."])
+}

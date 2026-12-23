@@ -1,0 +1,136 @@
+module Rendering
+
+import Platform.Graphics
+
+/// Copies a buffer of the frame to where the program can read it.
+///
+/// The device is still writing what this frame copies, so that a program
+/// either waits for it and calls `fetch`, or sets a `latency` and is given
+/// what an earlier frame wrote, each frame as it is built.
+public final class BufferReadbackRenderer: SceneRenderer {
+    let device: any GraphicsDevice
+
+    public let buffer: String
+
+    public var offset: Int = 0
+
+    /// How many bytes; 0 for all from `offset` on.
+    public var size: Int = 0
+
+    /// How many frames ago what is read was written. At least the device's
+    /// frames in flight, or it may not have been.
+    public var latency: Int = 0
+
+    /// What was read last.
+    public private(set) var data: U8[] = []
+
+    /// Called each time something was read.
+    public var reading: ((BufferReadbackRenderer) -> Void)? = none
+
+    public private(set) var readCount: Int = 0
+
+    public private(set) var copyCount: Int = 0
+
+    // A region for each frame until it is read, and how many were written.
+    var regions: BufferHandle = .null
+    var stride: Int = 0
+    var slots: Int = 1
+    var length: Int = 0
+    var written: Int = 0
+
+    public init(_ device: any GraphicsDevice, _ buffer: String) {
+        self.device = device
+        self.buffer = buffer
+        super.init()
+    }
+
+    deinit {
+        if regions.isValid {
+            device.destroy(regions)
+        }
+    }
+
+    override fn unnamed() -> String => "the read-back of \(buffer)"
+
+    /// Reads what the frame `latency` frames before the last one copied, and
+    /// says whether there was one.
+    @discardable
+    public fn fetch() throws(FrameError) -> Bool {
+        let index = written - 1 - latency
+        if index < 0 {
+            return false
+        }
+
+        if data.count != length {
+            data = U8[](repeating: 0, count: length)
+        }
+
+        do {
+            try device.read(regions, offset: index % slots * stride, into: &data[0...])
+        } catch {
+            throw .Device(node: description(), reason: error.message)
+        }
+
+        readCount += 1
+        reading?(self)
+        return true
+    }
+
+    public override fn build(_ _compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        let source = try frame.buffer(buffer, for: self)
+        let description = try frame.describeBuffer(buffer, for: self)
+        if !description.usage.contains(.CopySource) {
+            throw refused("which is not declared with the usage CopySource")
+        }
+
+        let length = size > 0 ? size : description.size - offset
+        if offset < 0 || length <= 0 || offset + length > description.size {
+            throw refused("which has \(description.size) bytes: \(length) at \(offset) are not in it")
+        }
+
+        try reserve(length)
+        let regions = regions
+        let into = written % slots * stride
+        let offset = offset
+        written += 1
+        copyCount += 1
+        try frame.addPass(for: self, { pass in
+            pass.kind = .Transfer
+            try pass.reads(source, state: .CopySource)
+            // Nothing in the graph reads it.
+            pass.sideEffect()
+        }, { graph in
+            graph.commandList.copyBuffer(graph.buffer(source), sourceOffset: offset, to: regions, destinationOffset: into, size: length)
+        })
+
+        if latency > 0 {
+            try fetch()
+        }
+    }
+
+    fn reserve(_ length: Int) throws(FrameError) {
+        let wanted = (latency + 1).max(other: device.framesInFlight.max(other: 1))
+        if regions.isValid && self.length == length && slots == wanted {
+            return
+        }
+
+        let stride = (length + 255) / 256 * 256
+        do {
+            let made = try device.createBuffer(BufferDescription(size: stride * wanted, usage: .CopyDestination, access: .HostReadback, name: description()))
+            if regions.isValid {
+                device.destroy(regions)
+            }
+
+            regions = made
+        } catch {
+            throw .Device(node: description(), reason: error.message)
+        }
+
+        self.stride = stride
+        self.length = length
+        slots = wanted
+        written = 0
+    }
+
+    fn refused(_ reason: String) -> FrameError => .Unbound(node: description(), what: "the buffer", name: buffer, reason: reason)
+}

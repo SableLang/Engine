@@ -1,0 +1,404 @@
+module StandardFrameTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Testing
+import Shaders
+import TestFrames
+
+// A package that adds these parts to the frame.
+struct Part: RenderPackage {
+    let name: String
+    let parts: (FramePoint, (StandardFrame) throws(FrameError) -> Void)[]
+
+    init(_ name: String, _ parts: (FramePoint, (StandardFrame) throws(FrameError) -> Void)...) {
+        self.name = name
+        self.parts = parts.toArray()
+    }
+
+    fn register(in setup: RenderSetup) throws(FrameError) {
+        for (point, make) in parts {
+            setup.part(at: point, make)
+        }
+    }
+}
+
+let combineShader: EffectData = effectData(ofShader: "AmbientCombine", at: "Screen/AmbientCombine.rvn")
+
+// The shaders the renderer's own nodes ask for, whatever the permutation.
+struct Shaders: EffectSource {
+    fn data(for key: EffectKey) throws(EffectError) -> EffectData? {
+        match key.shaderName {
+            case "AmbientCombine":
+                return combineShader
+            case "PlainTonemap":
+                var made = effectData(ofShader: "PlainTonemap", at: "Screen/PlainTonemap.rvn")
+                made.permutations = key.values.map { EffectPermutation(name: $0.name, value: $0.value, kind: .Bool, defaultValue: "false") }
+                return made
+            case "HiZReduce", "NearestReduce":
+                return effectData(key.shaderName, [.Compute], bindings: [
+                    EffectBinding(name: "source", binding: 0, kind: .SampledTexture, stages: .Compute),
+                    EffectBinding(name: "target", binding: 1, kind: .StorageTexture, stages: .Compute),
+                ])
+            case _:
+                return none
+        }
+    }
+}
+
+fn testing(_ packages: (any RenderPackage)[] = []) throws -> TestFrame {
+    let frame = try TestFrame(packages)
+    frame.resources.effects.add(Shaders())
+    return frame
+}
+
+fn document(_ asset: StandardFrameAsset = StandardFrameAsset()) throws(FrameError) -> GraphicsCompositorAsset => GraphicsCompositorAsset(game: try SceneRendererAsset("Frame", "StandardFrame", asset))
+
+fn expanded(_ frame: TestFrame, _ asset: StandardFrameAsset = StandardFrameAsset()) throws(FrameError) -> GraphicsCompositorAsset => try frame.builder.expand(try document(asset))
+
+fn names(_ document: GraphicsCompositorAsset) -> String[] => document.game!.children.map { $0.name }
+
+fn texture(_ document: GraphicsCompositorAsset, _ name: String) -> RenderResourceAsset? => document.resources.first(where: { $0.name == name })
+
+// Draws one frame of it, with an object that is opaque and one seen through.
+fn drawn(_ frame: TestFrame, _ asset: StandardFrameAsset = StandardFrameAsset()) throws -> GraphicsCompositor {
+    let compositor = try frame.builder.build(try document(asset))
+    compositor.frameSize = Int2(64, 64)
+    compositor.imports["SceneColour"] = try frame.imported("SceneColour", .Bgra8UNormSrgb, size: 64)
+    for traits in [RenderObjectTraits.Opaque, .Transparent] {
+        _ = frame.system.objects.add(RenderObject(BoundingSphere(Vector3(0, 0, 10), 1), stages: frame.system.stages(for: traits), featureIndex: frame.triangles.index))
+    }
+
+    try frame.draw(compositor)
+    return compositor
+}
+
+// ---- With no package ------------------------------------------------------
+
+@test
+fn withNoPackageItIsTheSceneAndACurve() throws {
+    let frame = try testing()
+    let whole = try expanded(frame)
+    expect(names(whole) == ["Main", "Transparent", "Tonemap"])
+    expect(whole.stages.map { $0.name } == ["Opaque", "Transparent"])
+    expect(whole.resources.map { $0.name } == ["SceneColour", "SceneHdr", "SceneDepth"])
+}
+
+@test
+fn withNoPackageItDraws() throws {
+    let frame = try testing()
+    let compositor = try drawn(frame)
+    expect(passes(frame.device) == ["Main", "Transparent", "Tonemap"])
+    expect(commands(frame.device, .Draw).count == 3)
+    expect(compositor.degradations.isEmpty)
+    expect(commands(frame.device, .BeginRenderPass).map { $0.b } == [1, 1, 0])
+}
+
+@test
+fn itIsReadFromADocumentOfOneNode() throws {
+    let frame = try testing()
+    let asset = try GraphicsCompositorAsset.parse("game: {kind: StandardFrame, name: Shot, view: Camera, transparent: false}")
+    _ = try frame.builder.build(asset)
+    expect(frame.builder.node("Shot", SceneRendererSequence.self)?.children.map { $0.name } == ["Main", "Tonemap"])
+    expect(frame.system.stage(named: "Transparent") == none)
+}
+
+@test
+fn aViewTheProgramDoesNotGiveIsNamed() throws {
+    let frame = try testing()
+    let error = expectThrows(FrameError.self) { _ = try frame.builder.build(try document(StandardFrameAsset(view: "Mirror"))) }
+    expect(error?.description() == "the node 'Opaque' uses the view 'Mirror', which the program does not give")
+}
+
+// ---- Parts ----------------------------------------------------------------
+
+@test
+fn partsComeAtTheirPointInTheProgramsOrder() throws {
+    let note = { (name: String, point: FramePoint) in
+        (point, { frame throws(FrameError) in
+            if point == .Scene {
+                try frame.add("\(name).\(point)", "Sequence", SequenceAsset())
+            } else {
+                try frame.add("\(name).\(point)", "Copy", TextureCopyAsset(source: "A", destination: "B"))
+            }
+        } as (StandardFrame) throws(FrameError) -> Void)
+    }
+
+    let water = Part("water", note("water", .Post), note("water", .Scene), note("water", .BeforeUi), note("water", .BeforeScene))
+    let fog = Part("fog", note("fog", .Post), note("fog", .AfterScene), note("fog", .Lighting), note("fog", .Motion), note("fog", .Shadows))
+    let whole = try expanded(try testing([water, fog]))
+    expect(names(whole) == [
+        "water.BeforeScene", "fog.Shadows", "Main", "fog.AfterScene", "fog.Lighting", "Transparent", "fog.Motion", "water.Post", "fog.Post", "Tonemap", "water.BeforeUi",
+    ])
+    expect(whole.game!.children.first(where: { $0.name == "Main" })!.children.count == 2)
+    let other = try expanded(try testing([fog, water]))
+    expect(names(other).filter { $0.hasSuffix("Post") } == names(whole).filter { $0.hasSuffix("Post") }.reversed().toArray())
+}
+
+@test
+fn onePartThatNeedsALightPlaneSplitsTheSurface() throws {
+    let occlusion = Part("ssao", (.Lighting, { frame throws(FrameError) in
+        frame.declare(RenderResourceAsset(name: "Ssao", scale: 0.5 * frame.renderScale))
+        frame.needs(.Depth)
+        try frame.light(.ContactOcclusion, "Ssao", hasBentNormal: true)
+        try frame.add("Occlusion", "RenderPass", RenderPassAsset(colourTargets: ["Ssao"], reads: [frame.needs(.Normals)]))
+    }))
+
+    let frame = try testing([occlusion])
+    frame.view.camera = RenderCamera()
+    let whole = try expanded(frame)
+    expect(names(whole) == ["Main", "Occlusion", "Combine", "Transparent", "Tonemap"])
+    let main = try whole.game!.children[0].read(RenderPassAsset.self)
+    expect(main.colourTargets == ["SceneHdr", "SceneAlbedo", "SceneNormals", "SceneSpecular"])
+    // Where there is no surface there is no normal, whatever the colour is.
+    expect(main.clearColour == Vector4(0, 0, 0, 0) && main.clearColours["SceneHdr"] == Vector4(0, 0, 0, 1))
+    let combine = try whole.game!.children[2].read(AmbientCombineAsset.self)
+    expect(combine.contactOcclusion == "Ssao" && combine.contactBentNormal && combine.irradiance.isEmpty && combine.output == "SceneCombined")
+    // What is seen through is drawn over the light once it is joined.
+    expect(try whole.game!.children[3].read(RenderPassAsset.self).colourTargets == ["SceneCombined"])
+    expect(try whole.game!.children[4].read(PlainTonemapAsset.self).source == "SceneCombined")
+
+    let compositor = try drawn(frame)
+    expect(passes(frame.device) == ["Main", "Occlusion", "Combine", "Transparent", "Tonemap"])
+    expect(compositor.degradations.isEmpty)
+}
+
+@test
+fn twoCannotFillOneLightPlane() throws {
+    let fill = { (name: String) in
+        Part(name, (.Lighting, { frame throws(FrameError) in try frame.light(.Irradiance, "\(name).Light") }))
+    }
+
+    let frame = try testing([fill("probes"), fill("rays")])
+    expect(expectThrows(FrameError.self) { _ = try expanded(frame) } == .SlotTaken(slot: "Irradiance", by: "probes", and: "rays"))
+}
+
+@test
+fn whatALatePartNeedsTheSceneDraws() throws {
+    let taa = Part("taa", (.Motion, { frame throws(FrameError) in
+        frame.needs(.Motion, usage: [.Storage])
+        frame.declare(RenderResourceAsset(name: "Resolved", format: Spelled(.Rgba16Float), scale: frame.renderScale))
+        try frame.add("Resolve", "RenderPass", RenderPassAsset(colourTargets: ["Resolved"], reads: [frame.colour, FramePlane.Motion.texture]))
+        frame.colour = "Resolved"
+    }))
+
+    let frame = try testing([taa])
+    let whole = try expanded(frame)
+    expect(names(whole) == ["Main", "Velocity", "Transparent", "Resolve", "Tonemap"])
+    expect(texture(whole, "SceneMotion")?.usage == SpelledFlags([.ColourTarget, .Sampled, .Storage]))
+    expect(try whole.game!.children[3].read(RenderPassAsset.self).reads == ["SceneHdr", "SceneMotion"])
+    expect(try whole.game!.children[4].read(PlainTonemapAsset.self).source == "Resolved")
+    let motion = require(whole.stages.first(where: { $0.name == "Motion" }))
+    expect(motion.shader == "MotionVectors" && motion.depth == .TestOnly)
+    _ = try drawn(frame)
+    expect(passes(frame.device) == ["Main", "Velocity", "Transparent", "Resolve", "Tonemap"])
+}
+
+@test
+fn aPyramidIsMadeOnceWhoeverNeedsIt() throws {
+    let culling = Part("culling", (.BeforeScene, { frame throws(FrameError) in frame.needs(.Furthest) }))
+    let reflections = Part("reflections", (.AfterScene, { frame throws(FrameError) in
+        frame.needs(.Nearest)
+        frame.needs(.Furthest)
+    }))
+
+    let frame = try testing([culling, reflections])
+    expect(names(try expanded(frame)) == ["Main", "Pyramid.Furthest", "Pyramid.Nearest", "Transparent", "Tonemap"])
+    _ = try drawn(frame)
+    expect(frame.resources.pyramid(.Furthest).isBuilt && frame.resources.pyramid(.Nearest).isBuilt)
+}
+
+@test
+fn aBackgroundIsKept() throws {
+    let sky = Part("sky", (.BeforeScene, { frame throws(FrameError) in
+        frame.hasBackground = true
+        try frame.add("Sky", "RenderPass", RenderPassAsset(colourTargets: [frame.colour]))
+    }))
+
+    let whole = try expanded(try testing([sky]))
+    expect(names(whole).first == "Sky")
+    expect(try whole.game!.children[1].read(RenderPassAsset.self).loaded == ["SceneHdr"])
+}
+
+@test
+fn aPartThatWritesTheOutputLeavesNoCurveToAdd() throws {
+    let tonemap = Part("post-effects", (.Post, { frame throws(FrameError) in
+        try frame.add("Curve", "RenderPass", RenderPassAsset(colourTargets: [frame.output], reads: [frame.colour]))
+        frame.colour = frame.output
+    }))
+
+    expect(names(try expanded(try testing([tonemap]))) == ["Main", "Transparent", "Curve"])
+    // One before it that does not is followed by the renderer's own.
+    let bloom = Part("bloom", (.Post, { frame throws(FrameError) in
+        frame.declare(RenderResourceAsset(name: "Bloom", format: Spelled(.Rgba16Float)))
+        try frame.add("Glow", "RenderPass", RenderPassAsset(colourTargets: ["Bloom"], reads: [frame.colour]))
+        frame.colour = "Bloom"
+    }))
+
+    let whole = try expanded(try testing([bloom]))
+    expect(try whole.game!.children.last!.read(PlainTonemapAsset.self) == PlainTonemapAsset(source: "Bloom", output: "SceneColour"))
+}
+
+@test
+fn aPartDeclaresAStageAndABuffer() throws {
+    let outline = Part("outline", (.Scene, { frame throws(FrameError) in
+        frame.declare(RenderStageAsset(name: "Outline", depth: .Disabled))
+        frame.declare(RenderBufferAsset(name: "Edges", size: 64))
+        try frame.add("Outline", "SingleStage", SingleStageAsset(view: frame.view, stage: "Outline"))
+    }))
+
+    let frame = try testing([outline])
+    let whole = try expanded(frame)
+    expect(whole.buffers.map { $0.name } == ["Edges"] && whole.stages.contains(where: { $0.name == "Outline" }))
+    _ = try drawn(frame)
+    expect(frame.system.stage(named: "Outline")?.depthStencil == .disabled)
+}
+
+// ---- The document around it -----------------------------------------------
+
+@test
+fn whatIsAroundItAndDeclaredBesideItStays() throws {
+    let frame = try testing()
+    var asset = try document()
+    asset.game = try SceneRendererAsset("Root", "Sequence", SequenceAsset(), children: [
+        try SceneRendererAsset("Before", "Upload", BufferUploadAsset(buffer: "Own")), asset.game!, try SceneRendererAsset("After", "Readback", BufferReadbackAsset(buffer: "Own")),
+    ])
+    asset.buffers = [RenderBufferAsset(name: "Own", size: 64)]
+    asset.stages = [RenderStageAsset(name: "Mine")]
+    // What says the same is no conflict.
+    asset.resources = [RenderResourceAsset(name: "SceneColour", format: Spelled(.Bgra8UNormSrgb))]
+    let whole = try frame.builder.expand(asset)
+    expect(names(whole) == ["Before", "Frame", "After"])
+    expect(whole.stages.map { $0.name } == ["Mine", "Opaque", "Transparent"] && whole.resources.count == 3 && whole.buffers.count == 1)
+    // The same document gives the same frame.
+    expect(try frame.builder.expand(asset) == whole)
+
+    asset.resources[0].format = Spelled(.Rgba8UNorm)
+    let error = expectThrows(FrameError.self) { _ = try frame.builder.expand(asset) }
+    expect(error?.description() == "the frame cannot be read: the texture 'SceneColour' is declared in two ways, and one is the standard frame's")
+}
+
+@test
+fn aDocumentWithoutItIsAsItWas() throws {
+    let simple = try GraphicsCompositorAsset.simple()
+    expect(try testing().builder.expand(simple) == simple)
+}
+
+@test(arguments: [
+    ("{kind: Sequence, children: [{kind: StandardFrame}, {kind: StandardFrame, name: Second}]}", "the node 'Second' (StandardFrame): it is a whole frame, and the document has one already"),
+    ("{kind: RenderPass, children: [{kind: StandardFrame, name: Inner}]}", "the node 'Inner' (StandardFrame): it is a whole frame, and can only be in a Sequence"),
+    ("{kind: StandardFrame, name: Frame, children: [{kind: Sequence}]}", "the node 'Frame' (StandardFrame): it takes no children"),
+    ("{kind: StandardFrame, name: Frame, shadows: true}", "the node 'Frame' (StandardFrame): $: 'shadows' is not a member of the type"),
+])
+fn whereItCannotBeIsAnError(game: String, reason: String) throws {
+    let frame = try testing()
+    let error = expectThrows(FrameError.self) { _ = try frame.builder.build(try GraphicsCompositorAsset.parse("game: \(game)")) }
+    expect(error?.description() == reason)
+}
+
+// ---- Quality --------------------------------------------------------------
+
+@derive(Equatable, Serializable)
+struct Shadows {
+    @serialize(defaulted)
+    var cascades: Int = 4
+
+    @serialize(defaulted)
+    var resolution: Int = 2048
+
+    @serialize(defaulted)
+    var filter: Filter = Filter()
+}
+
+@derive(Equatable, Serializable)
+struct Filter {
+    @serialize(defaulted)
+    var taps: Int = 16
+
+    @serialize(defaulted)
+    var isSoft: Bool = true
+}
+
+// What a package gives for each tier, as the frame came to it.
+final class Seen {
+    var values: Shadows? = none
+
+    init() { }
+}
+
+fn shadows(_ seen: Seen) -> Part => Part("shadows", (.Shadows, { frame throws(FrameError) in
+    seen.values = try frame.settings { tier in tier == .Low ? Shadows(cascades: 2, resolution: 1024) : Shadows() }
+}))
+
+fn values(_ yaml: String) throws(FrameError) -> StandardFrameAsset {
+    let parsed = try GraphicsCompositorAsset.parse("game: {kind: StandardFrame, \(yaml)}")
+    return try parsed.game!.read(StandardFrameAsset.self)
+}
+
+@test
+fn eachLayerIsOverTheOneBelowMemberByMember() throws {
+    let seen = Seen()
+    let frame = try testing([shadows(seen)])
+    _ = try expanded(frame)
+    expect(seen.values == Shadows())
+
+    let project = try values("settings: {shadows: {resolution: 4096, filter: {taps: 32}}}")
+    frame.builder.projectQuality = RenderQualityAsset(high: project.settings)
+    _ = try expanded(frame)
+    expect(seen.values == Shadows(resolution: 4096, filter: Filter(taps: 32)))
+
+    _ = try expanded(frame, try values("settings: {shadows: {resolution: 8192, filter: {isSoft: false}}}"))
+    expect(seen.values == Shadows(resolution: 8192, filter: Filter(taps: 32, isSoft: false)))
+
+    // Another tier is untouched by it.
+    frame.builder.quality = .Low
+    _ = try expanded(frame)
+    expect(seen.values == Shadows(cascades: 2, resolution: 1024))
+}
+
+@test
+fn theProgramsTierIsUsedWhereTheFrameNamesNone() throws {
+    let seen = Seen()
+    let frame = try testing([shadows(seen)])
+    frame.builder.quality = .Low
+    _ = try expanded(frame)
+    expect(seen.values?.cascades == 2)
+    _ = try expanded(frame, StandardFrameAsset(quality: .Epic))
+    expect(seen.values?.cascades == 4)
+}
+
+@test
+fn theRenderScaleIsOfTheSceneAndNeverOfTheOutput() throws {
+    let frame = try testing()
+    let whole = try expanded(frame, try values("settings: {renderer: {renderScale: 0.75}}"))
+    expect(texture(whole, "SceneHdr")?.scale == 0.75 && texture(whole, "SceneDepth")?.scale == 0.75)
+    expect(texture(whole, "SceneColour")?.scale == 1)
+}
+
+@test
+fn settingsOfAnAbsentPackageAreAnErrorOfTheFrameAndANoteOfTheProject() throws {
+    let frame = try testing()
+    let given = try values("settings: {bloom: {levels: 5}}")
+    let error = expectThrows(FrameError.self) { _ = try expanded(frame, given) }
+    expect(error?.description() == "the frame needs packages this program does not have: bloom (nodes the settings of Frame)")
+
+    frame.builder.projectQuality = RenderQualityAsset(low: given.settings, medium: given.settings, high: given.settings, epic: given.settings)
+    for tier in QualityTier.all {
+        frame.builder.quality = tier
+        _ = try expanded(frame)
+        expect(frame.builder.notes == ["the project's quality for 'bloom' is not used: this program does not have it"])
+    }
+}
+
+@test
+fn settingsNobodyReadsAndOnesThatAreWrongAreErrors() throws {
+    let frame = try testing([shadows(Seen()), Part("sky")])
+    let unread = try values("settings: {sky: {turbidity: 2}}")
+    expect(expectThrows(FrameError.self) { _ = try expanded(frame, unread) }?.description() == "the settings of 'sky': it has no settings")
+    let wrong = try values("settings: {shadows: {cascade: 2}}")
+    expect(expectThrows(FrameError.self) { _ = try expanded(frame, wrong) }?.description() == "the settings of 'shadows': $: 'cascade' is not a member of the type")
+}

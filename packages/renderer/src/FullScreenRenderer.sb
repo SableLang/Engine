@@ -1,0 +1,149 @@
+module Rendering
+
+import Platform.Graphics.RenderGraph
+import Platform.Graphics
+import Sable.Math.Geometry
+import Shaders
+
+/// A triangle over the whole of its targets, drawn with a shader: what
+/// post-processing is made of. A node with values of its own derives from it
+/// and sets them in `configure`.
+///
+/// While its shader is still compiling the pass is left out, and `degraded`
+/// says so: its targets keep what they had.
+public open class FullScreenRenderer: SceneRenderer {
+    public let resources: RenderResources
+
+    public let shaderName: String
+
+    /// The shader's values, and its permutations.
+    public let parameters: ParameterCollection = ParameterCollection()
+
+    /// The permutations that select a variant.
+    public var permutationKeys: AnyParameterKey[] = []
+
+    /// What fills the shader's slots.
+    public var composition: ShaderComposition = .empty
+
+    /// All of one size.
+    public var colourTargets: String[] = []
+
+    public var reads: String[] = []
+    public var bufferReads: String[] = []
+
+    public var load: LoadAction = .DontCare
+
+    public var clearColour: Vector4 = Vector4(0, 0, 0, 1)
+
+    public var blend: BlendState = .opaque
+
+    /// Where in the targets it draws; none for all of them.
+    public var viewport: Viewport? = none
+
+    public var descriptors: DescriptorBindings = DescriptorBindings(.PerMaterial)
+
+    var constants: EffectConstants? = none
+    var pipelines: [FullScreenPipelineKey: PipelineHandle] = [:]
+
+    public init(_ resources: RenderResources, _ shaderName: String) {
+        self.resources = resources
+        self.shaderName = shaderName
+        super.init()
+    }
+
+    deinit {
+        for (_, pipeline) in pipelines {
+            resources.device.destroy(pipeline)
+        }
+    }
+
+    override fn unnamed() -> String => shaderName
+
+    /// Sets what the frame decides: its values, what it reads and binds.
+    /// Called before anything of it is looked at.
+    public open fn configure(_ _frame: CompositorFrame) throws(FrameError) { }
+
+    public override fn build(_ _compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        try configure(frame)
+        let key = EffectKey(shaderName, parameters, using: permutationKeys[0...], composition: composition)
+        guard let variant = resources.effects.resolve(key), !variant.isPlaceholder else {
+            degraded = "there is no effect '\(key)', so that nothing was drawn"
+            return
+        }
+
+        var colours: GraphTexture[] = []
+        let formats = try frame.formats(of: colourTargets, for: self)
+        for name in colourTargets {
+            colours.append(try frame.texture(name, for: self))
+        }
+
+        var declared = DeclaredResources()
+        for name in reads {
+            declared.textures[name] = try frame.texture(name, for: self)
+        }
+
+        for name in bufferReads {
+            declared.buffers[name] = try frame.buffer(name, for: self)
+        }
+
+        let pipeline: PipelineHandle
+        let filled: DescriptorWrite?
+        do {
+            pipeline = try self.pipeline(of: variant, RenderOutput(formats[0...]))
+            let constants = constants ?? EffectConstants(resources.device, "\(description()).Constants")
+            self.constants = constants
+            filled = try constants.update(variant, in: descriptors.slot, parameters)
+        } catch {
+            throw .Device(node: description(), reason: error.message)
+        }
+
+        let bound = try descriptors.resolve(for: self, declared, variant, resources, constants: filled)
+        try frame.addPass(for: self, { pass in
+            for colour in colours {
+                try pass.colourAttachment(colour, load: load, clear: clearColour)
+            }
+
+            for (_, texture) in declared.textures {
+                try pass.reads(texture)
+            }
+
+            for (_, buffer) in declared.buffers {
+                try pass.reads(buffer)
+            }
+        }, { graph in
+            if let viewport = self.viewport {
+                graph.commandList.setWhole(viewport)
+            }
+
+            graph.commandList.bindPipeline(pipeline)
+            try bound?.bind(graph, self.resources.descriptors)
+            graph.commandList.draw(3)
+        })
+    }
+
+    fn pipeline(of variant: Effect, _ output: RenderOutput) throws(GraphicsError) -> PipelineHandle {
+        let key = FullScreenPipelineKey(variant: VariantIdentity(variant: variant), output: output, blend: blend)
+        if let made = pipelines[key] {
+            return made
+        }
+
+        let made = try resources.device.createGraphicsPipeline(GraphicsPipelineDescription(
+            vertex: try resources.modules.shader(of: variant, .Vertex),
+            fragment: try resources.modules.shader(of: variant, .Fragment),
+            layout: variant.layout,
+            colourTargets: output.colourFormats.map { ColourTargetState(format: $0, blend: blend) },
+            rasterizer: .twoSided,
+            depthStencil: .disabled,
+            name: "\(shaderName)/\(description())"))
+        pipelines[key] = made
+        return made
+    }
+}
+
+@derive(Equatable, Hashable)
+struct FullScreenPipelineKey {
+    let variant: VariantIdentity
+    let output: RenderOutput
+    let blend: BlendState
+}
