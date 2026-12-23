@@ -1,0 +1,144 @@
+module ChunkFormatTests
+
+import Content
+import Sable.Core
+import Sable.Testing
+
+fn corrupt<R>(_ body: () throws(ContentError) -> R) -> Bool {
+    do {
+        _ = try body()
+        return false
+    } catch ContentError.Corrupt(_) {
+        return true
+    } catch {
+        return false
+    }
+}
+
+fn varint(_ value: U64) -> U8[] {
+    var bytes = ByteBuffer()
+    bytes.writeVarUInt(value)
+    return bytes.takeBytes()
+}
+
+// A blob that says what is asked, whatever is in it.
+fn blob(_ method: U8, _ declared: U64, _ body: U8[] = [1, 2, 3, 4]) -> U8[] {
+    var bytes = [method]
+    bytes.append(contentsOf: varint(declared))
+    bytes.append(contentsOf: body)
+    return bytes
+}
+
+// How many bytes of memory the body took.
+fn weight(_ body: () -> Void) -> Int {
+    let before = MemoryStatistics.current().bytesAllocated
+    body()
+    return MemoryStatistics.current().bytesAllocated - before
+}
+
+fn sample() -> U8[] {
+    var payload: U8[] = []
+    for i in 0..<4096 {
+        payload.append((i % 7) as U8)
+    }
+
+    return ChunkFormat.build(typeId: 0xC0FFEE, references: [ObjectId(high: 1, low: 2), ObjectId(high: 3, low: 4)], payload: payload[0...])
+}
+
+@test
+fn aHeaderIsReadBackWithWhatTheChunkNeeds() throws {
+    let header = try ChunkFormat.readHeader(sample()[0...])
+    expect(header.typeId == 0xC0FFEE)
+    expect(header.references == [ObjectId(high: 1, low: 2), ObjectId(high: 3, low: 4)])
+    expect(sample().count - header.payloadStart == 4096)
+}
+
+// What was written on one machine is read on another: these bytes are the
+// format, and change only with its version.
+@test
+fn theBytesOfAChunkAreTheSameOnEveryMachine() {
+    let chunk = ChunkFormat.build(typeId: 0x0102, references: [ObjectId(high: 0xAB, low: 0xCD)], payload: [9, 8])
+    expect(chunk == [1, 2, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xAB, 0, 0, 0, 0, 0, 0, 0, 0xCD, 9, 8])
+    expect(ChunkFormat.pack(chunk[0...], .Lz4).toArray() == blob(0, 28, chunk))
+}
+
+@test(arguments: [CompressionMethod.Uncompressed, CompressionMethod.Lz4, CompressionMethod.Zstd])
+fn aChunkIsUnpackedAsItWasPacked(_ method: CompressionMethod) throws {
+    let chunk = sample()
+    let packed = ChunkFormat.pack(chunk[0...], method)
+    let (back, compression) = try ChunkFormat.unpack(packed[0...])
+    expect(back == chunk[0...] && compression == method)
+    expect(method == .Uncompressed || packed.count < chunk.count / 4)
+}
+
+@test
+fn whatWouldGrowOrIsSmallIsNotCompressed() throws {
+    var generator = SeededRandomNumberGenerator(seed: 20260726)
+    var noise: U8[] = []
+    for _ in 0..<4096 {
+        noise.append(.truncating(generator.next()))
+    }
+
+    for method in [CompressionMethod.Lz4, .Zstd] {
+        expect(try ChunkFormat.unpack(ChunkFormat.pack(noise[0...], method)[0...]).compression == .Uncompressed)
+        expect(try ChunkFormat.unpack(ChunkFormat.pack(U8[](repeating: 0, count: 200)[0...], method)[0...]).compression == .Uncompressed)
+    }
+}
+
+// Refusing a few bytes must not cost the memory they ask for.
+@test(arguments: [(1 as U8, 200_000_000 as U64), (2, 200_000_000), (1, 0x7FFF_FFFF), (2, 0x7FFF_FFFF), (1, 1 << 40), (1, .max), (2, .max), (0, .max)])
+fn aLengthNoBodyCouldHaveIsRefusedBeforeItIsAllocated(_ method: U8, _ declared: U64) {
+    let bytes = blob(method, declared)
+    let taken = weight { expect(corrupt { () throws(ContentError) in try ChunkFormat.unpack(bytes[0...]) }) }
+    expect(taken < 64 * 1024, "it took \(taken) bytes")
+}
+
+@test
+fn whatIsNotCompressedAsItSaysIsRefused() {
+    expect(corrupt { () throws(ContentError) in try ChunkFormat.unpack(blob(2, 4)[0...]) })
+    expect(corrupt { () throws(ContentError) in try ChunkFormat.unpack(blob(1, 100)[0...]) })
+    expect(corrupt { () throws(ContentError) in try ChunkFormat.unpack(blob(3, 4)[0...]) })
+    expect(corrupt { () throws(ContentError) in try ChunkFormat.unpack(blob(0, 5)[0...]) })
+    expect(corrupt { () throws(ContentError) in try ChunkFormat.unpack([]) })
+    expect(corrupt { () throws(ContentError) in try ChunkFormat.unpack([0]) })
+}
+
+@test
+fn aHeaderThatNamesMoreThanFollowsIsRefusedBeforeItIsAllocated() {
+    var chunk: U8[] = [1, 1, 2, 3, 4, 5, 6, 7, 8]
+    chunk.append(contentsOf: varint(10_000_000))
+    let taken = weight { expect(corrupt { () throws(ContentError) in try ChunkFormat.readHeader(chunk[0...]) }) }
+    expect(taken < 64 * 1024, "it took \(taken) bytes")
+}
+
+@test
+fn anotherVersionIsSaidToBeOne() {
+    do {
+        _ = try ChunkFormat.readHeader([9, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        recordFailure("version 9 was read")
+    } catch {
+        expect(error.description() == "a chunk is version 9, and this program reads version 1")
+    }
+}
+
+@test
+fn aChunkCutShortAnywhereInItsHeaderIsRefused() {
+    let chunk = sample()
+    for length in 0..<42 {
+        expect(corrupt { () throws(ContentError) in try ChunkFormat.readHeader(chunk[0..<length]) }, "\(length) bytes were taken")
+    }
+}
+
+// Bytes from anywhere are an error or a chunk, and never stop the program.
+@test(tags: ["property"])
+fn noBytesStopTheProgram() {
+    let packed = [ChunkFormat.pack(sample()[0...], .Lz4), ChunkFormat.pack(sample()[0...], .Zstd)]
+    forAll(Gen.number(in: 0...10_000), Gen.number(in: 0...255), Gen.number(in: 0...10_000)) { at, byte, cut in
+        var bytes = packed[at % 2]
+        bytes[at % bytes.count] = byte as U8
+        let length = cut % (bytes.count + 1)
+        if let (chunk, _) = try? ChunkFormat.unpack(bytes[0..<length]) {
+            _ = try? ChunkFormat.readHeader(chunk)
+        }
+    }
+}

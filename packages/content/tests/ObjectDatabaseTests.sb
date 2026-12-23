@@ -1,0 +1,200 @@
+module ObjectDatabaseTests
+
+import Content
+import Sable.IO
+import Sable.Serialize
+import Sable.Testing
+
+@derive(Equatable, Serializable)
+struct Plant {
+    var id: Int
+    var name: String = ""
+    var weight: F64 = 0
+}
+
+@derive(Serializable)
+struct Stone {
+    var number: Int
+}
+
+fn backend() -> FileOdbBackend {
+    let files = VirtualFileSystem()
+    files.mount(InMemoryFileSystem(), at: MountPoints.database)
+    return FileOdbBackend(files, at: MountPoints.database)
+}
+
+fn database(_ compression: CompressionMethod = .Lz4) -> ObjectDatabase => ObjectDatabase([backend()], compression: compression)
+
+fn problem<R>(_ body: () throws(ContentError) -> R) -> String {
+    do {
+        _ = try body()
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+@test
+fn aValueIsReadBackByItsId() throws {
+    let database = database()
+    let oak = Plant { id: 1, name: "oak", weight: 2.5 }
+    expect(try database.read(Plant.self, try database.write(oak)) == oak)
+}
+
+@test
+fn whatIsTheSameIsStoredOnceAndWhatIsNotIsNot() throws {
+    let database = database()
+    let one = try database.write(Plant { id: 7, name: "same" })
+    expect(try database.write(Plant { id: 7, name: "same" }) == one)
+    expect(try database.ids() == [one])
+    let other = try database.write(Plant { id: 8, name: "same" })
+    expect(other != one && try database.ids().count == 2)
+}
+
+@test
+fn aDictionaryHasOneIdInWhateverOrderItWasFilled() throws {
+    let database = database()
+    var up: [String: Int] = [:]
+    var down: [String: Int] = [:]
+    for i in 0..<20 {
+        up["key \(i)"] = i
+        down["key \(19 - i)"] = 19 - i
+    }
+
+    expect(try database.write(up) == try database.write(down))
+}
+
+// What was stored on one machine has the same name on another.
+@test
+fn theIdOfAValueIsTheSameOnEveryMachine() throws {
+    expect("\(try database().writeRaw([1, 2, 3], typeId: 7))" == "da67fb2f324b19df90bee328b0b2ff01")
+    expect("\(try database().write(["oak", "birch"]))" == "c7a5e04041ceeaad95d754a9b8e9cb9e")
+}
+
+@test
+fn howItIsCompressedIsNoPartOfTheId() throws {
+    let names = String[](repeating: "compressible", count: 500)
+    var ids: ObjectId[] = []
+    var lengths: Int[] = []
+    for method in [CompressionMethod.Uncompressed, .Lz4, .Zstd] {
+        let database = database(method)
+        let id = try database.write(names)
+        let info = try database.describe(id)
+        expect(info.compression == method && try database.read(String[].self, id) == names)
+        ids.append(id)
+        lengths.append(info.storedLength)
+    }
+
+    expect(ids[0] == ids[1] && ids[1] == ids[2])
+    expect(lengths[1] < lengths[0] / 2 && lengths[2] < lengths[0] / 2)
+    // For one chunk, and not all.
+    let database = database(.Uncompressed)
+    expect(try database.describe(try database.write(names, compression: .Zstd)).compression == .Zstd)
+}
+
+@test
+fn aChunkSaysWhatWroteItAndWhatItNeeds() throws {
+    let database = database()
+    let needed = try database.write(Plant { id: 1 })
+    let id = try database.write(Stone { number: 2 }, references: [needed])
+    let info = try database.describe(id)
+    expect(info.id == id && info.typeId == ContentHash.typeId(of: Stone.self) && info.references == [needed])
+    expect(info.compression == .Uncompressed && info.storedLength > info.payloadLength)
+}
+
+@test
+fn aChunkIsNotReadAsAnotherType() throws {
+    let database = database()
+    let id = try database.write(Plant { id: 1 })
+    expect(problem { () throws(ContentError) in try database.read(Stone.self, id) }.contains("is read as 'ObjectDatabaseTests.Stone'"))
+    // The bytes of a tool, said to be a type's, are no value of it.
+    let fake = try database.writeRaw([0xFF], typeId: ContentHash.typeId(of: Stone.self))
+    expect(problem { () throws(ContentError) in try database.read(Stone.self, fake) } != "")
+}
+
+@test
+fn whatIsNowhereSaysHowManyPlacesWereLookedIn() {
+    let missing = ObjectId(high: 1, low: 2)
+    let database = ObjectDatabase([backend(), backend()])
+    let expected = "no chunk 00000000000000010000000000000002 is in any of 2 places"
+    expect(problem { () throws(ContentError) in try database.read(Plant.self, missing) } == expected)
+    expect(problem { () throws(ContentError) in try database.describe(missing) } == expected)
+    expect(problem { () throws(ContentError) in try database.closure(of: [missing]) } == expected)
+    expect(!database.exists(missing))
+}
+
+@test
+fn bytesGoInAndComeOutAsTheyAre() throws {
+    let database = database()
+    let id = try database.writeRaw("pages".utf8Slice(), typeId: 0xDEAD_BEEF)
+    let (typeId, payload) = try database.readRaw(id)
+    expect(typeId == 0xDEAD_BEEF && payload == "pages".utf8Slice())
+}
+
+@test
+fn aStoredChunkThatIsDamagedOrCutShortIsAnErrorAndNeverAnotherValue() throws {
+    for method in [CompressionMethod.Uncompressed, .Lz4, .Zstd] {
+        let disk = InMemoryFileSystem()
+        let files = VirtualFileSystem()
+        files.mount(disk, at: MountPoints.database)
+        let database = ObjectDatabase([FileOdbBackend(files, at: MountPoints.database)], compression: method)
+        let id = try database.write(String[](repeating: "intact", count: 60))
+        let path = disk.paths[1]
+        let whole = try disk.readBytes(path)
+        for i in 0..<whole.count {
+            var bytes = whole
+            bytes[i] = bytes[i] ^ 0x01
+            try disk.writeBytes(path, bytes)
+            // A byte of the compressed form may say the same another way.
+            let read = try? database.read(String[].self, id)
+            expect(read == none || read! == String[](repeating: "intact", count: 60) && method != .Uncompressed, "\(method): byte \(i)")
+            try disk.writeBytes(path, whole[0..<i])
+            expect((try? database.read(String[].self, id)) == none, "\(method): cut to \(i)")
+        }
+
+        try disk.writeBytes(path, whole)
+        expect(try database.read(String[].self, id).count == 60)
+    }
+}
+
+@test
+fn everythingAChunkNeedsIsFoundOnce() throws {
+    let database = database()
+    let leaf = try database.write(Plant { id: 1 })
+    let middle = try database.write(Plant { id: 2 }, references: [leaf])
+    let root = try database.write(Plant { id: 3 }, references: [middle, leaf])
+    expect(try database.closure(of: [root]) == [root, middle, leaf])
+    expect(try database.closure(of: [leaf, root]) == [leaf, root, middle])
+    expect(try database.closure(of: []).isEmpty)
+}
+
+@test
+fn theFirstBackendIsWrittenToAndReadBeforeTheRest() throws {
+    let packed = backend()
+    let shared = try ObjectDatabase([packed]).write(Plant { id: 1, name: "of the bundle" })
+    let loose = backend()
+    let database = ObjectDatabase([loose, packed])
+    expect(try database.read(Plant.self, shared).name == "of the bundle")
+    let fresh = try database.write(Plant { id: 2 })
+    expect(loose.exists(fresh) && !packed.exists(fresh))
+    // What any of them has is not written again.
+    expect(try database.write(Plant { id: 1, name: "of the bundle" }) == shared && !loose.exists(shared))
+    expect(try database.ids().count == 2)
+}
+
+@test
+fn aBackendIsMountedOnceAndTakenAway() throws {
+    let packed = backend()
+    let id = try ObjectDatabase([packed]).write(Plant { id: 1 })
+    let database = ObjectDatabase()
+    expect(database.mount(packed) && !database.mount(packed) && database.mount(backend()))
+    expect(database.backends.count == 2 && database.exists(id))
+    expect(database.unmount(packed) && !database.unmount(packed) && !database.exists(id))
+}
+
+@test
+fn thereHasToBeAPlaceToWriteTo() throws {
+    expect(problem { () throws(ContentError) in try ObjectDatabase().write(1) } == "an object database with no backend is not written to")
+    let bundle = ObjectDatabase([try BundleOdbBackend(BundleWriter().build())])
+    expect(problem { () throws(ContentError) in try bundle.write(1) } == "the object database's first backend is not written to")
+}

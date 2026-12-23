@@ -1,0 +1,255 @@
+module Content
+
+import Sable.Concurrency
+import Sable.IO
+
+/// The files of one folder of the disk, by paths from that folder: what is
+/// mounted where a virtual path is to be a real file. No path reaches out of
+/// the folder, though a link in it may lead out.
+///
+/// A file is found only by the name it has. On a disk that takes
+/// `texture.png` for `Texture.png`, as a Mac's and Windows' do, the wrong
+/// spelling is `.NotFound`, and writing by it `.AlreadyExists`: the same as,
+/// or a sooner failure than, on a disk that tells them apart.
+///
+/// The folder need not be there: it is made by the first write.
+///
+/// ```sable
+/// let temp = try! Temp.directory()
+/// let files = VirtualFileSystem()
+/// files.mount(FolderFileSystem(temp.path), at: VirtualPath("/project"))
+/// try! files.write("/project/Models/tree.glb", "tree")
+/// assert(try! File.read(temp.path.appending("Models").appending("tree.glb")) == "tree")
+/// assert(files.exists("/project/Models/tree.glb") && !files.exists("/project/models/tree.glb"))
+/// ```
+@immutable
+public final class FolderFileSystem: MappableFileSystem {
+    let folder: FilePath
+    let given: Bool?
+    let probed: Mutex<Bool?> = Mutex(none)
+
+    /// The folder's files. Whether names have to be compared is found out
+    /// from the disk, and compared where that cannot be told; `checksCase`
+    /// says it instead.
+    public init(_ folder: FilePath, checksCase: Bool? = none) {
+        self.folder = folder.absolute()
+        given = checksCase
+    }
+
+    /// Whether a file's name is compared with the one asked for, as the disk
+    /// does not tell upper case from lower.
+    public var checksCase: Bool {
+        get {
+            if let given = given {
+                return given
+            }
+
+            if let known = probed.withLock({ $0 }) {
+                return known
+            }
+
+            // Not kept while the folder is not there to be asked.
+            guard let found = FolderFileSystem.ignoresCase(folder) else {
+                return true
+            }
+
+            probed.withLock { $0 = found }
+            return found
+        }
+    }
+
+    // Whether the disk finds something in the folder, or the folder itself,
+    // by its name with the case changed; none if there is nothing to ask by.
+    // Nothing is written to find out.
+    static fn ignoresCase(_ folder: FilePath) -> Bool? {
+        guard let names = try? Directory.list(folder) else {
+            return none
+        }
+
+        for name in names {
+            if let other = swappingCase(name) {
+                return (try? File.metadata(folder.appending(other))) != none
+            }
+        }
+
+        guard let own = folder.fileName, let other = swappingCase(own) else {
+            return none
+        }
+
+        return Directory.exists(folder.withFileName(other))
+    }
+
+    static fn swappingCase(_ name: String) -> String? {
+        let upper = name.uppercased()
+        if upper != name {
+            return upper
+        }
+
+        let lower = name.lowercased()
+        return lower != name ? lower : none
+    }
+
+    // Whether Windows takes the name for something other than a file of that
+    // name: a stream of a file, a drive, or the name without its end.
+    static fn isMisread(byWindows name: String) -> Bool {
+        return name.contains(character: ':') || name.hasSuffix(".") || name.hasSuffix(" ")
+    }
+
+    fn native(_ path: VirtualPath) throws(IoError) -> FilePath {
+        var native = folder
+        for name in path.names {
+            #if os(windows)
+            if FolderFileSystem.isMisread(byWindows: name) {
+                throw .InvalidInput(path: path.text)
+            }
+            #endif
+            native = native.appending(name)
+        }
+
+        return native
+    }
+
+    // Whether what the disk has for the path is spelled so all the way.
+    fn isSpelled(_ path: VirtualPath) -> Bool {
+        if path.isRoot || !checksCase {
+            return true
+        }
+
+        guard let found = try? native(path) else {
+            return false
+        }
+
+        // The system gives the true spelling where no link is on the way.
+        if let base = try? folder.canonical(), let whole = try? found.canonical(), let below = whole.strippingPrefix(base) {
+            if below.components.map({ $0.string ?? "" }) == path.names {
+                return true
+            }
+        }
+
+        guard let directory = try? native(path.parent), let names = try? Directory.list(directory) else {
+            return false
+        }
+
+        return names.contains(path.fileName!) && isSpelled(path.parent)
+    }
+
+    // The native path of something that is there; .NotFound where it is only
+    // by another spelling.
+    fn existing(_ path: VirtualPath) throws(IoError) -> FilePath {
+        let found = try native(path)
+        if checksCase {
+            _ = try File.metadata(found)
+            if !isSpelled(path) {
+                throw .NotFound(path: path.text)
+            }
+        }
+
+        return found
+    }
+
+    // The native path of something to be written; .AlreadyExists where it, or
+    // a directory it is in, is there by another spelling.
+    fn target(_ path: VirtualPath) throws(IoError) -> FilePath {
+        let found = try native(path)
+        if checksCase {
+            var there = path
+            while !there.isRoot && (try? File.metadata(try native(there), followLinks: false)) == none {
+                there = there.parent
+            }
+
+            if !isSpelled(there) {
+                throw .AlreadyExists(path: there.text)
+            }
+        }
+
+        return found
+    }
+
+    public fn readBytes(_ asked: some PathLike) throws(IoError) -> U8[] {
+        let path = try VirtualPath.reading(asked)
+        return try telling(path) { try File.readBytes(try existing(path)) }
+    }
+
+    public fn map(_ asked: some PathLike) throws(IoError) -> U8[] {
+        let path = try VirtualPath.reading(asked)
+        return try telling(path) {
+            let mapping = try MappedFile.open(try existing(path))
+            // The array keeps the mapping; the file need not stay open.
+            let bytes = mapping.bytes
+            mapping.close()
+            return bytes
+        }
+    }
+
+    public fn writeBytes(_ asked: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        let path = try VirtualPath.reading(asked)
+        try telling(path) { try File.writeBytes(try target(path), bytes) }
+    }
+
+    public fn appendBytes(_ asked: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        let path = try VirtualPath.reading(asked)
+        try telling(path) { try File.appendBytes(try target(path), bytes) }
+    }
+
+    public fn metadata(_ asked: some PathLike) throws(IoError) -> FileMetadata {
+        let path = try VirtualPath.reading(asked)
+        return try telling(path) { try File.metadata(try existing(path)) }
+    }
+
+    public fn createDirectory(_ asked: some PathLike, recursive: Bool) throws(IoError) {
+        let path = try VirtualPath.reading(asked)
+        try telling(path) { try DiskFileSystem().createDirectory(try target(path), recursive: recursive) }
+    }
+
+    public fn list(_ asked: some PathLike) throws(IoError) -> String[] {
+        let path = try VirtualPath.reading(asked)
+        return try telling(path) { try Directory.list(try existing(path)) }
+    }
+
+    public fn removeFile(_ asked: some PathLike) throws(IoError) {
+        let path = try VirtualPath.reading(asked)
+        try telling(path) { try DiskFileSystem().removeFile(try existing(path)) }
+    }
+
+    public fn removeDirectory(_ asked: some PathLike, recursive: Bool) throws(IoError) {
+        let path = try VirtualPath.reading(asked)
+        try telling(path) { try DiskFileSystem().removeDirectory(try existing(path), recursive: recursive) }
+    }
+
+    public fn rename<Source: PathLike, Target: PathLike>(from old: Source, to new: Target, overwrite: Bool) throws(IoError) {
+        let source = try VirtualPath.reading(old)
+        let to = try VirtualPath.reading(new)
+        let from = try telling(source) { try existing(source) }
+        // Only the case changed is a new spelling and not a second file.
+        let respelled = source.text.lowercased() == to.text.lowercased()
+        try telling(to) { try File.rename(from: from, to: respelled ? try native(to) : try self.target(to), overwrite: overwrite || respelled) }
+    }
+
+    public fn copy<Source: PathLike, Target: PathLike>(from old: Source, to new: Target, overwrite: Bool) throws(IoError) {
+        let source = try VirtualPath.reading(old)
+        let to = try VirtualPath.reading(new)
+        let from = try telling(source) { try existing(source) }
+        try telling(to) { try File.copy(from: from, to: try self.target(to), overwrite: overwrite) }
+    }
+
+    /// A token cancelled the first time something the filter matches changes.
+    /// The directory its first names say must be there.
+    public fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        // The folder's own characters are none of the pattern's.
+        var pattern: Char[] = []
+        for c in folder.string ?? "" {
+            if c == '\\' && folder.style == .Windows {
+                pattern.append('/')
+                continue
+            }
+
+            if c == '*' || c == '?' || c == '[' || c == '{' || c == '\\' {
+                pattern.append('\\')
+            }
+
+            pattern.append(c)
+        }
+
+        return try DiskFileSystem().watch(String(pattern) + (filter.hasPrefix("/") ? filter : "/" + filter))
+    }
+}

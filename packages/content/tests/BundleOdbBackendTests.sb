@@ -1,0 +1,162 @@
+module BundleOdbBackendTests
+
+import Content
+import Sable.IO
+import Sable.IO.Hashing
+import Sable.Testing
+
+fn id(_ high: U64, _ low: U64 = 0) -> ObjectId => ObjectId(high: high, low: low)
+
+fn two() -> U8[] {
+    var writer = BundleWriter()
+    writer.add(id(1, 1), [1, 2, 3, 4])
+    writer.add(id(2, 2), [5, 6, 7, 8])
+    return writer.build()
+}
+
+fn problem(_ bytes: U8[], verifiesBlobs: Bool = false) -> String {
+    do {
+        _ = try BundleOdbBackend(bytes, verifiesBlobs: verifiesBlobs)
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+// The bundle with a number of 64 bits changed, and its index said to be
+// right: a bundle that was written wrong, and not one that was damaged.
+fn rewritten(_ bundle: U8[], _ changes: (at: Int, value: U64)[]) -> U8[] {
+    var bytes = bundle
+    for (at, value) in changes {
+        let new = value.littleEndianBytes()
+        for i in 0..<8 {
+            bytes[at + i] = new[i]
+        }
+    }
+
+    var crc = Crc32()
+    crc.update(bytes[0..<28])
+    crc.update(bytes[32..<96])
+    let sum = crc.value.littleEndianBytes()
+    for i in 0..<4 {
+        bytes[28 + i] = sum[i]
+    }
+
+    return bytes
+}
+
+@test
+fn whatWasPutInIsReadBack() throws {
+    let bundle = try BundleOdbBackend(two(), verifiesBlobs: true)
+    expect(bundle.count == 2 && bundle.isReadOnly)
+    expect(try bundle.read(id(1, 1)) == [1, 2, 3, 4] && try bundle.read(id(2, 2)) == [5, 6, 7, 8])
+    expect(try bundle.ids() == [id(1, 1), id(2, 2)])
+    expect(try bundle.read(id(3)) == none)
+}
+
+// What was written on one machine is read on another: these bytes are the
+// format, and change only with its version.
+@test
+fn theBytesOfABundleAreTheSameOnEveryMachine() {
+    var writer = BundleWriter()
+    writer.add(id(0xAB, 0xCD), [1, 2, 3])
+    let bytes = writer.build()
+    expect(bytes[0..<28].toArray() == [86, 88, 66, 85, 78, 68, 76, 69, 2, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x1D, 0x80, 0xBC, 0x55])
+    expect(bytes[32...].toArray() == [0, 0, 0, 0, 0, 0, 0, 0xAB, 0, 0, 0, 0, 0, 0, 0, 0xCD, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3])
+}
+
+@test
+fn chunksAreFoundInWhateverOrderTheyWereAdded() throws {
+    var generator = SeededRandomNumberGenerator(seed: 20260726)
+    var writer = BundleWriter()
+    var added: ObjectId[] = []
+    for i in 0..<200 {
+        let new = id(generator.next(), generator.next())
+        added.append(new)
+        writer.add(new, [i as U8])
+    }
+
+    let bundle = try BundleOdbBackend(writer.build())
+    for (i, one) in added.enumerated() {
+        expect(bundle.exists(one) && try bundle.read(one) == [i as U8])
+    }
+
+    expect(try bundle.ids() == added.sorted())
+    expect(!bundle.exists(id(0)) && !bundle.exists(id(.max, .max)))
+}
+
+@test
+fn aBundleOfNothingIsOne() throws {
+    let bundle = try BundleOdbBackend(BundleWriter().build(), verifiesBlobs: true)
+    expect(bundle.count == 0 && try bundle.ids().isEmpty && !bundle.exists(id(1, 2)))
+}
+
+@test
+fn whatIsNoBundleIsRefused() {
+    expect(problem(U8[](repeating: 0, count: 64)) == "this is not a bundle")
+    expect(problem([1, 2, 3]) == "this is not a bundle" && problem([]) == "this is not a bundle")
+    expect(problem(rewritten(two(), [(at: 8, value: 0x2_0000_0001)])) == "the bundle is version 1, and this program reads version 2")
+}
+
+@test
+fn aBundleCutShortAnywhereIsRefusedWhenItIsOpened() {
+    let bytes = two()
+    for length in 0..<bytes.count {
+        expect(problem(bytes[0..<length].toArray()) != "", "\(length) bytes were taken")
+    }
+
+    var longer = bytes
+    longer.append(0)
+    expect(problem(longer) != "")
+}
+
+@test
+fn anyByteThatIsDamagedIsNoticed() {
+    let bytes = two()
+    for i in 0..<bytes.count {
+        var damaged = bytes
+        damaged[i] = damaged[i] ^ 0x10
+        expect(problem(damaged, verifiesBlobs: true) != "", "byte \(i)")
+        // The index is always looked at, and the blobs only if asked for.
+        expect((problem(damaged) != "") == (i < 96), "byte \(i)")
+    }
+}
+
+// A length or a start that is past the end, or that is not when added up in
+// too few bits.
+@test(arguments: [(48, 0 as U64, 9 as U64), (48, 9, 0), (48, 1 << 63, 1 << 63), (48, .max, 1), (80, 4, 0x8000_0000), (80, 0x7FFF_FFFF, 0x7FFF_FFFF)])
+fn anIndexThatNamesBytesPastTheEndIsRefused(_ at: Int, _ start: U64, _ length: U64) {
+    expect(problem(rewritten(two(), [(at: at, value: start), (at: at + 8, value: length)])) == "the bundle's index names bytes past its end")
+}
+
+@test
+fn anIndexOutOfOrderIsRefusedAndDoesNotLoseChunks() {
+    // The high half of the first id made greater than the second's.
+    expect(problem(rewritten(two(), [(at: 32, value: 9)])) == "the bundle's index is not in order")
+}
+
+@test
+fn aCountThatDoesNotFitIsRefused() {
+    expect(problem(rewritten(two(), [(at: 8, value: 0xFFFF_FFFF_0000_0002)])).contains("cut short"))
+}
+
+@test
+fn aBundleIsNotWrittenTo() throws {
+    let bundle = try BundleOdbBackend(two())
+    for refused in [(try? bundle.write(id(5), [])) == none, (try? bundle.delete(id(1, 1))) == none] {
+        expect(refused)
+    }
+
+    expect(bundle.exists(id(1, 1)))
+}
+
+@test
+fn aBundleInAFileIsMapped() throws {
+    let temp = try Temp.directory()
+    let files = VirtualFileSystem()
+    files.mount(FolderFileSystem(temp.path), at: MountPoints.cache)
+    try files.writeBytes("/cache/two.bundle", two())
+    let bundle = try BundleOdbBackend.open(files, "/cache/two.bundle", verifiesBlobs: true)
+    expect(try bundle.read(id(2, 2)) == [5, 6, 7, 8])
+    expect((try? BundleOdbBackend.open(files, "/cache/three.bundle")) == none)
+}

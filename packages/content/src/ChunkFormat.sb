@@ -1,0 +1,154 @@
+module Content
+
+import Sable.IO.Compression
+
+/// How content is laid out as bytes, in two layers.
+///
+/// The **chunk** is what is hashed into an `ObjectId`: a version, the type
+/// that wrote it, the chunks it needs, and its content. The **blob** is what a
+/// backend stores: how the chunk is compressed, how long it is, and the chunk,
+/// compressed or not. As the id is of the chunk, content has one name however
+/// it is compressed.
+///
+/// What a chunk needs is in its header, so that a loader or a packer follows
+/// it from chunk to chunk without knowing a single type.
+///
+/// ```sable
+/// let chunk = ChunkFormat.build(typeId: 7, references: [], payload: U8[](repeating: 1, count: 1000))
+/// let blob = ChunkFormat.pack(chunk[0...], .Lz4)
+/// assert(blob.count < 100)
+/// assert(try! ChunkFormat.unpack(blob[0...]).chunk == chunk[0...])
+/// ```
+public struct ChunkFormat {
+    /// The version written, and the only one read.
+    public static var version: Int => 1
+
+    /// A chunk with fewer bytes is not compressed: it would gain next to
+    /// nothing, and be decompressed at every load.
+    public static var minimumCompressedLength: Int => 256
+
+    // How many times its own length a compressed chunk may say it was. The
+    // length is what is allocated, so it is held against the bytes there are
+    // before anything is. No LZ4 block reaches 255 times; Zstandard has no
+    // such bound, and what says it is over 4096 times is taken for damaged.
+    static var maximumLz4Expansion: Int => 255
+    static var maximumZstdExpansion: Int => 4096
+
+    /// The chunk of some content.
+    public static fn build(typeId: U64, references: ObjectId[], payload: U8[:]) -> U8[] {
+        var chunk = ByteBuffer()
+        chunk.reserveCapacity(payload.count + 24 + references.count * ObjectId.byteCount)
+        chunk.writeVarUInt(version as U64)
+        chunk.writeU64(typeId)
+        chunk.writeVarUInt(references.count as U64)
+        for reference in references {
+            chunk.write(bytes: reference.bytes[0...])
+        }
+
+        chunk.write(bytes: payload)
+        return chunk.takeBytes()
+    }
+
+    /// What a chunk says before its content.
+    public static fn readHeader(_ chunk: U8[:]) throws(ContentError) -> ChunkHeader {
+        let cut = ContentError.Corrupt(what: "a chunk ends within its header")
+        var reader = ByteReader(chunk)
+        guard let version = try? reader.readVarUInt() else {
+            throw cut
+        }
+
+        if version != ChunkFormat.version as U64 {
+            throw .UnsupportedVersion(what: "a chunk", found: .clamping(version), supported: ChunkFormat.version)
+        }
+
+        guard let typeId = try? reader.readU64(), let count = try? reader.readVarUInt() else {
+            throw cut
+        }
+
+        // Before there is an array for them: the count is a number in a file,
+        // and may be any.
+        if count > (reader.remaining / ObjectId.byteCount) as U64 {
+            throw .Corrupt(what: "a chunk names \(count) others, and only \(reader.remaining) bytes follow")
+        }
+
+        var references: ObjectId[] = []
+        for _ in 0..<(count as Int) {
+            guard let bytes = try? reader.readBytes(ObjectId.byteCount), let id = ObjectId.fromBytes(bytes) else {
+                throw cut
+            }
+
+            references.append(id)
+        }
+
+        return ChunkHeader { typeId: typeId, references: references, payloadStart: reader.position }
+    }
+
+    /// The chunk as it is stored: compressed as asked, unless it is small or
+    /// would grow.
+    public static fn pack(_ chunk: U8[:], _ method: CompressionMethod) -> U8[] {
+        var chosen = chunk.count < minimumCompressedLength ? .Uncompressed : method
+        var body = chunk
+        if chosen != .Uncompressed {
+            let packed = chosen == .Lz4 ? Lz4Block.compress(chunk) : Zstd.compress(chunk, checksum: false)
+            if packed.count < chunk.count {
+                body = packed[0...]
+            } else {
+                chosen = .Uncompressed
+            }
+        }
+
+        var blob = ByteBuffer()
+        blob.reserveCapacity(body.count + 11)
+        blob.writeU8(chosen as U8)
+        blob.writeVarUInt(chunk.count as U64)
+        blob.write(bytes: body)
+        return blob.takeBytes()
+    }
+
+    /// The chunk of a stored blob: a part of the blob itself where it is not
+    /// compressed. Bytes that are no blob are an error, and cost no more
+    /// memory than a blob of that length could need.
+    public static fn unpack(_ blob: U8[:]) throws(ContentError) -> (chunk: U8[:], compression: CompressionMethod) {
+        var reader = ByteReader(blob)
+        guard let code = try? reader.readU8(), let declared = try? reader.readVarUInt(), let body = try? reader.readBytes(reader.remaining) else {
+            throw .Corrupt(what: "a stored chunk ends before its content starts")
+        }
+
+        guard let method = CompressionMethod.cases().first(where: { $0 as U8 == code }) else {
+            throw .Corrupt(what: "a stored chunk is compressed in a way there is not: \(code)")
+        }
+
+        if method == .Uncompressed {
+            if declared != body.count as U64 {
+                throw .Corrupt(what: "a stored chunk says it has \(declared) bytes, and has \(body.count)")
+            }
+
+            return (chunk: body, compression: method)
+        }
+
+        let length = try believable(declared, of: body.count, method == .Lz4 ? maximumLz4Expansion : maximumZstdExpansion)
+        var chunk: U8[] = []
+        do {
+            chunk = try method == .Lz4
+                ? Lz4Block.decompress(body, maximumLength: length)
+                : Zstd.decompress(body, limits: DecompressionLimits(maximumLength: length))
+        } catch {
+            throw .Corrupt(what: "a stored chunk does not decompress: \(error.description())")
+        }
+
+        if chunk.count != length {
+            throw .Corrupt(what: "a stored chunk says it was \(length) bytes, and was \(chunk.count)")
+        }
+
+        return (chunk: chunk[0...], compression: method)
+    }
+
+    static fn believable(_ declared: U64, of stored: Int, _ expansion: Int) throws(ContentError) -> Int {
+        // Divided and not multiplied, which would overflow for some lengths.
+        if declared / (expansion as U64) > stored as U64 {
+            throw .Corrupt(what: "a stored chunk of \(stored) bytes says it was \(declared), more than it can have been")
+        }
+
+        return declared as Int
+    }
+}

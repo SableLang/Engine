@@ -1,0 +1,216 @@
+module Content
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Serialize
+import Sable.Serialize.Cbor
+
+/// Content stored by what it is: a value in, its id out, and the value back
+/// for the id. What is stored twice is there once; what changed has another
+/// id, so an update is the chunks whose ids are new.
+///
+/// A chunk is looked for in each backend in turn, and written to the first.
+/// So an editor has its loose files before the bundles of the last build, and
+/// what it built since is what is read.
+///
+/// **Every read is checked**: the chunk is hashed again, and one that is not
+/// what its id says is `.Corrupt`, wherever the damage was done.
+///
+/// A value is written as deterministic CBOR, so that equal values have equal
+/// ids; `Serializable` is all its type has to be. What a tool made, as a
+/// compressed texture, goes in as the bytes it is, by `writeRaw`. It may be
+/// used from any thread.
+///
+/// ```sable
+/// import Sable.IO
+///
+/// let files = VirtualFileSystem()
+/// files.mount(InMemoryFileSystem(), at: MountPoints.database)
+/// let database = ObjectDatabase([FileOdbBackend(files, at: MountPoints.database)])
+/// let id = try! database.write(["oak", "birch"])
+/// assert(try! database.read(String[].self, id) == ["oak", "birch"])
+/// assert(try! database.write(["oak", "birch"]) == id)
+/// ```
+@immutable
+public final class ObjectDatabase {
+    let places: Mutex<(any OdbBackend)[]>
+
+    /// How a chunk is stored where `write` is not told.
+    public let compression: CompressionMethod
+
+    /// One over the backends, looked in from the first on. There may be none:
+    /// a game starts so, and mounts each bundle as it needs it.
+    public init(_ backends: (any OdbBackend)[] = [], compression: CompressionMethod = .Lz4) {
+        places = Mutex(backends)
+        self.compression = compression
+    }
+
+    /// The backends, in the order they are looked in.
+    public var backends: (any OdbBackend)[] => places.withLock { $0 }
+
+    /// Adds a backend after the others: whether it was not one of them.
+    @discardable
+    public fn mount(_ backend: any OdbBackend) -> Bool {
+        return places.withLock { all in
+            if all.contains(where: { ObjectDatabase.isSame($0, backend) }) {
+                return false
+            }
+
+            all.append(backend)
+            return true
+        }
+    }
+
+    /// Takes a backend away: whether it was there. What was read from it
+    /// stays as long as it is held.
+    @discardable
+    public fn unmount(_ backend: any OdbBackend) -> Bool {
+        return places.withLock { all in
+            let before = all.count
+            all.removeAll { ObjectDatabase.isSame($0, backend) }
+            return all.count < before
+        }
+    }
+
+    static fn isSame(_ one: any OdbBackend, _ other: any OdbBackend) -> Bool {
+        return (one as? AnyObject)! === (other as? AnyObject)!
+    }
+
+    /// Stores a value, with the chunks it needs: its id.
+    @discardable
+    public fn write<T: Serializable>(_ value: T, references: ObjectId[] = [], compression: CompressionMethod? = none) throws(ContentError) -> ObjectId {
+        var payload: U8[] = []
+        do {
+            payload = try Cbor.encode(value, conformance: .Deterministic)
+        } catch {
+            throw .Value(error)
+        }
+
+        return try writeRaw(payload[0...], typeId: ContentHash.typeId(of: T.self), references: references, compression: compression)
+    }
+
+    /// Stores bytes as they are, with a number that says what they are and
+    /// the chunks they need: their id.
+    @discardable
+    public fn writeRaw(_ payload: U8[:], typeId: U64, references: ObjectId[] = [], compression: CompressionMethod? = none) throws(ContentError) -> ObjectId {
+        let chunk = ChunkFormat.build(typeId: typeId, references: references, payload: payload)
+        let id = ContentHash.compute(chunk[0...])
+        if exists(id) {
+            return id
+        }
+
+        guard let first = backends.first else {
+            throw .ReadOnly(what: "an object database with no backend")
+        }
+
+        // Before the work of compressing it.
+        if first.isReadOnly {
+            throw .ReadOnly(what: "the object database's first backend")
+        }
+
+        try first.write(id, ChunkFormat.pack(chunk[0...], compression ?? self.compression)[0...])
+        return id
+    }
+
+    /// The value of the id, which must have been written as this type.
+    public fn read<T: Serializable>(_ type: T.Type, _ id: ObjectId) throws(ContentError) -> T {
+        let (typeId, payload) = try readRaw(id)
+        if typeId != ContentHash.typeId(of: type) {
+            throw .WrongType(id: id, expected: type.name, found: typeId)
+        }
+
+        do {
+            return try Cbor.decode(type, from: payload.toArray(), conformance: .Deterministic)
+        } catch {
+            throw .Value(error)
+        }
+    }
+
+    /// The bytes of the id, and the number they were written with. Where they
+    /// are not compressed and the file is mapped, they are the file itself.
+    public fn readRaw(_ id: ObjectId) throws(ContentError) -> (typeId: U64, payload: U8[:]) {
+        let (chunk, _, _) = try chunk(id)
+        let header = try ChunkFormat.readHeader(chunk)
+        return (typeId: header.typeId, payload: chunk[header.payloadStart...])
+    }
+
+    /// What the chunk says of itself.
+    public fn describe(_ id: ObjectId) throws(ContentError) -> ChunkInfo {
+        let (chunk, compression, stored) = try chunk(id)
+        let header = try ChunkFormat.readHeader(chunk)
+        return ChunkInfo {
+            id: id,
+            typeId: header.typeId,
+            references: header.references,
+            payloadLength: chunk.count - header.payloadStart,
+            compression: compression,
+            storedLength: stored
+        }
+    }
+
+    /// Whether any backend has the chunk.
+    public fn exists(_ id: ObjectId) -> Bool => backends.contains { $0.exists(id) }
+
+    /// Every chunk of every backend, each once, in order.
+    public fn ids() throws(ContentError) -> ObjectId[] {
+        var seen = Set<ObjectId>()
+        for backend in backends {
+            for id in try backend.ids() {
+                seen.insert(id)
+            }
+        }
+
+        return seen.sorted()
+    }
+
+    /// The chunks and all they need, and what those need: a chunk before what
+    /// it needs, and each once. One that is not here is an error, as what
+    /// needs it could not be loaded.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// let files = VirtualFileSystem()
+    /// files.mount(InMemoryFileSystem(), at: VirtualPath("/db"))
+    /// let database = ObjectDatabase([FileOdbBackend(files, at: VirtualPath("/db"))])
+    /// let texture = try! database.writeRaw([1], typeId: 1)
+    /// let material = try! database.writeRaw([2], typeId: 2, references: [texture])
+    /// assert(try! database.closure(of: [material]) == [material, texture])
+    /// ```
+    public fn closure(of roots: ObjectId[]) throws(ContentError) -> ObjectId[] {
+        var seen = Set<ObjectId>()
+        var found: ObjectId[] = []
+        var ahead = roots.reversed().toArray()
+        while let id = ahead.popLast() {
+            if seen.contains(id) {
+                continue
+            }
+
+            seen.insert(id)
+            found.append(id)
+            ahead.append(contentsOf: try describe(id).references.reversed())
+        }
+
+        return found
+    }
+
+    // The chunk, seen to be the one the id names, how it was compressed, and
+    // how many bytes it took.
+    fn chunk(_ id: ObjectId) throws(ContentError) -> (chunk: U8[:], compression: CompressionMethod, stored: Int) {
+        let backends = backends
+        for backend in backends {
+            guard let blob = try backend.read(id) else {
+                continue
+            }
+
+            let (chunk, compression) = try ChunkFormat.unpack(blob)
+            if ContentHash.compute(chunk) != id {
+                throw .Corrupt(what: "chunk \(id) is not what it was when it was stored")
+            }
+
+            return (chunk: chunk, compression: compression, stored: blob.count)
+        }
+
+        throw .NotFound(id: id, places: backends.count)
+    }
+}

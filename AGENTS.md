@@ -20,6 +20,9 @@ is what to hold to while changing things. The plan is
 - **Simulation and drawing are separate packages.** `terrain` names no GPU
   type and `terrain-renderer` draws it, so a server builds no GPU code. Only
   a package with `gpu = true` in the layout imports `Platform.Graphics`.
+- **A file has a virtual path.** Only `content` and `app` name a native one
+  (`files = true` in the layout); everything else reads through
+  `VirtualFileSystem`.
 - **A bridge is a package of its own,** named after what it joins
   (`audio-physics`). Neither side knows of it.
 - **`ecs` depends on nothing but the toolchain.** Networking needs it and

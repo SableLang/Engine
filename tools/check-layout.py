@@ -13,7 +13,9 @@ may; and nothing needs itself, however far round.
 The packages, as 'sable tree --json --locked' resolves them: each is in the
 layout, and depends on nothing the layout does not allow it. A package that
 may not name a GPU type does not import Platform.Graphics or a module of it
-under src/. Dev-dependencies are left out, and so are packages of the kind
+under src/, and one that may not name a native file names none of the types of
+Sable.IO that are one. Sable.IO itself may be imported: a VirtualFileSystem is
+its FileSystem, and fails with its IoError. Dev-dependencies are left out, and so are packages of the kind
 "testing".
 
 Exit status 1 when anything is wrong, 0 otherwise.
@@ -27,8 +29,18 @@ import sys
 import tomllib
 
 KINDS = {"core", "feature", "bridge", "host", "testing"}
-KEYS = {"kind", "issues", "needs", "features", "joins", "uses", "gpu"}
+KEYS = {"kind", "issues", "needs", "features", "joins", "uses", "gpu", "files"}
 GPU_IMPORT = re.compile(r"^\s*(?:[a-z]+\s+)*import\s+Platform\.Graphics\b")
+# What takes or gives a path of the disk. File, Directory and the like are
+# common words, so they count only where a member of theirs is used, and not
+# where they are a member (ContentError.File) themselves.
+NATIVE_FILE = re.compile(
+    r"\b(?:FilePath|DiskFileSystem|FolderFileSystem|MappedFile|FileHandle|AsyncFileHandle|FileWatcher|FileLogSink"
+    r"|KnownFolder|DirectoryWalk|DriveInfo|TempDirectory|TempFile)\b"
+    r"|(?<![.\w])(?:File|Directory|Temp|Glob)\s*\."
+)
+# A string first, so that '//' within one starts no comment.
+STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|//.*')
 
 
 def allowed(entry):
@@ -99,13 +111,16 @@ def check_packages(layout, members):
             if dependency["kind"] != "dev" and dependency["name"] not in may:
                 problems.append(f"{name}: depends on '{dependency['name']}', which layout.toml does not allow it")
 
-        if not entry.get("gpu"):
-            directory = pathlib.Path(member["directory"])
-            for source in sorted(directory.glob("src/**/*.sb")):
-                for number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1):
-                    if GPU_IMPORT.match(line):
-                        where = source.relative_to(directory).as_posix()
-                        problems.append(f"{name}: may not name a GPU type, and {where}:{number} imports Platform.Graphics")
+        directory = pathlib.Path(member["directory"])
+        for source in sorted(directory.glob("src/**/*.sb")):
+            where = source.relative_to(directory).as_posix()
+            for number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1):
+                if not entry.get("gpu") and GPU_IMPORT.match(line):
+                    problems.append(f"{name}: may not name a GPU type, and {where}:{number} imports Platform.Graphics")
+                native = NATIVE_FILE.search(STRING_OR_COMMENT.sub('""', line))
+                if native and not entry.get("files"):
+                    named = native[0].rstrip(". ")
+                    problems.append(f"{name}: may not name a native file, and {where}:{number} names {named}")
     return problems
 
 

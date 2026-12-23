@@ -16,7 +16,7 @@
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests`, in the folder mirroring the type's under `src/` |
 | `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
 | `tools/check.py` | `sable check`, failing on any warning in this repository's files |
-| `tools/check-layout.py` | fails on a package or a dependency `layout.toml` does not allow |
+| `tools/check-layout.py` | fails on a package or a dependency `layout.toml` does not allow, and on a native file name outside the packages with `files = true` |
 | `tools/members.py` | the packages a change reaches, as options for `sable test` |
 | `tools/check-type-files.py` | fails on a type used outside the file of another type it is declared in |
 | `tools/check-coverage.py` | fails when a package's tests cover too little of it |

@@ -1,0 +1,236 @@
+module Content
+
+import Sable.IO
+
+/// A path within the virtual file system: absolute, '/' between its names on
+/// every system, with no empty name, `.` or `..` left in it and none at its
+/// end. Making one puts it in that form; a text that has none, as it climbs
+/// above the root or has a backslash or a control character in it, is refused
+/// and not repaired.
+///
+/// **Case matters, on every system.** `/app/Texture.png` and
+/// `/app/texture.png` are two paths, and `FolderFileSystem` opens a file only
+/// by the name it has on the disk, so that what works on a Mac works on Linux.
+///
+/// It is a `PathLike`, and so goes wherever a `FileSystem` takes a path.
+///
+/// ```sable
+/// let path = VirtualPath("/app//textures/../models/tree.glb")
+/// assert(path.text == "/app/models/tree.glb")
+/// assert(path.mount == MountPoints.app && path.pathExtension == "glb")
+/// assert(MountPoints.app / "models/tree.glb" == path)
+/// assert((try? VirtualPath.parse("/app/../../etc")) == none)
+/// ```
+@derive(Equatable, Hashable)
+public struct VirtualPath: Sendable {
+    /// The path as text.
+    public let text: String
+
+    // One already in the form.
+    init(normal text: String) {
+        self.text = text
+    }
+
+    /// The path the program itself writes: one that is none is a mistake in
+    /// the program, and stops it. A text from anywhere else goes through
+    /// `parse`.
+    public init(_ text: String) {
+        do {
+            self = try VirtualPath.parse(text)
+        } catch {
+            preconditionFailure(error.description())
+        }
+    }
+
+    /// `/`, which every path is in.
+    public static var root: VirtualPath => VirtualPath(normal: "/")
+
+    /// Whether it is `/`.
+    public var isRoot: Bool => text.utf8.count == 1
+
+    /// The names from the root to it; none for the root.
+    public var names: String[] => isRoot ? [] : text.dropFirst(1).split(separator: '/')
+
+    /// Its first name as a path, which is where a mount usually is: `/app` of
+    /// `/app/textures/a.png`; the root's is the root.
+    public var mount: VirtualPath {
+        get {
+            guard let first = names.first else {
+                return self
+            }
+
+            return VirtualPath(normal: "/" + first)
+        }
+    }
+
+    /// The directory it is in; the root's is the root.
+    public var parent: VirtualPath {
+        get {
+            guard let (before, _) = text.splitLastOnce("/"), !before.isEmpty else {
+                return .root
+            }
+
+            return VirtualPath(normal: before)
+        }
+    }
+
+    /// Its last name; none for the root.
+    public var fileName: String? {
+        get {
+            guard let (_, name) = text.splitLastOnce("/"), !name.isEmpty else {
+                return none
+            }
+
+            return name
+        }
+    }
+
+    /// What is after the last dot of its last name; none where there is none
+    /// or the name starts with it, as `.gitignore` does.
+    public var pathExtension: String? => VirtualPath.divide(fileName ?? "").after
+
+    /// Its last name without the extension; none for the root.
+    public var stem: String? {
+        get {
+            guard let name = fileName else {
+                return none
+            }
+
+            return VirtualPath.divide(name).stem
+        }
+    }
+
+    static fn divide(_ name: String) -> (stem: String, after: String?) {
+        guard let (stem, after) = name.splitLastOnce("."), !stem.isEmpty else {
+            return (stem: name, after: none)
+        }
+
+        return (stem: stem, after: after)
+    }
+
+    /// The path with a relative one after it, which may have `.` and `..` in
+    /// it; an absolute one replaces it. For a text that is not the program's
+    /// own.
+    ///
+    /// ```sable
+    /// let model = VirtualPath("/app/models/tree.glb")
+    /// assert(try! model.parent.appending("../textures/bark.png") == VirtualPath("/app/textures/bark.png"))
+    /// ```
+    public fn appending(_ relative: String) throws(ParseError) -> VirtualPath {
+        return try VirtualPath.parse(relative.hasPrefix("/") ? relative : text + "/" + relative)
+    }
+
+    /// The path with one the program itself writes after it; as `init`, it
+    /// stops the program where there is no such path.
+    public operator / (lhs: VirtualPath, rhs: String) -> VirtualPath {
+        return VirtualPath(rhs.hasPrefix("/") ? rhs : lhs.text + "/" + rhs)
+    }
+
+    /// The path with another extension, given with its dot or without; ""
+    /// takes it away. The root has no name to change, and stops the program.
+    public fn withExtension(_ newExtension: String) -> VirtualPath {
+        guard let stem = stem else {
+            preconditionFailure("the root has no name, and so no extension")
+        }
+
+        let dot = newExtension.isEmpty || newExtension.hasPrefix(".") ? "" : "."
+        return parent / (stem + dot + newExtension)
+    }
+
+    /// Whether the other is this path or somewhere below it: by whole names,
+    /// so that `/app` does not contain `/application`.
+    public fn contains(_ other: VirtualPath) -> Bool {
+        if isRoot || self == other {
+            return true
+        }
+
+        return other.text.hasPrefix(text) && other.text.utf8[text.utf8.count] == 0x2F
+    }
+
+    /// The path as it is below another, still absolute: `/a/b` for `/app/a/b`
+    /// below `/app`. None where it is not below it.
+    public fn strippingPrefix(_ prefix: VirtualPath) -> VirtualPath? {
+        if !prefix.contains(self) {
+            return none
+        }
+
+        if prefix.isRoot {
+            return self
+        }
+
+        return self == prefix ? .root : VirtualPath(normal: String(text[String.Index(utf8Offset: prefix.text.utf8.count)...]))
+    }
+}
+
+extension VirtualPath: Comparable {
+    /// By their bytes, which is the same order everywhere.
+    public operator < (lhs: VirtualPath, rhs: VirtualPath) -> Bool => lhs.text < rhs.text
+}
+
+extension VirtualPath {
+    public fn toString() -> String => text
+}
+
+extension VirtualPath: Debug {
+    public fn debugDescription() -> String => text
+}
+
+extension VirtualPath: PathLike {
+    public var filePath: FilePath => FilePath(text, style: .Posix)
+}
+
+extension VirtualPath: Parsable {
+    /// The path the text is, in its one form.
+    public static fn parse<S: StringProtocol>(_ source: S) throws(ParseError) -> VirtualPath {
+        let given = String(source)
+        if !given.hasPrefix("/") {
+            throw problem(given, 0, "it does not start with '/'")
+        }
+
+        var at = 0
+        for c in given {
+            if c == '\\' {
+                throw problem(given, at, "it has a backslash, and '/' is what is between names on every system")
+            }
+
+            let scalar = c as U32
+            if scalar < 0x20 || scalar >= 0x7F && scalar < 0xA0 {
+                throw problem(given, at, "it has a control character")
+            }
+
+            at += 1
+        }
+
+        var names: String[] = []
+        for name in given.split(separator: '/') {
+            if name.isEmpty || name == "." {
+                continue
+            }
+
+            if name != ".." {
+                names.append(name)
+            } else if names.isEmpty {
+                throw problem(given, 0, "it climbs above the root")
+            } else {
+                names.removeLast()
+            }
+        }
+
+        return VirtualPath(normal: "/" + names.joined(separator: "/"))
+    }
+
+    static fn problem(_ text: String, _ at: Int, _ reason: String) -> ParseError {
+        return .Malformed(at: at, reason: "'\(text)' is not a virtual path: \(reason)")
+    }
+
+    // The path a file system was given, which may be a text or a FilePath: a
+    // relative one is from the root, as InMemoryFileSystem has it.
+    static fn reading(_ path: some PathLike) throws(IoError) -> VirtualPath {
+        let text = path.filePath.string ?? ""
+        guard let read = try? parse(text.hasPrefix("/") ? text : "/" + text) else {
+            throw .InvalidInput(path: text)
+        }
+
+        return read
+    }
+}

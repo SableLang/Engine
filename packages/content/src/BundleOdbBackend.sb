@@ -1,0 +1,161 @@
+module Content
+
+import Sable.IO
+import Sable.IO.Hashing
+
+/// Chunks read from a bundle, which is what a game ships. From a file that is
+/// mapped, only the index is read when it is opened, and a chunk when it is
+/// asked for.
+///
+/// A bundle whose index is damaged, or that is cut short, is refused when it
+/// is opened. Whether its blobs are whole is checked then only if asked for,
+/// as that reads all of them: for one that was just downloaded. A database
+/// checks each chunk as it reads it.
+///
+/// ```sable
+/// let files = VirtualFileSystem()
+/// files.mount(InMemoryFileSystem(), at: MountPoints.cache)
+/// var writer = BundleWriter()
+/// writer.add(ObjectId(high: 1, low: 2), [3, 4])
+/// try! files.writeBytes("/cache/level.bundle", writer.build())
+/// let bundle = try! BundleOdbBackend.open(files, "/cache/level.bundle", verifiesBlobs: true)
+/// assert(bundle.count == 1 && bundle.exists(ObjectId(high: 1, low: 2)))
+/// ```
+@immutable
+public final class BundleOdbBackend: OdbBackend {
+    let bundle: U8[]
+    let payloadStart: Int
+
+    /// How many chunks it has.
+    public let count: Int
+
+    public var isReadOnly: Bool => true
+
+    /// The bundle the bytes are.
+    public init(_ bundle: U8[], verifiesBlobs: Bool = false) throws(ContentError) {
+        if bundle.count < BundleFormat.headerLength || bundle[0..<8] != BundleFormat.magic[0...] {
+            throw .Corrupt(what: "this is not a bundle")
+        }
+
+        // 'Truncated' cannot be thrown: the header was seen to be there.
+        var reader = ByteReader(bundle[8..<BundleFormat.headerLength])
+        let version = try! reader.readU32()
+        if version != BundleFormat.version as U32 {
+            throw .UnsupportedVersion(what: "the bundle", found: version as Int, supported: BundleFormat.version)
+        }
+
+        // At most 2^32 entries of 32 bytes: no overflow.
+        let count = try! reader.readU32() as Int
+        let payloadLength = try! reader.readU64()
+        let payloadStart = BundleFormat.headerLength + count * BundleFormat.entryLength
+        if payloadStart > bundle.count || payloadLength != (bundle.count - payloadStart) as U64 {
+            throw .Corrupt(what: "the bundle has \(bundle.count) bytes, which is not what its header says: it was cut short, or is damaged")
+        }
+
+        let payloadChecksum = try! reader.readU32()
+        if try! reader.readU32() != BundleFormat.checksum(ofIndexIn: bundle[0...], upTo: payloadStart) {
+            throw .Corrupt(what: "the bundle's index is damaged")
+        }
+
+        self.bundle = bundle
+        self.count = count
+        self.payloadStart = payloadStart
+        try checkIndex(payloadLength)
+        if verifiesBlobs && Crc32.hash(bundle[payloadStart...]) != payloadChecksum {
+            throw .Corrupt(what: "the bundle's content is damaged")
+        }
+    }
+
+    /// The bundle in a file, mapped where the file can be.
+    public static fn open(_ files: VirtualFileSystem, _ path: some PathLike, verifiesBlobs: Bool = false) throws(ContentError) -> BundleOdbBackend {
+        var bytes: U8[] = []
+        do {
+            bytes = try files.map(path)
+        } catch {
+            throw .File(error)
+        }
+
+        return try BundleOdbBackend(bytes, verifiesBlobs: verifiesBlobs)
+    }
+
+    // That the ids are in order, without which a search would say of chunks
+    // that are here that they are not; and that every blob is in the bundle.
+    // A checksum says that the index is as it was written, and not that it
+    // was written right.
+    fn checkIndex(_ payloadLength: U64) throws(ContentError) {
+        for i in 0..<count {
+            if i > 0 && !(id(at: i - 1) < id(at: i)) {
+                throw .Corrupt(what: "the bundle's index is not in order")
+            }
+
+            let (start, length) = blob(at: i)
+            if start > payloadLength || length > payloadLength - start {
+                throw .Corrupt(what: "the bundle's index names bytes past its end")
+            }
+        }
+    }
+
+    fn id(at i: Int) -> ObjectId {
+        let at = BundleFormat.headerLength + i * BundleFormat.entryLength
+        return ObjectId(high: BundleFormat.number(bundle[0...], at: at).byteSwapped, low: BundleFormat.number(bundle[0...], at: at + 8).byteSwapped)
+    }
+
+    fn blob(at i: Int) -> (start: U64, length: U64) {
+        let at = BundleFormat.headerLength + i * BundleFormat.entryLength + ObjectId.byteCount
+        return (start: BundleFormat.number(bundle[0...], at: at), length: BundleFormat.number(bundle[0...], at: at + 8))
+    }
+
+    fn index(of wanted: ObjectId) -> Int? {
+        var low = 0
+        var high = count
+        while low < high {
+            let middle = low + (high - low) / 2
+            let found = id(at: middle)
+            if found == wanted {
+                return middle
+            }
+
+            if found < wanted {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return none
+    }
+
+    public fn exists(_ id: ObjectId) -> Bool => index(of: id) != none
+
+    public fn read(_ id: ObjectId) throws(ContentError) -> U8[:]? {
+        guard let index = index(of: id) else {
+            return none
+        }
+
+        let (start, length) = blob(at: index)
+        let first = payloadStart + (start as Int)
+        return bundle[first..<first + (length as Int)]
+    }
+
+    /// Always `.ReadOnly`: a bundle is built whole, by `BundleWriter`.
+    @discardable
+    public fn write(_ id: ObjectId, _ blob: U8[:]) throws(ContentError) -> Bool {
+        throw .ReadOnly(what: "a bundle")
+    }
+
+    /// Always `.ReadOnly`.
+    @discardable
+    public fn delete(_ id: ObjectId) throws(ContentError) -> Bool {
+        throw .ReadOnly(what: "a bundle")
+    }
+
+    public fn ids() throws(ContentError) -> ObjectId[] {
+        var all: ObjectId[] = []
+        all.reserveCapacity(count)
+        for i in 0..<count {
+            all.append(id(at: i))
+        }
+
+        return all
+    }
+}

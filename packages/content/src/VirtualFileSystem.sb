@@ -1,0 +1,352 @@
+module Content
+
+import Sable.Concurrency
+import Sable.IO
+
+/// File systems put together under one root: the only files engine code
+/// knows. What `/app/textures/bark.ktx2` is, a file in a folder, in a phone's
+/// package or in memory, is up to what is mounted at `/app`.
+///
+/// It is a `FileSystem` of Sable's library, so that everything one can do is
+/// spelled as it is there, and any `FileSystem` can be mounted. Of mounts one
+/// inside another, the innermost has the path. It may be used, and mounted
+/// into, from any thread: each call goes by the mounts there were when it was
+/// made.
+///
+/// In three things it does more than `FileSystem` asks. What is written to a
+/// directory that is not there makes it. What is mounted `isReadOnly` refuses
+/// every change with `.PermissionDenied`, whatever it would do itself. And an
+/// error names the path that was asked for, never the native one behind it.
+///
+/// ```sable
+/// let files = VirtualFileSystem()
+/// files.mount(InMemoryFileSystem(["textures/bark.png": "bark"]), at: MountPoints.app, isReadOnly: true)
+/// files.mount(InMemoryFileSystem(), at: MountPoints.data)
+/// assert(try! files.read("/app/textures/bark.png") == "bark")
+/// try! files.write("/data/saves/first.sav", "level 3")
+/// assert(try! files.list("/") == ["app", "data"])
+/// assert((try? files.write("/app/new.png", "")) == none)
+/// ```
+@immutable
+public final class VirtualFileSystem: MappableFileSystem {
+    // The longest path first, so that the first that has a path is the
+    // innermost. Replaced whole, so that a call goes by one state of it.
+    let table: Mutex<MountedFileSystem[]> = Mutex([])
+
+    /// One with nothing in it.
+    public init() { }
+
+    var mounted: MountedFileSystem[] => table.withLock { $0 }
+
+    /// Where something is mounted, in order.
+    public var mounts: VirtualPath[] {
+        get {
+            var paths = mounted.map { $0.path }
+            paths.sort()
+            return paths
+        }
+    }
+
+    /// Puts a file system at the path, in the place of what was mounted
+    /// there. With `isReadOnly`, nothing is changed through here.
+    public fn mount(_ files: any FileSystem, at path: VirtualPath, isReadOnly: Bool = false) {
+        let new = MountedFileSystem { path: path, files: files, isReadOnly: isReadOnly }
+        table.withLock { all in
+            all.removeAll { $0.path == path }
+            all.append(new)
+            all.sort { $0.path.text.utf8.count > $1.path.text.utf8.count }
+        }
+    }
+
+    /// Takes away what is mounted at the path itself: whether anything was.
+    @discardable
+    public fn unmount(_ path: VirtualPath) -> Bool {
+        return table.withLock { all in
+            let before = all.count
+            all.removeAll { $0.path == path }
+            return all.count < before
+        }
+    }
+
+    /// Mounts the four folders a platform gives a program at `/app`, for
+    /// reading only, `/data`, `/cache` and `/temp`. They are native paths, as
+    /// Platform's `FileSystemHost` has them, and this is where they end:
+    /// nothing past it sees one.
+    ///
+    /// Where shipped content is in no folder, as inside an Android package,
+    /// `application` is empty, and what reads it is mounted by itself.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// let files = VirtualFileSystem()
+    /// files.mountStandardPlaces(
+    ///     application: temp.path.appending("app"),
+    ///     data: temp.path.appending("data"),
+    ///     cache: temp.path.appending("cache"),
+    ///     temporary: temp.path.appending("temp")
+    /// )
+    /// try! files.write(MountPoints.cache / "shaders/water.bin", "compiled")
+    /// assert(files.mounts.count == 4 && files.exists("/cache/shaders/water.bin"))
+    /// ```
+    public fn mountStandardPlaces(application: FilePath, data: FilePath, cache: FilePath, temporary: FilePath) {
+        if !application.isEmpty {
+            mount(FolderFileSystem(application), at: MountPoints.app, isReadOnly: true)
+        }
+
+        mount(FolderFileSystem(data), at: MountPoints.data)
+        mount(FolderFileSystem(cache), at: MountPoints.cache)
+        mount(FolderFileSystem(temporary), at: MountPoints.temp)
+    }
+
+    // What has the path; .NotFound where nothing is mounted over it.
+    fn owner(of path: VirtualPath) throws(IoError) -> MountedFileSystem {
+        guard let found = mounted.first(where: { $0.path.contains(path) }) else {
+            throw .NotFound(path: path.text)
+        }
+
+        return found
+    }
+
+    // What has the path, if it may be changed.
+    fn writable(_ path: VirtualPath) throws(IoError) -> MountedFileSystem {
+        let found = try owner(of: path)
+        try found.checkWritable(path)
+        return found
+    }
+
+    // Whether something is mounted at the path or below it, which makes it a
+    // directory whatever has it says.
+    fn leadsToMount(_ path: VirtualPath) -> Bool => mounted.contains { path.contains($0.path) }
+
+    // The names in the directory that lead to a mount.
+    fn mountNames(in directory: VirtualPath) -> String[] {
+        var names: String[] = []
+        for each in mounted where each.path != directory {
+            if let name = each.path.strippingPrefix(directory)?.names.first, !names.contains(name) {
+                names.append(name)
+            }
+        }
+
+        return names
+    }
+
+    // What the body does to the path, done again with the path's directory
+    // made if that was what was missing.
+    fn making<R>(_ path: VirtualPath, in owner: MountedFileSystem, _ body: () throws(IoError) -> R) throws(IoError) -> R {
+        do {
+            return try body()
+        } catch IoError.NotFound(_) {
+            let directory = owner.inner(path).parent
+            if owner.files.directoryExists(directory) {
+                throw .NotFound(path: path.text)
+            }
+
+            try telling(path) { try owner.files.createDirectory(directory, recursive: true) }
+        } catch {
+            throw error.at(path)
+        }
+
+        return try telling(path, body)
+    }
+
+    public fn readBytes(_ given: some PathLike) throws(IoError) -> U8[] {
+        let path = try VirtualPath.reading(given)
+        let owner = try owner(of: path)
+        return try telling(path) { try owner.files.readBytes(owner.inner(path)) }
+    }
+
+    public fn map(_ given: some PathLike) throws(IoError) -> U8[] {
+        let path = try VirtualPath.reading(given)
+        let owner = try owner(of: path)
+        guard let mappable = owner.files as? any MappableFileSystem else {
+            return try telling(path) { try owner.files.readBytes(owner.inner(path)) }
+        }
+
+        return try telling(path) { try mappable.map(owner.inner(path)) }
+    }
+
+    public fn writeBytes(_ given: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        let path = try VirtualPath.reading(given)
+        let owner = try writable(path)
+        try making(path, in: owner) { try owner.files.writeBytes(owner.inner(path), bytes) }
+    }
+
+    public fn appendBytes(_ given: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        let path = try VirtualPath.reading(given)
+        let owner = try writable(path)
+        try making(path, in: owner) { try owner.files.appendBytes(owner.inner(path), bytes) }
+    }
+
+    /// What is at the path. Where something is mounted, and at every path
+    /// above it, there is a directory.
+    public fn metadata(_ given: some PathLike) throws(IoError) -> FileMetadata {
+        let path = try VirtualPath.reading(given)
+        do {
+            let owner = try owner(of: path)
+            return try owner.files.metadata(owner.inner(path))
+        } catch IoError.NotFound(_) where leadsToMount(path) {
+            // Its times are the epoch, as no one knows them.
+            return try InMemoryFileSystem().metadata(VirtualPath.root)
+        } catch {
+            throw error.at(path)
+        }
+    }
+
+    public fn createDirectory(_ given: some PathLike, recursive: Bool) throws(IoError) {
+        let path = try VirtualPath.reading(given)
+        let owner = try writable(path)
+        try telling(path) { try owner.files.createDirectory(owner.inner(path), recursive: recursive) }
+    }
+
+    /// The names of what the directory holds, sorted, with those that lead to
+    /// what is mounted below it: of `/`, that is all of them.
+    public fn list(_ given: some PathLike) throws(IoError) -> String[] {
+        let path = try VirtualPath.reading(given)
+        var names = mountNames(in: path)
+        do {
+            let owner = try owner(of: path)
+            for name in try owner.files.list(owner.inner(path)) where !names.contains(name) {
+                names.append(name)
+            }
+        } catch IoError.NotFound(_) where leadsToMount(path) {
+            // The folder behind a mount need not be there yet.
+        } catch {
+            throw error.at(path)
+        }
+
+        names.sort()
+        return names
+    }
+
+    /// Every file in the directory and all below it, across mounts, in order;
+    /// nothing where there is no such directory.
+    ///
+    /// ```sable
+    /// let files = VirtualFileSystem()
+    /// files.mount(InMemoryFileSystem(["a/b.txt": "", "c.txt": ""]), at: VirtualPath("/app"))
+    /// files.mount(InMemoryFileSystem(["d.txt": ""]), at: VirtualPath("/app/dlc"))
+    /// assert(try! files.files(in: VirtualPath("/app")).map { $0.text } == ["/app/a/b.txt", "/app/c.txt", "/app/dlc/d.txt"])
+    /// ```
+    public fn files(in directory: VirtualPath) throws(IoError) -> VirtualPath[] {
+        var found: VirtualPath[] = []
+        var ahead = [directory]
+        while let next = ahead.popLast() {
+            var names: String[] = []
+            do {
+                names = try list(next)
+            } catch IoError.NotFound(_) {
+                continue
+            }
+
+            for name in names {
+                // A name the disk has and no virtual path can say is passed
+                // over, as nothing here could open it.
+                guard let path = try? next.appending("./" + name), path.parent == next else {
+                    continue
+                }
+
+                do {
+                    if try metadata(path).isDirectory {
+                        ahead.append(path)
+                    } else {
+                        found.append(path)
+                    }
+                } catch IoError.NotFound(_) {
+                    // Gone since it was listed, or a link to nothing.
+                }
+            }
+        }
+
+        found.sort()
+        return found
+    }
+
+    public fn removeFile(_ given: some PathLike) throws(IoError) {
+        let path = try VirtualPath.reading(given)
+        let owner = try writable(path)
+        try telling(path) { try owner.files.removeFile(owner.inner(path)) }
+    }
+
+    /// Removes the directory; one that something is mounted at or below is
+    /// not removed (`.InvalidInput`), as that is not the caller's to empty.
+    public fn removeDirectory(_ given: some PathLike, recursive: Bool) throws(IoError) {
+        let path = try VirtualPath.reading(given)
+        let owner = try writable(path)
+        if leadsToMount(path) {
+            throw .InvalidInput(path: path.text)
+        }
+
+        try telling(path) { try owner.files.removeDirectory(owner.inner(path), recursive: recursive) }
+    }
+
+    /// The file or directory renamed, within one mount: between two, it is
+    /// `.CrossesFileSystems`.
+    public fn rename<Source: PathLike, Target: PathLike>(from old: Source, to new: Target, overwrite: Bool) throws(IoError) {
+        let source = try VirtualPath.reading(old)
+        let target = try VirtualPath.reading(new)
+        let owner = try writable(source)
+        let other = try writable(target)
+        if owner.path != other.path {
+            throw .CrossesFileSystems(path: target.text)
+        }
+
+        if leadsToMount(source) || leadsToMount(target) {
+            throw .InvalidInput(path: source.text)
+        }
+
+        // An error of the source is not to be told of the target.
+        _ = try telling(source) { try owner.files.metadata(owner.inner(source)) }
+        try making(target, in: owner) { try owner.files.rename(from: owner.inner(source), to: owner.inner(target), overwrite: overwrite) }
+    }
+
+    /// The file copied, from one mount to another too.
+    public fn copy<Source: PathLike, Target: PathLike>(from old: Source, to new: Target, overwrite: Bool) throws(IoError) {
+        let source = try VirtualPath.reading(old)
+        let target = try VirtualPath.reading(new)
+        let from = try owner(of: source)
+        let to = try writable(target)
+        if from.path == to.path {
+            _ = try telling(source) { try from.files.metadata(from.inner(source)) }
+            try making(target, in: to) { try to.files.copy(from: from.inner(source), to: to.inner(target), overwrite: overwrite) }
+            return
+        }
+
+        if !overwrite && (try? to.files.metadata(to.inner(target))) != none {
+            throw .AlreadyExists(path: target.text)
+        }
+
+        try writeBytes(target, try readBytes(source))
+    }
+
+    /// A token cancelled the first time something the filter matches changes,
+    /// in any mount it reaches. What is mounted later is not heard of; of
+    /// what is mounted below the filter's directory, every change is.
+    public fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        // The names before any pattern say which mounts it is about.
+        var fixed = VirtualPath.root
+        let names = filter.split(separator: '/').filter { !$0.isEmpty }
+        for name in names.dropLast(1) {
+            if name.contains(where: { $0 == '*' || $0 == '?' || $0 == '[' || $0 == '{' || $0 == '\\' }) {
+                break
+            }
+
+            fixed = try .reading(fixed.text + "/" + name)
+        }
+
+        var tokens: CancellationToken[] = []
+        if let owner = try? owner(of: fixed) {
+            let rest = names.dropFirst(owner.path.names.count).joined(separator: "/")
+            tokens.append(try telling(fixed) { try owner.files.watch("/" + rest) })
+        }
+
+        for each in mounted where each.path != fixed && fixed.contains(each.path) {
+            tokens.append(try telling(each.path) { try each.files.watch("/**") })
+        }
+
+        if tokens.isEmpty {
+            throw .NotFound(path: filter)
+        }
+
+        return CancellationTokenSource.linked(tokens).token
+    }
+}
