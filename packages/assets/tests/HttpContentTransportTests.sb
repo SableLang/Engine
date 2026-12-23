@@ -1,0 +1,103 @@
+module HttpContentTransportTests
+
+import Assets
+import Sable.IO
+import Sable.Net.Http
+import Sable.Testing
+
+let url: String = "https://content.example/pack.bundle"
+
+fn failure(_ server: FakeHttpHandler) async -> ContentTransportError? {
+    do {
+        _ = try await HttpContentTransport(HttpClient(server)).get(url, from: 0)
+        return none
+    } catch {
+        return error
+    }
+}
+
+@test
+fn theWholeIsAskedForWithoutARange() async throws {
+    let server = FakeHttpHandler()
+    server.respond(.ok, bytes: U8[](repeating: 7, count: 4096))
+    let download = try await HttpContentTransport(HttpClient(server)).get(url, from: 0)
+    expect(server.requests[0].headers.range == none)
+    expect(download.offset == 0 && download.totalLength == 4096)
+    var bytes: U8[] = []
+    while true {
+        let piece = try await download.body.read(upTo: 1000)
+        if piece.isEmpty {
+            break
+        }
+
+        bytes.append(contentsOf: piece)
+    }
+
+    expect(bytes == U8[](repeating: 7, count: 4096))
+    download.close()
+}
+
+@test
+fn theRestIsAskedForByARange() async throws {
+    let server = FakeHttpHandler()
+    server.respond { request in
+        let first = request.headers.range!.ranges[0].first!
+        var headers = HttpHeaders()
+        headers.contentRange = ContentRange(first: first, last: 4095, length: 4096)
+        return HttpResponse(.partialContent, headers: headers, body: HttpBody(bytes: U8[](repeating: 0, count: 4096 - first)[0...]))
+    }
+
+    let download = try await HttpContentTransport(HttpClient(server)).get(url, from: 1000)
+    expect(server.requests[0].headers["Range"] == "bytes=1000-")
+    expect(download.offset == 1000 && download.totalLength == 4096)
+}
+
+@test
+fn aServerThatIgnoresTheRangeStartsAtZero() async throws {
+    let server = FakeHttpHandler()
+    server.respond(.ok, bytes: U8[](repeating: 0, count: 4096))
+    let download = try await HttpContentTransport(HttpClient(server)).get(url, from: 1000)
+    expect(download.offset == 0 && download.totalLength == 4096)
+}
+
+@test
+fn aPartThatDoesNotSayWhichIsTheOneAskedFor() async throws {
+    let server = FakeHttpHandler()
+    server.respond(.partialContent, bytes: U8[](repeating: 0, count: 3096))
+    let download = try await HttpContentTransport(HttpClient(server)).get(url, from: 1000)
+    expect(download.offset == 1000 && download.totalLength == 4096)
+}
+
+@test
+fn whatGoesWrongNamesTheUrl() async {
+    let server = FakeHttpHandler()
+    server.respond(.notFound, text: "gone")
+    let missing = await failure(server)!
+    expect(missing.url == url && missing.reason.contains("404"))
+    server.fail(with: .Io(.HostNotFound(host: "content.example")))
+    let unreachable = await failure(server)!
+    expect(unreachable.url == url && unreachable.description().contains("content.example"))
+}
+
+final class Endless: AsyncReader {
+    fn read(upTo count: Int) async throws(IoError) -> U8[] => [1]
+}
+
+@test
+fn closingTheDownloadEndsTheBody() async throws {
+    let server = FakeHttpHandler()
+    server.respond { _ in HttpResponse(.ok, body: HttpBody(stream: Endless())) }
+    let download = try await HttpContentTransport(HttpClient(server)).get(url, from: 0)
+    expect(download.totalLength == none && try await download.body.read(upTo: 9) == [1])
+    download.close()
+    expect(try await download.body.read(upTo: 9) == [])
+}
+
+@test
+fn nothingIsSentForAPlaceThereIsNot() async {
+    let server = FakeHttpHandler()
+    await expectPanic("cannot start at byte -1") {
+        _ = try? await HttpContentTransport(HttpClient(server)).get(url, from: -1)
+    }
+    expect(server.requests.isEmpty)
+}

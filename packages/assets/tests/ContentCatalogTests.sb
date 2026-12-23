@@ -1,0 +1,136 @@
+module ContentCatalogTests
+
+import Assets
+import Content
+import Sable.Testing
+
+fn entry(_ address: String, _ bundle: String = "Main", needs: String[] = [], labels: String[] = [], size: Int = 0, asset: U64? = none, part: U32 = 0) -> CatalogEntry {
+    let reference = asset.map { AssetReference(AssetId(UUID(high: 1, low: $0)), part: SubAssetId(part)) }
+    return CatalogEntry(address, ObjectId(high: 0, low: 0), bundle: bundle, dependencies: needs, labels: labels, size: size, reference: reference)
+}
+
+fn bundle(_ name: String, _ size: Int = 0, isRemote: Bool = true) -> CatalogBundle {
+    return CatalogBundle(name, url: isRemote ? "https://cdn.example/\(name)" : none, hash: ObjectId(high: 0, low: 0), size: size)
+}
+
+fn catalog(_ entries: CatalogEntry[], _ bundles: CatalogBundle[] = []) throws(CatalogError) -> ContentCatalog {
+    return try ContentCatalog(target: "Windows", entries: entries, bundles: bundles)
+}
+
+fn problem(_ body: () throws(CatalogError) -> ContentCatalog) -> CatalogError? {
+    do {
+        _ = try body()
+        return none
+    } catch {
+        return error
+    }
+}
+
+fn reference(_ asset: U64, part: U32 = 0) -> AssetReference => AssetReference(AssetId(UUID(high: 1, low: asset)), part: SubAssetId(part))
+
+@test
+fn anAddressIsFoundAndAnotherIsNot() throws {
+    let catalog = try catalog([entry("ui/hero", "UiCore", size: 4096)], [bundle("UiCore")])
+    let hero = catalog.entry("ui/hero")!
+    expect(hero.bundle == "UiCore" && hero.size == 4096)
+    expect(catalog.entry("ui/villain") == none && catalog.entry("UI/hero") == none)
+    expect(catalog.bundle(of: "ui/hero") == bundle("UiCore"))
+    expect(catalog.bundle(of: "ui/villain") == none && catalog.bundle("Other") == none)
+}
+
+@test
+fn whatIsOnesAloneIsNotTwos() {
+    expect(problem { () throws(CatalogError) in try catalog([entry("a"), entry("a", "Other")]) } == .SameAddress("a"))
+    expect(problem { () throws(CatalogError) in try catalog([], [bundle("Main"), bundle("Main", 9)]) } == .SameBundle("Main"))
+    let twice = problem { () throws(CatalogError) in try catalog([entry("b", asset: 7), entry("a", asset: 7)]) }!
+    expect(twice == .SameReference(first: "a", second: "b", reference: "\(reference(7))"))
+    expect(twice.description().contains("'a' and 'b'"))
+}
+
+@test
+fn labelsAndPatternsSelectInOrder() throws {
+    let catalog = try catalog([
+        entry("ui/villain", labels: ["ui"]),
+        entry("ui/hero", labels: ["ui", "boot"]),
+        entry("level1/tree"),
+        entry("level1/rock", labels: ["level1"]),
+        entry("level1/props/barrel"),
+    ])
+    expect(catalog.addresses(labelled: "ui") == ["ui/hero", "ui/villain"])
+    expect(catalog.addresses(labelled: "boot") == ["ui/hero"] && catalog.addresses(labelled: "none").isEmpty)
+    expect(catalog.labels == ["boot", "level1", "ui"])
+    expect(catalog.addresses(matching: "level1/*") == ["level1/rock", "level1/tree"])
+    expect(catalog.addresses(matching: "level1/**") == ["level1/props/barrel", "level1/rock", "level1/tree"])
+    expect(catalog.addresses(matching: "**").count == 5 && catalog.addresses(matching: "nothing/*").isEmpty)
+}
+
+@test
+fn aClosureHasWhatIsNeededFirstAndOnce() throws {
+    let scene = try catalog([entry("scene", needs: ["material"]), entry("material", needs: ["texture", "shader"]), entry("texture"), entry("shader")])
+    expect(scene.closure(of: ["scene"]) == ["texture", "shader", "material", "scene"])
+    let shared = try catalog([entry("a", needs: ["shared"]), entry("b", needs: ["shared"]), entry("shared")])
+    expect(shared.closure(of: ["a", "b", "a"]) == ["shared", "a", "b"])
+    let without = try catalog([entry("scene", needs: ["material", "deleted"]), entry("material")])
+    expect(without.closure(of: ["scene", "gone"]) == ["material", "scene"])
+}
+
+@test
+fn aLongChainIsNoTroubleAndOneThatEndsInItselfIsRefused() throws {
+    let names = (0..<50_000).map { "\($0:06)" }
+    let chain = names.enumerated().map { entry($0.1, needs: $0.0 + 1 < names.count ? [names[$0.0 + 1]] : []) }
+    let order = try catalog(chain).closure(of: ["000000"])
+    expect(order.count == 50_000 && order[0] == "049999")
+    let cycle = problem { () throws(CatalogError) in try catalog([entry("top", needs: ["a"]), entry("a", needs: ["b"]), entry("b", needs: ["a"])]) }
+    expect(cycle == .Cycle(["a", "b", "a"]))
+    expect(cycle!.description() == "'a' needs itself: a → b → a")
+    expect(problem { () throws(CatalogError) in try catalog([entry("a", needs: ["a"])]) } == .Cycle(["a", "a"]))
+}
+
+@test
+fn downloadsAreCountedByBundleWithWhatIsNeeded() throws {
+    let catalog = try catalog(
+        [entry("dlc/a", "Dlc"), entry("dlc/b", "Dlc"), entry("scene", "Boot", needs: ["dlc/a"]), entry("ui", "Boot")],
+        [bundle("Dlc", 4_000_000), bundle("Boot", 100, isRemote: false)])
+    expect(catalog.remoteBundles(for: ["dlc/a", "dlc/b"]) == [bundle("Dlc", 4_000_000)])
+    expect(catalog.remoteBundles(for: ["scene"]) == [bundle("Dlc", 4_000_000)])
+    expect(catalog.remoteBundles(for: ["ui", "gone"]).isEmpty)
+}
+
+@test
+fn anUpdateReplacesWhatItNamesAndLeavesTheRest() throws {
+    let shipped = try catalog([entry("ui/hero", "Ui", size: 100), entry("ui/villain", "Ui")], [bundle("Ui", 10)])
+    let update = try ContentCatalog(target: "Windows", buildHash: ObjectId(high: 7, low: 7), entries: [entry("ui/hero", "Patch", size: 150)], bundles: [bundle("Patch"), bundle("Ui", 20)])
+    let merged = try shipped.merged(with: update)
+    expect(merged.entry("ui/hero")!.bundle == "Patch" && merged.entry("ui/hero")!.size == 150)
+    expect(merged.entry("ui/villain")!.bundle == "Ui" && merged.entries.count == 2)
+    expect(merged.buildHash == ObjectId(high: 7, low: 7))
+    expect(merged.bundle("Patch") != none && merged.bundle("Ui")!.size == 20)
+    expect(shipped.entry("ui/hero")!.bundle == "Ui" && update.entries.count == 1)
+}
+
+@test
+fn anUpdateForAnotherPlatformIsRefused() throws {
+    let shipped = try catalog([entry("a")])
+    let other = try ContentCatalog(target: "Android/Vulkan", entries: [], bundles: [])
+    let refused = problem { () throws(CatalogError) in try shipped.merged(with: other) }
+    expect(refused == .OtherTarget(own: "Windows", update: "Android/Vulkan"))
+    expect(refused!.description().contains("'Android/Vulkan'"))
+}
+
+@test
+fn anAssetIsFoundByWhatScenesCallIt() throws {
+    let catalog = try catalog([entry("a", asset: 1), entry("a#part", asset: 1, part: 5), entry("b"), entry("c")])
+    expect(catalog.address(of: reference(1)) == "a" && catalog.address(of: AssetId(UUID(high: 1, low: 1))) == "a")
+    expect(catalog.address(of: reference(1, part: 5)) == "a#part")
+    expect(catalog.address(of: reference(2)) == none && catalog.address(of: reference(1, part: 6)) == none)
+}
+
+@test
+fn anUpdateThatMovesAnAssetDropsTheAddressItLeft() throws {
+    let shipped = try catalog([entry("old/name", asset: 1), entry("stays", asset: 2)])
+    let merged = try shipped.merged(with: try catalog([entry("new/name", asset: 1)]))
+    expect(merged.entry("old/name") == none && merged.address(of: reference(1)) == "new/name")
+    expect(merged.address(of: reference(2)) == "stays")
+    let inPlace = try shipped.merged(with: try catalog([entry("old/name", "Patch", asset: 1)]))
+    expect(inPlace.address(of: reference(1)) == "old/name" && inPlace.entries.count == 2)
+}

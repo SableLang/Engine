@@ -1,0 +1,286 @@
+module BundleCacheTests
+
+import Assets
+import Content
+import ContentRig
+import FakeTransport
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Hashing
+import Sable.Testing
+
+@immutable
+final class CacheRig: Sendable {
+    let files: VirtualFileSystem = VirtualFileSystem()
+    let server: FakeTransport = FakeTransport()
+    let cache: BundleCache
+
+    init() {
+        files.mount(InMemoryFileSystem(), at: MountPoints.cache)
+        cache = BundleCache(files, at: MountPoints.cache, server)
+    }
+
+    fn publish(_ name: String = "pack", _ size: Int = 4096, seed: Int = 0) -> (CatalogBundle, U8[]) {
+        let bytes = (0..<size).map { (($0 * 31 + seed) & 0xFF) as U8 }
+        let url = "https://content.example/\(name)-\(seed)"
+        server.serve(url, bytes)
+        return (CatalogBundle(name, url: url, hash: ContentHash.compute(bytes[0...]), size: size, crc: Crc32.hash(bytes[0...])), bytes)
+    }
+}
+
+@test
+fn whatIsFetchedIsWholeAndLeavesNoPart() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    expect(!rig.cache.has(pack))
+    let path = try await rig.cache.ensure(pack)
+    expect(rig.cache.has(pack) && rig.cache.verify(pack) && path == rig.cache.path(of: pack))
+    expect(try rig.files.readBytes(path) == bytes)
+    expect(!rig.files.exists(rig.cache.partialPath(of: pack)) && rig.server.closedCount == 1)
+    try await rig.cache.ensure(pack)
+    expect(rig.server.requests.count == 1)
+}
+
+@test
+fn oneThatWasCutOffGoesOnFromThere() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    rig.server.cutOff(after: 1000)
+    expect(await failure { () async throws(AssetError) in try await rig.cache.ensure(pack) }.contains("the bundle 'pack'"))
+    expect(rig.cache.receivedLength(of: pack) == 1000 && !rig.cache.has(pack) && rig.server.closedCount == 1)
+    rig.server.cutOff(after: none)
+    expect(try rig.files.readBytes(try await rig.cache.ensure(pack)) == bytes)
+    expect(rig.server.offsets == [0, 1000] && rig.server.bytesServed == 4096)
+}
+
+@test
+fn aServerThatIgnoresTheRangeIsStartedAgainWith() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    try rig.files.writeBytes(rig.cache.partialPath(of: pack), bytes[0..<1000])
+    rig.server.ignoreRanges()
+    expect(try rig.files.readBytes(try await rig.cache.ensure(pack)) == bytes)
+}
+
+@test
+fn aServerThatGoesOnFromElsewhereIsRefused() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    try rig.files.writeBytes(rig.cache.partialPath(of: pack), bytes[0..<1000])
+    rig.server.answer(from: 500)
+    let said = await failure { () async throws(AssetError) in try await rig.cache.ensure(pack) }
+    expect(said.contains("from byte 1000, and did from 500"), said)
+    expect(rig.cache.receivedLength(of: pack) == 1000)
+}
+
+@test
+fn whatArrivesDamagedOrShortOrLongIsNotKept() async {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    var wrong = bytes
+    wrong[2000] = wrong[2000] ^ 0xFF
+    var long = bytes
+    long.append(9)
+    for (served, reason) in [(wrong, "CRC-32"), (bytes[0..<3000].toArray(), "3000 bytes arrived"), (long, "4097 bytes arrived")] {
+        rig.server.serve(pack.url!, served)
+        let said = await failure { () async throws(AssetError) in try await rig.cache.ensure(pack) }
+        expect(said.contains(reason), said)
+        expect(!rig.cache.has(pack) && rig.cache.receivedLength(of: pack) == 0)
+    }
+
+    rig.server.serve(pack.url!, bytes)
+    expect(await failure { () async throws(AssetError) in try await rig.cache.ensure(pack) } == "")
+}
+
+@test
+fn twoWhoWantOneShareTheDownload() async throws {
+    let rig = CacheRig()
+    let (pack, _) = rig.publish()
+    let (first, second) = (Signal(), Signal())
+    rig.server.hold()
+    let one = Task.detached { await failure { () async throws(AssetError) in
+        try await rig.cache.ensure(pack) { _ in first.give() }
+    } }
+
+    await first.wait()
+    // One who comes late hears at once how far it is.
+    let other = Task.detached { await failure { () async throws(AssetError) in
+        try await rig.cache.ensure(pack) { _ in second.give() }
+    } }
+
+    await second.wait()
+    rig.server.release()
+    expect(await one.value == "" && await other.value == "")
+    expect(rig.server.requests.count == 1 && rig.server.bytesServed == 4096)
+}
+
+@immutable
+final class Signal: Sendable {
+    let promise: Promise<Void, Never> = Promise()
+
+    init() { }
+
+    fn give() {
+        promise.succeed(())
+    }
+
+    fn wait() async {
+        await promise.value()
+    }
+}
+
+@test
+fn oneWhoGivesUpDoesNotStopTheOther() async throws {
+    let rig = CacheRig()
+    let (pack, _) = rig.publish()
+    let (first, second) = (Signal(), Signal())
+    rig.server.hold()
+    let one = Task.detached { await failure { () async throws(AssetError) in
+        try await rig.cache.ensure(pack) { _ in first.give() }
+    } }
+
+    await first.wait()
+    let other = Task.detached { await failure { () async throws(AssetError) in
+        try await rig.cache.ensure(pack) { _ in second.give() }
+    } }
+
+    await second.wait()
+    one.cancel()
+    // It does not wait for a download it has no part in: the server holds it.
+    expect(await one.value == "it was cancelled")
+    expect(!rig.cache.has(pack))
+    rig.server.release()
+    expect(await other.value == "" && rig.cache.has(pack) && rig.server.requests.count == 1)
+}
+
+@test
+fn theLastToGiveUpStopsItAndWhatArrivedStays() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish("pack", 8192)
+    rig.server.setPiece(1024)
+    let half = Signal()
+    let work = Task.detached {
+        await failure { () async throws(AssetError) in
+            try await rig.cache.ensure(pack) { report in
+                if report.received == 2048 {
+                    rig.server.hold()
+                    half.give()
+                }
+            }
+        }
+    }
+
+    await half.wait()
+    work.cancel()
+    expect(await work.value == "it was cancelled")
+    let kept = rig.cache.receivedLength(of: pack)
+    expect(kept >= 2048 && kept < 8192 && !rig.cache.has(pack))
+    rig.server.release()
+    expect(try rig.files.readBytes(try await rig.cache.ensure(pack)) == bytes)
+    expect(rig.server.offsets == [0, kept])
+}
+
+@test
+fn oneThatWasGivenUpIsBegunAnewOnceItIsOver() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    rig.server.setPiece(1024)
+    rig.server.hold(isStubborn: true)
+    let begun = Signal()
+    let first = Task.detached { await failure { () async throws(AssetError) in
+        try await rig.cache.ensure(pack) { _ in begun.give() }
+    } }
+
+    await begun.wait()
+    first.cancel()
+    // The first still has the file when these two come.
+    let second = Task.detached { await failure { () async throws(AssetError) in try await rig.cache.ensure(pack) } }
+    let third = Task.detached { await failure { () async throws(AssetError) in try await rig.cache.ensure(pack) } }
+    for _ in 0..<100 {
+        await Task.yield()
+    }
+
+    rig.server.release()
+    expect(await first.value == "it was cancelled")
+    expect(await second.value == "" && await third.value == "")
+    expect(rig.server.offsets == [0, 1024])
+    expect(try rig.files.readBytes(rig.cache.path(of: pack)) == bytes)
+}
+
+@test
+fn aFileThatIsShortIsNotTheBundle() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    try rig.files.writeBytes(rig.cache.path(of: pack), bytes[0..<2048])
+    expect(!rig.cache.has(pack) && !rig.cache.verify(pack))
+    expect(try rig.files.readBytes(try await rig.cache.ensure(pack)) == bytes)
+}
+
+@test
+fn aPartThatIsTooLongIsBegunAnewAndOneThatIsWholeIsNotFetched() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    try rig.files.writeBytes(rig.cache.partialPath(of: pack), U8[](repeating: 0, count: 5000)[0...])
+    try await rig.cache.ensure(pack)
+    expect(rig.server.offsets == [0] && rig.cache.verify(pack))
+    rig.cache.evict(pack)
+    // The program ended between the last byte and the rename.
+    try rig.files.writeBytes(rig.cache.partialPath(of: pack), bytes[0...])
+    try await rig.cache.ensure(pack)
+    expect(rig.server.offsets == [0] && rig.cache.verify(pack))
+}
+
+@test
+fn progressRisesFromWhatWasThere() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    rig.server.setPiece(1024)
+    try rig.files.writeBytes(rig.cache.partialPath(of: pack), bytes[0..<2048])
+    let reports = Reports()
+    try await rig.cache.ensure(pack) { reports.add($0) }
+    expect(reports.all.map { $0.received } == [2048, 3072, 4096])
+    expect(reports.all.allSatisfy { $0.bundle == "pack" && $0.total == 4096 })
+}
+
+@test
+fn aFileThatWentBadIsSeenByLookingAtAllOfIt() async throws {
+    let rig = CacheRig()
+    let (pack, bytes) = rig.publish()
+    var rotten = bytes
+    rotten[100] = rotten[100] ^ 1
+    try rig.files.writeBytes(rig.cache.path(of: pack), rotten[0...])
+    expect(rig.cache.has(pack) && !rig.cache.verify(pack))
+}
+
+@test
+fn whatIsEvictedOrClearedIsGone() async throws {
+    let rig = CacheRig()
+    let (one, _) = rig.publish("one", 4096)
+    let (two, _) = rig.publish("two", 2048)
+    try await rig.cache.ensure(one)
+    try await rig.cache.ensure(two)
+    expect(rig.cache.totalLength() == 6144)
+    try rig.files.writeBytes(rig.cache.partialPath(of: one), [1, 2, 3])
+    expect(rig.cache.evict(one) && !rig.cache.has(one) && rig.cache.receivedLength(of: one) == 0 && !rig.cache.evict(one))
+    expect(rig.cache.clear() == 1 && rig.cache.totalLength() == 0 && !rig.cache.has(two))
+}
+
+@test
+fn oneWithoutAUrlOrThatNothingAnswersForSaysSo() async {
+    let rig = CacheRig()
+    let shipped = CatalogBundle("shipped", hash: ObjectId(high: 7, low: 7), size: 10)
+    expect(await failure { () async throws(AssetError) in try await rig.cache.ensure(shipped) }.contains("has no URL"))
+    expect(rig.server.requests.isEmpty)
+    let gone = CatalogBundle("gone", url: "https://example.invalid/gone", hash: ObjectId(high: 9, low: 9), size: 10)
+    let said = await failure { () async throws(AssetError) in try await rig.cache.ensure(gone) }
+    expect(said.contains("'gone'") && said.contains("nothing answers"), said)
+}
+
+@test
+fn oneBuiltAnewIsAnother() async throws {
+    let rig = CacheRig()
+    let (before, _) = rig.publish()
+    try await rig.cache.ensure(before)
+    let (after, _) = rig.publish(seed: 99)
+    expect(rig.cache.has(before) && !rig.cache.has(after))
+}

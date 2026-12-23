@@ -1,0 +1,162 @@
+module Assets
+
+import Content
+import Sable.Collections
+import Sable.IO.Hashing
+
+/// The bytes of a catalog. It is the first thing a game reads, so it is made
+/// to be read in one pass.
+///
+/// All numbers are little-endian, but for ids, which are as their text is. A
+/// text is a number of the table of texts, in which each is once; where there
+/// may be none, `0xFFFFFFFF` says so. A list is its length, 32 bits, and that
+/// many.
+///
+/// | What | How |
+/// |---|---|
+/// | `VXCATLOG` | 8 bytes |
+/// | the version | 32 bits |
+/// | the build's hash | 1 byte, whether there is one, and 16 |
+/// | the texts, in order | a list: how many bytes of UTF-8, 32 bits, and those |
+/// | the target | a text |
+/// | the entries, by address | a list: address, id, bundle or none, size (64 bits), whether there is a shape and it (1 and 8 bytes), whether there is a reference and it (1, 16 and 4 bytes), dependencies, labels |
+/// | the bundles, by name | a list: name, URL or none, hash, size (64 bits), CRC-32, compression (1 byte), dependencies |
+/// | the CRC-32 of all before | 32 bits |
+///
+/// The same content is the same bytes, in whatever order it was given. Vixen's
+/// version 3 had no way to say there is none of a thing, but for zeros.
+///
+/// ```sable
+/// let catalog = try! ContentCatalog(target: "Windows", entries: [], bundles: [])
+/// assert(try! CatalogFormat.read(CatalogFormat.write(catalog)[0...]).target == "Windows")
+/// ```
+public struct CatalogFormat {
+    /// The version written, and the only one read.
+    public static var version: Int => 4
+
+    static var magic: U8[] => [0x56, 0x58, 0x43, 0x41, 0x54, 0x4C, 0x4F, 0x47]
+    static var absent: U32 => 0xFFFF_FFFF
+
+    // The fewest bytes one of each may take, so that a count in a file is held
+    // against the bytes there are before an array is made for it.
+    static var leastEntry: Int => 58
+    static var leastBundle: Int => 41
+
+    /// The file of a catalog.
+    public static fn write(_ catalog: ContentCatalog) -> U8[] {
+        var texts = Set([catalog.target])
+        for entry in catalog.entries {
+            texts.insert(entry.address)
+            texts.formUnion(Set(entry.dependencies))
+            texts.formUnion(Set(entry.labels))
+            if let bundle = entry.bundle {
+                texts.insert(bundle)
+            }
+        }
+
+        for bundle in catalog.bundles {
+            texts.insert(bundle.name)
+            texts.formUnion(Set(bundle.dependencies))
+            if let url = bundle.url {
+                texts.insert(url)
+            }
+        }
+
+        let table = texts.sorted()
+        var numbers: [String: U32] = [:]
+        for (index, text) in table.enumerated() {
+            numbers[text] = index as U32
+        }
+
+        var file = ByteBuffer()
+        file.write(bytes: magic[0...])
+        file.writeU32(version as U32)
+        file.writeU8(catalog.buildHash == none ? 0 : 1)
+        file.write(bytes: (catalog.buildHash ?? ObjectId(high: 0, low: 0)).bytes[0...])
+        file.writeU32(table.count as U32)
+        for text in table {
+            let bytes = text.utf8Slice()
+            file.writeU32(bytes.count as U32)
+            file.write(bytes: bytes)
+        }
+
+        file.writeU32(numbers[catalog.target]!)
+        file.writeU32(catalog.entries.count as U32)
+        for entry in catalog.entries {
+            file.writeU32(numbers[entry.address]!)
+            file.write(bytes: entry.id.bytes[0...])
+            file.writeU32(entry.bundle.map { numbers[$0]! } ?? absent)
+            file.writeU64(entry.size as U64)
+            file.writeU8(entry.shape == none ? 0 : 1)
+            file.writeU64(entry.shape ?? 0)
+            file.writeU8(entry.reference == none ? 0 : 1)
+            // An asset's id is a UUID, whose 16 bytes an ObjectId writes too.
+            let asset = entry.reference?.asset.value ?? UUID(high: 0, low: 0)
+            file.write(bytes: ObjectId(high: asset.high, low: asset.low).bytes[0...])
+            file.writeU32(entry.reference?.part.value ?? 0)
+            write(entry.dependencies, numbers, to: &file)
+            write(entry.labels, numbers, to: &file)
+        }
+
+        file.writeU32(catalog.bundles.count as U32)
+        for bundle in catalog.bundles {
+            file.writeU32(numbers[bundle.name]!)
+            file.writeU32(bundle.url.map { numbers[$0]! } ?? absent)
+            file.write(bytes: bundle.hash.bytes[0...])
+            file.writeU64(bundle.size as U64)
+            file.writeU32(bundle.crc)
+            file.writeU8(bundle.compression as U8)
+            write(bundle.dependencies, numbers, to: &file)
+        }
+
+        var bytes = file.takeBytes()
+        bytes.append(contentsOf: Crc32.hash(bytes[0...]).littleEndianBytes())
+        return bytes
+    }
+
+    /// The catalog of a file. A file may be anything: none makes this take
+    /// more memory than a catalog of its length would, nor stops the program.
+    public static fn read(_ file: U8[:]) throws(CatalogError) -> ContentCatalog {
+        if file.count < magic.count + 8 || file[0..<magic.count] != magic[0...] {
+            throw .NotACatalog
+        }
+
+        var reader = CatalogReader(file[magic.count..<file.count - 4])
+        let found = try reader.number("the version")
+        if found != version as U32 {
+            throw .UnsupportedVersion(found: found as Int, supported: version)
+        }
+
+        var ending = ByteReader(file[(file.count - 4)...])
+        if try! ending.readU32() != Crc32.hash(file[0..<file.count - 4]) {
+            throw .Damaged(what: "its checksum is not that of its bytes")
+        }
+
+        let hasHash = try reader.flag("the build's hash")
+        let hash = try reader.id("the build's hash")
+        for _ in 0..<(try reader.count("texts", least: 4)) {
+            try reader.addText()
+        }
+
+        let target = try reader.text("the target")
+        var entries: CatalogEntry[] = []
+        for _ in 0..<(try reader.count("entries", least: leastEntry)) {
+            entries.append(try reader.entry())
+        }
+
+        var bundles: CatalogBundle[] = []
+        for _ in 0..<(try reader.count("bundles", least: leastBundle)) {
+            bundles.append(try reader.bundle())
+        }
+
+        try reader.end()
+        return try ContentCatalog(target: target, buildHash: hasHash ? hash : none, entries: entries, bundles: bundles)
+    }
+
+    static fn write(_ texts: String[], _ numbers: [String: U32], to file: inout ByteBuffer) {
+        file.writeU32(texts.count as U32)
+        for text in texts {
+            file.writeU32(numbers[text]!)
+        }
+    }
+}

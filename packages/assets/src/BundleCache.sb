@@ -1,0 +1,242 @@
+module Assets
+
+import Content
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Hashing
+
+/// Downloaded bundles, kept on the device by the hash of what is in them: one
+/// that was built anew is another, whatever it is called, and one that did not
+/// change is not downloaded again.
+///
+/// What arrives goes to a `.part`, and a download that stopped goes on from
+/// there. It becomes a `.bundle` once its length and checksum are the
+/// catalog's, by one rename, so a `.bundle` is always whole. Two who want one
+/// bundle share one download.
+///
+/// ```sable
+/// import Content
+/// import Sable.IO
+/// import Sable.IO.Hashing
+/// import Sable.Net.Http
+///
+/// let files = VirtualFileSystem()
+/// files.mount(InMemoryFileSystem(), at: MountPoints.cache)
+/// let server = FakeHttpHandler()
+/// server.respond(.ok, text: "a bundle")
+/// let cache = BundleCache(files, at: MountPoints.cache, HttpContentTransport(HttpClient(server)))
+/// let bundle = CatalogBundle("Dlc", url: "https://example.com/dlc", hash: ObjectId(high: 1, low: 2), size: 8, crc: Crc32.hash("a bundle".utf8Slice()))
+/// let path = try! await cache.ensure(bundle)
+/// assert(cache.has(bundle) && files.exists(path))
+/// ```
+@immutable
+public final class BundleCache: Sendable {
+    let files: VirtualFileSystem
+    let transport: any ContentTransport
+    let downloads: Mutex<[ObjectId: BundleDownload]> = Mutex([:])
+
+    // How much is written at a time.
+    static var pieceLength: Int => 128 * 1024
+
+    /// The directory it keeps them in, which is its own.
+    public let directory: VirtualPath
+
+    public init(_ files: VirtualFileSystem, at directory: VirtualPath, _ transport: any ContentTransport) {
+        self.files = files
+        self.directory = directory
+        self.transport = transport
+    }
+
+    /// Where a bundle is, once it is here.
+    public fn path(of bundle: CatalogBundle) -> VirtualPath => directory / "\(bundle.hash).bundle"
+
+    /// Where it is while it arrives.
+    public fn partialPath(of bundle: CatalogBundle) -> VirtualPath => directory / "\(bundle.hash).part"
+
+    /// Whether it is here, and as long as it should be. Its bytes are not
+    /// looked at, as that would read all of them at every start: `verify` does.
+    public fn has(_ bundle: CatalogBundle) -> Bool => length(path(of: bundle)) == bundle.size
+
+    /// How many bytes of it an attempt that stopped left.
+    public fn receivedLength(of bundle: CatalogBundle) -> Int => length(partialPath(of: bundle)) ?? 0
+
+    /// Has the bundle on the device, downloading what is not: where it is.
+    /// Cancelled, or cut off, it keeps what arrived for the next attempt.
+    @discardable
+    public fn ensure(_ bundle: CatalogBundle, progress: @escaping @Sendable (BundleProgress) -> Void = { _ in }) async throws(AssetError) -> VirtualPath {
+        while !has(bundle) {
+            let (download, joined, isNew) = downloads.withLock { all in
+                if let already = all[bundle.hash] {
+                    return (already, already.join(progress), false)
+                }
+
+                let download = BundleDownload()
+                all[bundle.hash] = download
+                return (download, download.join(progress), true)
+            }
+
+            if isNew {
+                start(download, bundle)
+            }
+
+            // One that everyone gave up is waited for, and then begun anew.
+            guard let waiter = joined else {
+                await download.ended.value()
+                if Task.isCancelled {
+                    throw .Cancelled
+                }
+
+                continue
+            }
+
+            try await download.wait(waiter)
+            break
+        }
+
+        return path(of: bundle)
+    }
+
+    /// Whether what is here is what the catalog says, byte for byte.
+    public fn verify(_ bundle: CatalogBundle) -> Bool {
+        return has(bundle) && (try? checksum(path(of: bundle))) == bundle.crc
+    }
+
+    /// Deletes the bundle and what arrived of it: whether there was any.
+    @discardable
+    public fn evict(_ bundle: CatalogBundle) -> Bool {
+        let hadWhole = remove(path(of: bundle))
+        let hadPart = remove(partialPath(of: bundle))
+        return hadWhole || hadPart
+    }
+
+    /// Deletes everything in the directory: how many files.
+    @discardable
+    public fn clear() -> Int => contents().filter(remove).count
+
+    /// How many bytes it takes up.
+    public fn totalLength() -> Int => contents().reduce(0) { $0 + (length($1) ?? 0) }
+
+    fn contents() -> VirtualPath[] => (try? files.files(in: directory)) ?? []
+
+    fn length(_ path: VirtualPath) -> Int? {
+        guard let found = try? files.metadata(path), found.isFile else {
+            return none
+        }
+
+        return found.size
+    }
+
+    fn remove(_ path: VirtualPath) -> Bool => (try? files.removeFile(path)) != none
+
+    fn checksum(_ path: VirtualPath) throws(IoError) -> U32 => Crc32.hash((try files.map(path))[0...])
+
+    // On its own, as it is no one's who waits for it.
+    fn start(_ download: BundleDownload, _ bundle: CatalogBundle) {
+        let work = Task.detached {
+            var failure: AssetError? = none
+            do {
+                try await self.fetch(bundle, download)
+            } catch {
+                failure = error
+            }
+
+            // Out of the table before anyone hears of it, so that trying again
+            // is another attempt.
+            self.downloads.withLock { $0[bundle.hash] = none }
+            download.end(failure)
+        }
+
+        // Everyone may have left before there was a task to cancel.
+        download.task.withLock { $0 = work }
+        if download.state.withLock({ $0.isGivenUp }) {
+            work.cancel()
+        }
+    }
+
+    fn fetch(_ bundle: CatalogBundle, _ download: BundleDownload) async throws(AssetError) {
+        guard let url = bundle.url else {
+            throw unavailable(bundle, "it is not here and has no URL, so it should have been shipped with the game")
+        }
+
+        let partial = partialPath(of: bundle)
+        do {
+            var received = receivedLength(of: bundle)
+            // All of it arrived, and the program ended before it was moved.
+            if received == bundle.size && received > 0 && (try checksum(partial)) == bundle.crc {
+                try files.rename(from: partial, to: path(of: bundle), overwrite: true)
+                return
+            }
+
+            if received >= bundle.size {
+                _ = remove(partial)
+                received = 0
+            }
+
+            received = try await receive(bundle, url, from: received, download)
+            if received != bundle.size {
+                _ = remove(partial)
+                throw unavailable(bundle, "\(received) bytes arrived, and the catalog says it is \(bundle.size)")
+            }
+
+            let found = try checksum(partial)
+            if found != bundle.crc {
+                // To go on from bytes that are wrong would never end.
+                _ = remove(partial)
+                throw unavailable(bundle, "it arrived damaged, or '\(url)' is not the bundle of this catalog: its CRC-32 is \(found:08x) and not \(bundle.crc:08x)")
+            }
+
+            try files.rename(from: partial, to: path(of: bundle), overwrite: true)
+        } catch let error as AssetError {
+            throw error
+        } catch let error as ContentTransportError {
+            throw Task.isCancelled ? .Cancelled : unavailable(bundle, error.description())
+        } catch {
+            throw Task.isCancelled ? .Cancelled : unavailable(bundle, error.description())
+        }
+    }
+
+    // Adds what arrives to the partial file: how long that is then.
+    fn receive(_ bundle: CatalogBundle, _ url: String, from start: Int, _ download: BundleDownload) async throws -> Int {
+        let partial = partialPath(of: bundle)
+        var received = start
+        let answer = try await transport.get(url, from: received)
+        defer {
+            answer.close()
+        }
+
+        if answer.offset != received {
+            if answer.offset != 0 {
+                throw unavailable(bundle, "the server was asked to go on from byte \(received), and did from \(answer.offset)")
+            }
+
+            // It sends the whole again, which is no rest of anything.
+            _ = remove(partial)
+            received = 0
+        }
+
+        download.tell(BundleProgress(bundle: bundle.name, received: received, total: bundle.size))
+        if received == 0 {
+            try files.writeBytes(partial, [])
+        }
+
+        // One that is too long is known to be wrong before its end.
+        while received <= bundle.size {
+            if Task.isCancelled {
+                throw AssetError.Cancelled
+            }
+
+            let piece = try await answer.body.read(upTo: BundleCache.pieceLength)
+            if piece.isEmpty {
+                break
+            }
+
+            try files.appendBytes(partial, piece[0...])
+            received += piece.count
+            download.tell(BundleProgress(bundle: bundle.name, received: received, total: bundle.size))
+        }
+
+        return received
+    }
+
+    fn unavailable(_ bundle: CatalogBundle, _ reason: String) -> AssetError => .BundleUnavailable(bundle: bundle.name, reason: reason)
+}

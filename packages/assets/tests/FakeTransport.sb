@@ -1,0 +1,143 @@
+module FakeTransport
+
+import Assets
+import Sable.Concurrency
+import Sable.IO
+
+/// A server that is not there: it has what it was given, and goes wrong when
+/// it is told to.
+@immutable
+public final class FakeTransport: ContentTransport {
+    let state: Mutex<FakeServer> = Mutex(FakeServer())
+
+    public init() { }
+
+    public fn serve(_ url: String, _ bytes: U8[]) {
+        state.withLock { $0.served[url] = bytes }
+    }
+
+    public fn bytes(at url: String) -> U8[] => state.withLock { $0.served[url]! }
+
+    public fn unplug() {
+        state.withLock { $0.isUnplugged = true }
+    }
+
+    public fn plugIn() {
+        state.withLock { $0.isUnplugged = false }
+    }
+
+    /// Each connection dies after so many bytes, or none does; or only those
+    /// to one URL.
+    public fn cutOff(after count: Int?, at url: String? = none) {
+        state.withLock { state in
+            state.cutOff = count
+            state.cutOffAt = url
+        }
+    }
+
+    /// How many bytes come at a time.
+    public fn setPiece(_ count: Int) {
+        state.withLock { $0.piece = count }
+    }
+
+    public fn ignoreRanges() {
+        state.withLock { $0.ignoresRanges = true }
+    }
+
+    public fn answer(from offset: Int) {
+        state.withLock { $0.answersFrom = offset }
+    }
+
+    /// Bodies give nothing until `release`; a stubborn one does not even when
+    /// it is cancelled.
+    public fn hold(isStubborn: Bool = false) {
+        state.withLock { state in
+            state.gate = Promise()
+            state.isStubborn = isStubborn
+        }
+    }
+
+    public fn release() {
+        let gate = state.withLock { state in
+            let gate = state.gate
+            state.gate = none
+            return gate
+        }
+
+        gate?.succeed(())
+    }
+
+    /// What was asked for: the URLs and from which byte.
+    public var requests: (String, Int)[] => state.withLock { $0.requests }
+
+    public var offsets: Int[] => requests.map { $0.1 }
+
+    public var bytesServed: Int => state.withLock { $0.bytesServed }
+
+    public var closedCount: Int => state.withLock { $0.closed }
+
+    public fn get(_ url: String, from offset: Int) async throws(ContentTransportError) -> ContentDownload {
+        let (found, start) = state.withLock { state in
+            state.requests.append((url, offset))
+            return (state.isUnplugged ? none : state.served[url], state.ignoresRanges ? 0 : state.answersFrom ?? offset)
+        }
+
+        guard let bytes = found else {
+            throw ContentTransportError(url: url, reason: "nothing answers")
+        }
+
+        return ContentDownload(FakeBody(self, url, bytes[start...]), offset: start, totalLength: bytes.count, onClose: { self.state.withLock { $0.closed += 1 } })
+    }
+}
+
+struct FakeServer {
+    var served: [String: U8[]] = [:]
+    var requests: (String, Int)[] = []
+    var isUnplugged: Bool = false
+    var cutOff: Int? = none
+    var cutOffAt: String? = none
+    var piece: Int = .max
+    var ignoresRanges: Bool = false
+    var answersFrom: Int? = none
+    var gate: Promise<Void, Never>? = none
+    var isStubborn: Bool = false
+    var bytesServed: Int = 0
+    var closed: Int = 0
+}
+
+final class FakeBody: AsyncReader {
+    let server: FakeTransport
+    let url: String
+    let bytes: U8[:]
+    var position: Int = 0
+
+    init(_ server: FakeTransport, _ url: String, _ bytes: U8[:]) {
+        self.server = server
+        self.url = url
+        self.bytes = bytes
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let (held, isStubborn) = server.state.withLock { ($0.gate, $0.isStubborn) }
+        if let gate = held {
+            await withTaskCancellationHandler(operation: { await gate.value() }, onCancel: { _ = isStubborn || gate.succeed(()) })
+        }
+
+        let piece = server.state.withLock { state in
+            let isCut = state.cutOffAt == none || state.cutOffAt == url
+            let end = (isCut ? state.cutOff : none).map { $0 < bytes.count ? $0 : bytes.count } ?? bytes.count
+            let most = state.piece < count ? state.piece : count
+            let piece = (end - position).clamped(to: 0...most)
+            state.bytesServed += piece
+            return piece
+        }
+
+        if piece == 0 && position < bytes.count {
+            throw .Failed(path: "the connection")
+        }
+
+        let start = position
+        position += piece
+        return bytes[start..<position].toArray()
+    }
+}

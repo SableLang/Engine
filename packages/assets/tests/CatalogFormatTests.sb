@@ -1,0 +1,176 @@
+module CatalogFormatTests
+
+import Assets
+import Content
+import Sable.Collections
+import Sable.IO.Hashing
+import Sable.Testing
+
+fn sample() -> ContentCatalog {
+    let sword = AssetReference(AssetId(UUID(high: 0x0102_0304_0506_0708, low: 9)), part: SubAssetId(0xC0FFEE))
+    return try! ContentCatalog(
+        target: "Windows",
+        buildHash: ObjectId(high: 9, low: 9),
+        entries: [
+            CatalogEntry("ui/hero", ObjectId(high: 1, low: 2), bundle: "UiCore", dependencies: ["ui/shader"], labels: ["ui", "boot"], size: 4096, reference: sword),
+            CatalogEntry("ui/shader", ObjectId(high: 3, low: 4), bundle: "UiCore", labels: ["ui"], size: 512, shape: 0xC0FF_EE12_3456_78),
+            CatalogEntry("dlc/prop", ObjectId(high: 5, low: 6), dependencies: ["ui/shader"], size: 900_000, shape: 0),
+        ],
+        bundles: [
+            CatalogBundle("UiCore", hash: ObjectId(high: 10, low: 11), size: 4608, crc: 0xDEAD_BEEF),
+            CatalogBundle("Dlc", url: "https://cdn.example/Dlc", hash: ObjectId(high: 12, low: 13), size: 5, crc: 1, compression: .Zstd, dependencies: ["UiCore"]),
+        ])
+}
+
+fn isSame(_ one: ContentCatalog, _ other: ContentCatalog) -> Bool {
+    return one.target == other.target && one.buildHash == other.buildHash && one.entries == other.entries && one.bundles == other.bundles
+}
+
+// The file with other bytes at a place, and a checksum that is right.
+fn patched(_ given: U8[], _ offset: Int, _ bytes: U8[]) -> U8[] {
+    var file = given
+    for (index, byte) in bytes.enumerated() {
+        file[offset + index] = byte
+    }
+
+    return resealed(file)
+}
+
+fn resealed(_ file: U8[]) -> U8[] {
+    var bytes = file[0..<file.count - 4].toArray()
+    bytes.append(contentsOf: Crc32.hash(bytes[0...]).littleEndianBytes())
+    return bytes
+}
+
+fn problem(_ file: U8[]) -> String {
+    do {
+        _ = try CatalogFormat.read(file[0...])
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+// A small one, and where its parts are.
+fn small() -> U8[] => CatalogFormat.write(try! ContentCatalog(target: "W", entries: [CatalogEntry("a", ObjectId(high: 1, low: 1), bundle: "b")], bundles: [CatalogBundle("b", hash: ObjectId(high: 1, low: 1))]))
+
+let countOfTexts: Int = 29
+let target: Int = 29 + 4 + 3 * 5
+let countOfEntries: Int = 29 + 4 + 3 * 5 + 4
+
+@test
+fn aCatalogIsReadBackAsItWas() throws {
+    expect(isSame(try CatalogFormat.read(CatalogFormat.write(sample())[0...]), sample()))
+    let empty = try ContentCatalog(target: "", entries: [], bundles: [])
+    let read = try CatalogFormat.read(CatalogFormat.write(empty)[0...])
+    expect(isSame(read, empty) && read.buildHash == none)
+}
+
+@test
+fn itIsReadFromTheMiddleOfOtherBytes() throws {
+    var bytes: U8[] = [1, 2, 3]
+    bytes.append(contentsOf: CatalogFormat.write(sample()))
+    expect(isSame(try CatalogFormat.read(bytes[3...]), sample()))
+}
+
+@test
+fn theOrderItWasGivenInIsNotInTheFile() throws {
+    let one = sample()
+    let other = try ContentCatalog(target: "Windows", buildHash: one.buildHash, entries: one.entries.reversed().toArray(), bundles: one.bundles.reversed().toArray())
+    expect(CatalogFormat.write(one) == CatalogFormat.write(other))
+}
+
+@test
+fn aTextIsStoredOnce() throws {
+    fn length(_ shared: String) -> Int {
+        var entries = (0..<200).map { CatalogEntry("scene/\($0)", ObjectId(high: 0, low: 0), dependencies: [shared]) }
+        entries.append(CatalogEntry(shared, ObjectId(high: 0, low: 0)))
+        return CatalogFormat.write(try! ContentCatalog(target: "Windows", entries: entries, bundles: [])).count
+    }
+
+    expect(length("shared" + "x".repeated(50)) - length("shared") == 50)
+}
+
+@test
+fn whatIsNoCatalogOrDamagedOrOfAnotherVersionSaysSo() {
+    let file = CatalogFormat.write(sample())
+    expect(problem(U8[](repeating: 0, count: 64)) == "this is not a catalog" && problem([]) == "this is not a catalog")
+    var damaged = file
+    damaged[file.count / 2] = damaged[file.count / 2] ^ 0xFF
+    expect(problem(damaged).contains("checksum"))
+    expect(problem(file[0..<file.count - 8].toArray()).contains("checksum"))
+    expect(problem(patched(file, 8, [99])).contains("version 99"))
+}
+
+@test
+fn aFileCutShortIsRefusedThoughItsChecksumIsRight() {
+    let file = small()
+    for length in 16..<file.count {
+        expect(!problem(resealed(file[0..<length].toArray())).isEmpty, "\(length) bytes")
+    }
+
+    var longer = file
+    longer.append(contentsOf: [0, 0])
+    expect(problem(resealed(longer)).contains("follow its last bundle"))
+}
+
+@test(arguments: [0x40, 0x7F, 0xFF])
+fn aCountTheFileHasNotTheBytesForMakesNoArray(high: Int) {
+    for (offset, what) in [(countOfTexts, "texts"), (countOfEntries, "entries")] {
+        let file = patched(small(), offset, [0xFF, 0xFF, 0xFF, high as U8])
+        let before = MemoryStatistics.current().bytesAllocated
+        let said = problem(file)
+        let after = MemoryStatistics.current().bytesAllocated
+        expect(said.contains(what) && said.contains("follow"), said)
+        expect(after - before < 64 * 1024, "\(after - before) bytes")
+    }
+}
+
+@test
+fn whatPointsNowhereSaysWhat() {
+    let file = small()
+    expect(problem(patched(file, countOfTexts + 4, [0xFF, 0xFF, 0xFF, 0x7F])).contains("a text is 2147483647 bytes"))
+    expect(problem(patched(file, countOfTexts + 8, [0xFF])).contains("not UTF-8"))
+    expect(problem(patched(file, target, [0xE7, 3, 0, 0])).contains("the target is text 999 of 3"))
+    expect(problem(patched(file, 12, [2])).contains("said by 2"))
+    let size = countOfEntries + 4 + 4 + 16 + 4
+    expect(problem(patched(file, size + 7, [0x80])).contains("bytes"))
+    let compression = file.count - 4 - 4 - 1
+    expect(problem(patched(file, compression, [77])).contains("in a way there is not: 77"))
+}
+
+@test
+fn noByteCanDoMoreThanBeRefused() {
+    let file = CatalogFormat.write(sample())
+    let values: U8[][] = [[0, 0, 0, 0], [1, 0, 0, 0], [0xFF, 0xFF, 0xFF, 0x7F], [0, 0, 0, 0x80], [0xFF, 0xFF, 0xFF, 0xFF]]
+    for offset in 8..<file.count - 8 {
+        for bytes in values {
+            _ = problem(patched(file, offset, bytes))
+        }
+    }
+}
+
+@test(tags: ["property"])
+fn anyCatalogIsReadBack() {
+    let names = ["", "a", "ui", "ui/hero", "ui/hero/", "level1/props/barrel", "Ünïcödé", "x y"]
+    let number = Gen.number(in: 0...7)
+    forAll(number.array(count: 0...8), number.array(count: 0...3), Gen.number(in: 0...1_000_000)) { picks, labels, size in
+        let addresses = Set(picks).sorted()
+        // What it needs is always further on, so that there is no cycle.
+        let entries = addresses.enumerated().map { index, name in
+            CatalogEntry(
+                names[name],
+                ObjectId(high: size as U64, low: name as U64),
+                bundle: name % 2 == 0 ? none : "b",
+                dependencies: addresses[(index + 1)...].map { names[$0] },
+                labels: labels.map { names[$0] },
+                size: size,
+                reference: name % 3 == 0 ? none : AssetReference(AssetId(UUID(high: 0, low: name as U64))),
+                shape: name % 4 == 0 ? none : size as U64)
+        }
+
+        let bundles = Set(labels).sorted().map { CatalogBundle(names[$0], url: $0 % 2 == 0 ? none : "u", hash: ObjectId(high: 1, low: 1), size: size, crc: size as U32) }
+        let catalog = try! ContentCatalog(target: "Windows", entries: entries, bundles: bundles)
+        expect(isSame(try! CatalogFormat.read(CatalogFormat.write(catalog)[0...]), catalog))
+    }
+}

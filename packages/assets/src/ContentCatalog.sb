@@ -1,0 +1,223 @@
+module Assets
+
+import Content
+import Sable.Collections
+
+/// What a build shipped, by address: the chunk of each thing, the bundle that
+/// has it, and what it needs.
+///
+/// It does not change. An update makes another, by `merged(with:)`, so there
+/// is never half of one. An address is a name a build chose and no path:
+/// nothing here takes `..` for anything, nor one case for the other.
+///
+/// ```sable
+/// import Content
+///
+/// let catalog = try! ContentCatalog(
+///     target: "Windows",
+///     entries: [
+///         CatalogEntry("mat/oak", ObjectId(high: 1, low: 1), bundle: "Main", dependencies: ["tex/oak"]),
+///         CatalogEntry("tex/oak", ObjectId(high: 1, low: 2), bundle: "Main", labels: ["trees"]),
+///     ],
+///     bundles: [CatalogBundle("Main", hash: ObjectId(high: 2, low: 1))])
+/// assert(catalog.closure(of: ["mat/oak"]) == ["tex/oak", "mat/oak"])
+/// assert(catalog.addresses(labelled: "trees") == ["tex/oak"])
+/// ```
+@immutable
+public final class ContentCatalog: Sendable {
+    let positions: [String: Int]
+    let bundlePositions: [String: Int]
+    let labelled: [String: String[]]
+    let referenced: [AssetReference: Int]
+
+    /// The platform it was built for.
+    public let target: String
+
+    /// A number for the whole build.
+    public let buildHash: ObjectId?
+
+    /// In the order of their addresses.
+    public let entries: CatalogEntry[]
+
+    /// In the order of their names.
+    public let bundles: CatalogBundle[]
+
+    /// One of these, in any order. Throws where two have one name or are one
+    /// asset, or where one needs itself.
+    public init(target: String, buildHash: ObjectId? = none, entries given: CatalogEntry[], bundles files: CatalogBundle[]) throws(CatalogError) {
+        let entries = given.sorted { $0.address < $1.address }
+        let bundles = files.sorted { $0.name < $1.name }
+        var positions: [String: Int] = [:]
+        var referenced: [AssetReference: Int] = [:]
+        var labelled: [String: String[]] = [:]
+        for (index, entry) in entries.enumerated() {
+            if positions.updateValue(index, forKey: entry.address) != none {
+                throw .SameAddress(entry.address)
+            }
+
+            if let reference = entry.reference, let other = referenced.updateValue(index, forKey: reference) {
+                throw .SameReference(first: entries[other].address, second: entry.address, reference: "\(reference)")
+            }
+
+            for label in entry.labels {
+                labelled[label, default: []].append(entry.address)
+            }
+        }
+
+        var bundlePositions: [String: Int] = [:]
+        for (index, bundle) in bundles.enumerated() {
+            if bundlePositions.updateValue(index, forKey: bundle.name) != none {
+                throw .SameBundle(bundle.name)
+            }
+        }
+
+        self.target = target
+        self.buildHash = buildHash
+        self.entries = entries
+        self.bundles = bundles
+        self.positions = positions
+        self.bundlePositions = bundlePositions
+        self.labelled = labelled
+        self.referenced = referenced
+        if let chain = ContentCatalog.cycle(entries, positions) {
+            throw .Cycle(chain)
+        }
+    }
+
+    /// Every label there is, in order.
+    public var labels: String[] => labelled.map { $0.0 }.sorted()
+
+    /// What is at an address.
+    public fn entry(_ address: String) -> CatalogEntry? => positions[address].map { entries[$0] }
+
+    /// A bundle by its name.
+    public fn bundle(_ name: String) -> CatalogBundle? => bundlePositions[name].map { bundles[$0] }
+
+    /// The bundle that has what is at an address: none for a loose chunk, or
+    /// where there is no such address.
+    public fn bundle(of address: String) -> CatalogBundle? {
+        guard let name = entry(address)?.bundle else {
+            return none
+        }
+
+        return bundle(name)
+    }
+
+    /// The address of what a scene or a component names. None where this build
+    /// has it not: it was left out, or deleted since.
+    public fn address(of reference: AssetReference) -> String? => referenced[reference].map { entries[$0].address }
+
+    /// The address of an asset's main part.
+    public fn address(of asset: AssetId) -> String? => address(of: AssetReference(asset))
+
+    /// The addresses that have a label, in order.
+    public fn addresses(labelled label: String) -> String[] => labelled[label] ?? []
+
+    /// The addresses an `AddressPattern` is of, in order.
+    public fn addresses(matching text: String) -> String[] {
+        let pattern = AddressPattern(text)
+        return entries.filter { pattern.matches($0.address) }.map { $0.address }
+    }
+
+    /// The addresses and all they need, each once, and each after what it
+    /// needs. One that is not here is left out: that a build dropped a texture
+    /// is no reason to show nothing at all.
+    public fn closure(of addresses: String[]) -> String[] {
+        var found: String[] = []
+        var seen = Set<Int>()
+        // An entry, and how many of its dependencies were gone into.
+        var path: (Int, Int)[] = []
+        for address in addresses {
+            if let root = positions[address], seen.insert(root) {
+                path.append((root, 0))
+            }
+
+            while let (index, next) = path.popLast() {
+                let entry = entries[index]
+                if next == entry.dependencies.count {
+                    found.append(entry.address)
+                    continue
+                }
+
+                path.append((index, next + 1))
+                if let needed = positions[entry.dependencies[next]], seen.insert(needed) {
+                    path.append((needed, 0))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The bundles to be downloaded for the addresses and all they need, each
+    /// once: also for a shipped level whose textures are not.
+    public fn remoteBundles(for addresses: String[]) -> CatalogBundle[] {
+        var seen = Set<String>()
+        var found: CatalogBundle[] = []
+        for address in closure(of: addresses) {
+            if let bundle = bundle(of: address), bundle.isRemote && seen.insert(bundle.name) {
+                found.append(bundle)
+            }
+        }
+
+        return found
+    }
+
+    /// Another with an update laid over this: what both have is the update's,
+    /// and what only this has stays, as its bundle is still on the device. An
+    /// asset the update has at another address is there and no longer here.
+    public fn merged(with update: ContentCatalog) throws(CatalogError) -> ContentCatalog {
+        if update.target != target {
+            throw .OtherTarget(own: target, update: update.target)
+        }
+
+        var entries = self.entries.filter { entry in
+            update.entry(entry.address) == none && (entry.reference == none || update.address(of: entry.reference!) == none)
+        }
+
+        var bundles = self.bundles.filter { update.bundle($0.name) == none }
+        entries.append(contentsOf: update.entries)
+        bundles.append(contentsOf: update.bundles)
+        return try ContentCatalog(target: target, buildHash: update.buildHash, entries: entries, bundles: bundles)
+    }
+
+    // An address that needs itself, and by way of which others.
+    static fn cycle(_ entries: CatalogEntry[], _ positions: [String: Int]) -> String[]? {
+        // 0 where nothing was looked at yet, 1 for those of the path, 2 for
+        // those that are done.
+        var state = U8[](repeating: 0, count: entries.count)
+        var path: (Int, Int)[] = []
+        for root in 0..<entries.count {
+            if state[root] == 0 {
+                state[root] = 1
+                path.append((root, 0))
+            }
+
+            while let (index, next) = path.popLast() {
+                if next == entries[index].dependencies.count {
+                    state[index] = 2
+                    continue
+                }
+
+                path.append((index, next + 1))
+                guard let needed = positions[entries[index].dependencies[next]] else {
+                    continue
+                }
+
+                if state[needed] == 1 {
+                    let start = path.firstIndex { $0.0 == needed }!
+                    var chain = path[start...].map { entries[$0.0].address }
+                    chain.append(entries[needed].address)
+                    return chain
+                }
+
+                if state[needed] == 0 {
+                    state[needed] = 1
+                    path.append((needed, 0))
+                }
+            }
+        }
+
+        return none
+    }
+}

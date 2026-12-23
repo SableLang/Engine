@@ -1,0 +1,231 @@
+module Assets
+
+import Content
+import Sable.Concurrency
+import Sable.Serialize
+
+/// Loads assets by address, each once however many ask, and lets go of them
+/// when no one holds them.
+///
+/// The catalog says what an address is and needs, the bundle source has the
+/// files, and an `ObjectDatabase` makes values of them. What an asset needs is
+/// loaded with it, and its `ContentReference`s have it: two materials with one
+/// texture have the same one.
+///
+/// A new catalog is a new manager. It may have the source of the one before.
+///
+/// ```sable
+/// import Content
+/// import Sable.IO
+///
+/// let files = VirtualFileSystem()
+/// files.mount(InMemoryFileSystem(), at: MountPoints.database)
+/// let loose = ObjectDatabase([FileOdbBackend(files, at: MountPoints.database)])
+/// let id = try! loose.write(["oak", "birch"])
+/// let catalog = try! ContentCatalog(target: "Windows", entries: [CatalogEntry("trees", id)], bundles: [])
+/// let assets = AssetManager(catalog, LocalBundleSource(files, at: MountPoints.app), loose)
+/// let trees = try! assets.load(String[].self, "trees")
+/// assert(try! await trees.value() == ["oak", "birch"])
+/// assert(assets.isLoaded("trees"))
+/// ```
+@immutable
+public final class AssetManager: Sendable {
+    let claims: Mutex<AssetClaims> = Mutex(AssetClaims())
+    let database: ObjectDatabase
+
+    /// What addresses mean.
+    public let catalog: ContentCatalog
+
+    /// Where bundles come from.
+    public let bundles: any BundleSource
+
+    /// `database` is where chunks are looked for before any bundle: loose ones,
+    /// in development.
+    public init(_ catalog: ContentCatalog, _ bundles: any BundleSource, _ database: ObjectDatabase = ObjectDatabase()) {
+        self.catalog = catalog
+        self.bundles = bundles
+        self.database = database
+    }
+
+    /// Begins to load an asset and what it needs, downloading what is not on
+    /// the device. An address there is not is an error at once.
+    public fn load<T: Serializable & Sendable>(_ type: T.Type, _ address: String) throws(AssetError) -> AssetHandle<T> {
+        let lease = try claim(address)
+        let outcome: Mutex<Outcome<LoadedContent<T>, AssetError>?> = Mutex(none)
+        // On its own: it is given up by its handle and not with who asked.
+        let task = Task.detached {
+            do {
+                try await self.prepare(lease.addresses)
+                let loaded = try self.read(type, lease)
+                // Its handle may have let go of it meanwhile.
+                outcome.withLock { $0 = lease.isGivenBack.load() ? .Err(.Cancelled) : .Ok(loaded) }
+            } catch {
+                lease.giveBack()
+                outcome.withLock { $0 = .Err(error) }
+            }
+        }
+
+        return AssetHandle(address, lease, outcome, task)
+    }
+
+    /// Loads an asset before it returns, on this thread: for a loading screen.
+    /// It never waits for a download, and is an error where a bundle would have
+    /// to be; `download` has them first.
+    public fn loadNow<T: Serializable & Sendable>(_ type: T.Type, _ address: String) throws(AssetError) -> AssetHandle<T> {
+        let lease = try claim(address)
+        do {
+            try open(lease.addresses)
+            return AssetHandle(address, lease, Mutex(.Ok(try read(type, lease))), none)
+        } catch {
+            lease.giveBack()
+            throw error
+        }
+    }
+
+    /// Begins to load what a scene or a component names.
+    public fn load<T: Serializable & Sendable>(_ type: T.Type, _ reference: AssetReference) throws(AssetError) -> AssetHandle<T> {
+        return try load(type, try address(of: reference))
+    }
+
+    /// Loads what a scene or a component names before it returns, as
+    /// `loadNow` of an address.
+    public fn loadNow<T: Serializable & Sendable>(_ type: T.Type, _ reference: AssetReference) throws(AssetError) -> AssetHandle<T> {
+        return try loadNow(type, try address(of: reference))
+    }
+
+    /// The address of what a scene or a component names.
+    public fn address(of reference: AssetReference) throws(AssetError) -> String {
+        guard let address = catalog.address(of: reference) else {
+            throw .UnknownReference(reference)
+        }
+
+        return address
+    }
+
+    /// Begins to load everything with a label, in the order of the addresses.
+    public fn load<T: Serializable & Sendable>(_ type: T.Type, labelled label: String) -> AssetHandle<T>[] {
+        return catalog.addresses(labelled: label).map { try! load(type, $0) }
+    }
+
+    /// Begins to load everything an `AddressPattern` is of, in the order of the
+    /// addresses.
+    public fn load<T: Serializable & Sendable>(_ type: T.Type, matching pattern: String) -> AssetHandle<T>[] {
+        return catalog.addresses(matching: pattern).map { try! load(type, $0) }
+    }
+
+    /// One to load through, that holds what it loaded.
+    public fn scope() -> AssetScope => AssetScope(self)
+
+    /// The bytes at an address, for what is no value: a film, a compressed
+    /// texture. They are not kept for anyone else, and nothing is claimed.
+    /// Where the chunk is not compressed they are the file itself, mapped.
+    public fn bytes(at address: String) async throws(AssetError) -> U8[:] {
+        if catalog.entry(address) == none {
+            throw .UnknownAddress(address)
+        }
+
+        try await prepare([address])
+        return try bytesNow(at: address)
+    }
+
+    /// The bytes at an address, before it returns: an error where its bundle
+    /// would have to be downloaded.
+    public fn bytesNow(at address: String) throws(AssetError) -> U8[:] {
+        guard let entry = catalog.entry(address) else {
+            throw .UnknownAddress(address)
+        }
+
+        try open([address])
+        do {
+            return try database.readRaw(entry.id).payload
+        } catch {
+            throw .Unreadable(address: address, error)
+        }
+    }
+
+    /// Whether all that an address needs is on the device, so that `loadNow`
+    /// has no need of a download.
+    public fn isAvailable(_ address: String) -> Bool {
+        return catalog.entry(address) != none && catalog.closure(of: [address]).allSatisfy { catalog.bundle(of: $0).map(bundles.isAvailable) ?? true }
+    }
+
+    /// How many bytes are to be downloaded before the addresses can be loaded:
+    /// each bundle once, and none that is here.
+    public fn downloadSize(of addresses: String[]) -> Int => missingBundles(for: addresses).reduce(0) { $0 + $1.size }
+
+    /// Downloads what the addresses need, and loads nothing. One bundle after
+    /// another, so that each is of use as soon as it can be. Cancelled, it
+    /// keeps what arrived.
+    public fn download(_ addresses: String[], progress: @escaping @Sendable (BundleProgress) -> Void = { _ in }) async throws(AssetError) {
+        for bundle in missingBundles(for: addresses) {
+            try await bundles.ensure(bundle, progress: progress)
+        }
+    }
+
+    /// Deletes the downloaded bundles the addresses need: how many. One that
+    /// was opened stays, and is not counted.
+    @discardable
+    public fn clearCache(of addresses: String[]) -> Int => catalog.remoteBundles(for: addresses).filter { bundles.evict($0) }.count
+
+    /// How many addresses are held.
+    public var loadedCount: Int => claims.withLock { $0.addresses.count }
+
+    /// Whether anyone holds an address, itself or something that needs it.
+    public fn isLoaded(_ address: String) -> Bool => claimCount(of: address) > 0
+
+    /// How many hold an address.
+    public fn claimCount(of address: String) -> Int => claims.withLock { $0.addresses[address] ?? 0 }
+
+    fn missingBundles(for addresses: String[]) -> CatalogBundle[] => catalog.remoteBundles(for: addresses).filter { !bundles.isAvailable($0) }
+
+    fn claim(_ address: String) throws(AssetError) -> AssetLease {
+        if catalog.entry(address) == none {
+            throw .UnknownAddress(address)
+        }
+
+        return AssetLease(catalog.closure(of: [address]).map { catalog.entry($0)! }, claims, database)
+    }
+
+    fn prepare(_ addresses: String[]) async throws(AssetError) {
+        for bundle in try needed(for: addresses) {
+            try await bundles.ensure(bundle, progress: { _ in })
+            if Task.isCancelled {
+                throw .Cancelled
+            }
+        }
+
+        try open(addresses)
+    }
+
+    fn open(_ addresses: String[]) throws(AssetError) {
+        for bundle in try needed(for: addresses) {
+            database.mount(try bundles.open(bundle))
+        }
+    }
+
+    // The bundles of the addresses, each once.
+    fn needed(for addresses: String[]) throws(AssetError) -> CatalogBundle[] {
+        var found: CatalogBundle[] = []
+        for address in addresses {
+            guard let name = catalog.entry(address)?.bundle, !found.contains(where: { $0.name == name }) else {
+                continue
+            }
+
+            guard let bundle = catalog.bundle(name) else {
+                throw .BundleUnavailable(bundle: name, reason: "the catalog says '\(address)' is in it, and has no such bundle")
+            }
+
+            found.append(bundle)
+        }
+
+        return found
+    }
+
+    fn read<T: Serializable & Sendable>(_ type: T.Type, _ lease: AssetLease) throws(AssetError) -> LoadedContent<T> {
+        do {
+            return try lease.load(type)
+        } catch {
+            throw .Unreadable(address: lease.addresses[lease.addresses.count - 1], error)
+        }
+    }
+}

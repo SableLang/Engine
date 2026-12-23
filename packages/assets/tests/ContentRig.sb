@@ -1,0 +1,123 @@
+module ContentRig
+
+import Assets
+import Content
+import FakeTransport
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Hashing
+import Sable.Serialize
+
+@derive(Equatable, Serializable)
+public struct Texture: Sendable {
+    public let name: String
+
+    public init(_ name: String) {
+        self.name = name
+    }
+}
+
+@derive(Equatable, Serializable)
+public struct Material: Sendable {
+    public let name: String
+    public let albedo: ContentReference<Texture>
+    public let mask: ContentReference<Texture>?
+
+    public init(_ name: String, _ albedo: ObjectId, mask: ObjectId? = none) {
+        self.name = name
+        self.albedo = ContentReference(albedo)
+        self.mask = mask.map { ContentReference($0) }
+    }
+}
+
+/// A build of a few assets, some shipped and some to be downloaded, and the
+/// device it is on.
+public final class ContentRig {
+    let local: FileOdbBackend
+    let remote: FileOdbBackend
+    var entries: CatalogEntry[] = []
+
+    public let files: VirtualFileSystem = VirtualFileSystem()
+    public let server: FakeTransport = FakeTransport()
+    public let cache: BundleCache
+    public let bundles: RoutedBundleSource
+    public var localBundle: CatalogBundle = CatalogBundle("Local", hash: ObjectId(high: 0, low: 0))
+    public var remoteBundle: CatalogBundle = CatalogBundle("Remote", hash: ObjectId(high: 0, low: 0))
+
+    public init() {
+        for name in ["store", "app", "cache"] {
+            files.mount(InMemoryFileSystem(), at: VirtualPath.root / name)
+        }
+
+        local = FileOdbBackend(files, at: VirtualPath("/store/local"))
+        remote = FileOdbBackend(files, at: VirtualPath("/store/remote"))
+        cache = BundleCache(files, at: VirtualPath("/cache/bundles"), server)
+        bundles = RoutedBundleSource(local: LocalBundleSource(files, at: VirtualPath("/app")), remote: RemoteBundleSource(files, cache))
+    }
+
+    /// Something the build has, at an address.
+    @discardable
+    public fn add<T: Serializable>(
+        _ address: String,
+        _ value: T,
+        remote isRemote: Bool = false,
+        needs: String[] = [],
+        labels: String[] = [],
+        reference: AssetReference? = none
+    ) -> ObjectId {
+        let id = try! ObjectDatabase([isRemote ? remote : local]).write(value)
+        entries.append(CatalogEntry(address, id, bundle: isRemote ? "Remote" : "Local", dependencies: needs, labels: labels, reference: reference))
+        return id
+    }
+
+    /// Makes the bundles, and the catalog over them.
+    public fn build() -> ContentCatalog {
+        localBundle = pack("Local", local, url: none)
+        remoteBundle = pack("Remote", remote, url: "https://content.example/Remote")
+        return try! ContentCatalog(target: "Windows", entries: entries, bundles: [localBundle, remoteBundle])
+    }
+
+    /// A manager over what `build` makes.
+    public fn open() -> AssetManager => AssetManager(build(), bundles)
+
+    fn pack(_ name: String, _ chunks: FileOdbBackend, url: String?) -> CatalogBundle {
+        var writer = BundleWriter()
+        try! writer.addAll(of: chunks)
+        let bytes = writer.build()
+        // Each build of a bundle has a URL of its own, as its file's name has
+        // the hash.
+        let hash = ContentHash.compute(bytes[0...])
+        let place = url.map { "\($0)_\(hash)" }
+        if let place {
+            server.serve(place, bytes)
+        } else {
+            try! files.writeBytes(VirtualPath("/app") / BundleFile.named(name), bytes)
+        }
+
+        return CatalogBundle(name, url: place, hash: hash, size: bytes.count, crc: Crc32.hash(bytes[0...]))
+    }
+}
+
+/// What went wrong, as text; empty where nothing did.
+public fn failure<R>(_ body: async () throws(AssetError) -> R) async -> String {
+    do {
+        _ = try await body()
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+/// What progress was told, in order.
+@immutable
+public final class Reports: Sendable {
+    let kept: Mutex<BundleProgress[]> = Mutex([])
+
+    public init() { }
+
+    public fn add(_ report: BundleProgress) {
+        kept.withLock { $0.append(report) }
+    }
+
+    public var all: BundleProgress[] => kept.withLock { $0 }
+}

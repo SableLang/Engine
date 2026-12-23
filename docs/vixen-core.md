@@ -48,7 +48,9 @@ not listed. Look here before writing a helper: most of them are in Sable.
 |---|---|
 | `TypeRegistry`, `TypeDescriptor`, `MemberDescriptor`, `TypeTraits`, `MemberPresentation`, and the attributes `Range`, `Category`, `Tooltip`, `EditorVisible` | `@registry` and `@described`, as [#4](https://github.com/SableLang/Engine/issues/4) decided |
 | `HotPathAttribute` | dropped by [#4](https://github.com/SableLang/Engine/issues/4): tests count the allocations |
-| `AssetTypeAttribute`, `ContentReference`, `IContentResolver`, `ContentResolution`, `AddressableInfo` | [#16](https://github.com/SableLang/Engine/issues/16) |
+| `ContentReference`, `IContentResolver`, `ContentResolution` | `content`: `ContentReference<T>`, `ContentResolver` and its `whileReading` ([#16](https://github.com/SableLang/Engine/issues/16)) |
+| `AssetTypeAttribute` | nothing: a `ContentReference` knows the type of what it names, so there is no registry of asset types |
+| `AddressableInfo` | the editor's, in Vixen: what a `.meta` file says of an address |
 | `TextureData`, `FloatImage`, `CubeImage`, `CubeFace`, `CubeMapping`, `CubeLut`, `Ktx2`, `MipChain`, `MipOptions`, `BlockCompressor`, `EnvironmentBaker`, `SphericalHarmonicsL1` | [#8](https://github.com/SableLang/Engine/issues/8) |
 | `CurveSample`, `CurveEvaluation`, `TangentMode` | [#31](https://github.com/SableLang/Engine/issues/31) |
 | `AssetMeta`, `AssetMetaFile`, `MetaScanner`, `MetaMigrationChain`, `SubAssets`, `IImportSettings`, `TargetOverrides` | the editor's, in Vixen |

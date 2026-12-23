@@ -1,0 +1,108 @@
+module Assets
+
+import Content
+import Sable.Concurrency
+
+// One download, and all who wait for it. It is given up when the last of them
+// does.
+@immutable
+final class BundleDownload: Sendable {
+    let state: Mutex<BundleWaiters> = Mutex(BundleWaiters())
+    let task: Mutex<Task<Void>?> = Mutex(none)
+
+    // That it is over, whatever came of it.
+    let ended: Promise<Void, Never> = Promise()
+
+    init() { }
+
+    // One more who waits, and hears at once how far it is; none where everyone
+    // had given it up already.
+    fn join(_ progress: @escaping @Sendable (BundleProgress) -> Void) -> BundleWaiter? {
+        let waiter = BundleWaiter(progress)
+        let (isJoined, last) = state.withLock { state in
+            if !state.isGivenUp {
+                state.waiters.append(waiter)
+            }
+
+            return (!state.isGivenUp, state.last)
+        }
+
+        if isJoined, let last {
+            progress(last)
+        }
+
+        return isJoined ? waiter : none
+    }
+
+    fn leave(_ waiter: BundleWaiter) {
+        let isLast = state.withLock { state in
+            let before = state.waiters.count
+            state.waiters.removeAll { $0 === waiter }
+            if state.waiters.isEmpty && before > 0 {
+                state.isGivenUp = true
+                return true
+            }
+
+            return false
+        }
+
+        if isLast {
+            _ = task.withLock { $0?.cancel() }
+        }
+
+        waiter.done.succeed(.Cancelled)
+    }
+
+    fn tell(_ progress: BundleProgress) {
+        let waiters = state.withLock { state in
+            state.last = progress
+            return state.waiters
+        }
+
+        for waiter in waiters {
+            waiter.progress(progress)
+        }
+    }
+
+    // What came of it. One that is cancelled does not wait for the others'; the
+    // last waits until nothing more is written.
+    fn wait(_ waiter: BundleWaiter) async throws(AssetError) {
+        let failure = await withTaskCancellationHandler(operation: { await waiter.done.value() }, onCancel: { self.leave(waiter) })
+        if state.withLock({ $0.isGivenUp }) {
+            await ended.value()
+        }
+
+        if let failure {
+            throw failure
+        }
+    }
+
+    fn end(_ failure: AssetError?) {
+        ended.succeed(())
+        let waiters = state.withLock { state in
+            let waiters = state.waiters
+            state.waiters = []
+            return waiters
+        }
+
+        for waiter in waiters {
+            waiter.done.succeed(failure)
+        }
+    }
+}
+
+struct BundleWaiters {
+    var waiters: BundleWaiter[] = []
+    var isGivenUp: Bool = false
+    var last: BundleProgress? = none
+}
+
+@immutable
+final class BundleWaiter: Sendable {
+    let progress: @Sendable (BundleProgress) -> Void
+    let done: Promise<AssetError?, Never> = Promise()
+
+    init(_ progress: @escaping @Sendable (BundleProgress) -> Void) {
+        self.progress = progress
+    }
+}

@@ -1,0 +1,193 @@
+module ContentUpdateTests
+
+import Assets
+import Content
+import ContentRig
+import Sable.Testing
+
+let url: String = "https://content.example/catalog.bin"
+
+final class UpdateRig {
+    let content: ContentRig = ContentRig()
+    let update: ContentUpdate
+    let shipped: ContentCatalog
+
+    init() {
+        content.add("base", Texture("base"))
+        content.add("prop", Texture("prop 1"), remote: true)
+        shipped = content.build()
+        update = ContentUpdate(content.files, at: VirtualPath("/cache"), content.server, url: url, keeping: content.cache)
+    }
+
+    // Another build, in which the prop is another.
+    fn publish(_ name: String) -> ContentCatalog {
+        let next = ContentRig()
+        next.add("base", Texture("base"))
+        next.add("prop", Texture(name), remote: true)
+        let catalog = next.build()
+        let bundle = next.remoteBundle
+        content.server.serve(bundle.url!, next.server.bytes(at: bundle.url!))
+        serve(CatalogFormat.write(catalog))
+        return catalog
+    }
+
+    fn serve(_ catalog: U8[]) {
+        content.server.serve(url, catalog)
+        content.server.serve(url + ".hash", "\(ContentHash.compute(catalog[0...]))\n".utf8Slice().toArray())
+    }
+
+    fn prop(_ catalog: ContentCatalog) async throws -> String {
+        return try await AssetManager(catalog, content.bundles).load(Texture.self, "prop").value().name
+    }
+}
+
+@test
+fn withNoServerNothingIsAsked() async {
+    let rig = UpdateRig()
+    let update = ContentUpdate(rig.content.files, at: VirtualPath("/cache"), rig.content.server, url: none)
+    let result = await update.apply(to: rig.shipped)
+    expect(result.outcome == .NotConfigured && result.catalog === rig.shipped && rig.content.server.requests.isEmpty)
+}
+
+@test
+fn whatIsNewIsUsedAndKeptAndNotFetchedAgain() async throws {
+    let rig = UpdateRig()
+    let new = rig.publish("prop 2")
+    let first = await rig.update.apply(to: rig.shipped)
+    expect(first.outcome == .Updated && first.reason == none, first.reason ?? "")
+    expect(first.catalog.entry("prop") == new.entry("prop"))
+    expect(rig.update.cachedVersion() == ContentHash.compute(CatalogFormat.write(new)[0...]))
+    let asked = rig.content.server.requests.count
+    let second = await rig.update.apply(to: rig.shipped)
+    expect(second.outcome == .Current && second.catalog.entry("prop") == new.entry("prop"))
+    expect(rig.content.server.requests.count == asked + 1 && rig.content.server.requests.last!.0 == url + ".hash")
+    expect(try await rig.prop(second.catalog) == "prop 2")
+}
+
+@test
+fn onlyWhatChangedOfWhatIsHereIsFetched() async throws {
+    let rig = UpdateRig()
+    // The player never had the prop, so it is not fetched for them.
+    let new = rig.publish("prop 2")
+    let bundle = new.bundle("Remote")!
+    expect(await rig.update.apply(to: rig.shipped).outcome == .Updated)
+    expect(!rig.content.cache.has(bundle))
+    // Now they have it.
+    expect(try await rig.prop(rig.update.installed(over: rig.shipped)) == "prop 2")
+    let newer = rig.publish("prop 3").bundle("Remote")!
+    expect(await rig.update.apply(to: rig.shipped).outcome == .Updated)
+    expect(rig.content.cache.has(newer) && rig.content.cache.has(bundle))
+    let asked = rig.content.server.requests.count
+    expect(try await rig.prop(rig.update.installed(over: rig.shipped)) == "prop 3")
+    expect(rig.content.server.requests.count == asked)
+}
+
+@test
+fn anUpdateThatIsInterruptedLeavesTheOldContentUsable() async throws {
+    let rig = UpdateRig()
+    expect(try await rig.prop(rig.shipped) == "prop 1")
+    let bundle = rig.publish("prop 2").bundle("Remote")!
+    // Wherever the connection dies.
+    for (place, count) in [(url + ".hash", 10), (url, 60), (bundle.url!, 0), (bundle.url!, bundle.size - 1)] {
+        rig.content.server.cutOff(after: count, at: place)
+        let result = await rig.update.apply(to: rig.shipped)
+        expect(result.outcome == .Offline && result.reason != none)
+        rig.content.server.unplug()
+        expect(try await rig.prop(result.catalog) == "prop 1" && try await rig.prop(rig.update.installed(over: rig.shipped)) == "prop 1")
+        expect(rig.update.cachedVersion() == none)
+        rig.content.server.plugIn()
+    }
+
+    expect(rig.content.cache.receivedLength(of: bundle) == bundle.size - 1)
+    rig.content.server.cutOff(after: none)
+    let whole = await rig.update.apply(to: rig.shipped)
+    expect(whole.outcome == .Updated)
+    rig.content.server.unplug()
+    // With no connection the new content is what there is.
+    let offline = await rig.update.apply(to: rig.shipped)
+    expect(offline.outcome == .Offline)
+    expect(try await rig.prop(offline.catalog) == "prop 2")
+}
+
+@test
+fn whatWasBeingWrittenWhenTheProgramEndedIsNotUsed() async throws {
+    let rig = UpdateRig()
+    _ = rig.publish("prop 2")
+    let torn = rig.update.path.withExtension("part")
+    try rig.content.files.writeBytes(torn, [1, 2, 3])
+    expect(rig.update.cachedVersion() == none && rig.update.installed(over: rig.shipped) === rig.shipped)
+    expect(await rig.update.apply(to: rig.shipped).outcome == .Updated && !rig.content.files.exists(torn))
+}
+
+@test
+fn aKeptCatalogThatWentBadIsFetchedAgain() async throws {
+    let rig = UpdateRig()
+    _ = rig.publish("prop 2")
+    _ = await rig.update.apply(to: rig.shipped)
+    try rig.content.files.writeBytes(rig.update.path, [1, 2, 3])
+    rig.content.server.unplug()
+    let offline = await rig.update.apply(to: rig.shipped)
+    expect(offline.outcome == .Offline && offline.catalog === rig.shipped && offline.reason!.contains("downloaded before"))
+    rig.content.server.plugIn()
+    expect(await rig.update.apply(to: rig.shipped).outcome == .Updated)
+}
+
+@test
+fn aFirstStartWithNoConnectionHasWhatShipped() async {
+    let rig = UpdateRig()
+    rig.content.server.unplug()
+    let result = await rig.update.apply(to: rig.shipped)
+    expect(result.outcome == .Offline && result.catalog === rig.shipped)
+}
+
+@test
+fn whatCannotBeUsedIsRejectedAndNotKept() async throws {
+    let rig = UpdateRig()
+    let good = rig.publish("prop 2")
+    _ = await rig.update.apply(to: rig.shipped)
+    let kept = rig.update.cachedVersion()
+    fn rejected(_ reason: String) async {
+        let result = await rig.update.apply(to: rig.shipped)
+        expect(result.outcome == .Rejected && result.reason!.contains(reason), "\(result.outcome): \(result.reason ?? "")")
+        expect(result.catalog.entry("prop") == good.entry("prop") && rig.update.cachedVersion() == kept)
+    }
+
+    rig.serve([1, 2, 3])
+    await rejected("not a catalog")
+    rig.serve(CatalogFormat.write(try ContentCatalog(target: "Android", entries: [], bundles: [])))
+    await rejected("'Android'")
+    rig.content.server.serve(url, [4, 5, 6])
+    await rejected("two builds")
+    rig.content.server.serve(url + ".hash", "<html>".utf8Slice().toArray())
+    await rejected("is no hash")
+    rig.content.server.serve(url + ".hash", [0xFF, 0xFE])
+    await rejected("is no hash")
+}
+
+@test
+fn aCatalogThatCannotBeKeptIsUsedAllTheSame() async {
+    let rig = UpdateRig()
+    let new = rig.publish("prop 2")
+    let update = ContentUpdate(rig.content.files, at: VirtualPath("/nowhere"), rig.content.server, url: url)
+    let result = await update.apply(to: rig.shipped)
+    expect(result.outcome == .Updated && result.catalog.entry("prop") == new.entry("prop"))
+    expect(result.reason!.contains("could not be kept"))
+}
+
+@test
+fn anAssetThatMovedIsStillHad() async throws {
+    let who = AssetReference(AssetId(UUID(high: 1, low: 1)))
+    let before = ContentRig()
+    before.add("old", Texture("1"), remote: true, reference: who)
+    let shipped = before.build()
+    let update = ContentUpdate(before.files, at: VirtualPath("/cache"), before.server, url: url, keeping: before.cache)
+    _ = try await AssetManager(shipped, before.bundles).load(Texture.self, "old").value()
+    let after = ContentRig()
+    after.add("new", Texture("2"), remote: true, reference: who)
+    let catalog = CatalogFormat.write(after.build())
+    before.server.serve(after.remoteBundle.url!, after.server.bytes(at: after.remoteBundle.url!))
+    before.server.serve(url, catalog)
+    before.server.serve(url + ".hash", "\(ContentHash.compute(catalog[0...]))".utf8Slice().toArray())
+    let result = await update.apply(to: shipped)
+    expect(result.outcome == .Updated && before.cache.has(after.remoteBundle) && result.catalog.entry("old") == none)
+}

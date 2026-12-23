@@ -1,0 +1,210 @@
+module AssetManagerTests
+
+import Assets
+import Content
+import ContentRig
+import Sable.IO
+import Sable.Testing
+
+fn forest() -> ContentRig {
+    let rig = ContentRig()
+    let bark = rig.add("tex/bark", Texture("bark"), labels: ["trees"], reference: AssetReference(AssetId(UUID(high: 1, low: 1))))
+    rig.add("mat/oak", Material("oak", bark), needs: ["tex/bark"], labels: ["mats"])
+    rig.add("mat/elm", Material("elm", bark, mask: bark), needs: ["tex/bark"], labels: ["mats"])
+    rig.add("dlc/snow", Texture("snow"), remote: true)
+    rig.add("dlc/ice", Texture("ice"), remote: true)
+    return rig
+}
+
+@test
+fn anAddressLoadsWithWhatItNeeds() async throws {
+    let assets = forest().open()
+    let oak = try assets.load(Material.self, "mat/oak")
+    let value = try await oak.value()
+    expect(value.name == "oak" && value.albedo.value == Texture("bark") && value.mask == none)
+    expect(oak.status == .Loaded && oak.current == value && oak.address == "mat/oak")
+    expect(oak.claimed == ["tex/bark", "mat/oak"])
+    expect(assets.loadedCount == 2 && assets.claimCount(of: "tex/bark") == 1)
+}
+
+@test
+fn allWhoAskGetTheSameOne() async throws {
+    let assets = forest().open()
+    let (first, second) = (try assets.load(Material.self, "mat/oak"), try assets.load(Material.self, "mat/elm"))
+    let bark = try assets.loadNow(Texture.self, "tex/bark")
+    let (oak, elm) = (try await first.value(), try await second.value())
+    expect(oak.albedo.loaded === bark.loaded && elm.albedo.loaded === bark.loaded && elm.mask!.loaded === bark.loaded)
+    expect(assets.claimCount(of: "tex/bark") == 3 && assets.claimCount(of: "mat/oak") == 1)
+}
+
+@test
+fn itStaysAsLongAsAnyoneHoldsIt() throws {
+    let assets = forest().open()
+    let oak = try assets.loadNow(Material.self, "mat/oak")
+    let bark = try assets.loadNow(Texture.self, "tex/bark")
+    let kept = bark.loaded!
+    oak.release()
+    expect(!assets.isLoaded("mat/oak") && assets.isLoaded("tex/bark"))
+    expect(try assets.loadNow(Texture.self, "tex/bark").loaded === kept)
+    bark.release()
+    expect(assets.loadedCount == 0 && kept.value.name == "bark")
+    // What was let go of is read anew.
+    expect(try assets.loadNow(Texture.self, "tex/bark").loaded !== kept)
+}
+
+@test
+fn whatAScenesReferenceNamesIsLoaded() async throws {
+    let assets = forest().open()
+    let known = AssetReference(AssetId(UUID(high: 1, low: 1)))
+    let gone = AssetReference(AssetId(UUID(high: 1, low: 2)))
+    expect(try assets.address(of: known) == "tex/bark" && assets.loadedCount == 0)
+    expect(try await assets.load(Texture.self, known).value().name == "bark")
+    expect(try assets.loadNow(Texture.self, known).current!.name == "bark")
+    let said = await failure { () async throws(AssetError) in try assets.load(Texture.self, gone) }
+    expect(said.contains("\(gone)") && said.contains("shipped nothing"), said)
+}
+
+@test
+fn whatFailsHoldsNothing() async throws {
+    let rig = forest()
+    let assets = rig.open()
+    expect(await failure { () async throws(AssetError) in try assets.load(Texture.self, "tex/brak") }.contains("'tex/brak'"))
+    expect(await failure { () async throws(AssetError) in try assets.loadNow(Texture.self, "tex/brak") }.contains("'tex/brak'"))
+    let wrong = try assets.load(Texture.self, "mat/oak")
+    let said = await failure { () async throws(AssetError) in try await wrong.value() }
+    expect(said.contains("'mat/oak'") && said.contains("Texture"), said)
+    expect(wrong.status == .Failed && wrong.current == none && assets.loadedCount == 0)
+    expect(await failure { () async throws(AssetError) in try assets.loadNow(Texture.self, "mat/oak") } == said)
+    // Its claims were given back once: those of another are untouched.
+    let bark = try assets.loadNow(Texture.self, "tex/bark")
+    wrong.release()
+    expect(assets.claimCount(of: "tex/bark") == 1 && bark.status == .Loaded)
+}
+
+@test
+fn oneThatIsLoadedAsAnotherTypeIsNotThatType() async throws {
+    let assets = forest().open()
+    let bark = try assets.loadNow(Texture.self, "tex/bark")
+    expect(await failure { () async throws(AssetError) in try assets.loadNow(Material.self, "tex/bark") }.contains("Material"))
+    expect(bark.current!.name == "bark")
+}
+
+@test
+fn aBundleThatIsNotThereIsNamed() async throws {
+    let rig = forest()
+    let catalog = rig.build()
+    let lost = try ContentCatalog(target: "Windows", entries: catalog.entries, bundles: [])
+    let assets = AssetManager(lost, rig.bundles)
+    let said = await failure { () async throws(AssetError) in try assets.loadNow(Texture.self, "tex/bark") }
+    expect(said.contains("'Local'") && said.contains("'tex/bark'"), said)
+    try rig.files.removeFile(VirtualPath("/app/Local.bundle"))
+    let whole = AssetManager(catalog, rig.bundles)
+    let handle = try whole.load(Texture.self, "tex/bark")
+    expect(await failure { () async throws(AssetError) in try await handle.value() }.contains("'Local'"))
+    expect(!whole.isAvailable("tex/bark") && whole.loadedCount == 0)
+}
+
+@test
+fn labelsAndPatternsLoadAll() async throws {
+    let assets = forest().open()
+    let all = assets.load(Material.self, labelled: "mats")
+    expect(all.map { $0.address } == ["mat/elm", "mat/oak"])
+    expect(try await all[0].value().name == "elm" && try await all[1].value().name == "oak")
+    let textures = assets.load(Texture.self, matching: "tex/*")
+    expect(try await textures[0].value().name == "bark" && textures.count == 1)
+    expect(assets.load(Texture.self, labelled: "none").isEmpty)
+}
+
+@test
+fn whatIsRemoteIsDownloadedOnceAndThenLoaded() async throws {
+    let rig = forest()
+    let assets = rig.open()
+    expect(!assets.isAvailable("dlc/snow") && assets.isAvailable("mat/oak") && !assets.isAvailable("gone"))
+    expect(await failure { () async throws(AssetError) in try assets.loadNow(Texture.self, "dlc/snow") }.contains("'Remote'"))
+    expect(rig.server.requests.isEmpty)
+    let (snow, ice) = (try assets.load(Texture.self, "dlc/snow"), try assets.load(Texture.self, "dlc/ice"))
+    expect(try await snow.value().name == "snow" && try await ice.value().name == "ice")
+    expect(rig.server.requests.count == 1 && assets.isAvailable("dlc/snow"))
+    expect(try assets.loadNow(Texture.self, "dlc/snow").loaded === snow.loaded)
+}
+
+@test
+fn aDownloadIsCountedAndMadeWithoutLoading() async throws {
+    let rig = forest()
+    let assets = rig.open()
+    expect(assets.downloadSize(of: ["dlc/snow"]) == rig.remoteBundle.size)
+    expect(assets.downloadSize(of: ["dlc/snow", "dlc/ice", "mat/oak"]) == rig.remoteBundle.size && assets.downloadSize(of: ["mat/oak"]) == 0)
+    let reports = Reports()
+    try await assets.download(["dlc/snow", "dlc/ice"]) { reports.add($0) }
+    expect(reports.all.last!.fraction == 1 && assets.loadedCount == 0)
+    expect(assets.downloadSize(of: ["dlc/snow"]) == 0)
+    expect(assets.clearCache(of: ["dlc/snow", "mat/oak"]) == 1 && !assets.isAvailable("dlc/snow"))
+    let snow = try assets.load(Texture.self, "dlc/snow")
+    expect(try await snow.value().name == "snow" && rig.server.requests.count == 2)
+    // It is open now.
+    expect(assets.clearCache(of: ["dlc/snow"]) == 0 && assets.isAvailable("dlc/snow"))
+}
+
+@test
+fn aBundleTheServerHasNotIsNamedAndCanBeTriedAgain() async throws {
+    let rig = forest()
+    let assets = rig.open()
+    rig.server.unplug()
+    let lost = try assets.load(Texture.self, "dlc/snow")
+    expect(await failure { () async throws(AssetError) in try await lost.value() }.contains("'Remote'"))
+    expect(assets.loadedCount == 0)
+    rig.server.plugIn()
+    expect(try await assets.load(Texture.self, "dlc/snow").value().name == "snow")
+}
+
+@test
+fn bytesAreReadAndNothingIsHeld() async throws {
+    let rig = ContentRig()
+    let film = (0..<5000).map { ($0 & 0xFF) as U8 }
+    rig.add("film", film)
+    rig.add("dlc/film", film, remote: true)
+    let assets = rig.open()
+    let bytes = try assets.bytesNow(at: "film")
+    expect(bytes.count > 5000 && assets.loadedCount == 0)
+    expect(await failure { () async throws(AssetError) in try assets.bytesNow(at: "dlc/film") }.contains("'Remote'"))
+    expect(try await assets.bytes(at: "dlc/film") == bytes)
+    expect(await failure { () async throws(AssetError) in try assets.bytesNow(at: "gone") }.contains("'gone'"))
+    expect(await failure { () async throws(AssetError) in try await assets.bytes(at: "gone") }.contains("'gone'"))
+    let missing = AssetManager(try ContentCatalog(target: "", entries: [CatalogEntry("x", ObjectId(high: 1, low: 1))], bundles: []), rig.bundles)
+    expect(await failure { () async throws(AssetError) in try missing.bytesNow(at: "x") }.contains("'x' could not be loaded"))
+}
+
+@test
+fn aReferenceToWhatIsNotNeededStaysEmpty() async throws {
+    let rig = ContentRig()
+    let bark = rig.add("tex/bark", Texture("bark"))
+    rig.add("mat/oak", Material("oak", bark))
+    let oak = try rig.open().loadNow(Material.self, "mat/oak").current!
+    expect(oak.albedo.id == bark && !oak.albedo.isLoaded)
+}
+
+@test
+fn twoAddressesOfOneChunkAreOneValue() throws {
+    let rig = ContentRig()
+    rig.add("a", Texture("same"))
+    rig.add("b", Texture("same"))
+    let assets = rig.open()
+    let (a, b) = (try assets.loadNow(Texture.self, "a"), try assets.loadNow(Texture.self, "b"))
+    expect(a.loaded === b.loaded && assets.loadedCount == 2)
+    a.release()
+    expect(try assets.loadNow(Texture.self, "b").loaded === b.loaded && !assets.isLoaded("a"))
+}
+
+@test
+fn aForgedChunkThatNeedsItselfIsAnErrorAndNoWait() async throws {
+    let files = VirtualFileSystem()
+    files.mount(InMemoryFileSystem(), at: MountPoints.database)
+    let backend = FileOdbBackend(files, at: MountPoints.database)
+    let forged = ObjectId(high: 6, low: 6)
+    let honest = try ObjectDatabase([backend]).write(Material("snake", forged))
+    try backend.write(forged, try backend.read(honest)!)
+    let catalog = try ContentCatalog(target: "", entries: [CatalogEntry("snake", forged)], bundles: [])
+    let assets = AssetManager(catalog, LocalBundleSource(files, at: MountPoints.app), ObjectDatabase([backend]))
+    let said = await failure { () async throws(AssetError) in try assets.loadNow(Material.self, "snake") }
+    expect(said.contains("is not what it was"), said)
+}

@@ -1,0 +1,156 @@
+module Assets
+
+import Content
+import Sable.Text
+
+/// New content for a game that has shipped: asks a server for a newer catalog,
+/// and lays it over the shipped one.
+///
+/// Beside the catalog the server has a small file, its URL with `.hash` after
+/// it, that names it. With nothing new, that is all that is fetched.
+///
+/// **What is here stays usable until what is new is.** The new catalog
+/// replaces the last one by a single rename, once it was seen to be whole. If
+/// this is given the cache of the bundles, it is replaced only once everything
+/// that could be loaded without a download still can be: the bundles of that
+/// which changed are fetched first, and a player whose connection ends halfway
+/// has the game they had. What is new is not downloaded for them.
+///
+/// Nothing a server does is an error: a game has to start.
+///
+/// ```sable
+/// import Content
+///
+/// let shipped = try! ContentCatalog(target: "Windows", entries: [], bundles: [])
+/// let update = ContentUpdate(VirtualFileSystem(), at: MountPoints.cache, HttpContentTransport(), url: none)
+/// assert(await update.apply(to: shipped).outcome == .NotConfigured)
+/// ```
+@immutable
+public final class ContentUpdate: Sendable {
+    let files: VirtualFileSystem
+    let transport: any ContentTransport
+    let bundles: BundleCache?
+
+    /// Where the last catalog is kept.
+    public let path: VirtualPath
+
+    /// Where the server has its catalog, or none for a game that has no
+    /// server.
+    public let url: String?
+
+    public init(_ files: VirtualFileSystem, at directory: VirtualPath, _ transport: any ContentTransport, url: String?, keeping bundles: BundleCache? = none) {
+        self.files = files
+        self.transport = transport
+        self.bundles = bundles
+        self.url = url
+        path = directory / "catalog.bin"
+    }
+
+    /// The hash of the last catalog that was downloaded, if there is one.
+    public fn cachedVersion() -> ObjectId? => cached().map { ContentHash.compute($0[0...]) }
+
+    /// The newest catalog on the device, with no server asked: the shipped one
+    /// under the last that was downloaded.
+    public fn installed(over shipped: ContentCatalog) -> ContentCatalog => newest(shipped).0
+
+    /// Asks the server, and gives the catalog to use.
+    public fn apply(to shipped: ContentCatalog) async -> ContentUpdateResult {
+        guard let url else {
+            return ContentUpdateResult(shipped, .NotConfigured)
+        }
+
+        let (before, problem) = newest(shipped)
+        fn keep(_ outcome: ContentUpdateOutcome, _ reason: String? = none) -> ContentUpdateResult {
+            let reasons = [reason, problem].compactMap { $0 }
+            return ContentUpdateResult(before, outcome, reason: reasons.isEmpty ? none : reasons.joined(separator: "; "))
+        }
+
+        do {
+            let hash = try await fetch(url + ".hash")
+            let text = (try? String.fromUtf8(hash[0...])) ?? ""
+            guard let wanted = try? ObjectId.parse(text.trimmed()) else {
+                return keep(.Rejected, "'\(url).hash' is no hash")
+            }
+
+            if wanted == cachedVersion() {
+                return keep(problem == none ? .Current : .Rejected)
+            }
+
+            let file = try await fetch(url)
+            let found = ContentHash.compute(file[0...])
+            if found != wanted {
+                return keep(.Rejected, "the server's catalog is \(found) and its hash file says \(wanted), so they are of two builds")
+            }
+
+            let after = try shipped.merged(with: try CatalogFormat.read(file[0...]))
+            try await fetchWhatChanged(before, after)
+            return ContentUpdateResult(after, .Updated, reason: store(file))
+        } catch let error as CatalogError {
+            return keep(.Rejected, error.description())
+        } catch {
+            return keep(.Offline, error.description())
+        }
+    }
+
+    // Has what could be loaded from the device under the one catalog on it
+    // under the other.
+    fn fetchWhatChanged(_ before: ContentCatalog, _ after: ContentCatalog) async throws(AssetError) {
+        guard let bundles else {
+            return
+        }
+
+        let usable = before.entries.filter { before.remoteBundles(for: [$0.address]).allSatisfy(bundles.has) }
+        // An asset that has another address now is still the same asset.
+        let addresses = usable.map { entry in
+            entry.reference.flatMap { after.address(of: $0) } ?? entry.address
+        }
+
+        for bundle in after.remoteBundles(for: addresses) {
+            try await bundles.ensure(bundle)
+        }
+    }
+
+    fn newest(_ shipped: ContentCatalog) -> (ContentCatalog, String?) {
+        guard let file = cached() else {
+            return (shipped, none)
+        }
+
+        do {
+            return (try shipped.merged(with: try CatalogFormat.read(file[0...])), none)
+        } catch {
+            return (shipped, "the catalog downloaded before cannot be used: \(error.description())")
+        }
+    }
+
+    fn cached() -> U8[]? => files.exists(path) ? try? files.readBytes(path) : none
+
+    // What went wrong, if anything did: the update is in use all the same, and
+    // is fetched again the next time.
+    fn store(_ file: U8[]) -> String? {
+        let partial = path.withExtension("part")
+        do {
+            try files.writeBytes(partial, file[0...])
+            try files.rename(from: partial, to: path, overwrite: true)
+            return none
+        } catch {
+            return "the catalog could not be kept: \(error.description())"
+        }
+    }
+
+    fn fetch(_ url: String) async throws -> U8[] {
+        let download = try await transport.get(url, from: 0)
+        defer {
+            download.close()
+        }
+
+        var bytes: U8[] = []
+        while true {
+            let piece = try await download.body.read(upTo: BundleCache.pieceLength)
+            if piece.isEmpty {
+                return bytes
+            }
+
+            bytes.append(contentsOf: piece)
+        }
+    }
+}

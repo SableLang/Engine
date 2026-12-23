@@ -1,0 +1,117 @@
+module Assets
+
+import Content
+import Sable.Concurrency
+
+/// A claim on an asset that is loaded, or being loaded. As long as there is
+/// one, the asset and all it needs is there for everyone who asks: two who load
+/// one texture have the same one.
+///
+/// It is given up by `release()`, or with the handle when no one holds that any
+/// more. What was not loaded by then is not loaded further. A value someone
+/// still holds stays with them.
+///
+/// ```sable
+/// import Content
+///
+/// // What loads a level holds the handles of what is in it.
+/// final class Level {
+///     var music: AssetHandle<String[]>? = none
+///
+///     fn open(_ assets: AssetManager) throws(AssetError) {
+///         music = try assets.load(String[].self, "music/forest")
+///     }
+///
+///     fn close() {
+///         music = none
+///     }
+/// }
+/// ```
+@immutable
+public final class AssetHandle<T: Sendable>: Sendable {
+    let lease: AssetLease
+    let outcome: Mutex<Outcome<LoadedContent<T>, AssetError>?>
+    let task: Task<Void>?
+    let isReleased: Atomic<Bool> = Atomic(false)
+
+    /// What was asked for.
+    public let address: String
+
+    init(_ address: String, _ lease: AssetLease, _ outcome: Mutex<Outcome<LoadedContent<T>, AssetError>?>, _ task: Task<Void>?) {
+        self.address = address
+        self.lease = lease
+        self.outcome = outcome
+        self.task = task
+    }
+
+    /// Every address it has a claim on: what was asked for, last, after what
+    /// that needs.
+    public var claimed: String[] => lease.addresses
+
+    public var status: AssetStatus {
+        get {
+            if isReleased.load() {
+                return .Released
+            }
+
+            return match outcome.withLock({ $0 }) {
+                case .Some(.Ok(_)) => .Loaded
+                case .None         => .Loading
+                case _             => .Failed
+            }
+        }
+    }
+
+    /// The asset, or none while it is loading, where it failed and once it was
+    /// released.
+    public var current: T? => loaded?.value
+
+    /// The asset as all who have it share it.
+    public var loaded: LoadedContent<T>? {
+        get {
+            if isReleased.load() {
+                return none
+            }
+
+            return match outcome.withLock({ $0 }) {
+                case .Some(.Ok(let loaded)) => loaded
+                case _                      => none
+            }
+        }
+    }
+
+    /// The asset, once it is loaded; or why it is not.
+    public fn value() async throws(AssetError) -> T {
+        if let task {
+            await task.value
+        }
+
+        if isReleased.load() {
+            throw .Cancelled
+        }
+
+        return try outcome.withLock { $0! }.get().value
+    }
+
+    /// Gives the claim up. Once: whoever does so again has lost count of what
+    /// they hold.
+    public fn release() {
+        precondition(!isReleased.exchange(true), "the handle on '\(address)' was released already")
+        letGo()
+    }
+
+    fn letGo() {
+        task?.cancel()
+        lease.giveBack()
+        outcome.withLock { outcome in
+            if case .Some(.Ok(_)) = outcome {
+                outcome = .Err(.Cancelled)
+            }
+        }
+    }
+
+    deinit {
+        task?.cancel()
+        lease.giveBack()
+    }
+}

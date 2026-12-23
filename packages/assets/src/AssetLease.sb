@@ -1,0 +1,82 @@
+module Assets
+
+import Content
+import Sable.Concurrency
+import Sable.Serialize
+
+// What one load holds: the asset and all it needs, given back once, by
+// whichever is first of a failure and the handle. It is also what gives the
+// references of the asset their values, and of those only what was claimed.
+@immutable
+final class AssetLease: ContentResolver {
+    let claims: Mutex<AssetClaims>
+    let database: ObjectDatabase
+    let held: Mutex<[ObjectId: AssetSlot]>
+    let root: AssetSlot
+
+    // Every address it holds, the asset's last.
+    let addresses: String[]
+
+    let isGivenBack: Atomic<Bool> = Atomic(false)
+    let pairs: (String, AssetSlot)[]
+
+    init(_ entries: CatalogEntry[], _ claims: Mutex<AssetClaims>, _ database: ObjectDatabase) {
+        self.claims = claims
+        self.database = database
+        let pairs = claims.withLock { claims in
+            entries.map { ($0.address, claims.claim($0)) }
+        }
+
+        var held: [ObjectId: AssetSlot] = [:]
+        for (_, slot) in pairs {
+            held[slot.id] = slot
+        }
+
+        self.pairs = pairs
+        self.held = Mutex(held)
+        root = pairs[pairs.count - 1].1
+        addresses = entries.map { $0.address }
+    }
+
+    fn giveBack() {
+        if isGivenBack.exchange(true) {
+            return
+        }
+
+        // What goes with them goes once the lock is open: it may be a lease.
+        let dropped = held.withLock { held in
+            let all = held
+            held = [:]
+            return all
+        }
+
+        claims.withLock { claims in
+            for (address, slot) in pairs {
+                claims.release(address, slot)
+            }
+        }
+
+        _ = dropped
+    }
+
+    fn load<T: Serializable & Sendable>(_ type: T.Type) throws(ContentError) -> LoadedContent<T> {
+        guard let loaded = try whileReading({ () throws(ContentError) in try LoadedContent<T>.load(root.id, by: self) }) else {
+            // Its handle let go of it meanwhile.
+            throw .NotLoaded(id: root.id, type: type.name)
+        }
+
+        return loaded
+    }
+
+    fn resolve(_ id: ObjectId, reading read: (ObjectDatabase) throws(ContentError) -> any AnyLoadedContent) throws(ContentError) -> (any AnyLoadedContent)? {
+        guard let slot = held.withLock({ $0[id] }) else {
+            return none
+        }
+
+        return try slot.load { () throws(ContentError) in try read(database) }
+    }
+
+    deinit {
+        giveBack()
+    }
+}
