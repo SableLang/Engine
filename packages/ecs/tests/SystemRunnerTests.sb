@@ -1,0 +1,526 @@
+module SystemRunnerTests
+
+import Ecs
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Time
+import TestComponents
+import TestSystems
+
+@system
+final class First {
+    let log: Log
+
+    init(_ log: Log) {
+        self.log = log
+    }
+
+    fn update() {
+        log.lines.append("first")
+    }
+
+    deinit {
+        log.lines.append("first gone")
+    }
+}
+
+@system
+final class Second {
+    let log: Log
+
+    init(_ log: Log) {
+        self.log = log
+    }
+
+    fn initialize() {
+        log.lines.append("second starts")
+    }
+
+    fn update() {
+        log.lines.append("second")
+    }
+
+    deinit {
+        log.lines.append("second gone")
+    }
+}
+
+@system(.Input)
+final class Poll {
+    let log: Log
+
+    init(_ log: Log) {
+        self.log = log
+    }
+
+    fn update() {
+        log.lines.append("input")
+    }
+}
+
+@system(after: [CycleB.self])
+final class CycleA {
+    fn update() { }
+}
+
+@system(after: [CycleA.self])
+final class CycleB {
+    fn update() { }
+}
+
+@system
+final class Spawn {
+    let count: Int
+
+    init(_ count: Int) {
+        self.count = count
+    }
+
+    fn update(_ commands: inout CommandBuffer) {
+        for index in 0..<count {
+            commands.add(Health(I32(index)), to: commands.create())
+        }
+    }
+}
+
+@system
+final class Seed {
+    var seen: Int = -1
+
+    fn initialize(_ commands: inout CommandBuffer) {
+        commands.add(Health(7), to: commands.create())
+    }
+
+    fn update(_ living: Query<ReadsHealth>) {
+        seen = living.entityCount
+    }
+}
+
+// Writes, and so must not find its own writes changed.
+@system
+final class Watch {
+    var seen: Int[] = []
+
+    fn update(_ moved: Query<Moved>) {
+        var count = 0
+        moved.forEach { entity, velocity in count += 1 }
+        seen.append(count)
+    }
+}
+
+@query(changed: [Position.self])
+struct NudgedPosition {
+    var position: Position
+}
+
+@system
+final class Nudge {
+    var seen: Int[] = []
+
+    fn update(_ moved: Query<NudgedPosition>) {
+        var count = 0
+        moved.forEach { position in
+            position.x += 1
+            count += 1
+        }
+
+        seen.append(count)
+    }
+}
+
+@test
+fn systemsRunInTheirOrderAndPhasesInTheirs() {
+    var world = World()
+    let log = Log()
+    var runner = SystemRunner()
+    runner.add(First(log))
+    runner.add(Second(log))
+    runner.add(Poll(log))
+    runner.runFrame(in: &world)
+    expect(log.lines == ["second starts", "input", "first", "second"])
+    runner.run(.Update, in: &world)
+    runner.run(.Render, in: &world)
+    expect(log.lines.count == 6)
+}
+
+@test
+fn theLastSystemGoesFirst() {
+    let log = Log()
+    do {
+        var runner = SystemRunner()
+        runner.add(First(log))
+        runner.add(Second(log))
+    }
+
+    expect(log.lines == ["second gone", "first gone"])
+}
+
+@test
+fn theyGoInThatOrderOnceTheyHaveRunToo() {
+    let log = Log()
+    do {
+        var world = World()
+        var runner = SystemRunner()
+        runner.add(First(log))
+        runner.add(Second(log))
+        runner.run(.Update, in: &world)
+    }
+
+    expect(log.lines.suffix(2) == ["second gone", "first gone"])
+}
+
+@test
+fn systemsInACircleEndTheProgramNamed() {
+    expectPanic("SystemRunnerTests.CycleB, then SystemRunnerTests.CycleA") {
+        var world = World()
+        var runner = SystemRunner()
+        runner.add(CycleA())
+        runner.add(CycleB())
+        runner.run(.Update, in: &world)
+    }
+}
+
+@test
+fn aSystemAddedAfterTheFirstPhaseIsRefused() {
+    expectPanic("was added after the systems had run") {
+        var world = World()
+        var runner = SystemRunner()
+        runner.add(MoveSystem())
+        runner.run(.Update, in: &world)
+        runner.add(HealSystem())
+    }
+}
+
+@test
+fn aRunnerKeepsToOneWorld() {
+    expectPanic("in another world") {
+        var world = World()
+        var other = World()
+        var runner = SystemRunner()
+        runner.add(MoveSystem())
+        runner.run(.Update, in: &world)
+        runner.run(.Update, in: &other)
+    }
+}
+
+@test
+fn whatIsRecordedIsDoneWhenThePhaseEnds() {
+    var world = World()
+    var runner = SystemRunner()
+    runner.add(Spawn(3))
+    let seed = Seed()
+    runner.add(seed)
+    runner.run(.Update, in: &world)
+    // What 'initialize' recorded was there, and what 'Spawn' did was not.
+    expect(seed.seen == 1)
+    expect(world.entityCount == 4)
+    runner.run(.Update, in: &world)
+    expect(seed.seen == 4)
+}
+
+@test
+fn whatASystemWroteIsSeenByAChangeFilter() {
+    var world = World()
+    let entity = world.create(Position(0, 0, 0))
+    var runner = SystemRunner()
+    runner.add(MoveSystem())
+    let before = world.version
+    runner.run(.Update, in: &world)
+    expect(entities(&world, QueryDescription().withChanged(Position.self), since: before) == [entity])
+    expect(world.read(Position.self, of: entity).x == 1)
+}
+
+@test
+fn aSystemSeesWhatChangedSinceItsLastTurnWhoeverChangedIt() {
+    var world = World()
+    let entity = world.create(Position(0, 0, 0), Velocity(0, 0, 0))
+    var runner = SystemRunner()
+    let watch = Watch()
+    runner.add(watch)
+    runner.run(.Update, in: &world)
+    runner.run(.Update, in: &world)
+    world.set(Position(1, 0, 0), on: entity)
+    runner.run(.Update, in: &world)
+    runner.run(.Update, in: &world)
+    expect(watch.seen == [1, 0, 1, 0])
+}
+
+// Vixen marks what a whole phase writes with one version, and so misses this.
+@test
+fn aSystemSeesWhatALaterOneOfItsPhaseChanged() {
+    var world = World()
+    _ = world.create(Position(0, 0, 0), Velocity(0, 0, 0))
+    var runner = SystemRunner()
+    let watch = Watch()
+    runner.add(watch)
+    runner.add(MoveSystem())
+    for _ in 0..<3 {
+        runner.run(.Update, in: &world)
+    }
+
+    expect(watch.seen == [1, 1, 1])
+}
+
+@test
+fn aSystemDoesNotSeeItsOwnChanges() {
+    var world = World()
+    _ = world.create(Position(0, 0, 0))
+    var runner = SystemRunner()
+    let nudge = Nudge()
+    runner.add(nudge)
+    for _ in 0..<3 {
+        runner.run(.Update, in: &world)
+    }
+
+    expect(nudge.seen == [1, 0, 0])
+}
+
+// ---- On several threads -----------------------------------------------------
+
+// Who is at a component now: a writer has to be the only one.
+@immutable
+final class Guard {
+    let readers: Atomic<Int> = Atomic(0)
+    let writers: Atomic<Int> = Atomic(0)
+    let mistakes: Atomic<Int> = Atomic(0)
+
+    fn read(_ body: () -> Void) {
+        readers.add(1)
+        if writers.load() != 0 {
+            mistakes.add(1)
+        }
+
+        body()
+        readers.add(-1)
+    }
+
+    fn write(_ body: () -> Void) {
+        if writers.add(1) != 0 || readers.load() != 0 {
+            mistakes.add(1)
+        }
+
+        body()
+        writers.add(-1)
+    }
+}
+
+@immutable
+final class Guards {
+    let position: Guard = Guard()
+    let velocity: Guard = Guard()
+    let health: Guard = Guard()
+}
+
+@system
+final class Integrate {
+    let guards: Guards
+
+    init(_ guards: Guards) {
+        self.guards = guards
+    }
+
+    fn update(_ moving: Query<Moving>, _ time: GameTime) {
+        guards.velocity.read {
+            guards.position.write {
+                moving.parallelForEach { position, velocity in position.x += velocity.x * time.deltaSeconds }
+            }
+        }
+    }
+}
+
+@query
+struct Steered {
+    var velocity: Velocity
+    let health: Health
+}
+
+@system
+final class Steer {
+    let guards: Guards
+
+    init(_ guards: Guards) {
+        self.guards = guards
+    }
+
+    fn update(_ steered: Query<Steered>) {
+        guards.health.read {
+            guards.velocity.write {
+                steered.forEachChunk { velocities, healths in
+                    for i in 0..<velocities.count {
+                        velocities[i].x += F32(healths[i].value % 3) - 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+@query
+struct Ageing {
+    let entity: Entity
+    var health: Health
+}
+
+// Destroys from a parallel loop, and makes from an ordinary one.
+@system
+final class Age {
+    let guards: Guards
+
+    init(_ guards: Guards) {
+        self.guards = guards
+    }
+
+    fn update(_ ageing: Query<Ageing>, _ dying: ParallelCommandBuffer, _ commands: inout CommandBuffer) {
+        guards.health.write {
+            ageing.parallelForEachChunk { index, entities, healths in
+                dying.record(key: index) { buffer in
+                    for i in 0..<entities.count {
+                        healths[i].value -= 1
+                        if healths[i].value < 0 {
+                            buffer.destroy(entities[i])
+                        }
+                    }
+                }
+            }
+        }
+
+        for value in 0..<5 {
+            let made = commands.create()
+            commands.add(Health(I32(value * 7)), to: made)
+            commands.add(Position(F32(value), 0, 0), to: made)
+            if value % 2 == 0 {
+                commands.add(Velocity(1, 0, 0), to: made)
+            }
+        }
+    }
+}
+
+@system
+final class Measure {
+    let guards: Guards
+    var total: F64 = 0
+
+    init(_ guards: Guards) {
+        self.guards = guards
+    }
+
+    fn update(_ places: Query<ReadsPosition>) {
+        guards.position.read {
+            places.forEach { position in total += F64(position.x) }
+        }
+    }
+}
+
+@query
+struct Flagged {
+    var flags: Flags
+}
+
+@system
+final class Flag {
+    fn update(_ flagged: Query<Flagged>) {
+        flagged.forEach { flags in flags.value = flags.value &+ 1 }
+    }
+}
+
+@query
+struct Named2 {
+    var name: Named
+}
+
+// Of a component that holds references, whose counts several threads touch.
+@system
+final class Rename {
+    fn update(_ named: Query<Named2>) {
+        named.forEach { name in name = Named(name.name.count > 20 ? "a" : name.name + "b") }
+    }
+}
+
+@query
+struct ReadsName {
+    let name: Named
+}
+
+@system(.LateUpdate)
+final class CountNames {
+    var letters: Int = 0
+
+    fn update(_ named: Query<ReadsName>) {
+        named.forEach { name in letters += name.name.count }
+    }
+}
+
+@system(.LateUpdate)
+final class CountNamesToo {
+    var letters: Int = 0
+
+    fn update(_ named: Query<ReadsName>) {
+        named.forEach { name in letters += name.name.count }
+    }
+}
+
+// A world's digest after each of some frames, and what was measured.
+fn play(_ threads: Int) -> (U64[], F64, Int) {
+    var world = World()
+    for index in 0..<3000 {
+        let entity = world.create(Health(I32(index % 90)))
+        if index % 2 == 0 {
+            world.add(Position(F32(index), 0, 0), to: entity)
+        }
+
+        if index % 3 == 0 {
+            world.add(Velocity(1, 0, 0), to: entity)
+        }
+
+        if index % 5 == 0 {
+            world.add(Flags(U8(index % 256)), to: entity)
+        }
+
+        if index % 11 == 0 {
+            world.add(Named("n"), to: entity)
+        }
+    }
+
+    let guards = Guards()
+    let measure = Measure(guards)
+    let letters = CountNames()
+    let lettersToo = CountNamesToo()
+    var runner = SystemRunner(threads: threads)
+    runner.add(Integrate(guards))
+    runner.add(Flag())
+    runner.add(Steer(guards))
+    runner.add(Rename())
+    runner.add(measure)
+    runner.add(Age(guards))
+    runner.add(letters)
+    runner.add(lettersToo)
+    var digests: U64[] = []
+    var time = GameTime.zero
+    for _ in 0..<60 {
+        time = time.advanced(by: .milliseconds(16))
+        runner.runFrame(in: &world, at: time)
+        digests.append(WorldDigest.compute(world))
+    }
+
+    expect(guards.position.mistakes.load() + guards.velocity.mistakes.load() + guards.health.mistakes.load() == 0)
+    expect(letters.letters == lettersToo.letters)
+    return (digests, measure.total, letters.letters)
+}
+
+@test
+fn everyNumberOfThreadsGivesTheSameWorldAndConflictsNeverMeet() {
+    let (digests, total, letters) = play(1)
+    expect(Set(digests).count == digests.count, "each frame changes the world")
+    for threads in [2, 3, 4, 8, 0] {
+        let (others, otherTotal, otherLetters) = play(threads)
+        expect(others == digests && otherTotal == total && otherLetters == letters, "\(threads) threads")
+    }
+}
+
+@test
+fn aSystemThatSharesAnObjectRunsAlone() {
+    expect(First.description.access.isAlone)
+    expect(!Integrate.description.access.isAlone, "its guards are for many threads")
+    expect(!Measure.description.access.isAlone, "a number is its own")
+}

@@ -1,0 +1,217 @@
+module Ecs
+
+import Sable.Text
+
+/// Systems in the order they run, phase by phase, with what each has to wait
+/// for: those of its phase it is said to be `after`, and earlier ones it
+/// conflicts with. Any two neither of which waits for the other may run at
+/// once.
+///
+/// The order is the one they were given in but where `before` and `after` say
+/// otherwise. One that names a system that is not in the phase does nothing,
+/// as a program need not have every system; `unsatisfied` says which do.
+///
+/// Vixen's `SystemPlan`, an order worked out from types with no system made,
+/// is this too: nothing here needs one.
+///
+/// ```sable
+/// @component
+/// struct Dust { var grams: F32 }
+///
+/// @query
+/// struct Sweeping { var dust: Dust }
+///
+/// @query
+/// struct Weighing { let dust: Dust }
+///
+/// @system
+/// final class Sweep {
+///     fn update(_ dust: Query<Sweeping>) { }
+/// }
+///
+/// @system(before: [Sweep.self])
+/// final class Weigh {
+///     fn update(_ dust: Query<Weighing>) { }
+/// }
+///
+/// let graph = try! SystemGraph([Sweep.description, Weigh.description])
+/// let nodes = graph.nodes(in: .Update)
+/// assert(nodes.map { $0.description.type } == [Weigh.self, Sweep.self])
+/// assert(nodes[1].dependsOn == [0])
+/// ```
+public struct SystemGraph {
+    /// The `before`s and `after`s that do nothing, a sentence each.
+    public private(set) var unsatisfied: String[] = []
+
+    // By phase, in the order of its cases.
+    var phases: SystemNode[][] = []
+
+    /// The schedule of systems so described, given in the order they were
+    /// added.
+    public init(_ systems: SystemDescription[]) throws(SystemCycle) {
+        for phase in SystemPhase.cases() {
+            var members: Int[] = []
+            for (index, system) in systems.enumerated() {
+                if system.phase == phase {
+                    members.append(index)
+                }
+            }
+
+            let earlier = links(systems, members)
+            phases.append(try SystemGraph.sorted(systems, members, earlier, phase))
+        }
+    }
+
+    /// A phase's systems, in the order they run.
+    public fn nodes(in phase: SystemPhase) -> SystemNode[] => phases[phase as Int]
+
+    /// Every system, in the order of the phases and then their own.
+    public var all: SystemNode[] => phases.flatMap { $0 }
+
+    // For each member, the members said to be before it.
+    mutating fn links(_ systems: SystemDescription[], _ members: Int[]) -> Int[][] {
+        var earlier = Int[][](repeating: [], count: members.count)
+        for (place, index) in members.enumerated() {
+            let system = systems[index]
+            for (label, names) in [("before", system.before), ("after", system.after)] {
+                for named in names {
+                    var isFound = false
+                    for (other, otherIndex) in members.enumerated() where systems[otherIndex].type == named {
+                        isFound = true
+                        if other != place {
+                            if label == "before" {
+                                earlier[other].append(place)
+                            } else {
+                                earlier[place].append(other)
+                            }
+                        }
+                    }
+
+                    if !isFound {
+                        unsatisfied.append(SystemGraph.explain(system, label, named, systems))
+                    }
+                }
+            }
+        }
+
+        return earlier
+    }
+
+    // The two are different mistakes: a system that is nowhere was forgotten
+    // or has another name, and one in another phase is before or after all of
+    // this one already.
+    static fn explain(_ system: SystemDescription, _ label: String, _ named: Type, _ systems: SystemDescription[]) -> String {
+        for other in systems {
+            if other.type == named {
+                return "\(system.name)'s '\(label)' of \(named.name) does nothing: that is in \(other.phase) and this in \(system.phase), and phases have an order already"
+            }
+        }
+
+        return "\(system.name)'s '\(label)' of \(named.name) does nothing: there is no such system here"
+    }
+
+    // The members in an order that has each after those before it, the one
+    // given first wherever there is a choice.
+    static fn sorted(_ systems: SystemDescription[], _ members: Int[], _ earlier: Int[][], _ phase: SystemPhase) throws(SystemCycle) -> SystemNode[] {
+        // Where each member is in the order: -1 until it is.
+        var places = Int[](repeating: -1, count: members.count)
+        var nodes: SystemNode[] = []
+        while nodes.count < members.count {
+            guard let next = (0..<members.count).first(where: { member in
+                places[member] < 0 && earlier[member].allSatisfy { places[$0] >= 0 }
+            }) else {
+                throw SystemCycle(phase: phase, systems: cycle(places, earlier).map { systems[members[$0]].name })
+            }
+
+            let system = systems[members[next]]
+            var dependsOn: Int[] = []
+            for (place, node) in nodes.enumerated() {
+                if system.access.conflicts(with: node.description.access) || earlier[next].contains(where: { places[$0] == place }) {
+                    dependsOn.append(place)
+                }
+            }
+
+            places[next] = nodes.count
+            nodes.append(SystemNode(description: system, dependsOn: dependsOn, index: members[next]))
+        }
+
+        return nodes
+    }
+
+    // Members in a circle, each before the next. Each that has no place waits
+    // for another such, so going from one to what it waits for comes round.
+    static fn cycle(_ places: Int[], _ earlier: Int[][]) -> Int[] {
+        var path: Int[] = []
+        var member = places.firstIndex(of: -1)!
+        while !path.contains(member) {
+            path.append(member)
+            member = earlier[member].first { places[$0] < 0 }!
+        }
+
+        return Int[](path[path.firstIndex(of: member)!...].reversed())
+    }
+
+    /// The graph as Graphviz's DOT.
+    public fn toDot() -> String {
+        let text = TextBuilder()
+        text.appendLine("digraph systems {")
+        text.appendLine("  rankdir=LR;")
+        text.appendLine("  node [shape=box];")
+        for phase in SystemPhase.cases() where !nodes(in: phase).isEmpty {
+            text.appendLine("  subgraph cluster_\(phase) {")
+            text.appendLine("    label=\"\(phase)\";")
+            for node in nodes(in: phase) {
+                text.appendLine("    \"\(phase).\(node.name)\" [label=\"\(node.name)\\n\(node.description.access.debugDescription())\"];")
+            }
+
+            text.appendLine("  }")
+        }
+
+        for (phase, from, to) in edges {
+            text.appendLine("  \"\(phase).\(from)\" -> \"\(phase).\(to)\";")
+        }
+
+        text.appendLine("}")
+        return text.build()
+    }
+
+    /// The graph as Mermaid, which GitHub draws.
+    public fn toMermaid() -> String {
+        let text = TextBuilder()
+        text.appendLine("flowchart LR")
+        for phase in SystemPhase.cases() where !nodes(in: phase).isEmpty {
+            text.appendLine("  subgraph \(phase)")
+            for node in nodes(in: phase) {
+                text.appendLine("    \(SystemGraph.id(phase, node.name))[\(node.name)]")
+            }
+
+            text.appendLine("  end")
+        }
+
+        for (phase, from, to) in edges {
+            text.appendLine("  \(SystemGraph.id(phase, from)) --> \(SystemGraph.id(phase, to))")
+        }
+
+        return text.build()
+    }
+
+    // Mermaid's names have no dots.
+    static fn id(_ phase: SystemPhase, _ name: String) -> String => "\(phase)_" + name.split(separator: '.').joined(separator: "_")
+
+    // Who waits for whom, by name.
+    var edges: (SystemPhase, String, String)[] {
+        get {
+            var found: (SystemPhase, String, String)[] = []
+            for phase in SystemPhase.cases() {
+                let nodes = nodes(in: phase)
+                for node in nodes {
+                    for earlier in node.dependsOn {
+                        found.append((phase, nodes[earlier].name, node.name))
+                    }
+                }
+            }
+
+            return found
+        }
+    }
+}

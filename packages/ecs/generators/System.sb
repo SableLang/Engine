@@ -1,0 +1,167 @@
+module EcsGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// '@system': what a system reads and writes, from the parameters of its
+// 'update', and the call that gives it those (see src/System.sb).
+@generator("system")
+fn system(_ declaration: Declaration, into output: inout Output) {
+    if declaration.keyword != "class" || !declaration.typeParameters.isEmpty {
+        output.error("a system is a class with no generic parameters")
+        return
+    }
+
+    let updates = declaration.methods.filter { $0.name == "update" && !$0.isStatic }
+    let initializes = declaration.methods.filter { $0.name == "initialize" && !$0.isStatic }
+    if updates.isEmpty {
+        output.error("'\(declaration.name)' has no 'update', which is what a system does")
+        return
+    }
+
+    for methods in [updates, initializes] {
+        if methods.count > 1 {
+            output.error("'\(declaration.name)' has more than one '\(methods[1].name)', and only one could be called", at: methods[1].location)
+            return
+        }
+    }
+
+    var queries: String[] = []
+    guard let update = call(updates[0], &queries, &output) else {
+        return
+    }
+
+    var initialize = ""
+    if let method = initializes.first {
+        guard let written = call(method, &queries, &output) else {
+            return
+        }
+
+        initialize = "\n        \(written)\n    "
+    }
+
+    guard let phase = phase(declaration, &output) else {
+        return
+    }
+
+    var arguments = "\(declaration.qualifiedName).self, phase: \(phase)"
+    for label in ["before", "after"] {
+        if let types = declaration.trigger.argument(named: label) {
+            arguments += ", \(label): \(types)"
+        }
+    }
+
+    arguments += ", queries: [\(queries.map { "SystemQuery(\($0).self)" }.joined(separator: ", "))]"
+    let alone = declaration.trigger.argument(named: "alone") ?? (declaration.fields.allSatisfy { isOwn($0.resolved) } ? "false" : "true")
+    arguments += ", alone: \(alone)"
+    let access = declaration.isPublic ? "public " : ""
+    let holder = declaration.qualifiedName.split(separator: '.').joined(separator: "") + "SystemDescription"
+    output.add(file: "\(fileName(declaration)).system.sb", """
+        // The system's description, made once: an extension stores nothing.
+        private enum \(holder) {
+            static let value: SystemDescription = SystemDescription(\(arguments))
+        }
+
+        extension \(declaration.qualifiedName): System {
+            \(access)static var description: SystemDescription => \(holder).value
+
+            \(access)fn initialize(with context: SystemContext) {\(initialize)}
+
+            \(access)fn run(with context: SystemContext) {
+                \(update)
+            }
+        }
+
+        """)
+}
+
+// The phase, the one argument with no label.
+fn phase(_ declaration: Declaration, _ output: inout Output) -> String? {
+    var phase = ".Update"
+    for argument in declaration.trigger.arguments {
+        if argument.label == "" {
+            phase = argument.text
+        } else if !["before", "after", "alone"].contains(argument.label) {
+            output.error("'@system' takes a phase, 'before', 'after' and 'alone', and no '\(argument.label)'")
+            return none
+        }
+    }
+
+    return phase
+}
+
+// The call of a method with what its parameters ask for, the queries among
+// them added to the system's; none where one asks for what there is not.
+fn call(_ method: Member, _ queries: inout String[], _ output: inout Output) -> String? {
+    if method.isAsync || method.isThrowing || !method.typeParameters.isEmpty {
+        output.error("'\(method.name)' cannot be async, throwing or generic: the schedule calls it, and has nowhere to put an error", at: method.location)
+        return none
+    }
+
+    var arguments: String[] = []
+    for parameter in method.parameters {
+        guard let value = argument(parameter, &queries) else {
+            output.error(refusal(parameter), at: parameter.location)
+            return none
+        }
+
+        arguments.append(parameter.label == "" || parameter.label == "_" ? value : "\(parameter.label): \(value)")
+    }
+
+    return "\(method.name)(\(arguments.joined(separator: ", ")))"
+}
+
+fn argument(_ parameter: Parameter, _ queries: inout String[]) -> String? {
+    // A generator is not told whether a method's parameter is 'inout'
+    // (Rikarin/Sable#1713): where this one is not, the compiler refuses the
+    // call written for it.
+    let name = kind(parameter)
+    if name == "CommandBuffer" {
+        return "&context.commands"
+    }
+
+    if name == "GameTime" {
+        return "context.time"
+    }
+
+    if name == "ParallelCommandBuffer" {
+        return "context.parallelCommands"
+    }
+
+    if name == "Query", let (_, row) = parameter.type.splitOnce('<') {
+        queries.append(row.dropLast(1))
+        return "context.query(\(queries.count - 1), \(queries[queries.count - 1]).self)"
+    }
+
+    return none
+}
+
+// Which of this package's types a parameter's is, or "". By how it is written
+// where it does not resolve, as they do not in a snapshot of the generators.
+fn kind(_ parameter: Parameter) -> String {
+    if parameter.resolved.kind != "unresolved" {
+        return parameter.resolved.moduleName == "Ecs" ? parameter.resolved.name : ""
+    }
+
+    let written = parameter.type.hasPrefix("Ecs.") ? parameter.type.dropFirst(4) : parameter.type
+    return written.split(separator: '<')[0]
+}
+
+fn refusal(_ parameter: Parameter) -> String {
+    let name = kind(parameter)
+    if name == "World" {
+        return "a system is given no world, as others run beside it: ask for a 'Query', and record what makes or destroys in an 'inout CommandBuffer'"
+    }
+
+    return "'\(parameter.name)' is a '\(parameter.type)', and a system can be given a 'Query', an 'inout CommandBuffer', a 'ParallelCommandBuffer' or a 'GameTime'"
+}
+
+// Whether what a field holds is the system's alone, or may be used by several
+// at once.
+fn isOwn(_ type: TypeRef) -> Bool {
+    if ["array", "optional", "dictionary", "tuple"].contains(type.kind) {
+        return type.arguments.allSatisfy { isOwn($0) }
+    }
+
+    return type.conforms(to: "Sendable")
+}

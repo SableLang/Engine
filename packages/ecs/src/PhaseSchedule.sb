@@ -1,0 +1,104 @@
+module Ecs
+
+import Sable.Concurrency
+
+// A phase's systems, and how they are run.
+final class PhaseSchedule {
+    let systems: (any System)[]
+    let contexts: SystemContext[]
+
+    // For each, how many it waits for, and who waits for it.
+    let waiting: Int[]
+    let followers: Int[][]
+
+    // Whether each waits for the one before, so that there is nothing to run
+    // at once.
+    let isChain: Bool
+
+    let state: Mutex<ReadyNodes> = Mutex(ReadyNodes())
+    let hasReady: Condition = Condition()
+
+    init(_ nodes: SystemNode[], _ registered: (any System)[]) {
+        systems = nodes.map { registered[$0.index] }
+        contexts = nodes.map { SystemContext($0.description) }
+        waiting = nodes.map { $0.dependsOn.count }
+        var followers = Int[][](repeating: [], count: nodes.count)
+        var isChain = true
+        for (place, node) in nodes.enumerated() {
+            isChain = isChain && (place == 0 || node.dependsOn.contains(place - 1))
+            for earlier in node.dependsOn {
+                followers[earlier].append(place)
+            }
+        }
+
+        self.followers = followers
+        self.isChain = isChain
+    }
+
+    fn initialize(_ world: inout World, at time: GameTime) {
+        for (place, system) in systems.enumerated() {
+            contexts[place].begin(&world, version: world.advanceVersion(), at: time)
+            system.initialize(with: contexts[place])
+        }
+    }
+
+    fn playback(into world: inout World) {
+        for context in contexts {
+            context.playback(into: &world)
+        }
+    }
+
+    fn run(_ world: inout World, at time: GameTime, threads: Int) {
+        // A version each, in their order: a system that looks for what was
+        // written since its last turn finds what those after it wrote, and
+        // not what it did itself.
+        for context in contexts {
+            context.begin(&world, version: world.advanceVersion(), at: time)
+        }
+
+        // Another for what is written once they have run.
+        _ = world.advanceVersion()
+        if isChain || threads == 1 {
+            for (place, system) in systems.enumerated() {
+                system.run(with: contexts[place])
+            }
+        } else {
+            runTogether(threads)
+        }
+
+        for context in contexts {
+            context.end()
+        }
+
+        // Only now, in the phase's order whatever order they ran in: these
+        // move entities, which nothing may be going through.
+        playback(into: &world)
+    }
+
+    // Each turn of the loop runs one system, the first that may. Where there
+    // is none, another thread has one that some system waits for, and a turn
+    // waits for it to end.
+    fn runTogether(_ threads: Int) {
+        let waiting = waiting
+        state.withLock { state in
+            state.ready.removeAll()
+            state.waiting = waiting
+            for place in 0..<waiting.count {
+                if waiting[place] == 0 {
+                    state.ready.append(place)
+                }
+            }
+        }
+
+        unsafe {
+            // Each is one thread's at a time, but not always the same one's.
+            Runtime.share(self)
+            parallelFor(0..<systems.count, degree: threads) { _ in
+                let place = state.withLock(when: hasReady, { !$0.ready.isEmpty }) { $0.take() }
+                systems[place].run(with: contexts[place])
+                state.withLock { $0.finish(followers[place]) }
+                hasReady.notifyAll()
+            }
+        }
+    }
+}

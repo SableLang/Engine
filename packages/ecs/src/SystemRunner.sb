@@ -1,0 +1,106 @@
+module Ecs
+
+/// A world's systems, run a phase at a time: at once where what they read and
+/// write allows it (`SystemGraph`), and with the same result as one after
+/// another, on however many threads.
+///
+/// When a phase ends every system has, and then what they recorded in their
+/// command buffers is done, in their order. What a system wrote directly is
+/// seen by those after it at once.
+///
+/// How often a phase runs in a frame is the frame loop's to say
+/// (`EngineLoop`, in the package `engine`). A system cannot run a phase
+/// itself, having neither the runner nor the world, which Vixen has to refuse
+/// as it runs.
+///
+/// ```sable
+/// @component
+/// struct Wax { var grams: F32 }
+///
+/// @query
+/// struct Burning { var wax: Wax }
+///
+/// @system
+/// final class Flame {
+///     fn update(_ candles: Query<Burning>) {
+///         candles.forEach { wax in wax.grams -= 1 }
+///     }
+/// }
+///
+/// var world = World()
+/// let candle = world.create(Wax(grams: 10))
+/// var systems = SystemRunner()
+/// systems.add(Flame())
+/// systems.runFrame(in: &world)
+/// systems.runFrame(in: &world)
+/// assert(world.read(Wax.self, of: candle).grams == 8)
+/// ```
+@noncopy
+public struct SystemRunner {
+    /// How many threads a phase's systems run on at most; 0 for as many as
+    /// there are workers.
+    public let threads: Int
+    let registered: RegisteredSystems = RegisteredSystems()
+
+    // The world it was first run with: what its systems have seen is of that.
+    var worldId: U32 = 0
+
+    public init(threads: Int = 0) {
+        precondition(threads >= 0, "systems cannot run on \(threads) threads")
+        self.threads = threads
+    }
+
+    /// Adds a system, before any has run.
+    public mutating fn add<S: System>(_ system: S) {
+        if !registered.schedules.isEmpty {
+            fatalError("\(S.description.name) was added after the systems had run: the schedule is made by then")
+        }
+
+        registered.systems.append(system)
+        registered.descriptions.append(S.description)
+    }
+
+    /// The order the systems run in, and what they wait for.
+    public fn graph() throws(SystemCycle) -> SystemGraph => try SystemGraph(registered.descriptions)
+
+    /// Makes the schedule and calls each system's `initialize`, in the order
+    /// they run, then does what those recorded. The first `run` does it if
+    /// nothing has. Systems said to run in a circle end the program, named;
+    /// `graph` gives that as an error.
+    public mutating fn initialize(in world: inout World, at time: GameTime = .zero) {
+        if !registered.schedules.isEmpty {
+            return
+        }
+
+        worldId = world.id
+        registered.schedule()
+        for schedule in registered.schedules {
+            schedule.initialize(&world, at: time)
+        }
+
+        _ = world.advanceVersion()
+        for schedule in registered.schedules {
+            schedule.playback(into: &world)
+        }
+    }
+
+    /// Runs the systems of a phase, and does what they recorded.
+    public mutating fn run(_ phase: SystemPhase, in world: inout World, at time: GameTime = .zero) {
+        initialize(in: &world, at: time)
+        precondition(world.id == worldId, "these systems were first run in another world")
+        let schedule = registered.schedules[phase as Int]
+        if schedule.systems.isEmpty {
+            return
+        }
+
+        schedule.run(&world, at: time, threads: threads)
+    }
+
+    /// Runs every phase once, in order: for tests and tools, as a frame has
+    /// fixed steps to count.
+    public mutating fn runFrame(in world: inout World, at time: GameTime = .zero) {
+        for phase in SystemPhase.cases() {
+            run(phase, in: &world, at: time)
+        }
+    }
+}

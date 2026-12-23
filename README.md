@@ -31,10 +31,9 @@ order it has to happen.
 
 A package is what a game or a server can leave out. This is the whole list,
 as decided in [#2](https://github.com/SableLang/Engine/issues/2); a package is
-made when its issue starts. So far there is `ecs`, which has yet to get its
-systems ([#11](https://github.com/SableLang/Engine/issues/11)), and
-`engine-pins`, which is not for programs: it pins the four repositories above
-and tries each with a test. None is published (`publish: false` in each
+made when its issue starts. So far there are `ecs`; `engine`, which has only
+the frame loop; and `engine-pins`, which is not for programs: it pins the four
+repositories above and tries each with a test. None is published (`publish: false` in each
 `package.sb`).
 
 - **The core never needs a feature.** A feature built on another one says so.
