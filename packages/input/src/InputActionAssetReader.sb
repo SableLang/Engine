@@ -1,0 +1,293 @@
+module Input
+
+import Sable.Serialize.Yaml
+
+/// Reads a `.vxinput`: YAML, whose keys are read whatever their case.
+///
+/// One bad entry costs that entry: it is left out and said, so that an author
+/// sees everything wrong at once, and a game runs with the rest. An asset of a
+/// newer version is read too, and that is said.
+///
+/// ```yaml
+/// name: Game
+/// maps:
+///   - name: Player
+///     actions:
+///       - name: Move
+///         type: value              # button, value or passThrough
+///         controlType: vector2     # button, axis or vector2
+///         bindings:
+///           - path: <Gamepad>/leftStick
+///             groups: Gamepad
+///             processors: stickDeadzone(min=0.125,max=0.925)
+///           - composite: axis1D    # axis1D, vector2 or buttonWithModifiers
+///             parts:
+///               - part: negative
+///                 path: <Keyboard>/a
+///               - part: positive
+///                 path: <Keyboard>/d
+/// controlSchemes:
+///   - name: Gamepad
+///     devices:
+///       - gamepad
+/// ```
+///
+/// ```sable
+/// let result = InputActionAssetReader.read("name: Game\nmaps:\n  - name: Player\n    actions:\n      - name: Jump\n")
+/// assert(result.succeeded && result.asset!.maps[0].actions[0].name == "Jump")
+/// ```
+public struct InputActionAssetReader {
+    var diagnostics: InputAssetDiagnostic[] = []
+
+    init() { }
+
+    /// Reads a text. An asset that gives itself no name has `name`.
+    public static fn read(_ text: String, name: String = "InputActions") -> InputAssetReadResult {
+        var reader = InputActionAssetReader()
+        let root: YamlNode
+        do {
+            root = try Yaml.parse(text)
+        } catch {
+            return InputAssetReadResult(asset: none, diagnostics: [InputAssetDiagnostic(error.reason, line: error.line, column: error.column)])
+        }
+
+        if root.type != .Mapping {
+            reader.report("a .vxinput is a mapping of fields", root)
+            return InputAssetReadResult(asset: none, diagnostics: reader.diagnostics)
+        }
+
+        let version = reader.readVersion(root)
+        let maps = reader.readMaps(root)
+        let schemes = reader.readSchemes(root)
+        let asset = InputActionAssetData(value(root, "name") ?? name, maps, controlSchemes: schemes, version: version)
+        return InputAssetReadResult(asset: asset, diagnostics: reader.diagnostics)
+    }
+
+    mutating fn readVersion(_ root: YamlNode) -> Int {
+        guard let node = field(root, "version"), let text = value(root, "version") else {
+            return InputActionAssetData.currentVersion
+        }
+
+        guard let version = try? Int.parse(text) else {
+            report("'\(text)' is not a version number", node)
+            return InputActionAssetData.currentVersion
+        }
+
+        if version > InputActionAssetData.currentVersion {
+            report("this asset is version \(version), of a newer editor, and this program knows \(InputActionAssetData.currentVersion)", node)
+        }
+
+        return version
+    }
+
+    mutating fn readMaps(_ root: YamlNode) -> InputActionMapData[] {
+        var maps: InputActionMapData[] = []
+        if field(root, "maps") == none {
+            report("the asset has no 'maps', and binds nothing", root)
+        }
+
+        for entry in items(root, "maps") {
+            if let name = readName(entry, "action map", taken: maps.map { $0.name }) {
+                if field(entry, "actions") == none {
+                    report("the action map '\(name)' has no 'actions'", entry)
+                }
+
+                maps.append(InputActionMapData(name, readActions(entry)))
+            }
+        }
+
+        return maps
+    }
+
+    mutating fn readActions(_ map: YamlNode) -> InputActionData[] {
+        var actions: InputActionData[] = []
+        for entry in items(map, "actions") {
+            if let name = readName(entry, "action", taken: actions.map { $0.name }) {
+                let type = readChoice(entry, "type", "'button', 'value' or 'passThrough'") { InputActionType.named($0) } ?? .Button
+                // Most that is not a button is one axis; what gives two says so.
+                let controlType = readChoice(entry, "controlType", "'button', 'axis' or 'vector2'") { InputControlType.named($0) } ?? (type == .Button ? .Button : .Axis)
+                actions.append(InputActionData(name, type: type, controlType: controlType, bindings: readBindings(entry, name, controlType)))
+            }
+        }
+
+        return actions
+    }
+
+    // An action without any is no mistake: a player may be the one to bind it.
+    mutating fn readBindings(_ action: YamlNode, _ name: String, _ controlType: InputControlType) -> InputBindingData[] {
+        var bindings: InputBindingData[] = []
+        for entry in items(action, "bindings") {
+            if !isMapping(entry, "a binding is a mapping with a 'path' or a 'composite'") {
+                continue
+            }
+
+            var binding = InputBindingData(
+                value(entry, "path") ?? "",
+                name: value(entry, "name"),
+                groups: value(entry, "groups"),
+                interactions: value(entry, "interactions"),
+                processors: value(entry, "processors"))
+            if value(entry, "composite") != none {
+                guard let composite = readChoice(entry, "composite", "'axis1D', 'vector2' or 'buttonWithModifiers'", { InputCompositeKind.named($0) }) else {
+                    continue
+                }
+
+                binding.path = ""
+                binding.composite = composite
+                binding.parts = readParts(entry, name, composite)
+                if binding.parts.isEmpty {
+                    continue
+                }
+
+                if composite == .Vector2 && controlType != .Vector2 {
+                    report("'\(name)' is bound to a vector2 composite, and its controlType is not vector2: only left and right would be read", entry)
+                }
+            } else if binding.path.isEmpty {
+                report("a binding of '\(name)' has neither a 'path' nor a 'composite'", entry)
+                continue
+            }
+
+            bindings.append(binding)
+        }
+
+        return bindings
+    }
+
+    mutating fn readParts(_ binding: YamlNode, _ action: String, _ composite: InputCompositeKind) -> InputBindingPartData[] {
+        var parts: InputBindingPartData[] = []
+        if field(binding, "parts") == none {
+            report("a composite binding of '\(action)' has no 'parts'", binding)
+            return parts
+        }
+
+        let known = composite.parts.map { "'" + "\($0)".asciiLowercased() + "'" }.joined(separator: ", ")
+        for entry in items(binding, "parts") {
+            if !isMapping(entry, "a part of a composite is a mapping with a 'part' and a 'path'") {
+                continue
+            }
+
+            guard let name = value(entry, "part"), let path = value(entry, "path") else {
+                report("a part of a composite needs both a 'part' and a 'path'", entry)
+                continue
+            }
+
+            guard let part = InputCompositePart.named(name), composite.parts.contains(part) else {
+                report("'\(name)' is no part of this composite, which has \(known)", entry)
+                continue
+            }
+
+            parts.append(InputBindingPartData(part, path, processors: value(entry, "processors")))
+        }
+
+        for part in composite.parts {
+            if !parts.contains(where: { $0.part == part }) {
+                report("a composite binding of '\(action)' has no '\("\(part)".asciiLowercased())' part", binding)
+            }
+        }
+
+        return parts
+    }
+
+    mutating fn readSchemes(_ root: YamlNode) -> InputControlSchemeData[] {
+        var schemes: InputControlSchemeData[] = []
+        for entry in items(root, "controlSchemes") {
+            if let name = readName(entry, "control scheme", taken: schemes.map { $0.name }) {
+                if field(entry, "devices") == none {
+                    report("the control scheme '\(name)' has no 'devices', so nothing chooses it", entry)
+                }
+
+                schemes.append(InputControlSchemeData(name, readDevices(entry)))
+            }
+        }
+
+        return schemes
+    }
+
+    mutating fn readDevices(_ scheme: YamlNode) -> InputDeviceRequirementData[] {
+        var devices: InputDeviceRequirementData[] = []
+        for entry in items(scheme, "devices") {
+            let name = entry.text ?? value(entry, "device") ?? ""
+            if let device = InputDeviceKind.named(name) {
+                let optional = value(entry, "optional") ?? ""
+                devices.append(InputDeviceRequirementData(device, isOptional: optional.equalsIgnoringAsciiCase("true") || optional.equalsIgnoringAsciiCase("yes")))
+            } else {
+                report("'\(name)' is not a device: it is 'keyboard', 'mouse', 'gamepad' or 'touch'", entry)
+            }
+        }
+
+        return devices
+    }
+
+    // An entry's name, if it has one that is not taken.
+    mutating fn readName(_ entry: YamlNode, _ what: String, taken: String[]) -> String? {
+        if !isMapping(entry, "an \(what) is a mapping with a 'name'") {
+            return none
+        }
+
+        guard let name = value(entry, "name") else {
+            report("this \(what) has no 'name'", entry)
+            return none
+        }
+
+        if taken.contains(where: { $0.equalsIgnoringAsciiCase(name) }) {
+            report("there already is an \(what) called '\(name)' here", entry)
+            return none
+        }
+
+        return name
+    }
+
+    // One of a few words; none where the field is not there, or is another.
+    mutating fn readChoice<T>(_ entry: YamlNode, _ key: String, _ words: String, _ named: (String) -> T?) -> T? {
+        guard let text = value(entry, key), let node = field(entry, key) else {
+            return none
+        }
+
+        guard let choice = named(text) else {
+            report("'\(text)' is no \(key): it is \(words)", node)
+            return none
+        }
+
+        return choice
+    }
+
+    // The elements of a list. A key with nothing under it is an empty one: an
+    // editor writes that.
+    mutating fn items(_ entry: YamlNode, _ key: String) -> YamlNode[] {
+        guard let node = field(entry, key) else {
+            return []
+        }
+
+        if node.type != .Sequence && !(node.text ?? "?").isEmpty {
+            report("'\(key)' is a list", node)
+        }
+
+        return node.resolved.items
+    }
+
+    mutating fn isMapping(_ entry: YamlNode, _ otherwise: String) -> Bool {
+        if entry.type != .Mapping {
+            report(otherwise, entry)
+            return false
+        }
+
+        return true
+    }
+
+    mutating fn report(_ message: String, _ node: YamlNode) {
+        diagnostics.append(InputAssetDiagnostic(message, line: node.line, column: node.column))
+    }
+
+    static fn field(_ entry: YamlNode, _ key: String) -> YamlNode? {
+        return entry.resolved.entries.first { ($0.key.text ?? "").equalsIgnoringAsciiCase(key) }?.value
+    }
+
+    // A scalar's text; none where there is no such field, or nothing in it.
+    static fn value(_ entry: YamlNode, _ key: String) -> String? {
+        guard let node = field(entry, key), let text = node.text, !node.isNull && !text.isEmpty else {
+            return none
+        }
+
+        return text
+    }
+}

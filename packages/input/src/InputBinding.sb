@@ -1,0 +1,190 @@
+module Input
+
+import Sable.Math.Geometry
+
+/// One way to do an action, with what a player put in its place.
+///
+/// ```sable
+/// let text = "name: G\nmaps:\n  - name: P\n    actions:\n      - name: A\n        bindings:\n          - path: <Gamepad>/leftStick\n            groups: Gamepad\n"
+/// let binding = try! InputActions.load(text).action("P/A")!.bindings[0]
+/// assert(binding.controls == [.Gamepad(.LeftStickX, pad: 0), .Gamepad(.LeftStickY, pad: 0)])
+/// assert(binding.belongs(to: "gamepad") && !binding.belongs(to: "Keyboard"))
+/// ```
+public final class InputBinding {
+    let processors: (any InputProcessor)[]
+    let interactions: (any InputInteraction)[]
+    var path: InputControlPath?
+
+    // Where each interaction is: .Waiting, .Started or .Performed.
+    var phases: InputActionPhase[]
+
+    /// What the asset says.
+    public let data: InputBindingData
+
+    /// The controls of a composite; none of one that is not.
+    public let parts: InputBindingPart[]
+
+    /// The control schemes it is of; every one where there are none.
+    public let groups: String[]
+
+    /// The path in place of the asset's, or none; an empty one is no control.
+    public private(set) var overridePath: String? = none
+
+    init(_ data: InputBindingData, _ type: InputActionType, _ terms: InputTerms, unknown: inout String[]) {
+        self.data = data
+        processors = terms.makeProcessors(data.processors, unknown: &unknown)
+        let named = terms.makeInteractions(data.interactions, unknown: &unknown)
+        interactions = named.isEmpty ? [InputBinding.interaction(of: type)] : named
+        phases = InputActionPhase[](repeating: .Waiting, count: interactions.count)
+        var parts: InputBindingPart[] = []
+        for part in data.parts {
+            parts.append(InputBindingPart(part, terms, unknown: &unknown))
+        }
+
+        self.parts = parts
+        groups = (data.groups ?? "").split(separator: ';').map { $0.trimmed() }.filter { !$0.isEmpty }
+        path = InputControlPath.parse(data.path)
+    }
+
+    /// Whether it is made of parts.
+    public var isComposite: Bool => data.composite != none
+
+    /// The path it goes by; empty for a composite.
+    public var effectivePath: String => overridePath ?? data.path
+
+    /// Every control it reads: none where its path is of none.
+    public var controls: InputControl[] {
+        get {
+            if isComposite {
+                return parts.compactMap { $0.control }
+            }
+
+            guard let path else {
+                return []
+            }
+
+            return path.y.map { [path.x, $0] } ?? [path.x]
+        }
+    }
+
+    /// Whether it is read under a control scheme, or with none chosen.
+    public fn belongs(to scheme: String?) -> Bool {
+        guard let scheme else {
+            return true
+        }
+
+        for group in groups {
+            if group.equalsIgnoringAsciiCase(scheme) {
+                return true
+            }
+        }
+
+        return groups.isEmpty
+    }
+
+    fn overridePath(with path: String?) {
+        overridePath = path
+        self.path = InputControlPath.parse(effectivePath)
+    }
+
+    fn read(_ devices: InputDeviceSet, _ gamepadSlot: Int, dimensions: Int) -> Vector2 {
+        var value = Vector2.zero
+        if let composite = data.composite {
+            value = readParts(composite, devices, gamepadSlot)
+        } else if let path {
+            value.x = devices.value(of: path.x, gamepadSlot: gamepadSlot)
+            if let y = path.y {
+                value.y = devices.value(of: y, gamepadSlot: gamepadSlot)
+            }
+        }
+
+        for index in 0..<processors.count {
+            value = processors[index].process(value, dimensions: dimensions)
+        }
+
+        return value
+    }
+
+    fn process(_ sample: InputInteractionSample) -> InputInteractionResult {
+        var result = InputInteractionResult.None
+        for index in 0..<interactions.count {
+            let one = interactions[index].process(sample)
+            result = result | one
+            if one.contains(.Canceled) {
+                phases[index] = .Waiting
+            } else if one.contains(.Performed) {
+                phases[index] = .Performed
+            } else if one.contains(.Started) {
+                phases[index] = .Started
+            }
+
+            // A tap is performed when it is let go of, and is over with that.
+            if phases[index] == .Performed && sample.magnitude == 0 {
+                phases[index] = .Waiting
+            }
+        }
+
+        return result
+    }
+
+    // Whether any of its interactions has begun and not ended.
+    var isUnderWay: Bool {
+        get {
+            for phase in phases {
+                if phase != .Waiting {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    fn reset() {
+        for index in 0..<interactions.count {
+            interactions[index].reset()
+            phases[index] = .Waiting
+        }
+    }
+
+    fn readParts(_ composite: InputCompositeKind, _ devices: InputDeviceSet, _ gamepadSlot: Int) -> Vector2 {
+        return match composite {
+            case .Axis1D => Vector2(part(.Positive, devices, gamepadSlot) - part(.Negative, devices, gamepadSlot), 0)
+            // Down is positive, as on the sticks and the screen.
+            case .Vector2 => Vector2(
+                part(.Right, devices, gamepadSlot) - part(.Left, devices, gamepadSlot),
+                part(.Down, devices, gamepadSlot) - part(.Up, devices, gamepadSlot))
+            case .ButtonWithModifiers => Vector2(areModifiersHeld(devices, gamepadSlot) ? part(.Button, devices, gamepadSlot) : 0, 0)
+        }
+    }
+
+    fn areModifiersHeld(_ devices: InputDeviceSet, _ gamepadSlot: Int) -> Bool {
+        for part in parts {
+            if part.data.part == .Modifier && part.read(devices, gamepadSlot) < InputAction.pressPoint {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // From 0 to 1. Of two controls for one part, the one further from rest.
+    fn part(_ wanted: InputCompositePart, _ devices: InputDeviceSet, _ gamepadSlot: Int) -> F32 {
+        var most: F32 = 0
+        for part in parts {
+            if part.data.part == wanted {
+                most = most.maximum(part.read(devices, gamepadSlot)).minimum(1)
+            }
+        }
+
+        return most
+    }
+
+    static fn interaction(of type: InputActionType) -> any InputInteraction {
+        return match type {
+            case .Button      => PressInteraction()
+            case .Value       => ValueInteraction()
+            case .PassThrough => ValueInteraction()
+        }
+    }
+}

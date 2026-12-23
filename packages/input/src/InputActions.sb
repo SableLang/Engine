@@ -1,0 +1,326 @@
+module Input
+
+import Sable.Time
+
+/// The actions of a `.vxinput`, running: for one player, whose gamepad is the
+/// one in `gamepadSlot`. Each player of several has their own.
+///
+/// ```sable
+/// import Sable.Time
+///
+/// let actions = try! InputActions.load("name: G\nmaps:\n  - name: Player\n    actions:\n      - name: Fire\n        bindings:\n          - path: <Mouse>/left\n")
+/// actions.enable()
+/// let fire = actions.action("Player/Fire")!
+/// let listener = fire.listen(for: .Performed) { _ in print("bang") }
+/// let devices = InputDeviceSet()
+/// devices.submitMouseButton(.Primary, isDown: true)
+/// actions.update(devices, at: .zero)
+/// assert(fire.wasPerformedThisFrame)
+/// ```
+public final class InputActions {
+    /// What the asset says.
+    public let data: InputActionAssetData
+
+    /// What was wrong with it. It runs without what that was.
+    public let diagnostics: InputAssetDiagnostic[]
+
+    /// Its maps, in the asset's order.
+    public let maps: InputActionMap[]
+
+    /// Its control schemes, in the asset's order.
+    public let controlSchemes: InputControlScheme[]
+
+    /// Which gamepad is read, by its slot in `InputDeviceSet.gamepads`, where
+    /// a binding does not say.
+    public var gamepadSlot: Int = 0
+
+    /// The scheme whose bindings are read. With none, all are.
+    public private(set) var activeControlScheme: InputControlScheme? = none
+
+    /// Whether `update` chooses the scheme by the device used last.
+    public var autoSwitchControlSchemes: Bool = false
+
+    /// Told when another scheme is chosen.
+    public var onControlSchemeChanged: ((InputControlScheme?) -> Void)? = none
+
+    /// The actions of an asset, all off. `terms` has the processors and
+    /// interactions a game adds.
+    public convenience init(_ data: InputActionAssetData, terms: InputTerms = InputTerms()) {
+        self.init(data, terms, [])
+    }
+
+    init(_ data: InputActionAssetData, _ terms: InputTerms, _ found: InputAssetDiagnostic[]) {
+        self.data = data
+        var diagnostics = found
+        var maps: InputActionMap[] = []
+        for map in data.maps {
+            maps.append(InputActionMap(map, terms, &diagnostics))
+        }
+
+        self.maps = maps
+        self.diagnostics = diagnostics
+        controlSchemes = data.controlSchemes.map { InputControlScheme(data: $0) }
+    }
+
+    /// The actions of a `.vxinput`'s text, all off. Throws where it is none at
+    /// all; what else is wrong is in `diagnostics`.
+    public static fn load(_ text: String, name: String = "InputActions", terms: InputTerms = InputTerms()) throws(InputAssetError) -> InputActions {
+        let result = InputActionAssetReader.read(text, name: name)
+        guard let data = result.asset else {
+            throw InputAssetError(name, result.diagnostics)
+        }
+
+        return InputActions(data, terms, result.diagnostics)
+    }
+
+    /// The asset's name.
+    public var name: String => data.name
+
+    /// The map of a name, whatever the case.
+    public fn map(_ name: String) -> InputActionMap? {
+        return maps.first { $0.name.equalsIgnoringAsciiCase(name) }
+    }
+
+    /// The map of a name, or an error that says there is none: for typed
+    /// access, which cannot do without.
+    public fn requireMap(_ name: String) throws(InputAssetError) -> InputActionMap {
+        guard let found = map(name) else {
+            throw InputAssetError(self.name, [InputAssetDiagnostic("there is no action map '\(name)'")])
+        }
+
+        return found
+    }
+
+    /// The action of a path, `Player/Jump`, whatever the case, or the first of
+    /// a name alone.
+    public fn action(_ path: String) -> InputAction? {
+        for map in maps {
+            for action in map.actions {
+                if action.path.equalsIgnoringAsciiCase(path) {
+                    return action
+                }
+            }
+        }
+
+        for map in maps {
+            if let found = map.action(path) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// Turns every map on.
+    public fn enable() {
+        for map in maps {
+            map.enable()
+        }
+    }
+
+    /// Turns every map off.
+    public fn disable() {
+        for map in maps {
+            map.disable()
+        }
+    }
+
+    /// Reads the devices, once a frame, and tells the listeners. `time` is that
+    /// of the frame, from any start: a game's own, so that a hold waits while
+    /// it is paused, or not.
+    public fn update(_ devices: InputDeviceSet, at time: Duration) {
+        if autoSwitchControlSchemes {
+            followDevice(devices)
+        }
+
+        let scheme = activeControlScheme?.name
+        for index in 0..<maps.count {
+            maps[index].update(devices, gamepadSlot, time, scheme)
+        }
+    }
+
+    /// Chooses a scheme by its name, whatever the case, or none. False where
+    /// there is no such scheme.
+    @discardable
+    public fn setControlScheme(_ name: String?) -> Bool {
+        guard let name else {
+            choose(none)
+            return true
+        }
+
+        guard let scheme = controlSchemes.first(where: { $0.name.equalsIgnoringAsciiCase(name) }) else {
+            return false
+        }
+
+        choose(scheme)
+        return true
+    }
+
+    /// The bindings that have a control, but for those of `except`: of one
+    /// scheme, or of any with none given. The gamepad in `gamepadSlot` is the
+    /// one a binding means that names none.
+    public fn conflicts(with control: InputControl, except: InputAction? = none, scheme: String? = none) -> InputBindingConflict[] {
+        let wanted = own(control)
+        var found: InputBindingConflict[] = []
+        for map in maps {
+            for action in map.actions {
+                if let except, except === action {
+                    continue
+                }
+
+                for (index, binding) in action.bindings.enumerated() {
+                    if !binding.belongs(to: scheme) {
+                        continue
+                    }
+
+                    if !binding.isComposite && binding.controls.contains(where: { own($0) == wanted }) {
+                        found.append(InputBindingConflict(action: action, bindingIndex: index, partIndex: none, control: control))
+                    }
+
+                    for (partIndex, part) in binding.parts.enumerated() {
+                        if let bound = part.control, own(bound) == wanted {
+                            found.append(InputBindingConflict(action: action, bindingIndex: index, partIndex: partIndex, control: control))
+                        }
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// What a player changed, as a text to keep: a line for each,
+    /// `Player/Jump[0]=<Keyboard>/j`, with the part of a composite after the
+    /// binding. Empty where nothing was.
+    ///
+    /// ```sable
+    /// let actions = try! InputActions.load("name: G\nmaps:\n  - name: P\n    actions:\n      - name: Jump\n        bindings:\n          - path: <Keyboard>/space\n")
+    /// actions.action("P/Jump")!.overrideBinding(0, path: "<Keyboard>/j")
+    /// let saved = actions.saveBindingOverrides()
+    /// assert(saved == "P/Jump[0]=<Keyboard>/j\n")
+    /// actions.removeBindingOverrides()
+    /// assert(actions.loadBindingOverrides(saved) == 1)
+    /// ```
+    public fn saveBindingOverrides() -> String {
+        var text = ""
+        for map in maps {
+            for action in map.actions {
+                for (index, binding) in action.bindings.enumerated() {
+                    if let path = binding.overridePath {
+                        text += "\(action.path)[\(index)]=\(path)\n"
+                    }
+
+                    for (partIndex, part) in binding.parts.enumerated() {
+                        if let path = part.overridePath {
+                            text += "\(action.path)[\(index)][\(partIndex)]=\(path)\n"
+                        }
+                    }
+                }
+            }
+        }
+
+        return text
+    }
+
+    /// Puts back what `saveBindingOverrides` gave, and says how many lines of
+    /// it. One for what the asset no longer has, or for no control there is,
+    /// is passed over: a renamed action does not cost a player the rest.
+    @discardable
+    public fn loadBindingOverrides(_ text: String) -> Int {
+        var count = 0
+        for line in text.split(separator: '\n') {
+            if !line.trimmedStart().hasPrefix("#"), let (target, path) = line.splitLastOnce("]=") {
+                if load(target, path.trimmed()) {
+                    count += 1
+                }
+            }
+        }
+
+        return count
+    }
+
+    /// Goes back to what the asset says.
+    public fn removeBindingOverrides() {
+        for map in maps {
+            for action in map.actions {
+                action.removeBindingOverrides()
+            }
+        }
+    }
+
+    // 'Player/Move[0][2' and a path.
+    fn load(_ target: String, _ path: String) -> Bool {
+        if !path.isEmpty && InputControlPath.parse(path) == none {
+            return false
+        }
+
+        guard let (before, last) = target.trimmed().splitLastOnce('['), let lastIndex = try? Int.parse(last) else {
+            return false
+        }
+
+        if let whole = action(before) {
+            return load(whole, lastIndex, none, path)
+        }
+
+        guard let (name, first) = before.splitLastOnce('['), let index = try? Int.parse(first.dropLast(1)), let action = action(name) else {
+            return false
+        }
+
+        return load(action, index, lastIndex, path)
+    }
+
+    fn load(_ action: InputAction, _ index: Int, _ part: Int?, _ path: String) -> Bool {
+        if index < 0 || index >= action.bindings.count {
+            return false
+        }
+
+        if let part, part < 0 || part >= action.bindings[index].parts.count {
+            return false
+        }
+
+        action.overrideBinding(index, part: part, path: path)
+        return true
+    }
+
+    // The control as a binding of this player's names it: their own pad by no
+    // number.
+    fn own(_ control: InputControl) -> InputControl {
+        return match control {
+            case .Gamepad(let which, let pad) => pad == gamepadSlot + 1 ? .Gamepad(which, pad: 0) : control
+            case _                            => control
+        }
+    }
+
+    fn followDevice(_ devices: InputDeviceSet) {
+        guard let used = devices.lastUsedDevice else {
+            return
+        }
+
+        if let active = activeControlScheme, active.uses(used) {
+            return
+        }
+
+        for scheme in controlSchemes {
+            if scheme.uses(used) && scheme.isSupported(by: devices) {
+                choose(scheme)
+                return
+            }
+        }
+    }
+
+    // What is held under one scheme is not carried to another.
+    fn choose(_ scheme: InputControlScheme?) {
+        if scheme?.name == activeControlScheme?.name {
+            return
+        }
+
+        activeControlScheme = scheme
+        for map in maps {
+            map.reset()
+        }
+
+        if let onControlSchemeChanged {
+            onControlSchemeChanged(scheme)
+        }
+    }
+}

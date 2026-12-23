@@ -1,0 +1,271 @@
+module Input
+
+import Sable.Math.Geometry
+import Sable.Time
+
+/// Something a player can do, "Jump" or "Move", however they do it.
+///
+/// Read it once a frame, after `InputActions.update`, or listen to it. Where
+/// several bindings are held, the one furthest from rest counts.
+///
+/// ```sable
+/// import Sable.Time
+///
+/// let actions = try! InputActions.load("name: G\nmaps:\n  - name: Player\n    actions:\n      - name: Jump\n        bindings:\n          - path: <Keyboard>/space\n")
+/// actions.enable()
+/// let jump = actions.action("Player/Jump")!
+/// let devices = InputDeviceSet()
+/// devices.submitKey(.Space, isDown: true)
+/// actions.update(devices, at: .zero)
+/// assert(jump.isPressed && jump.wasPressedThisFrame && jump.phase == .Performed)
+/// ```
+public final class InputAction {
+    /// How far from rest counts as pressed.
+    public static let pressPoint: F32 = 0.5
+
+    var listeners: InputListener[] = []
+
+    /// What the asset says.
+    public let data: InputActionData
+
+    /// Its map's name and its own: "Player/Jump".
+    public let path: String
+
+    /// The ways to do it, in the asset's order.
+    public let bindings: InputBinding[]
+
+    /// Where it is.
+    public private(set) var phase: InputActionPhase = .Disabled
+
+    /// What it reads as: of an action of one axis, `x`. Right and down are
+    /// positive.
+    public private(set) var value: Vector2 = .zero
+
+    /// Whether it is held.
+    public private(set) var isPressed: Bool = false
+
+    /// Whether it was not held a frame ago, and is.
+    public private(set) var wasPressedThisFrame: Bool = false
+
+    /// Whether it was held a frame ago, and is not.
+    public private(set) var wasReleasedThisFrame: Bool = false
+
+    /// Whether what its interactions wait for began in this frame.
+    public private(set) var wasStartedThisFrame: Bool = false
+
+    /// Whether it happened in this frame.
+    public private(set) var wasPerformedThisFrame: Bool = false
+
+    /// Whether it ended in this frame, or was given up.
+    public private(set) var wasCanceledThisFrame: Bool = false
+
+    /// The binding `value` is of, or none before any was read.
+    public private(set) var activeBinding: InputBinding? = none
+
+    init(_ data: InputActionData, map: String, _ terms: InputTerms, _ diagnostics: inout InputAssetDiagnostic[]) {
+        self.data = data
+        path = "\(map)/\(data.name)"
+        var bindings: InputBinding[] = []
+        var problems: String[] = []
+        for binding in data.bindings {
+            bindings.append(InputBinding(binding, data.type, terms, unknown: &problems))
+            for path in binding.composite == none ? [binding.path] : binding.parts.map({ $0.path }) {
+                if InputControlPath.parse(path) == none {
+                    problems.append("there is no control '\(path)'")
+                }
+            }
+        }
+
+        self.bindings = bindings
+        for problem in problems {
+            diagnostics.append(InputAssetDiagnostic("\(path): \(problem)"))
+        }
+    }
+
+    /// Its name in its map.
+    public var name: String => data.name
+
+    /// Whether its map is on.
+    public var isEnabled: Bool => phase != .Disabled
+
+    /// The value of an action of one axis.
+    public var scalar: F32 => value.x
+
+    /// How far from rest it is.
+    public var magnitude: F32 => value.length
+
+    /// Tells `body` when it is started, performed or cancelled, or of all
+    /// three with none given, from inside `InputActions.update`.
+    @discardable
+    public fn listen(for phase: InputActionPhase? = none, _ body: @escaping (InputActionContext) -> Void) -> InputListener {
+        let listener = InputListener(phase, body)
+        listeners.append(listener)
+        return listener
+    }
+
+    /// Puts another control in place of a binding's, or of one part of a
+    /// composite: none for what the asset says, and an empty path for no
+    /// control.
+    public fn overrideBinding(_ index: Int, part: Int? = none, path: String?) {
+        precondition(index >= 0 && index < bindings.count, "\(self.path) has \(bindings.count) bindings, and none at \(index)")
+        let binding = bindings[index]
+        if let part {
+            precondition(part >= 0 && part < binding.parts.count, "binding \(index) of \(self.path) has \(binding.parts.count) parts, and none at \(part)")
+            binding.parts[part].overridePath(with: path)
+        } else {
+            binding.overridePath(with: path)
+        }
+    }
+
+    /// Goes back to what the asset says.
+    public fn removeBindingOverrides() {
+        for binding in bindings {
+            binding.overridePath(with: none)
+            for part in binding.parts {
+                part.overridePath(with: none)
+            }
+        }
+    }
+
+    fn enable() {
+        reset()
+        phase = .Waiting
+    }
+
+    fn disable() {
+        reset()
+        phase = .Disabled
+    }
+
+    // Lets go of everything, and tells no one.
+    fn reset() {
+        if isEnabled {
+            phase = .Waiting
+        }
+
+        value = .zero
+        isPressed = false
+        activeBinding = none
+        clearFrame()
+        for binding in bindings {
+            binding.reset()
+        }
+    }
+
+    fn update(_ devices: InputDeviceSet, _ gamepadSlot: Int, _ time: Duration, _ scheme: String?) {
+        clearFrame()
+        if !isEnabled {
+            return
+        }
+
+        let dimensions = data.controlType == .Vector2 ? 2 : 1
+        var results = InputInteractionResult.None
+        var cause: InputBinding? = none
+        var isUnderWay = false
+        var wasRaised = false
+        var furthest: InputBinding? = none
+        var best = Vector2.zero
+        for index in 0..<bindings.count {
+            let binding = bindings[index]
+            if !binding.belongs(to: scheme) {
+                continue
+            }
+
+            var read = binding.read(devices, gamepadSlot, dimensions: dimensions)
+            if dimensions == 1 {
+                read.y = 0
+            }
+
+            let result = binding.process(InputInteractionSample(read, time: time))
+            isUnderWay = isUnderWay || binding.isUnderWay
+            if result != .None && data.type == .PassThrough {
+                wasRaised = true
+                raise(result, read, binding)
+                if !isEnabled {
+                    return
+                }
+            } else if result != .None {
+                results = results | result
+                cause = cause ?? binding
+            }
+
+            if furthest == none || read.length > best.length {
+                best = read
+                furthest = binding
+            }
+        }
+
+        let wasPressed = isPressed
+        value = best
+        activeBinding = furthest
+        isPressed = best.length >= InputAction.pressPoint
+        wasPressedThisFrame = isPressed && !wasPressed
+        wasReleasedThisFrame = !isPressed && wasPressed
+        guard let by = cause else {
+            // A tap is over with the frame it was performed in.
+            if !isUnderWay && !wasRaised {
+                phase = .Waiting
+            }
+
+            return
+        }
+
+        // One of two bindings let go of is not the end of the action, nor is
+        // one of two interactions given up.
+        if isUnderWay {
+            results = results & ~.Canceled
+        }
+
+        raise(results, best, by)
+    }
+
+    fn clearFrame() {
+        wasPressedThisFrame = false
+        wasReleasedThisFrame = false
+        wasStartedThisFrame = false
+        wasPerformedThisFrame = false
+        wasCanceledThisFrame = false
+    }
+
+    // A listener may turn the action off, and then nothing more happened.
+    fn raise(_ results: InputInteractionResult, _ value: Vector2, _ binding: InputBinding) {
+        if results.contains(.Started) {
+            wasStartedThisFrame = true
+            phase = .Started
+            tell(.Started, value, binding)
+        }
+
+        if isEnabled && results.contains(.Performed) {
+            wasPerformedThisFrame = true
+            phase = .Performed
+            tell(.Performed, value, binding)
+        }
+
+        if isEnabled && results.contains(.Canceled) {
+            wasCanceledThisFrame = true
+            phase = .Waiting
+            tell(.Canceled, value, binding)
+        }
+    }
+
+    fn tell(_ phase: InputActionPhase, _ value: Vector2, _ binding: InputBinding) {
+        if listeners.isEmpty {
+            return
+        }
+
+        // Those there are now: one may add another, or stop.
+        let told = listeners
+        var hasStopped = false
+        for listener in told {
+            if let body = listener.body, listener.phase == none || listener.phase == phase {
+                body(InputActionContext(action: self, phase: phase, value: value, binding: binding))
+            }
+
+            hasStopped = hasStopped || !listener.isListening
+        }
+
+        if hasStopped {
+            listeners = listeners.filter { $0.isListening }
+        }
+    }
+}

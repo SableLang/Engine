@@ -1,0 +1,296 @@
+module Input
+
+import Platform
+import Sable.Math.Geometry
+
+/// Every device, as the events so far leave it: what actions read.
+///
+/// `beginFrame` first, then a frame's events, then whatever reads. Motion is
+/// what the frame's events add up to; the rest stays until an event changes
+/// it.
+///
+/// ```sable
+/// import Platform
+///
+/// let devices = InputDeviceSet()
+/// devices.beginFrame()
+/// devices.submit(.keyboard(.KeyDown, window: 1, at: .origin, key: .Space, modifiers: .None))
+/// assert(devices.value(of: .Key(.Space)) == 1 && devices.lastUsedDevice == .Keyboard)
+/// devices.submit(.window(.WindowFocusLost, window: 1, at: .origin))
+/// assert(devices.value(of: .Key(.Space)) == 0)
+/// ```
+public final class InputDeviceSet {
+    // A stick nearer to rest than this may only be worn.
+    static let driftThreshold: F32 = 0.25
+
+    var lastUsedGamepad: GamepadDevice? = none
+
+    /// The keyboard.
+    public let keyboard: KeyboardDevice = KeyboardDevice()
+
+    /// The mouse.
+    public let mouse: MouseDevice = MouseDevice()
+
+    /// The touchscreen.
+    public let touch: TouchDevice = TouchDevice()
+
+    /// The gamepads, in the order they came. A slot is a place in it, from 0.
+    public private(set) var gamepads: GamepadDevice[] = []
+
+    /// The family used last, or none before any was. A stick that drifts does
+    /// not count.
+    public private(set) var lastUsedDevice: InputDeviceKind? = none
+
+    /// Whether anything changed since `beginFrame`.
+    public private(set) var changedThisFrame: Bool = false
+
+    /// Told when a gamepad comes or goes.
+    public var onGamepadChanged: ((GamepadDevice) -> Void)? = none
+
+    public init() { }
+
+    /// The slot of the gamepad used last.
+    public var lastUsedGamepadSlot: Int? {
+        get {
+            guard let last = lastUsedGamepad else {
+                return none
+            }
+
+            return gamepads.firstIndex { $0 === last }
+        }
+    }
+
+    /// Begins a frame: no motion yet.
+    public fn beginFrame() {
+        mouse.clearDeltas()
+        touch.clearDeltas()
+        changedThisFrame = false
+    }
+
+    /// Takes one of Platform's events, and says whether it was input's.
+    /// `source` is asked what a gamepad that came is called.
+    ///
+    /// Losing the focus and being suspended let everything go: no platform
+    /// tells of a key released after.
+    @discardable
+    public fn submit(_ event: PlatformEvent, from source: (any InputSource)? = none) -> Bool {
+        switch event.kind {
+            // A repeat says again what is known, which is no news.
+            case .KeyDown, .KeyUp:
+                submitKey(event.key, isDown: event.kind == .KeyDown)
+            case .MouseMoved:
+                submitMouseMove(to: event.position, by: event.delta)
+            case .MouseButtonDown, .MouseButtonUp:
+                submitMouseButton(event.mouseButton, isDown: event.kind == .MouseButtonDown)
+            case .MouseWheel:
+                submitMouseScroll(by: event.delta)
+            case .TouchDown:
+                submitTouch(event.deviceId, .Began, at: event.position, pressure: event.value)
+            case .TouchMoved:
+                submitTouch(event.deviceId, .Moved, at: event.position, by: event.delta, pressure: event.value)
+            case .TouchUp:
+                submitTouch(event.deviceId, .Ended, at: event.position)
+            case .GamepadConnected:
+                connectGamepad(event.deviceId, name: source?.gamepad(id: event.deviceId)?.name ?? "Gamepad")
+            case .GamepadDisconnected:
+                disconnectGamepad(event.deviceId)
+            case .GamepadButtonDown, .GamepadButtonUp:
+                submitGamepadButton(event.deviceId, event.gamepadButton, isDown: event.kind == .GamepadButtonDown)
+            case .GamepadAxisMoved:
+                submitGamepadAxis(event.deviceId, event.gamepadAxis, event.value)
+            case .WindowFocusLost, .Suspending:
+                resetHeldState()
+            default:
+                return false
+        }
+
+        return true
+    }
+
+    /// Adds the gamepads that are there already: call it once at the start,
+    /// since no event tells of one plugged in before.
+    public fn connectGamepads(of source: any InputSource) {
+        for gamepad in source.gamepads {
+            connectGamepad(gamepad.deviceId, name: gamepad.name)
+        }
+    }
+
+    /// Says a key is held or not.
+    public fn submitKey(_ key: Key, isDown: Bool) {
+        if keyboard.set(key, isDown) {
+            used(.Keyboard)
+        }
+    }
+
+    /// Says a mouse button is held or not.
+    public fn submitMouseButton(_ button: MouseButton, isDown: Bool) {
+        if mouse.set(button, isDown) {
+            used(.Mouse)
+        }
+    }
+
+    /// Says the mouse moved.
+    public fn submitMouseMove(to position: Vector2, by delta: Vector2) {
+        mouse.position = position
+        mouse.delta += delta
+        if !delta.isZero {
+            used(.Mouse)
+        }
+    }
+
+    /// Says the mouse scrolled, in notches.
+    public fn submitMouseScroll(by delta: Vector2) {
+        mouse.scroll += delta
+        if !delta.isZero {
+            used(.Mouse)
+        }
+    }
+
+    /// Says what a finger did. One past `TouchDevice.maximumTouches` is not
+    /// heard.
+    public fn submitTouch(_ finger: Int, _ phase: TouchPhase, at position: Vector2, by delta: Vector2 = .zero, pressure: F32 = 1) {
+        if touch.submit(finger, phase, position, delta, pressure) {
+            used(.Touch)
+        }
+    }
+
+    /// Adds a gamepad, or takes one back that was gone, in its old slot and
+    /// with nothing held.
+    @discardable
+    public fn connectGamepad(_ deviceId: Int, name: String = "Gamepad") -> GamepadDevice {
+        let device: GamepadDevice
+        if let known = gamepad(deviceId) {
+            device = known
+            device.name = name
+            device.isConnected = true
+            device.clear()
+        } else {
+            device = GamepadDevice(deviceId, name)
+            gamepads.append(device)
+        }
+
+        changed(device)
+        return device
+    }
+
+    /// Says a gamepad is gone, and lets go of what it held. False for one that
+    /// was not there.
+    @discardable
+    public fn disconnectGamepad(_ deviceId: Int) -> Bool {
+        guard let device = gamepad(deviceId) else {
+            return false
+        }
+
+        device.isConnected = false
+        device.clear()
+        changed(device)
+        return true
+    }
+
+    /// Gives up the slots of gamepads that are gone. Those after them move
+    /// up, so do it where players are paired anew.
+    public fn removeDisconnected() {
+        gamepads = gamepads.filter { $0.isConnected }
+    }
+
+    /// Says a button of a gamepad is held or not.
+    public fn submitGamepadButton(_ deviceId: Int, _ button: GamepadButton, isDown: Bool) {
+        guard let device = gamepad(deviceId), let control = GamepadControl.of(button) else {
+            return
+        }
+
+        if device.set(control, isDown ? 1 : 0) {
+            used(.Gamepad)
+            lastUsedGamepad = device
+        }
+    }
+
+    /// Says where an axis of a gamepad is.
+    public fn submitGamepadAxis(_ deviceId: Int, _ axis: GamepadAxis, _ value: F32) {
+        guard let device = gamepad(deviceId), let control = GamepadControl.of(axis) else {
+            return
+        }
+
+        if !device.set(control, value) {
+            return
+        }
+
+        changedThisFrame = true
+        // Every worn stick drifts, and would hold the control scheme on the
+        // gamepad while the player types.
+        if value.abs() >= InputDeviceSet.driftThreshold {
+            lastUsedDevice = .Gamepad
+            lastUsedGamepad = device
+        }
+    }
+
+    /// The gamepad Platform calls by a number.
+    public fn gamepad(_ deviceId: Int) -> GamepadDevice? {
+        for index in 0..<gamepads.count {
+            if gamepads[index].deviceId == deviceId {
+                return gamepads[index]
+            }
+        }
+
+        return none
+    }
+
+    /// What a control gives now: 1 for a button that is held. A gamepad's that
+    /// names no pad is that of the slot given.
+    public fn value(of control: InputControl, gamepadSlot: Int = 0) -> F32 {
+        return match control {
+            case .Key(let key)                   => keyboard.isDown(key) ? 1 : 0
+            case .Mouse(let control)             => mouse.value(of: control)
+            case .Touch(let control, let finger) => touch.value(of: control, finger: finger)
+            case .Gamepad(let control, let pad)  => gamepadValue(control, slot: pad == 0 ? gamepadSlot : pad - 1)
+        }
+    }
+
+    /// Lets go of everything, as when the focus is lost.
+    public fn resetHeldState() {
+        keyboard.clear()
+        mouse.clear()
+        touch.clear()
+        for gamepad in gamepads {
+            gamepad.clear()
+        }
+
+        changedThisFrame = true
+    }
+
+    /// The controls held now, an axis when it is `threshold` or more from
+    /// rest: what a rebinding chooses from. Those of a gamepad name their pad.
+    public fn actuated(threshold: F32 = 0.5) -> InputControl[] {
+        var controls: InputControl[] = []
+        keyboard.collectActuated(into: &controls)
+        mouse.collectActuated(into: &controls)
+        touch.collectActuated(into: &controls)
+        for (slot, gamepad) in gamepads.enumerated() {
+            gamepad.collectActuated(into: &controls, threshold: threshold, pad: slot + 1)
+        }
+
+        return controls
+    }
+
+    /// Whether there is a device of the family. Only a gamepad is known to be
+    /// missing.
+    public fn has(_ kind: InputDeviceKind) -> Bool {
+        return kind != .Gamepad || gamepads.contains { $0.isConnected }
+    }
+
+    fn gamepadValue(_ control: GamepadControl, slot: Int) -> F32 {
+        return slot >= 0 && slot < gamepads.count ? gamepads[slot].value(of: control) : 0
+    }
+
+    fn used(_ kind: InputDeviceKind) {
+        changedThisFrame = true
+        lastUsedDevice = kind
+    }
+
+    fn changed(_ device: GamepadDevice) {
+        changedThisFrame = true
+        if let onGamepadChanged {
+            onGamepadChanged(device)
+        }
+    }
+}
