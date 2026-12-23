@@ -65,7 +65,7 @@ which CI fails on a package or a dependency that is not allowed.
 |---|---|---|---|
 | `textures` | block compression, KTX2, DDS, EXR and environment maps | Platform | [#8](https://github.com/SableLang/Engine/issues/8) |
 | `shaders` | effects, permutations and the effect cache, over Raven | Platform, Raven | [#18](https://github.com/SableLang/Engine/issues/18) |
-| `renderer` | extraction, the compositor, meshes, materials, lights and shadows | `shaders`, `textures`, `models`; Platform | [#19](https://github.com/SableLang/Engine/issues/19), [#20](https://github.com/SableLang/Engine/issues/20), [#21](https://github.com/SableLang/Engine/issues/21), [#22](https://github.com/SableLang/Engine/issues/22) |
+| `renderer` | extraction, the compositor, the standard frame, meshes, materials, lights and shadows | `shaders`, `textures`, `models`; Platform | [#19](https://github.com/SableLang/Engine/issues/19), [#20](https://github.com/SableLang/Engine/issues/20), [#21](https://github.com/SableLang/Engine/issues/21), [#22](https://github.com/SableLang/Engine/issues/22) |
 | `world-renderer` | from the ECS and assets to a frame | `ecs`, `engine`, `assets`, `models`, `textures`, `shaders`, `renderer`; Platform | [#23](https://github.com/SableLang/Engine/issues/23), [#17](https://github.com/SableLang/Engine/issues/17) |
 
 **Features that name no GPU type**
@@ -99,7 +99,7 @@ which CI fails on a package or a dependency that is not allowed.
 |---|---|---|---|
 | `gpu-culling` | culling, occlusion and indirect drawing on the device | `shaders`, `textures`, `models`, `renderer`; Platform | [#24](https://github.com/SableLang/Engine/issues/24) |
 | `virtual-shadows` | one large, sparse shadow map | `shaders`, `textures`, `models`, `renderer`; Platform | [#25](https://github.com/SableLang/Engine/issues/25) |
-| `post-effects` | screen effects and the standard frame | `shaders`, `textures`, `renderer`; Platform | [#26](https://github.com/SableLang/Engine/issues/26) |
+| `post-effects` | screen effects | `shaders`, `textures`, `renderer`; Platform | [#26](https://github.com/SableLang/Engine/issues/26) |
 | `distance-fields` | distance fields and irradiance fields | `content`, `shaders`, `textures`, `models`, `renderer`; Platform, Geometry | [#27](https://github.com/SableLang/Engine/issues/27) |
 | `global-illumination` | the surface cache, screen probes and reflections | `shaders`, `textures`, `models`, `renderer`, `distance-fields`; Platform | [#28](https://github.com/SableLang/Engine/issues/28) |
 | `virtual-geometry` | dense meshes as clusters | `content`, `shaders`, `textures`, `models`, `renderer`; Platform, Geometry | [#29](https://github.com/SableLang/Engine/issues/29) |
