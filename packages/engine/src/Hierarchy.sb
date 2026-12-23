@@ -1,0 +1,272 @@
+module Engine
+
+import Ecs
+import Sable.Math.Geometry
+
+/// Which entity hangs from which: the one thing that changes `Parent`,
+/// `Child`, `Sibling` and `HierarchyDepth`, which say it four ways and have to
+/// agree.
+///
+/// A new child is the first of its parent's; `setParent(of:to:after:in:)` puts
+/// it elsewhere. An entity that hangs from itself, however far down, is a
+/// mistake in the program and stops it: ask `isAncestor` where the choice is a
+/// user's.
+///
+/// ```sable
+/// import Ecs
+/// import Sable.Math.Geometry
+///
+/// var world = World()
+/// let ship = Hierarchy.createTransform(LocalTransform(position: Vector3(10, 0, 0)), in: &world)
+/// let mast = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 5, 0)), in: &world)
+/// Hierarchy.setParent(of: mast, to: ship, in: &world)
+/// assert(Hierarchy.children(of: ship, in: world) == [mast])
+/// assert(Hierarchy.worldMatrix(of: mast, in: world).translation == Vector3(10, 5, 0))
+/// Hierarchy.destroySubtree(ship, in: &world)
+/// assert(world.entityCount == 0)
+/// ```
+public enum Hierarchy {
+    /// Makes an entity with a place, and no parent.
+    public static fn createTransform(_ local: LocalTransform = .identity, in world: inout World) -> Entity => world.create(local, WorldTransform(local.matrix), HierarchyDepth())
+
+    // ---- Asking -----------------------------------------------------------
+
+    /// The entity it hangs from, or no entity.
+    public static fn parent(of entity: Entity, in world: World) -> Entity => world.find(Parent.self, of: entity)?.entity ?? .null
+
+    /// How many entities are above it.
+    public static fn depth(of entity: Entity, in world: World) -> Int => Int(world.find(HierarchyDepth.self, of: entity)?.value ?? 0)
+
+    /// The child before it, or no entity for the first.
+    public static fn previousSibling(of entity: Entity, in world: World) -> Entity => world.find(Sibling.self, of: entity)?.previous ?? .null
+
+    /// Its children, in their order.
+    public static fn children(of entity: Entity, in world: World) -> Entity[] {
+        var children: Entity[] = []
+        var child = firstChild(of: entity, in: world)
+        while !child.isNull {
+            children.append(child)
+            child = nextSibling(of: child, in: world)
+        }
+
+        return children
+    }
+
+    /// The entity and all below it, each before its children and those in
+    /// their order.
+    public static fn subtree(of root: Entity, in world: World) -> Entity[] {
+        var entities: Entity[] = []
+        var entity = root
+        while !entity.isNull {
+            entities.append(entity)
+            entity = next(after: entity, below: root, in: world)
+        }
+
+        return entities
+    }
+
+    /// Whether the first is somewhere above the other.
+    public static fn isAncestor(_ ancestor: Entity, of entity: Entity, in world: World) -> Bool {
+        var above = parent(of: entity, in: world)
+        while !above.isNull {
+            if above == ancestor {
+                return true
+            }
+
+            above = parent(of: above, in: world)
+        }
+
+        return false
+    }
+
+    /// Where an entity is in the world now, by every `LocalTransform` above it:
+    /// for who cannot wait for `TransformSystem` to have run.
+    public static fn worldMatrix(of entity: Entity, in world: World) -> Matrix4x4 {
+        guard let local = world.find(LocalTransform.self, of: entity) else {
+            return world.find(WorldTransform.self, of: entity)?.matrix ?? .identity
+        }
+
+        var matrix = local.matrix
+        var above = parent(of: entity, in: world)
+        while !above.isNull {
+            guard let next = world.find(LocalTransform.self, of: above) else {
+                break
+            }
+
+            matrix = matrix * next.matrix
+            above = parent(of: above, in: world)
+        }
+
+        return matrix
+    }
+
+    // ---- Changing ---------------------------------------------------------
+
+    /// Hangs an entity from another as its first child, or from none, making
+    /// it a root. Its `LocalTransform` stays, so it goes where that is under
+    /// the new parent. Nothing is done if that is its parent already.
+    public static fn setParent(of entity: Entity, to parent: Entity, in world: inout World) {
+        precondition(entity != parent, "\(entity) cannot be its own parent")
+        precondition(parent.isNull || !isAncestor(entity, of: parent, in: world), "\(parent) cannot be the parent of \(entity), being below it: they would go round for ever")
+        let current = Hierarchy.parent(of: entity, in: world)
+        if current == parent {
+            return
+        }
+
+        if !current.isNull {
+            unlink(entity, from: current, in: &world)
+        }
+
+        if parent.isNull {
+            world.remove(Parent.self, from: entity)
+            world.remove(Sibling.self, from: entity)
+            setDepth(of: entity, 0, in: &world)
+            return
+        }
+
+        put(Parent(entity: parent), on: entity, in: &world)
+        link(entity, first: parent, in: &world)
+        setDepth(of: entity, I32(depth(of: parent, in: world)) + 1, in: &world)
+    }
+
+    /// Hangs an entity from another, behind one of its children, or before
+    /// them all where that is no entity: for putting one back where it was,
+    /// and for changing the order of one parent's children.
+    public static fn setParent(of entity: Entity, to parent: Entity, after previous: Entity, in world: inout World) {
+        precondition(!parent.isNull, "\(entity) cannot be put behind another with no parent: roots have no order")
+        precondition(entity != previous, "\(entity) cannot be put behind itself")
+        precondition(previous.isNull || Hierarchy.parent(of: previous, in: world) == parent, "\(previous) is no child of \(parent), so nothing can be put behind it there")
+        setParent(of: entity, to: parent, in: &world)
+        unlink(entity, from: parent, in: &world)
+        if previous.isNull {
+            link(entity, first: parent, in: &world)
+        } else {
+            link(entity, after: previous, in: &world)
+        }
+    }
+
+    /// As `setParent(of:to:in:)`, its `LocalTransform` changed so that it stays
+    /// where it is in the world. It stays as it is where that cannot be: under
+    /// a parent scaled to nothing. Where each is, is as `TransformSystem` last
+    /// had it.
+    public static fn setParentKeepingPlace(of entity: Entity, to parent: Entity, in world: inout World) {
+        let matrix = world.read(WorldTransform.self, of: entity).matrix
+        setParent(of: entity, to: parent, in: &world)
+        var relative = matrix
+        if !parent.isNull {
+            guard let inverse = world.read(WorldTransform.self, of: parent).matrix.inverted() else {
+                return
+            }
+
+            relative = matrix * inverse
+        }
+
+        if let local = relative.decomposed() {
+            world.set(LocalTransform(local), on: entity)
+        }
+    }
+
+    /// Destroys an entity and all below it. Nothing is done for one that is no
+    /// more.
+    public static fn destroySubtree(_ root: Entity, in world: inout World) {
+        guard world.isAlive(root) else {
+            return
+        }
+
+        let parent = parent(of: root, in: world)
+        if !parent.isNull {
+            unlink(root, from: parent, in: &world)
+        }
+
+        for entity in subtree(of: root, in: world) {
+            world.destroy(entity)
+        }
+    }
+
+    /// Has an entity and all that is below it by then destroyed when the
+    /// commands are played back: for a system, which has no world.
+    public static fn destroySubtree(_ root: Entity, with commands: inout CommandBuffer) {
+        commands.perform(on: root) { world, entity in destroySubtree(entity, in: &world) }
+    }
+
+    // ---- Links ------------------------------------------------------------
+
+    static fn firstChild(of entity: Entity, in world: World) -> Entity => world.find(Child.self, of: entity)?.first ?? .null
+
+    static fn nextSibling(of entity: Entity, in world: World) -> Entity => world.find(Sibling.self, of: entity)?.next ?? .null
+
+    // The next of a root's subtree, parents before children: with no list of
+    // what is still to come, and no call within a call, however deep it goes.
+    static fn next(after entity: Entity, below root: Entity, in world: World) -> Entity {
+        let child = firstChild(of: entity, in: world)
+        if !child.isNull {
+            return child
+        }
+
+        var last = entity
+        while last != root {
+            let sibling = nextSibling(of: last, in: world)
+            if !sibling.isNull {
+                return sibling
+            }
+
+            last = parent(of: last, in: world)
+        }
+
+        return .null
+    }
+
+    static fn put<T: Component>(_ value: T, on entity: Entity, in world: inout World) {
+        if world.has(T.self, on: entity) {
+            world.set(value, on: entity)
+        } else {
+            world.add(value, to: entity)
+        }
+    }
+
+    static fn link(_ entity: Entity, first parent: Entity, in world: inout World) {
+        let next = firstChild(of: parent, in: world)
+        put(Sibling(next: next, previous: .null), on: entity, in: &world)
+        if !next.isNull {
+            world.modify(Sibling.self, of: next) { $0.previous = entity }
+        }
+
+        put(Child(first: entity), on: parent, in: &world)
+    }
+
+    static fn link(_ entity: Entity, after previous: Entity, in world: inout World) {
+        let next = nextSibling(of: previous, in: world)
+        put(Sibling(next: next, previous: previous), on: entity, in: &world)
+        world.modify(Sibling.self, of: previous) { $0.next = entity }
+        if !next.isNull {
+            world.modify(Sibling.self, of: next) { $0.previous = entity }
+        }
+    }
+
+    // Takes an entity out of the list, leaving its own Sibling as it was.
+    static fn unlink(_ entity: Entity, from parent: Entity, in world: inout World) {
+        let place = world.read(Sibling.self, of: entity)
+        if !place.next.isNull {
+            world.modify(Sibling.self, of: place.next) { $0.previous = place.previous }
+        }
+
+        if !place.previous.isNull {
+            world.modify(Sibling.self, of: place.previous) { $0.next = place.next }
+        } else if place.next.isNull {
+            // So that whether there are children is asked of the archetype.
+            world.remove(Child.self, from: parent)
+        } else {
+            world.set(Child(first: place.next), on: parent)
+        }
+    }
+
+    static fn setDepth(of root: Entity, _ depth: I32, in world: inout World) {
+        put(HierarchyDepth(value: depth), on: root, in: &world)
+        var entity = next(after: root, below: root, in: world)
+        while !entity.isNull {
+            let above = Hierarchy.depth(of: parent(of: entity, in: world), in: world)
+            put(HierarchyDepth(value: I32(above) + 1), on: entity, in: &world)
+            entity = next(after: entity, below: root, in: world)
+        }
+    }
+}

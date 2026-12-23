@@ -1,0 +1,147 @@
+module Engine
+
+import Ecs
+import Sable.Serialize
+import Sable.Serialize.Cbor
+
+/// A component by the name it has in a file, and what a file, an editor or a
+/// console does with one it knows by no more than that. `@registry` makes
+/// them; `ComponentRegistry` finds them.
+///
+/// ```sable
+/// import Ecs
+/// import Sable.Serialize
+///
+/// @component
+/// @derive(Serializable)
+/// struct Lantern: DefaultComponent {
+///     var lumens: F32
+///     static var defaultValue: Lantern => Lantern(lumens: 800)
+/// }
+///
+/// let binder = ComponentBinder(defaulted: Lantern.self, named: "Lantern")
+/// var world = World()
+/// let entity = world.create()
+/// assert(binder.addDefault(to: entity, in: &world))
+/// assert(world.read(Lantern.self, of: entity).lumens == 800)
+/// assert(binder.remove(from: entity, in: &world) && !binder.has(on: entity, in: world))
+/// ```
+public final class ComponentBinder {
+    /// What it is called in a file.
+    public let name: String
+
+    /// The component.
+    public let type: ComponentType
+
+    /// Whether there is a value for a new one: `DefaultComponent`s have one,
+    /// and tags need none.
+    public let hasDefault: Bool
+
+    // Its values on the entities, as they are in a file: nothing for a tag.
+    let encode: (World, Entity[]) throws(SceneError) -> U8[]
+
+    // As many values as there are to be, and what puts them on so many
+    // entities, all of which have the component.
+    let decode: (U8[], Int) throws(SceneError) -> (inout World, Entity[]) -> Void
+    let give: (inout World, Entity) -> Bool
+    let take: (inout World, Entity) -> Bool
+    let ask: (World, Entity) -> Bool
+
+    /// A component with no value for a new one, but for a tag.
+    public convenience init<T: Component & Serializable>(_ component: T.Type, named name: String) {
+        self.init(component, name, { $0 }, { $0 }, ComponentBinder.tag(component))
+    }
+
+    /// A component that says what a new one is.
+    public convenience init<T: DefaultComponent & Serializable>(defaulted component: T.Type, named name: String) {
+        self.init(component, name, { $0 }, { $0 }, T.defaultValue)
+    }
+
+    // One written as another type, for those the engine writes itself.
+    init<T: Component, S: Serializable>(_ component: T.Type, _ name: String, _ write: @escaping (T) -> S, _ read: @escaping (S) -> T, _ fallback: T?) {
+        self.name = name
+        let type = ComponentType(component)
+        self.type = type
+        hasDefault = fallback != none
+        encode = { world, entities in
+            if type.isTag {
+                return []
+            }
+
+            // A loop, as a closure cannot read the world (Engine#52).
+            var values: S[] = []
+            for entity in entities {
+                values.append(write(world.read(component, of: entity)))
+            }
+
+            do {
+                // One encoding of a value, so that the same world is the same file.
+                return try Cbor.encode(values, conformance: .Deterministic)
+            } catch {
+                throw .Component(name: name, error)
+            }
+        }
+
+        decode = { data, count in
+            if type.isTag {
+                if !data.isEmpty {
+                    throw .Malformed(reason: "'\(name)' is a tag, with no values, and has \(data.count) bytes")
+                }
+
+                return { _, _ in }
+            }
+
+            let values: S[]
+            do {
+                values = try Cbor.decode(S[].self, from: data)
+            } catch {
+                throw .Component(name: name, error)
+            }
+
+            if values.count != count {
+                throw .Malformed(reason: "there are \(values.count) values of '\(name)' for \(count) entities")
+            }
+
+            return { world, entities in
+                for (index, entity) in entities.enumerated() {
+                    world.set(read(values[index]), on: entity)
+                }
+            }
+        }
+
+        give = { world, entity in
+            guard let fallback, !world.has(component, on: entity) else {
+                return false
+            }
+
+            world.add(fallback, to: entity)
+            return true
+        }
+
+        take = { world, entity in
+            if !world.has(component, on: entity) {
+                return false
+            }
+
+            world.remove(component, from: entity)
+            return true
+        }
+
+        ask = { world, entity in world.has(component, on: entity) }
+    }
+
+    // A tag has no value but this, which every way of writing nothing is.
+    static fn tag<T: Component & Serializable>(_ component: T.Type) -> T? => ComponentType(component).isTag ? try? Cbor.decode(component, from: [0xA0]) : none
+
+    /// Whether an entity has the component.
+    public fn has(on entity: Entity, in world: World) -> Bool => ask(world, entity)
+
+    /// Gives an entity a new one, and gives whether it did: not where there is
+    /// no value for a new one, nor to one that has it already.
+    @discardable
+    public fn addDefault(to entity: Entity, in world: inout World) -> Bool => give(&world, entity)
+
+    /// Takes the component from an entity, and gives whether it had it.
+    @discardable
+    public fn remove(from entity: Entity, in world: inout World) -> Bool => take(&world, entity)
+}

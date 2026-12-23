@@ -8,10 +8,13 @@ module Ecs
 /// - `forEachChunk`, given a slice of each component, side by side, for what
 ///   is best done to many at once;
 /// - `parallelForEachChunk`, the same on several threads, given the chunk's
-///   index first: a key for `ParallelCommandBuffer.record`.
+///   index first: a key for `ParallelCommandBuffer.record`;
+/// - `visit`, the one entity it is asked for, if the query is of it: for
+///   following a component that names another entity.
 ///
-/// Where the query asks for a change (`changed:`), these are of the chunks
-/// written since the system's last turn, by anything but itself.
+/// Where the query asks for a change (`changed:`), the loops are of the chunks
+/// written since the system's last turn, by anything but itself. `visit` asks
+/// no such thing.
 ///
 /// ```sable
 /// @component
@@ -41,12 +44,21 @@ module Ecs
 public struct Query<Row: QueryRow> {
     let description: QueryDescription
     let matched: Archetype[]
+    let places: Int[]
     let last: U64
     let version: U64
 
-    init(_ description: QueryDescription, _ matched: Archetype[], last: U64, version: U64) {
+    // The world's, for 'visit'. Copied if the world is changed while this is
+    // held, so nothing may hold one longer than it is used.
+    let slots: EntitySlot[]
+    let worldId: U32
+
+    init(_ description: QueryDescription, _ found: QueryMatch, slots: EntitySlot[], worldId: U32, last: U64, version: U64) {
         self.description = description
-        self.matched = matched
+        matched = found.matched
+        places = found.places
+        self.slots = slots
+        self.worldId = worldId
         self.last = last
         self.version = version
     }
@@ -67,4 +79,96 @@ public struct Query<Row: QueryRow> {
     /// otherwise must keep to the components the query names: the schedule
     /// knows of no others.
     public fn chunks() -> Chunks => Chunks(description, matched, since: last, version: version)
+
+    /// Where an entity's components are, for `read` and `write`: none for one
+    /// the query is not of, or that is no more. `visit` does the three at once;
+    /// alone they are for a loop so hot that what a closure captures counts.
+    @inline(always)
+    public fn place(of entity: Entity) -> QueryPlace? {
+        let slot = Int(entity.id)
+        guard entity.worldId == worldId, slot > 0, slot < slots.count else {
+            return none
+        }
+
+        let found = slots[slot]
+        guard !found.chunk.isNone, found.version == entity.version, places[Int(found.chunk.head.archetype)] >= 0 else {
+            return none
+        }
+
+        return QueryPlace(slot: found)
+    }
+
+    /// A component of the entity at a place: one the query names, as the
+    /// schedule knows of no others.
+    @inline(always)
+    public fn read<T: Component>(_ type: T.Type, at place: QueryPlace) -> T {
+        let column = column(of: type, place)
+        if ComponentType.isManaged(type) {
+            return readManaged(type, column, place)
+        }
+
+        return place.slot.chunk.read(type, column, Int(place.slot.row))
+    }
+
+    /// Stores a component of the entity at a place, and marks it changed: one
+    /// the query names `var`.
+    @inline(always)
+    public fn write<T: Component>(_ value: T, at place: QueryPlace) {
+        let column = column(of: T.self, place)
+        let start = writable(column, place)
+        if ComponentType.isManaged(T.self) {
+            store(T.self, column, place).set(value, at: place.slot.chunk.read(I32.self, column, Int(place.slot.row)))
+            return
+        }
+
+        unsafe {
+            Ecs.place(T.self, start, Int(place.slot.row)).store(value)
+        }
+    }
+
+    // As World's.
+    @inline(always)
+    fn writable(_ column: Int, _ place: QueryPlace) -> Int {
+        unsafe {
+            let address = place.slot.chunk.columnHead(column)
+            var head = address.load()
+            if head.isLent || head.isOpen {
+                _ = archetype(place).chunks[Int(place.slot.chunk.head.index)].makeWritable(column)
+                head = address.load()
+            }
+
+            if head.version != version {
+                head.version = version
+                address.store(head)
+            }
+
+            return head.start
+        }
+    }
+
+    @inline(always)
+    fn column<T: Component>(of type: T.Type, _ place: QueryPlace) -> Int {
+        let column = place.slot.chunk.column(of: T.componentId)
+        if column <= 0 {
+            refuse(type)
+        }
+
+        return column
+    }
+
+    @inline(never)
+    fn refuse(_ type: Type) -> Never => fatalError("\(type.name) is no component this query names that has a value")
+
+    @inline(never)
+    fn readManaged<T: Component>(_ type: T.Type, _ column: Int, _ place: QueryPlace) -> T {
+        guard let value = store(type, column, place).value(at: place.slot.chunk.read(I32.self, column, Int(place.slot.row))) else {
+            fatalError("\(place.slot.chunk.read(Entity.self, 0, Int(place.slot.row)))'s \(type) was never given a value")
+        }
+
+        return value
+    }
+
+    fn store<T: Component>(_ type: T.Type, _ column: Int, _ place: QueryPlace) -> ManagedStore<T> => archetype(place).layout.stores[column] as! ManagedStore<T>
+
+    fn archetype(_ place: QueryPlace) -> Archetype => matched[places[Int(place.slot.chunk.head.archetype)]]
 }

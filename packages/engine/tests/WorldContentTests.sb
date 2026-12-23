@@ -1,0 +1,213 @@
+module WorldContentTests
+
+import Ecs
+import Engine
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Testing
+import TestComponents
+
+let components: ComponentRegistry = TestRegistry.components
+
+fn bytes(of content: WorldContent) throws -> U8[] => try Cbor.encode(content, conformance: .Deterministic)
+
+// A root whose children have shields of 1, 2 and 3.
+fn makeTree(in world: inout World) -> Entity {
+    let root = Hierarchy.createTransform(in: &world)
+    world.add(Shield(0), to: root)
+    for index in [3, 2, 1] {
+        let child = Hierarchy.createTransform(LocalTransform(position: Vector3(F32(index), 0, 0)), in: &world)
+        world.add(Shield(F32(index)), to: child)
+        Hierarchy.setParent(of: child, to: root, in: &world)
+    }
+
+    return root
+}
+
+fn absorptions(below entity: Entity, in world: World) -> F32[] {
+    var all: F32[] = []
+    for child in Hierarchy.children(of: entity, in: world) {
+        all.append(world.read(Shield.self, of: child).absorption)
+    }
+
+    return all
+}
+
+@test
+fn aWorldComesBackAsItWas() throws {
+    var source = World()
+    let root = makeTree(in: &source)
+    let scenes = SceneManager(for: source)
+    let level = scenes.create("level", in: &source)
+    scenes.adopt(root, into: level, in: &source)
+    _ = source.create(Hostile())
+    _ = source.create(Nameplate("sign"))
+    _ = source.create()
+    TransformSystem().resolve(in: &source)
+    let content = try WorldContent.capture(source, components)
+    expect(content.isComplete && content.count == 7)
+
+    var target = World()
+    let restored = try content.restore(into: &target, components)
+    expect(target.entityCount == 7)
+    expect(absorptions(below: restored[0], in: target) == [1, 2, 3])
+    expect(target.read(WorldTransform.self, of: restored[2]).position == Vector3(2, 0, 0))
+    expect(target.read(SceneTag.self, of: restored[1]).scene == level)
+    expect(target.has(Hostile.self, on: restored[4]) && target.read(Nameplate.self, of: restored[5]).text == "sign")
+    expect(target.archetype(of: restored[6]).signature.components.isEmpty)
+    // And the same file again.
+    expect(try bytes(of: try WorldContent.capture(target, components)) == try bytes(of: content))
+}
+
+@test
+fn itIsTheSameThroughAFile() throws {
+    var source = World()
+    _ = makeTree(in: &source)
+    let content = try WorldContent.capture(source, components)
+    let read = try Cbor.decode(WorldContent.self, from: try bytes(of: content))
+    expect(read == content)
+    expect(try read.restore(into: &source, components).count == 4)
+}
+
+@test
+fn worldsThatCameToBeTheSameAreTheSameFile() throws {
+    var straight = World()
+    var churned = World()
+    var gone: Entity[] = []
+    for index in 0..<32 {
+        gone.append(churned.create(Shield(F32(index))))
+    }
+
+    for entity in gone {
+        churned.destroy(entity)
+    }
+
+    expect(makeTree(in: &straight).id != makeTree(in: &churned).id)
+    expect(try bytes(of: try WorldContent.capture(straight, components)) == try bytes(of: try WorldContent.capture(churned, components)))
+}
+
+@test
+fn theHierarchyIsMadeAgainAndNotSaved() throws {
+    var source = World()
+    var previous = Entity.null
+    for _ in 0..<3 {
+        let entity = Hierarchy.createTransform(in: &source)
+        Hierarchy.setParent(of: entity, to: previous, in: &source)
+        previous = entity
+    }
+
+    let content = try WorldContent.capture(source, components)
+    expect(content.parents == [-1, 0, 1] && content.isComplete)
+    var target = World()
+    let restored = try content.restore(into: &target, components)
+    expect(restored.map { Hierarchy.depth(of: $0, in: target) } == [0, 1, 2])
+    expect(Hierarchy.parent(of: restored[2], in: target) == restored[1])
+}
+
+@test
+fn whatCannotBeSavedIsNamedOnce() throws {
+    var source = World()
+    _ = source.create(DeviceSlot(1))
+    _ = source.create(Shield(1), DeviceSlot(2))
+    let content = try WorldContent.capture(source, components)
+    expect(!content.isComplete && content.dropped.count == 1 && content.dropped[0].hasSuffix("DeviceSlot"))
+    var target = World()
+    let restored = try content.restore(into: &target, components)
+    expect(target.read(Shield.self, of: restored[1]).absorption == 1)
+    expect(!target.has(DeviceSlot.self, on: restored[0]))
+}
+
+@test
+fn restoringReplacesWhatIsThere() throws {
+    var source = World()
+    _ = source.create(Shield(1))
+    var target = World()
+    for _ in 0..<10 {
+        _ = target.create(Shield(99))
+    }
+
+    let restored = try WorldContent.capture(source, components).restore(into: &target, components)
+    expect(target.entityCount == 1 && target.read(Shield.self, of: restored[0]).absorption == 1)
+}
+
+@test
+fn theOrderSaysWhichEntityIsWhich() throws {
+    var source = World()
+    let loose = source.create(Shield(9))
+    let root = makeTree(in: &source)
+    let order = WorldContent.order(of: source)
+    expect(order[0] == loose && order[1] == root)
+    expect(order.dropFirst(2).toArray() == Hierarchy.children(of: root, in: source))
+    let restored = try WorldContent.capture(source, components).restore(into: &source, components)
+    expect(source.read(Shield.self, of: restored[0]).absorption == 9)
+}
+
+@test(arguments: ["NotAComponentAnyoneHas", "$notathing"])
+fn anUnknownComponentIsRefusedAndTheWorldKept(_ name: String) {
+    var content = WorldContent()
+    content.count = 1
+    content.parents = [-1]
+    content.blocks = [SceneBlock(entities: [0], columns: [SceneColumn(component: name, data: [])])]
+    var world = World()
+    let there = world.create(Shield(4))
+    expectThrows(SceneError.UnknownComponent(name: name)) { _ = try content.restore(into: &world, components) }
+    expect(world.isAlive(there) && world.entityCount == 1)
+}
+
+@test
+fn aBrokenFileLeavesTheWorldAsItWas() throws {
+    var world = World()
+    let there = makeTree(in: &world)
+    let content = try WorldContent.capture(world, components)
+    var bad = content
+    let last = bad.blocks[0].columns.count - 1
+    bad.blocks[0].columns[last].data.append(7)
+    expectThrows(SceneError.self) { _ = try bad.restore(into: &world, components) }
+    bad = content
+    bad.parents[0] = 1
+    expectThrows(SceneError.self) { _ = try bad.restore(into: &world, components) }
+    bad = content
+    bad.version = 2
+    expectThrows(SceneError.UnsupportedVersion(what: "the saved world", found: 2, supported: 1)) { _ = try bad.restore(into: &world, components) }
+    expect(world.isAlive(there) && absorptions(below: there, in: world) == [1, 2, 3])
+}
+
+@test
+fn whatHangsFromNothingCannotBeSaved() {
+    expectPanic("hang from one that is no more") {
+        var world = World()
+        let root = makeTree(in: &world)
+        world.destroy(root)
+        _ = WorldContent.order(of: world)
+    }
+}
+
+@test(tags: ["property"])
+fn anyTreeComesBackAndIsTheSameFile() {
+    forAll(Gen.number(in: 0...99).array(count: 1...40)) { seeds in
+        var world = World()
+        var made: Entity[] = []
+        for (index, seed) in seeds.enumerated() {
+            let entity = Hierarchy.createTransform(LocalTransform(position: Vector3(F32(seed), 0, 0)), in: &world)
+            if seed % 3 == 0 {
+                world.add(Health(I32(seed)), to: entity)
+            }
+
+            if index > 0 && seed % 4 != 0 {
+                Hierarchy.setParent(of: entity, to: made[seed % index], in: &world)
+            }
+
+            made.append(entity)
+        }
+
+        let content = try! WorldContent.capture(world, components)
+        var other = World()
+        let restored = try! content.restore(into: &other, components)
+        expect(try! WorldContent.capture(other, components) == content)
+        for (index, entity) in WorldContent.order(of: world).enumerated() {
+            expect(other.read(LocalTransform.self, of: restored[index]) == world.read(LocalTransform.self, of: entity))
+            expect(other.find(Health.self, of: restored[index]) == world.find(Health.self, of: entity))
+        }
+    }
+}

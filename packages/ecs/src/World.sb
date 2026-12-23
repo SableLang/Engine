@@ -72,6 +72,20 @@ public struct World {
     /// Every archetype an entity has needed so far.
     public var archetypes: Archetype[:] => stored
 
+    /// Every entity, in the order of their slots: the order they were made in,
+    /// but for those that have the slot of one destroyed.
+    public fn entities() -> Entity[] {
+        var all: Entity[] = []
+        all.reserveCapacity(entityCount)
+        for slot in 1..<nextSlot {
+            if !slots[slot].chunk.isNone {
+                all.append(Entity(id: I32(slot), version: slots[slot].version, worldId: id))
+            }
+        }
+
+        return all
+    }
+
     /// The archetype of entities with no component.
     public var emptyArchetype: Archetype => stored[0]
 
@@ -229,9 +243,13 @@ public struct World {
     public fn archetype(of entity: Entity) -> Archetype => stored[Int(live(entity).chunk.head.archetype)]
 
     /// The archetype of the components, made if no entity has needed it.
-    public mutating fn archetype(with components: ComponentType...) -> Archetype {
+    public mutating fn archetype(with components: ComponentType...) -> Archetype => archetype(with: ComponentSignature(components))
+
+    /// The archetype of a signature's components, made if no entity has needed
+    /// it: another world's, say.
+    public mutating fn archetype(with signature: ComponentSignature) -> Archetype {
         // Found first: finding it may make it, and the list longer.
-        let index = archetypeIndex(of: ComponentSignature(components))
+        let index = archetypeIndex(of: signature)
         return stored[index]
     }
 
@@ -378,15 +396,65 @@ public struct World {
     /// Copies the values of the components an entity has in common with one of
     /// another world.
     public mutating fn copyComponents(to entity: Entity, from other: World, of source: Entity) {
+        give(entity, archetype(of: entity).signature.components, from: other, of: source)
+    }
+
+    /// Gives an entity the components one of another world has and it has not,
+    /// with their values. Those it has stay as they are.
+    ///
+    /// ```sable
+    /// @component
+    /// struct Wood { var kind: I32 }
+    ///
+    /// @component
+    /// struct Paint { var colour: I32 }
+    ///
+    /// var shop = World()
+    /// let model = shop.create(Wood(kind: 1), Paint(colour: 2))
+    /// var world = World()
+    /// let chair = world.create(Paint(colour: 7))
+    /// world.addComponents(to: chair, from: shop, of: model)
+    /// assert(world.read(Wood.self, of: chair).kind == 1)
+    /// assert(world.read(Paint.self, of: chair).colour == 7)
+    /// ```
+    public mutating fn addComponents(to entity: Entity, from other: World, of source: Entity) {
+        let present = archetype(of: entity).signature
+        let missing = other.archetype(of: source).signature.components.filter { !present.contains(id: $0.id) }
+        for component in missing {
+            join(entity, component)
+        }
+
+        give(entity, missing, from: other, of: source)
+        raiseAdded(missing, to: entity)
+    }
+
+    // Moves an entity to the archetype that has the component too.
+    mutating fn join(_ entity: Entity, _ component: ComponentType) {
+        let place = live(entity)
+        let index = Int(place.chunk.head.archetype)
+        for edge in stored[index].added {
+            if edge.id == component.id {
+                relocate(entity, place, along: edge)
+                return
+            }
+        }
+
+        relocate(entity, place, along: makeEdge(of: stored[index], adding: component, to: entity))
+    }
+
+    // Copies the values of those of the components that both entities have.
+    // Not 'mutating', having a loop (Engine#49).
+    fn give(_ entity: Entity, _ components: ComponentType[], from other: World, of source: Entity) {
         let place = live(entity)
         let target = stored[Int(place.chunk.head.archetype)]
+        let into = target.chunks[Int(place.chunk.head.index)]
         let from = other.live(source)
         let origin = other.stored[Int(from.chunk.head.archetype)]
-        let into = target.chunks[Int(place.chunk.head.index)]
         let theirs = origin.chunks[Int(from.chunk.head.index)]
-        for sourceColumn in 1..<origin.layout.ids.count {
-            let column = target.layout.column(of: origin.layout.ids[sourceColumn])
-            if column <= 0 {
+        for component in components {
+            let column = target.layout.column(of: component.id)
+            let sourceColumn = origin.layout.column(of: component.id)
+            if column <= 0 || sourceColumn <= 0 {
                 continue
             }
 
@@ -454,6 +522,28 @@ public struct World {
     public mutating fn parallelForEachChunk(_ description: QueryDescription, since: U64 = 0, degree: Int = 0, _ body: @Sendable (Chunk) -> Void) {
         var chunks = chunks(description, since: since)
         chunks.parallelForEach(degree: degree, body)
+    }
+
+    /// The entities of a `@query`, as a system is given them: for code that is
+    /// a system's in a frame loop and has only the world in a tool. With a
+    /// change filter, its loops are of what changed after `since`. The world
+    /// must not be changed until it is done with.
+    ///
+    /// ```sable
+    /// @component
+    /// struct Age { var years: I32 }
+    ///
+    /// @query
+    /// struct Aging { var age: Age }
+    ///
+    /// var world = World()
+    /// let oak = world.create(Age(years: 80))
+    /// world.query(Aging.self).forEach { age in age.years += 1 }
+    /// assert(world.read(Age.self, of: oak).years == 81)
+    /// ```
+    public mutating fn query<Row: QueryRow>(_ row: Row.Type, since: U64 = 0) -> Query<Row> {
+        let known = query(Row.description)
+        return Query(Row.description, known, slots: slots, worldId: id, last: since, version: version)
     }
 
     mutating fn query(_ description: QueryDescription) -> QueryMatch {
@@ -724,6 +814,13 @@ public struct World {
 
         raise(.EntityCreated(entity))
         for component in archetype(of: entity).signature.components {
+            raise(.ComponentAdded(entity, component.type))
+        }
+    }
+
+    // Not in 'addComponents', which is mutating, having a loop (Engine#49).
+    fn raiseAdded(_ components: ComponentType[], to entity: Entity) {
+        for component in components {
             raise(.ComponentAdded(entity, component.type))
         }
     }

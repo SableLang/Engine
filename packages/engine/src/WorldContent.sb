@@ -1,0 +1,135 @@
+module Engine
+
+import Ecs
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// A whole world as it is in a file: a saved game, or what an editor goes back
+/// to after playing. Restored, it has the same entities with the same
+/// components in the same hierarchy, and saving it again gives the same file.
+///
+/// Not everything can be written. A component that is not in the registry is
+/// left out, and `dropped` names it: one that holds something of the run
+/// alone, or an `Entity`, which is no more than a slot of this world's. To say
+/// which entity another component means, a game gives it something of its own
+/// to be known by, and looks for that; `order(of:)` and what `restore` gives
+/// say which entity became which.
+///
+/// ```sable
+/// import Ecs
+/// import Sable.Serialize
+///
+/// @component
+/// @derive(Serializable)
+/// struct Gold { var coins: I32 }
+///
+/// let components = ComponentRegistry([ComponentBinder(Gold.self, named: "Gold")])
+/// var world = World()
+/// let chest = world.create(Gold(coins: 5))
+/// let saved = try! WorldContent.capture(world, components)
+/// world.set(Gold(coins: 0), on: chest)
+/// let restored = try! saved.restore(into: &world, components)
+/// assert(world.read(Gold.self, of: restored[0]).coins == 5 && saved.isComplete)
+/// ```
+@derive(Serializable, Equatable)
+public struct WorldContent {
+    /// The version this program writes, and the last it reads.
+    public static let currentVersion: Int = 1
+
+    // What the names of the engine's own columns start with, and no other's.
+    static let reservedPrefix: String = "$"
+
+    public var version: Int = WorldContent.currentVersion
+
+    /// How many entities there are.
+    public var count: Int = 0
+
+    /// What each hangs from, one before it, or -1.
+    public var parents: Int[] = []
+    public var blocks: SceneBlock[] = []
+
+    /// The components some entity had and that were left out, by their types'
+    /// names.
+    public var dropped: String[] = []
+
+    /// No entities.
+    public init() { }
+
+    /// Whether everything was written.
+    public var isComplete: Bool => dropped.isEmpty
+
+    /// The entities in the order they are written in: each root in the order of
+    /// their slots, and after it all below it.
+    public static fn order(of world: World) -> Entity[] {
+        var order: Entity[] = []
+        for entity in world.entities() {
+            if Hierarchy.parent(of: entity, in: world).isNull {
+                order.append(contentsOf: Hierarchy.subtree(of: entity, in: world))
+            }
+        }
+
+        // Read first, as 'precondition' takes closures (Engine#52).
+        let orphans = world.entityCount - order.count
+        precondition(orphans == 0, "\(orphans) entities hang from one that is no more: destroy it with 'Hierarchy.destroySubtree', or take them from it first")
+        return order
+    }
+
+    /// The world as it is now.
+    public static fn capture(_ world: World, _ components: ComponentRegistry) throws(SceneError) -> WorldContent {
+        let entities = order(of: world)
+        var content = WorldContent()
+        content.count = entities.count
+        content.parents = SavedEntities.parents(of: entities, in: world)
+        var dropped = Set<String>()
+        for entity in entities {
+            for component in world.archetype(of: entity).signature.components {
+                if !structure.contains(component.type) && WorldContent.binder(for: component.type, components) == none {
+                    dropped.insert(component.type.name)
+                }
+            }
+        }
+
+        content.dropped = dropped.toArray().sorted()
+        content.blocks = try SavedEntities.blocks(of: entities, in: world) { WorldContent.binder(for: $0, components) }
+        return content
+    }
+
+    /// Makes the world what was saved, whatever is in it, and gives the
+    /// entities in the order `order(of:)` had them. Where that cannot be, the
+    /// world is as it was.
+    @discardable
+    public fn restore(into world: inout World, _ components: ComponentRegistry) throws(SceneError) -> Entity[] {
+        if version > WorldContent.currentVersion {
+            throw .UnsupportedVersion(what: "the saved world", found: version, supported: WorldContent.currentVersion)
+        }
+
+        try SavedEntities.check(count, parents, blocks)
+        let read = try SavedEntities.read(blocks) { name in
+            if let own = WorldContent.own.first(where: { $0.name == name }) {
+                return own
+            }
+
+            return try components.require(name)
+        }
+
+        world.clear()
+        let entities = SavedEntities.make(count, read, with: [], in: &world)
+        SavedEntities.link(entities, parents, in: &world)
+        return entities
+    }
+
+    // The hierarchy, which 'parents' has.
+    static let structure: Type[] = [Parent.self, Child.self, Sibling.self]
+
+    // What the engine writes itself, being in no registry: a scene's file has
+    // these another way.
+    static let own: ComponentBinder[] = [
+        ComponentBinder(LocalTransform.self, "$local", { $0.transform }, { LocalTransform($0) }, none),
+        ComponentBinder(WorldTransform.self, "$world", { $0.matrix }, { WorldTransform($0) }, none),
+        ComponentBinder(HierarchyDepth.self, "$depth", { $0.value }, { HierarchyDepth(value: $0) }, none),
+        ComponentBinder(SceneTag.self, "$scene", { $0.scene.id }, { SceneTag(SceneHandle(id: $0)) }, none),
+    ]
+
+    static fn binder(for type: Type, _ components: ComponentRegistry) -> ComponentBinder? => own.first { $0.type.type == type } ?? components.binder(for: type)
+}

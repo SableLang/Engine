@@ -1,0 +1,179 @@
+module Engine
+
+import Ecs
+import Sable.Collections
+
+// What a scene's file and a world's have in common: entities by index, a
+// parent before its children, in blocks of those with the same components.
+enum SavedEntities {
+    // ---- Writing ----------------------------------------------------------
+
+    static fn parents(of entities: Entity[], in world: World) -> Int[] {
+        var indices: [Entity: Int] = [:]
+        for (index, entity) in entities.enumerated() {
+            precondition(indices[entity] == none, "\(entity) is to be saved twice: by itself, and by what it hangs from")
+            indices[entity] = index
+        }
+
+        // A loop, as a closure cannot read the world (Engine#52).
+        var parents: Int[] = []
+        for entity in entities {
+            parents.append(indices[Hierarchy.parent(of: entity, in: world)] ?? -1)
+        }
+
+        return parents
+    }
+
+    // The blocks by the names of their components, and those by name, so that
+    // the same entities are the same file whatever was made first.
+    static fn blocks(of entities: Entity[], in world: World, _ binder: (Type) -> ComponentBinder?) throws(SceneError) -> SceneBlock[] {
+        var indices: [String: Int[]] = [:]
+        var binders: [String: ComponentBinder[]] = [:]
+        for (index, entity) in entities.enumerated() {
+            var carried: ComponentBinder[] = []
+            for component in world.archetype(of: entity).signature.components {
+                if let known = binder(component.type) {
+                    carried.append(known)
+                }
+            }
+
+            carried.sort { $0.name < $1.name }
+            let key = carried.map { $0.name }.joined(separator: "\0")
+            indices[key, default: []].append(index)
+            binders[key] = carried
+        }
+
+        var blocks: SceneBlock[] = []
+        var keys: String[] = []
+        for (key, _) in indices {
+            keys.append(key)
+        }
+
+        for key in keys.sorted() {
+            let members = indices[key]!
+            let carriers = members.map { entities[$0] }
+            var columns: SceneColumn[] = []
+            for binder in binders[key]! {
+                columns.append(SceneColumn(component: binder.name, data: try binder.encode(world, carriers)))
+            }
+
+            blocks.append(SceneBlock(entities: members, columns: columns))
+        }
+
+        return blocks
+    }
+
+    // ---- Reading ----------------------------------------------------------
+
+    static fn check(_ count: Int, _ parents: Int[], _ blocks: SceneBlock[]) throws(SceneError) {
+        if count < 0 {
+            throw .Malformed(reason: "there cannot be \(count) entities")
+        }
+
+        try checkLength(parents.count, "parents", count)
+        var isSeen = Bool[](repeating: false, count: count)
+        for block in blocks {
+            for entity in block.entities {
+                if entity < 0 || entity >= count {
+                    throw .Malformed(reason: "a block has entity \(entity), and there are \(count)")
+                }
+
+                if isSeen[entity] {
+                    throw .Malformed(reason: "entity \(entity) is in two blocks")
+                }
+
+                isSeen[entity] = true
+            }
+        }
+
+        for (entity, parent) in parents.enumerated() {
+            if !isSeen[entity] {
+                throw .Malformed(reason: "entity \(entity) is in no block")
+            }
+
+            if parent < -1 || parent >= entity {
+                throw .Malformed(reason: "the parent of entity \(entity) is \(parent), which is neither one before it nor -1, for none")
+            }
+        }
+    }
+
+    static fn checkLength(_ length: Int, _ what: String, _ count: Int) throws(SceneError) {
+        if length != count {
+            throw .Malformed(reason: "there are \(count) entities and \(length) \(what)")
+        }
+    }
+
+    // Reads every value there is, so that nothing is made of a file that
+    // cannot be read to its end.
+    static fn read(_ blocks: SceneBlock[], _ binder: (String) throws(SceneError) -> ComponentBinder) throws(SceneError) -> ReadBlock[] {
+        var read: ReadBlock[] = []
+        for block in blocks {
+            var types: ComponentType[] = []
+            var fills: ((inout World, Entity[]) -> Void)[] = []
+            for column in block.columns {
+                let known = try binder(column.component)
+                if types.contains(where: { $0.id == known.type.id }) {
+                    throw .Malformed(reason: "a block has two columns of '\(column.component)'")
+                }
+
+                types.append(known.type)
+                fills.append(try known.decode(column.data, block.entities.count))
+            }
+
+            read.append(ReadBlock(entities: block.entities, types: types, fills: fills))
+        }
+
+        return read
+    }
+
+    // Makes the entities in their order, which is what makes a world restored
+    // and saved again the same file, each with those of the components too.
+    static fn make(_ count: Int, _ blocks: ReadBlock[], with others: ComponentType[], in world: inout World) -> Entity[] {
+        var archetypes: Archetype[] = []
+        var homes = Int[](repeating: 0, count: count)
+        for (index, block) in blocks.enumerated() {
+            var types = block.types
+            for other in others {
+                if !types.contains(where: { $0.id == other.id }) {
+                    types.append(other)
+                }
+            }
+
+            archetypes.append(world.archetype(with: ComponentSignature(types[0...])))
+            for entity in block.entities {
+                homes[entity] = index
+            }
+        }
+
+        var entities: Entity[] = []
+        entities.reserveCapacity(count)
+        for home in homes {
+            entities.append(world.create(in: archetypes[home]))
+        }
+
+        for block in blocks {
+            let members = block.entities.map { entities[$0] }
+            for fill in block.fills {
+                fill(&world, members)
+            }
+        }
+
+        return entities
+    }
+
+    // The last first, as each is put before those its parent has.
+    static fn link(_ entities: Entity[], _ parents: Int[], in world: inout World) {
+        for index in (0..<entities.count).reversed() {
+            if parents[index] >= 0 {
+                Hierarchy.setParent(of: entities[index], to: entities[parents[index]], in: &world)
+            }
+        }
+    }
+}
+
+// A block whose values have been read.
+struct ReadBlock {
+    let entities: Int[]
+    let types: ComponentType[]
+    let fills: ((inout World, Entity[]) -> Void)[]
+}

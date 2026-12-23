@@ -1,0 +1,176 @@
+module Engine
+
+import Ecs
+import Sable.Math.Geometry
+
+@query(none: [Parent.self, Child.self], changed: [LocalTransform.self])
+struct MovedLoners {
+    let local: LocalTransform
+    var world: WorldTransform
+}
+
+@query(none: [Parent.self], changed: [LocalTransform.self])
+struct MovedRoots {
+    let local: LocalTransform
+    let child: Child
+    var world: WorldTransform
+}
+
+// Of the parent too: going from one to another moves no entity to another
+// archetype, and so marks nothing else.
+@query(all: [LocalTransform.self, WorldTransform.self], changed: [LocalTransform.self, Parent.self])
+struct MovedChildren {
+    let entity: Entity
+    let parent: Parent
+    let depth: HierarchyDepth
+}
+
+@query
+struct HungTransforms {
+    let local: LocalTransform
+    let parent: Parent
+    var world: WorldTransform
+}
+
+@query
+struct WorldTransforms {
+    let world: WorldTransform
+}
+
+@query
+struct WithChildren {
+    let child: Child
+}
+
+@query
+struct WithSiblings {
+    let sibling: Sibling
+}
+
+/// Works out each `WorldTransform` from the `LocalTransform`s and the
+/// hierarchy, parents before children, for what has moved alone: a frame in
+/// which nothing did goes through no entity. What was made or hung from another
+/// parent has moved.
+///
+/// It runs before drawing (`.PreRender`), so what `WorldTransform` says in the
+/// phases before is of the last frame. With no frame loop, as in a tool,
+/// `resolve` does the same.
+///
+/// Roots are gone through a chunk at a time. Those below them are followed by
+/// their links, a depth after another, each once however many above it moved.
+/// Vixen takes one again for each of those, and misses one hung from another
+/// parent if it had one before.
+///
+/// ```sable
+/// import Ecs
+/// import Sable.Math.Geometry
+/// import Sable.Time
+///
+/// var loop = EngineLoop()
+/// loop.add(TransformSystem())
+/// let cart = Hierarchy.createTransform(in: &loop.world)
+/// let load = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 1, 0)), in: &loop.world)
+/// Hierarchy.setParent(of: load, to: cart, in: &loop.world)
+/// loop.world.modify(LocalTransform.self, of: cart) { $0.position.x = 7 }
+/// loop.frame(.milliseconds(16))
+/// assert(loop.world.read(WorldTransform.self, of: load).position == Vector3(7, 1, 0))
+/// ```
+@system(.PreRender)
+public final class TransformSystem {
+    // What is still to be worked out, by how deep it is.
+    var waiting: Entity[][] = []
+
+    // By an entity's slot, the turn it was last put in 'waiting' in.
+    var turns: U32[] = []
+    var turn: U32 = 0
+
+    // What 'resolve' has seen.
+    var lastSeen: U64 = 0
+
+    public init() { }
+
+    fn update(_ loners: Query<MovedLoners>, _ roots: Query<MovedRoots>, _ children: Query<MovedChildren>, _ hung: Query<HungTransforms>, _ worlds: Query<WorldTransforms>, _ parents: Query<WithChildren>, _ siblings: Query<WithSiblings>) {
+        turn &+= 1
+        if turn == 0 {
+            turns.removeAll()
+            turn = 1
+        }
+
+        loners.forEach { local, world in world.matrix = local.matrix }
+        roots.forEach { local, child, world in
+            world.matrix = local.matrix
+            add(child.first, depth: 1, siblings)
+        }
+
+        children.forEach { entity, _, depth in add(entity, depth: Int(depth.value)) }
+        var depth = 1
+        while depth < waiting.count {
+            // Those below are put a depth further down, so this one is done.
+            for index in 0..<waiting[depth].count {
+                let entity = waiting[depth][index]
+                follow(entity, hung, worlds)
+                if let place = parents.place(of: entity) {
+                    add(parents.read(Child.self, at: place).first, depth: depth + 1, siblings)
+                }
+            }
+
+            waiting[depth].removeAll(keepingCapacity: true)
+            depth += 1
+        }
+    }
+
+    /// Works out what moved since it was last called: for what has a world and
+    /// no frame loop. What is written after it is of the next call.
+    public fn resolve(in world: inout World) {
+        let seen = lastSeen
+        lastSeen = world.version
+        update(world.query(MovedLoners.self, since: seen), world.query(MovedRoots.self, since: seen), world.query(MovedChildren.self, since: seen), world.query(HungTransforms.self), world.query(WorldTransforms.self), world.query(WithChildren.self), world.query(WithSiblings.self))
+        _ = world.advanceVersion()
+    }
+
+    // Works out one below another. By 'place' and not 'visit', whose bodies
+    // would each have what they fill in allocated.
+    fn follow(_ entity: Entity, _ hung: Query<HungTransforms>, _ worlds: Query<WorldTransforms>) {
+        guard let place = hung.place(of: entity) else {
+            return
+        }
+
+        var matrix = hung.read(LocalTransform.self, at: place).matrix
+        if let above = worlds.place(of: hung.read(Parent.self, at: place).entity) {
+            matrix = matrix * worlds.read(WorldTransform.self, at: above).matrix
+        }
+
+        hung.write(WorldTransform(matrix), at: place)
+    }
+
+    // Puts a child and those after it among what is still to be worked out.
+    fn add(_ first: Entity, depth: Int, _ siblings: Query<WithSiblings>) {
+        var child = first
+        while !child.isNull {
+            add(child, depth: depth)
+            guard let place = siblings.place(of: child) else {
+                return
+            }
+
+            child = siblings.read(Sibling.self, at: place).next
+        }
+    }
+
+    fn add(_ entity: Entity, depth: Int) {
+        let slot = Int(entity.id)
+        while turns.count <= slot {
+            turns.append(0)
+        }
+
+        if turns[slot] == turn {
+            return
+        }
+
+        turns[slot] = turn
+        while waiting.count <= depth {
+            waiting.append([])
+        }
+
+        waiting[depth].append(entity)
+    }
+}
