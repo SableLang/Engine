@@ -1,0 +1,698 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package Renderer.Material
+
+import Shaders.Core
+import Shaders.Geometry
+import Shaders.Shading
+
+// The composable material interface: Stride's model, without the mixin resolver.
+//
+// A material is assembled from features chosen when the material is authored, and the shader has to
+// be assembled to match. Stride solves this with shader classes, inheritance and a mixin resolver —
+// a shader-level object system, and the least-understood part of Stride. Vixen's answer is three
+// mechanisms that already exist in the language:
+//
+//   - `protocol IMaterialSurface` is the contract a feature satisfies.
+//   - `shader MetalRoughnessSurface : IMaterialSurface` is one concrete feature.
+//   - `compose val surface: IMaterialSurface` is a slot a material fills, resolved at compile time
+//     with no dispatch — only the chosen implementation is emitted and called.
+//
+// The `inout` is what makes a feature a *contribution* rather than a replacement: each one reads the
+// surface as the previous features left it and writes back. That reads as a mutation, which is what
+// it is, rather than as a fold through return values — and it means adding a feature to the chain
+// does not change any other feature's signature.
+//
+// Copy-in/copy-out, not aliasing: a feature sees the surface as it was when the call began. Nothing
+// here depends on the difference, and it is worth knowing that it is the definition, because GLSL
+// and SPIR-V could not have honoured aliasing.
+
+/// Everything a lighting model needs to know about a point on a surface.
+///
+/// One struct passed by reference rather than a growing parameter list, so a feature that starts
+/// caring about a new channel does not change the contract every other feature is written to.
+struct MaterialData {
+    /// Diffuse albedo, linear. For a metal this is black — a conductor has no diffuse response.
+    var diffuseColor: float3
+
+    /// Specular reflectance at normal incidence. Grey for a dielectric, tinted for a metal.
+    var f0: float3
+
+    /// Perceptual roughness, as authored. `Brdf.Alpha` converts it, exactly once.
+    var perceptualRoughness: float
+
+    /// Shading normal, world space, unit length.
+    var normalWS: float3
+
+    /// Ambient occlusion, 0..1, applied to indirect diffuse only.
+    var occlusion: float
+
+    /// Emitted radiance, added after lighting and unaffected by it.
+    var emissive: float3
+
+    /// Coverage, for alpha blending or a cutout test.
+    var alpha: float
+
+    /// How much the specular lobe is stretched along the tangent, -1..1. Zero is isotropic.
+    ///
+    /// Signed rather than 0..1 because the sign is which axis stretches: brushed metal along the
+    /// grain and across it are the same magnitude and opposite directions, and an unsigned parameter
+    /// makes one of the two unreachable.
+    var anisotropy: float
+
+    /// The clear coat's strength, 0..1. Zero is no coat, and costs nothing beyond a multiply.
+    var clearCoat: float
+
+    /// The coat's own perceptual roughness, independent of the base's.
+    var clearCoatRoughness: float
+
+    /// The coat's shading normal, world space.
+    ///
+    /// Separate from <c>normalWS</c> because a scratched coat over smooth metal — or smooth lacquer
+    /// over rough wood — is the reason the feature exists at all. Seeded with the geometric normal by
+    /// `MaterialDefaults.Begin`, so a coat with no normal map of its own follows the surface rather
+    /// than the base's normal map, which is the physically right default: the coat is a separate
+    /// interface and does not inherit the base's bumps.
+    var clearCoatNormalWS: float3
+
+    /// The sheen lobe's colour. Black is no sheen.
+    ///
+    /// A colour rather than a scalar because fabric sheen is usually a different hue from the base,
+    /// which is what makes shot silk look like shot silk.
+    var sheenColor: float3
+
+    /// The sheen lobe's roughness, which controls how wide the rim is.
+    var sheenRoughness: float
+
+    /// What colour light takes on when it scatters through the surface. Black is no scattering.
+    var scatterColor: float3
+
+    /// How far light has to travel through the surface, in metres, for back-lighting.
+    var thickness: float
+
+    /// The interpolated tangent frame at this point, as the pass computed it.
+    ///
+    /// Geometry rather than material, and here for one reason: a normal map is authored in *tangent*
+    /// space, so a feature that samples one has to rotate it into world space — and the basis to
+    /// rotate by belongs to the mesh and the pass, not to the material. Without it a feature can only
+    /// write the tangent-space vector into `normalWS` and hope, which is not a shading normal at all:
+    /// it lights every surface as though it faced +Z in object space.
+    ///
+    /// Seeded by the pass before the chain runs. `MaterialDefaults.Reset` leaves it the identity, so a
+    /// feature that rotates by it on a pass with no tangents gets its input back unchanged rather than
+    /// a zero vector.
+    var tangentFrame: TangentFrame
+
+    /// The direction from this point toward the eye, in the tangent frame above.
+    ///
+    /// **What a feature that walks along the view ray needs and cannot derive.** `tangentFrame` makes
+    /// the rotation possible, but the vector to rotate is the pass's: it is the eye's position minus
+    /// this point's, and `MaterialData` carries neither. So the pass supplies it, once, through the
+    /// one thing every feature is handed — `uv`'s argument exactly, one channel over.
+    ///
+    /// Tangent space rather than world, because that is the space a height field is authored in: the
+    /// map's texels lie in the `xy` plane and its depth runs along `-z`, so the sweep a parallax march
+    /// takes across the surface is `xy / z` and no further basis is needed at the point of use. A
+    /// world-space vector here would make every consumer rotate it again by the frame beside it.
+    ///
+    /// ⚠ **`MaterialDefaults.Reset` leaves it `(0, 0, 1)` — straight down the surface — and that is the
+    /// value that means "no parallax".** A march whose sweep is `xy / z` displaces by nothing when
+    /// `xy` is zero, so a pass that fills this with nothing draws the undisplaced surface rather than
+    /// a diagonal smear. Zero would have been the other kind of default: `xy / z` is `0 / 0`.
+    ///
+    /// Not renormalised by anything that copies it. `Normals.ToTangent` preserves length and every
+    /// pass hands it a unit vector, so `z` is the cosine between the eye and the surface — which is
+    /// what a step count scaled by obliqueness reads.
+    var viewTS: float3
+
+    /// The interpolated texture coordinate at this point, as the pass carried it.
+    ///
+    /// Geometry rather than material, for the same reason `tangentFrame` is — and here for a reason
+    /// that only appeared once a feature could sample at all. A feature is composed into a pass it
+    /// has never seen and cannot read that pass's streams, so a coordinate to sample at has to
+    /// arrive through the one thing every feature is handed. That is what this struct exists to be:
+    /// "a feature that starts caring about a new channel does not change the contract every other
+    /// feature is written to" is the argument at the top of this file, and it is the argument for
+    /// putting it here rather than widening `Compute`.
+    ///
+    /// Zero on a pass with no coordinates, which samples the corner of every map rather than
+    /// something undefined.
+    var uv: float2
+
+    /// How `uv` changes across one pixel, in x and in y.
+    ///
+    /// **What a pass with no quad derivatives has to supply instead of them.** A fragment stage gets
+    /// these for free — `Sample` computes them from the neighbouring lanes — but a compute resolve has
+    /// no neighbours to differ from, and the visibility buffer's neighbour may belong to a different
+    /// triangle of a different cluster anyway. So a resolve derives them from the triangle plane and
+    /// puts them here, and `MaterialTextures.SampleMap` uses them when `UseAnalyticGradients` is on.
+    /// See `Barycentrics.rvn` and `docs/plan/22-virtualized-geometry.md` phase 5.
+    ///
+    /// Zero on a pass that does not supply them, which is every rasterized pass — and zero is the right
+    /// value to leave here, because the variant that reads them is the one that also writes them.
+    var uvDdx: float2
+
+    var uvDdy: float2
+}
+
+/// A material feature: it reads the surface and contributes to it.
+///
+/// ⚠ **Per fragment, on a surface point that already exists.** That is the sentence that decides what
+/// can be a feature at all, and it is the answer to the third reading of "a height map": true
+/// displacement *moves* the surface, so it runs before rasterization — a vertex stage, a tessellation
+/// stage or a mesh-shader amplification — and none of those has a `MaterialData` to contribute to. It
+/// is not an `IMaterialSurface` under any authoring that calls it one. See
+/// `github.com/Rikarin/Vixen/issues/1067`, which carries the three costs: which stage (MoltenVK has no
+/// tessellation), a second binding for the height map because a material's textures are indexed
+/// through a table bound for the *shading* pass, and crack-free seams across UV islands and LODs,
+/// which is most of the work.
+///
+/// ⚠ **And one feature may write `d.uv`, which inverts the contract above.** Parallax occlusion reads
+/// the coordinate and replaces it, so it has to run before every feature that samples — and the order
+/// these are called in is the order the material's feature list happens to be in. That is
+/// `MaterialFeatureStage.Coordinate` on the C# side, and `MaterialCompiler` refuses a material that
+/// puts one behind a sampler; see `github.com/Rikarin/Vixen/issues/1065` for the feature itself, which
+/// also wants a tangent-space view direction — which this struct now carries as `viewTS`, seeded by
+/// `MaterialDefaults.Begin`, since the feature that needed it was built.
+protocol IMaterialSurface {
+    func Compute(inout d: MaterialData)
+}
+
+/// Blends two surfaces into one.
+///
+/// What layering needs and a feature chain cannot give: a chain composes contributions in sequence,
+/// where a layer is a whole surface that has to be weighed against another whole surface. Channels
+/// are blended rather than shading results, which is what a splat-mapped terrain does — one lobe over
+/// blended parameters, not two lobes averaged.
+struct MaterialBlend {
+    /// `over` mixed into `under` by `t`, per channel.
+    static func Mix(under: MaterialData, over: MaterialData, t: float): MaterialData {
+        val w = saturate(t)
+
+        var d = under
+        d.diffuseColor = lerp(under.diffuseColor, over.diffuseColor, w)
+        d.f0 = lerp(under.f0, over.f0, w)
+        d.perceptualRoughness = lerp(under.perceptualRoughness, over.perceptualRoughness, w)
+        d.occlusion = lerp(under.occlusion, over.occlusion, w)
+        d.emissive = lerp(under.emissive, over.emissive, w)
+        d.alpha = lerp(under.alpha, over.alpha, w)
+        d.anisotropy = lerp(under.anisotropy, over.anisotropy, w)
+        d.clearCoat = lerp(under.clearCoat, over.clearCoat, w)
+        d.clearCoatRoughness = lerp(under.clearCoatRoughness, over.clearCoatRoughness, w)
+        d.sheenColor = lerp(under.sheenColor, over.sheenColor, w)
+        d.sheenRoughness = lerp(under.sheenRoughness, over.sheenRoughness, w)
+        d.scatterColor = lerp(under.scatterColor, over.scatterColor, w)
+        d.thickness = lerp(under.thickness, over.thickness, w)
+
+        // Normals are directions, so the blend has to be renormalised — a linear mix of two unit
+        // vectors is shorter than one, and a shading normal that is not unit length is a lobe that
+        // is too bright by the length it lost.
+        d.normalWS = Math.SafeNormalize(lerp(under.normalWS, over.normalWS, w))
+        d.clearCoatNormalWS = Math.SafeNormalize(lerp(under.clearCoatNormalWS, over.clearCoatNormalWS, w))
+
+        // The tangent frame belongs to the mesh and the pass, not to either layer, so it is taken
+        // rather than blended — both layers were seeded with the same one. The view direction rides
+        // with it for the same reason and one step further: it is the frame applied to the eye, so a
+        // blend of two copies of one vector is that vector with rounding.
+        d.tangentFrame = under.tangentFrame
+        d.viewTS = under.viewTS
+
+        // Likewise the coordinate: both layers were seeded with the same one, and interpolating a
+        // coordinate between two layers would sample somewhere neither layer asked for.
+        d.uv = under.uv
+        return d
+    }
+}
+
+/// The values a feature starts from, so every implementation agrees on what "untouched" means.
+struct MaterialDefaults {
+    /// A dielectric's reflectance at normal incidence — an index of refraction of 1.5.
+    const val DielectricF0 = 0.04f
+
+    static func Reset(inout d: MaterialData) {
+        d.diffuseColor = float3(1f)
+        d.f0 = float3(DielectricF0)
+        d.perceptualRoughness = 1f
+        d.normalWS = float3(0f, 0f, 1f)
+        d.occlusion = 1f
+        d.emissive = float3(0f)
+        d.alpha = 1f
+
+        // Every optional lobe is off at its zero, so a material that never mentions one pays a
+        // multiply by zero at worst — and a shading model that reads a channel no feature wrote
+        // produces the unlayered result rather than a NaN.
+        d.anisotropy = 0f
+        d.clearCoat = 0f
+        d.clearCoatRoughness = 0.1f
+        d.clearCoatNormalWS = float3(0f, 0f, 1f)
+        d.sheenColor = float3(0f)
+        d.sheenRoughness = 0.3f
+        d.scatterColor = float3(0f)
+        d.thickness = 0f
+
+        d.uv = float2(0f, 0f)
+        d.uvDdx = float2(0f, 0f)
+        d.uvDdy = float2(0f, 0f)
+
+        // ⚠ Straight down the surface, which is the "no parallax" value rather than the zero one. A
+        // march sweeps by `viewTS.xy / viewTS.z`, so this displaces by exactly nothing; a zeroed
+        // vector would be `0 / 0` on a pass that forgot to seed it. See `MaterialData.viewTS`.
+        d.viewTS = float3(0f, 0f, 1f)
+
+        // The identity frame, so `Normals.ToWorld` is a no-op until a pass supplies a real one. A
+        // zeroed frame would be worse than useless — it maps every normal to zero, and `SafeNormalize`
+        // would hand back a plausible-looking unit vector pointing nowhere in particular.
+        d.tangentFrame.tangent = float3(1f, 0f, 0f)
+        d.tangentFrame.bitangent = float3(0f, 1f, 0f)
+        d.tangentFrame.normal = float3(0f, 0f, 1f)
+    }
+
+    /// Resets the surface and seeds it with the geometry the pass interpolated.
+    ///
+    /// What every pass with a tangent channel calls instead of `Reset`. The shading normal starts as
+    /// the *geometric* one, so a material with no normal-map feature is already correct, and a
+    /// feature that replaces it is replacing something meaningful rather than filling in a blank.
+    ///
+    /// ⚠ **`viewWS` is a parameter rather than a second call a pass makes afterwards, and that is the
+    /// whole safeguard.** A `Look(d, v)` beside this would be a line every pass has to remember, and a
+    /// pass that forgot it draws the undisplaced surface — a plausible frame that no counter reports,
+    /// which is the failure `MaterialFeatureStage` exists against one level up. As a parameter, a pass
+    /// that has not been told about the view does not compile.
+    ///
+    /// It is the direction from the surface *toward the eye*, the same `v` every pass already computes
+    /// for its BRDF — passed in rather than derived here because deriving it needs the eye's position
+    /// and this struct has never carried one.
+    static func Begin(inout d: MaterialData, normalWS: float3, tangentWS: float4, uv: float2, viewWS: float3) {
+        Reset(d)
+        d.tangentFrame = Normals.Frame(normalWS, tangentWS.xyz, tangentWS.w)
+        d.normalWS = d.tangentFrame.normal
+        d.uv = uv
+        d.viewTS = Normals.ToTangent(d.tangentFrame, viewWS)
+
+        // The coat starts on the geometric normal rather than following the base's, so a normal-map
+        // feature later in the chain bends the base and leaves the coat flat — which is what a
+        // lacquered surface does. A coat that wants its own bumps has `ClearCoatNormalMapSurface`.
+        d.clearCoatNormalWS = d.tangentFrame.normal
+    }
+}
+
+/// The metalness/roughness workflow: one base colour, one metalness, one roughness.
+///
+/// The industry default, and the reason it is: a conductor's diffuse response is zero and its
+/// specular response is tinted, while a dielectric is the other way round, so one parameter can
+/// select between the two ends and the shader derives both channels from it.
+shader MetalRoughnessSurface : IMaterialSurface {
+    var baseColor: float3 = float3(1f, 1f, 1f)
+    var metalness: float = 0f
+    var roughness: float = 0.5f
+
+    func Compute(inout d: MaterialData) {
+        d.diffuseColor = baseColor * (1f - metalness)
+        d.f0 = Brdf.F0FromMetalness(baseColor, metalness, MaterialDefaults.DielectricF0)
+        d.perceptualRoughness = saturate(roughness)
+    }
+}
+
+/// The frame's texture table, and the sampler a material map is read through.
+///
+/// **What makes a material feature able to sample at all.** A feature is composed into a pass it has
+/// never seen, so it cannot know which binding index a texture of its own would get — which is the
+/// gap doc 06 names when it says materials are values and not resources. With a table it needs no
+/// index of the pass's: the host puts the texture in the table and writes the slot into the
+/// material's own block, and the feature reads a `uint` beside the base colour.
+///
+/// ⚠ `[Shared]`, and it is the reason that marker exists. Every feature that samples declares this
+/// same base, and without the marker each one would contribute its *own* table — a chain of eight
+/// features being eight unbounded arrays and eight descriptor pools, where the whole economy of a
+/// table is that there is one of it. See `docs/bindless-materials.md`.
+///
+/// Inherited rather than copied into each feature, so the declaration exists once in this file and
+/// the shared name cannot drift.
+shader MaterialTextures {
+    /// Every texture any material in the frame can sample, bound once and indexed per material.
+    ///
+    /// ⚠ `[Bindless]` — set 4, and its own set rather than the frame's. A per-frame set is written
+    /// from a content-addressed allocator, so it is a *different* set whenever any binding in it
+    /// changes; a table's descriptors are written once each and there may be thousands of them, so a
+    /// table sharing that set would be rewritten in full every time a uniform block moved. That is
+    /// the cost the table exists to remove. See `DescriptorSetSlot.Bindless`.
+    [Bindless] [Shared] var materialTextures: Texture2D[]
+
+    /// How they are filtered. One sampler for every material map, which is what a table costs: a
+    /// per-material sampler would be a per-material binding, and that is the thing being removed.
+    ///
+    /// Per-frame rather than in the table's set, because it is an ordinary binding a host fills from
+    /// `SamplerCache` like any other — the table's set is for the one thing that cannot be written
+    /// that way.
+    [PerFrame] [Shared] var materialSampler: Sampler
+
+    /// Whether a map's mip is chosen from gradients the pass supplied rather than from the quad.
+    ///
+    /// **The one thing the material tree has to know about the visibility path**, and it is a
+    /// permutation rather than a branch because the two are different instructions: `Sample` reads the
+    /// neighbouring lanes' coordinates and `SampleGrad` takes them as operands, and a stage with no
+    /// quad cannot execute the first at all. See `docs/plan/22-virtualized-geometry.md` phase 5, and B3 —
+    /// `SampleGrad` was built for exactly this and this is its first consumer.
+    ///
+    /// ⚠ Off by default, and off is the whole rasterized library: a fragment stage has a quad and
+    /// implicit derivatives are both cheaper and, within one triangle, identical.
+    [Permutation] val UseAnalyticGradients: bool = false
+
+    /// One map, at the surface's coordinate.
+    ///
+    /// `index` is a slot the host handed out, so it is always in range — but a material that names
+    /// no texture writes zero, and slot zero is whatever the table's fallback view is. That is a
+    /// defined thing to read rather than whatever the driver left there, which is what makes an
+    /// unset map a visible mistake instead of an undefined one.
+    func SampleMap(index: uint, uv: float2): float4 {
+        return materialTextures[int(index)].Sample(materialSampler, uv)
+    }
+
+    /// One map, at the surface's coordinate, with the mip chosen the way this pass can.
+    ///
+    /// **What every feature calls, so that no feature has to know which pass it is in.** With the
+    /// permutation off this is `SampleMap` with the gradients folded away; with it on the gradients are
+    /// the ones the resolve derived from the triangle plane. Either way a feature writes one call.
+    ///
+    /// The gradients come off `MaterialData` rather than being parameters, for the reason `uv` does:
+    /// widening every feature's `Compute` to carry two more vectors would be a change to every feature
+    /// in the library to serve one pass.
+    func SampleSurface(index: uint, d: MaterialData): float4 {
+        if (UseAnalyticGradients) {
+            return materialTextures[int(index)].SampleGrad(materialSampler, d.uv, d.uvDdx, d.uvDdy)
+        }
+
+        return materialTextures[int(index)].Sample(materialSampler, d.uv)
+    }
+
+    /// How `uv` changes across one pixel in x, however this pass is able to say.
+    ///
+    /// **What a feature that samples somewhere other than `d.uv` has to have.** `SampleSurface` folds
+    /// the gradients away for a fragment stage because the quad supplies them — which is true right up
+    /// to the moment a feature computes its own coordinate inside a loop. Implicit derivatives of a
+    /// value that is different on every lane are not the surface's footprint, and inside non-uniform
+    /// control flow they are undefined outright. So a march reads its footprint here, once, before the
+    /// loop, and passes it to `SampleMapGrad` for every step.
+    ///
+    /// ⚠ The permutation branch is the same one `SampleSurface` has and is dead code in both variants:
+    /// `ddx` is illegal in a compute stage exactly as `Sample` is, and it is a `[Permutation]` rather
+    /// than a uniform so that the branch it is not is gone by lowering.
+    func SurfaceDdx(d: MaterialData): float2 {
+        if (UseAnalyticGradients) {
+            return d.uvDdx
+        }
+
+        return ddx(d.uv)
+    }
+
+    /// And in y.
+    func SurfaceDdy(d: MaterialData): float2 {
+        if (UseAnalyticGradients) {
+            return d.uvDdy
+        }
+
+        return ddy(d.uv)
+    }
+
+    /// One map, at a coordinate a feature computed, with a footprint it computed separately.
+    ///
+    /// `SampleSurface`'s other half: that one samples where the surface is and picks the mip the pass
+    /// can, this one samples where a feature says and is *told* the mip. Always `SampleGrad`, in both
+    /// variants — the coordinate is not the interpolated one, so there is no variant in which the quad
+    /// would have answered correctly.
+    func SampleMapGrad(index: uint, uv: float2, ddxUv: float2, ddyUv: float2): float4 {
+        return materialTextures[int(index)].SampleGrad(materialSampler, uv, ddxUv, ddyUv)
+    }
+}
+
+/// The metalness/roughness workflow with a base-colour map.
+///
+/// The first feature in the library that samples a texture, and the reason the three pieces above it
+/// exist: `uv` on `MaterialData` so a feature has somewhere to sample at, `Texture2D[]` so the table
+/// is a type, and `[Shared]` so every feature that samples names the same one.
+///
+/// The colour is multiplied rather than replaced, so a material can tint a map and a material with
+/// no map — index zero — is the untextured workflow with one extra multiply.
+shader TexturedMetalRoughnessSurface : MaterialTextures, IMaterialSurface {
+    var baseColor: float3 = float3(1f, 1f, 1f)
+    var metalness: float = 0f
+    var roughness: float = 0.5f
+
+    /// Which slot of the frame's table holds this material's base-colour map.
+    ///
+    /// Written by `MaterialRenderFeature`, which registers the texture and puts the slot here — the
+    /// pairing is `TextureIndices`, and it is explicit because this name and the material's texture
+    /// name belong to different things.
+    var baseColorIndex: uint = 0u
+
+    func Compute(inout d: MaterialData) {
+        val sampled = SampleSurface(baseColorIndex, d)
+        val colour = baseColor * sampled.rgb
+
+        d.diffuseColor = colour * (1f - metalness)
+        d.f0 = Brdf.F0FromMetalness(colour, metalness, MaterialDefaults.DielectricF0)
+        d.perceptualRoughness = saturate(roughness)
+
+        // The map's alpha reaches coverage, which is what a cutout material needs and what a
+        // feature with no texture could not express: `alpha` was whatever `Reset` left.
+        d.alpha *= sampled.a
+    }
+}
+
+/// The specular/glossiness workflow, for content authored before metalness won.
+///
+/// Kept because converting an asset library is lossy in the other direction: a specular colour can
+/// express reflectances a single metalness cannot.
+shader SpecularGlossinessSurface : IMaterialSurface {
+    var diffuseColor: float3 = float3(1f, 1f, 1f)
+    var specularColor: float3 = float3(0.04f, 0.04f, 0.04f)
+    var glossiness: float = 0.5f
+
+    func Compute(inout d: MaterialData) {
+        d.diffuseColor = diffuseColor
+        d.f0 = specularColor
+        d.perceptualRoughness = saturate(1f - glossiness)
+    }
+}
+
+/// Replaces the shading normal from a tangent-space normal map.
+///
+/// A separate feature rather than part of the base surface, which is the composition paying off: a
+/// material either has a normal map or does not, and the shader that has none emits no code for one.
+///
+/// **The rotation into world space happens here, through `d.tangentFrame`.** The name of the field it
+/// writes says `WS`, and for as long as this feature assigned a tangent-space vector to it that name
+/// was a lie — the surface came out lit as though it faced +Z, which reads as a broken normal map
+/// rather than as a missing basis. The frame belongs to the pass, so the pass supplies it and the
+/// feature only says which way to bend.
+shader NormalMapSurface : IMaterialSurface {
+    var normalTS: float3 = float3(0f, 0f, 1f)
+    var strength: float = 1f
+
+    func Compute(inout d: MaterialData) {
+        val scaled = Math.SafeNormalize(float3(normalTS.x * strength, normalTS.y * strength, normalTS.z))
+        d.normalWS = Normals.ToWorld(d.tangentFrame, scaled)
+    }
+}
+
+/// Replaces the shading normal from a tangent-space normal *map*.
+///
+/// What `NormalMapSurface` above could not be for as long as a feature could not sample: that one
+/// carries a single `normalTS` constant, which bends a whole surface one way and is a normal map in
+/// name only. This one reads a map through the frame's table, which is the same seat
+/// `TexturedMetalRoughnessSurface` sits in and for the same reason.
+///
+/// ⚠ **`Normals.Decode` maps the sample from 0..1 back to -1..1, and that is correct here even though
+/// the engine's standing rule is that a normal is never rescaled on the way in.** The two are
+/// different reads. A G-buffer normal is stored *raw signed* in `Rgba16Float` — a format that holds
+/// negatives — so decoding one is a corruption, and `GBuffer.rvn` only calls `Math.FromUnorm` on the
+/// two channels it deliberately packed with `ToUnorm`. A normal *map* is an unsigned texture authored
+/// by a baker that had no choice, so its -1..1 range is genuinely folded into 0..1 and genuinely has
+/// to be unfolded. The rule is about the G-buffer; it does not reach here.
+///
+/// Three channels rather than two, because that is what the sample content is: `Normals.Decode`
+/// against `Normals.DecodeTwoChannel`, and the second is what a BC5 map would want.
+shader TexturedNormalMapSurface : MaterialTextures, IMaterialSurface {
+    /// Which slot of the frame's table holds this material's normal map.
+    var normalIndex: uint = 0u
+
+    /// How far the normal is bent, where 1 is as authored.
+    var strength: float = 1f
+
+    func Compute(inout d: MaterialData) {
+        val sampled = SampleSurface(normalIndex, d)
+
+        // Rotated by the frame the *pass* supplied, for the reason `NormalMapSurface` states at
+        // length: a tangent-space vector assigned straight to `normalWS` lights every surface as
+        // though it faced +Z, which reads as a broken map rather than as a missing basis.
+        d.normalWS = Normals.ToWorld(d.tangentFrame, Normals.Decode(sampled.rgb, strength))
+    }
+}
+
+/// Occlusion, roughness and metalness from one packed map — R, G and B in that order.
+///
+/// One texture rather than three, which is the usual packing and matters beyond tidiness: a
+/// streaming pool is bounded in *pages*, so three maps per material would spend three times the
+/// residency on the same information.
+///
+/// ⚠ **It reads `d.diffuseColor` back as the base albedo, so the surface feature before it must
+/// leave its own metalness at zero.** At metalness zero `MetalRoughnessSurface` writes
+/// `diffuseColor = baseColor` and `f0 = 0.04`, which is recoverable; at any other value the albedo
+/// has already been split between the two channels by a factor this cannot see, and there is no
+/// third channel to read it out of. A material that sets metalness on its base feature *and* supplies
+/// one from a map is asking two things for one channel — the map wins, and what it multiplies is
+/// whatever the split left behind. Author the base at metalness 0 and let this decide.
+///
+/// The three scalars multiply into the map rather than replacing it, for the reason
+/// `TexturedMetalRoughnessSurface`'s colour does: a shared map can then be trimmed per material, and
+/// a material that wants the map exactly leaves all three at one.
+shader TexturedOrmSurface : MaterialTextures, IMaterialSurface {
+    /// Which slot of the frame's table holds this material's packed map.
+    var ormIndex: uint = 0u
+
+    /// How much of the map's occlusion is applied, 0 for none.
+    var occlusionStrength: float = 1f
+
+    /// What the map's roughness is scaled by.
+    var roughness: float = 1f
+
+    /// And its metalness.
+    var metalness: float = 1f
+
+    func Compute(inout d: MaterialData) {
+        val sampled = SampleSurface(ormIndex, d)
+
+        // Multiplied into whatever is already there rather than overwriting, which is
+        // `OcclusionSurface`'s argument: a baked map and a screen-space term compose without either
+        // knowing about the other.
+        d.occlusion = d.occlusion * lerp(1f, saturate(sampled.r), saturate(occlusionStrength))
+        d.perceptualRoughness = saturate(sampled.g * roughness)
+
+        val m = saturate(sampled.b * metalness)
+        val albedo = d.diffuseColor
+
+        d.diffuseColor = albedo * (1f - m)
+        d.f0 = Brdf.F0FromMetalness(albedo, m, MaterialDefaults.DielectricF0)
+    }
+}
+
+/// Adds emitted radiance.
+shader EmissiveSurface : IMaterialSurface {
+    var emissiveColor: float3 = float3(0f, 0f, 0f)
+    var intensity: float = 1f
+
+    func Compute(inout d: MaterialData) {
+        d.emissive = d.emissive + emissiveColor * intensity
+    }
+}
+
+/// Adds emitted radiance from a map.
+///
+/// What `EmissiveSurface` above could not be: that one carries a single colour, so a sign, a screen
+/// or a strip of windows emits over its whole surface rather than where the glowing part is. Masking
+/// that with geometry is what a project does instead, and it is the reason an emissive map exists.
+///
+/// ⚠ **The colour's default is white here and black there, and the two are not inconsistent.**
+/// `EmissiveSurface.emissiveColor` *is* the emission, so its zero means "no emission" and is the right
+/// default for a feature nobody has authored. This one multiplies a map, so a zero would sample a
+/// texture and emit nothing — a map that never arrived, which is the failure this library spends its
+/// fallback checker on making visible.
+///
+/// ⚠ The renderer works in cd/m². A 0..1 map at intensity 1 emits about what a sheet of paper does and
+/// is pixel-identical to a feature that never ran; a sign that reads as emitting wants four orders of
+/// magnitude in `intensity`.
+shader TexturedEmissiveSurface : MaterialTextures, IMaterialSurface {
+    /// Which slot of the frame's table holds this material's emissive map.
+    var emissiveIndex: uint = 0u
+
+    /// Multiplied into the map, so a shared map can be tinted per material.
+    var emissiveColor: float3 = float3(1f, 1f, 1f)
+
+    /// What it is multiplied by, so colour and brightness are authored apart.
+    var intensity: float = 1f
+
+    func Compute(inout d: MaterialData) {
+        val sampled = SampleSurface(emissiveIndex, d)
+
+        // Added rather than assigned, on `EmissiveSurface`'s terms: emission is a contribution, and a
+        // material may carry a constant emissive and a masked one at once.
+        d.emissive = d.emissive + emissiveColor * sampled.rgb * intensity
+    }
+}
+
+/// Coverage from a map: a mask, a fade, a dissolve.
+///
+/// ⚠ **It reads the map's red channel and not its alpha**, and that is the whole decision in this
+/// shader. An opacity mask is authored as one channel — BC4, or R8 — and a one-channel texture samples
+/// alpha as 1, so reading `.a` would make every mask fully opaque and every cutout material solid. The
+/// case where coverage *is* a base-colour map's alpha is already covered by
+/// `TexturedMetalRoughnessSurface`, which multiplies the sampled alpha into `alpha` itself. This
+/// shader is for the mask that is its own texture.
+///
+/// Multiplied into whatever coverage is already there rather than replacing it, on `OcclusionSurface`'s
+/// argument: a base colour's alpha and a separate mask compose without either knowing about the other.
+///
+/// ⚠ Writing coverage is not the same as the material being transparent. Whether `alpha` reaches a
+/// blend or a cutout is the pass's, so a material with this feature and an opaque blend state draws
+/// exactly as it did.
+shader TexturedOpacitySurface : MaterialTextures, IMaterialSurface {
+    /// Which slot of the frame's table holds this material's opacity mask.
+    var opacityIndex: uint = 0u
+
+    /// What the map is scaled by, so a whole surface can be faded. One is the map exactly.
+    var opacity: float = 1f
+
+    func Compute(inout d: MaterialData) {
+        val sampled = SampleSurface(opacityIndex, d)
+
+        d.alpha = d.alpha * saturate(sampled.r * opacity)
+    }
+}
+
+/// Ambient occlusion from a map, on its own.
+///
+/// What `TexturedOrmSurface` could not be. That shader carries occlusion, roughness and metalness
+/// because it reads all three out of one packed file — and the packing is why a *layered* material
+/// has no baked occlusion at all. `TexturedMaterialLayersSurface` has already blended per-layer
+/// roughness and metalness and split the diffuse itself, so composing the ORM shader behind it
+/// writes over the author's answer with a flattened one and splits the albedo a second time. The
+/// packed shader has to be dropped there, and the occlusion goes with it — see
+/// <https://github.com/Rikarin/Vixen/issues/1130>.
+///
+/// This one reads the same red channel and nothing else, so it composes behind a layered surface
+/// without having an opinion about anything the layers decided.
+///
+/// ⚠ **Red, and not alpha or luminance.** An occlusion map is one channel — BC4, or R8, or the R of
+/// a packed ORM file, which is the one a bake actually writes — and a one-channel texture samples
+/// alpha as 1. Reading `.a` would make every AO map fully unoccluded, which is a map that arrived
+/// and did nothing.
+///
+/// Multiplied into whatever is already there rather than assigned, on `OcclusionSurface`'s argument:
+/// a baked map and a screen-space term compose without either knowing about the other.
+shader TexturedOcclusionSurface : MaterialTextures, IMaterialSurface {
+    /// Which slot of the frame's table holds this material's occlusion map.
+    var occlusionIndex: uint = 0u
+
+    /// How much of the map is applied, 0 for none and 1 for the map exactly.
+    var occlusionStrength: float = 1f
+
+    func Compute(inout d: MaterialData) {
+        val sampled = SampleSurface(occlusionIndex, d)
+
+        d.occlusion = d.occlusion * lerp(1f, saturate(sampled.r), saturate(occlusionStrength))
+    }
+}
+
+/// Applies ambient occlusion.
+///
+/// Multiplies into whatever is already there rather than overwriting, so two occlusion sources —
+/// a baked map and a screen-space term — compose without either knowing about the other.
+shader OcclusionSurface : IMaterialSurface {
+    var occlusionMap: float = 1f
+    var strength: float = 1f
+
+    func Compute(inout d: MaterialData) {
+        d.occlusion = d.occlusion * lerp(1f, saturate(occlusionMap), saturate(strength))
+    }
+}

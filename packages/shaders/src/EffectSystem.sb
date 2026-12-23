@@ -1,0 +1,172 @@
+module Shaders
+
+/// Finds the effect for a key, and keeps it.
+///
+/// Without a `placeholder`, `resolve` asks the sources at once: what a
+/// finished game does, whose variants are all in its bundle. With one, a
+/// variant that is not here is drawn with the placeholder and waits for
+/// `pump`, or for `takePending` and `accept` when the compiling is done on
+/// another thread, so that the first sight of a material stalls nothing.
+///
+/// ```sable
+/// fn draw(_ system: EffectSystem, _ material: ParameterCollection, _ lit: Effect) {
+///     let key = EffectKey("Lit", material, using: lit.usedPermutationKeys)
+///     if let found = system.resolve(key) {
+///         // Make a pipeline of found.layout and its stages.
+///         _ = found
+///     }
+/// }
+/// ```
+public final class EffectSystem {
+    /// What makes effects of what the sources have.
+    public let loader: EffectLoader
+
+    /// What to draw with while a variant is on its way, or none to wait for
+    /// it. It is never kept as the answer.
+    public var placeholder: Effect? = none
+
+    var sources: (any EffectSource)[]
+    var resolved: [EffectKey: Effect] = [:]
+    var failures: [EffectKey: EffectError?] = [:]
+    var asked: [EffectKey: Bool] = [:]
+    var queued: [EffectKey: Bool] = [:]
+    var pending: EffectKey[] = []
+
+    // Counts the times everything was forgotten. What was being fetched then
+    // is of the sources as they were.
+    var generation: Int = 0
+
+    /// A system that asks each source in turn: the quickest first, and last
+    /// the one that can compile.
+    public init(_ loader: EffectLoader, sources: (any EffectSource)[] = []) {
+        self.loader = loader
+        self.sources = sources
+    }
+
+    /// Adds a source, to be asked after the others. What no source had is
+    /// asked for again.
+    public fn add(_ source: any EffectSource) {
+        sources.append(source)
+        for key in misses {
+            queued[key] = none
+        }
+
+        failures.removeAll()
+    }
+
+    /// Keeps an effect that is here already, under its key.
+    public fn add(_ variant: Effect) {
+        keep(variant, variant.key)
+    }
+
+    /// How many effects there are.
+    public var count: Int => resolved.count
+
+    /// The keys no source had, in no order. A game that ships has none.
+    public var misses: EffectKey[] => failures.map { $0.0 }
+
+    /// Why there is no effect for a key, where a source said: a shader that
+    /// did not compile.
+    public fn failure(for key: EffectKey) -> EffectError? => failures[key] ?? none
+
+    /// Every key that was asked for, here or not, in no order: what the next
+    /// bundle should have (`EffectManifest`).
+    public var requests: EffectKey[] => asked.map { $0.0 }
+
+    /// How many variants wait to be fetched.
+    public var pendingCount: Int => pending.count
+
+    /// The effect, the placeholder while it is on its way, or none where no
+    /// source has it. A key that no source had is not asked for again until
+    /// `invalidate` or `add`, so that a shader that does not compile is not
+    /// compiled for each draw.
+    public fn resolve(_ key: EffectKey) -> Effect? {
+        if let variant = resolved[key] {
+            asked[key] = true
+            return variant
+        }
+
+        asked[key] = true
+        if let placeholder = placeholder {
+            if queued[key] == none {
+                queued[key] = true
+                pending.append(key)
+            }
+
+            return placeholder
+        }
+
+        if failures[key] == none {
+            accept(EffectFetch(keys: [key], sources: sources, generation: generation).run())
+        }
+
+        return resolved[key]
+    }
+
+    /// Fetches up to `limit` of the variants that wait, here and now. How
+    /// many there are effects for.
+    @discardable
+    public fn pump(limit: Int = Int.max) -> Int => accept(takePending(limit: limit).run())
+
+    /// Up to `limit` of the variants that wait, to be fetched elsewhere. They
+    /// wait no longer: give what comes of them to `accept`.
+    public fn takePending(limit: Int = Int.max) -> EffectFetch {
+        precondition(limit >= 0, "a limit is not negative")
+        let taken = pending.prefix(limit).toArray()
+        pending = pending.dropFirst(taken.count).toArray()
+        return EffectFetch(keys: taken, sources: sources, generation: generation)
+    }
+
+    /// Makes effects of what was fetched. How many. What was fetched before
+    /// the last `invalidate` is dropped, and asked for again by who needs it.
+    @discardable
+    public fn accept(_ results: EffectFetchResult[]) -> Int {
+        var made = 0
+        for result in results where result.generation == generation {
+            guard let data = result.data else {
+                failures[result.key] = result.failure
+                continue
+            }
+
+            do {
+                keep(try loader.load(data), result.key)
+                made += 1
+            } catch {
+                failures[result.key] = error
+            }
+        }
+
+        return made
+    }
+
+    /// Forgets every effect, every miss and what waits, for sources that have
+    /// changed. The sources stay.
+    public fn invalidate() {
+        generation += 1
+        resolved.removeAll()
+        failures.removeAll()
+        queued.removeAll()
+        pending.removeAll()
+    }
+
+    /// Forgets one effect. Whether there was one.
+    @discardable
+    public fn invalidate(_ key: EffectKey) -> Bool {
+        failures[key] = none
+        queued[key] = none
+        pending.removeAll { $0 == key }
+        let had = resolved[key] != none
+        resolved[key] = none
+        return had
+    }
+
+    /// Forgets what was asked for, to record a part of a run.
+    public fn clearRequests() {
+        asked.removeAll()
+    }
+
+    fn keep(_ variant: Effect, _ key: EffectKey) {
+        resolved[key] = variant
+        failures[key] = none
+    }
+}

@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package UiRenderer
+
+import Shaders.Core
+
+// Multi-channel signed distance field text: sharp glyphs at any scale from one small atlas.
+//
+// A single-channel SDF rounds off corners, because one distance cannot describe two edges meeting at a
+// point — which is exactly what a serif or a sharp letterform is made of. MSDF stores three distance
+// fields whose *median* reconstructs the true shape, so corners stay sharp. The median is the whole
+// trick, and it is why the three channels must not be filtered independently as colour.
+//
+// The atlas is authored by msdfgen and is not a colour texture: it must be sampled with linear filtering
+// and no sRGB decode, because the values are distances. Sampling it as sRGB is the classic mistake and
+// shows as text that is too thin.
+//
+// ⚠ **The engine's own text does not draw through this shader**, and `RoundedRect.rvn`'s notice applies
+// here word for word. Nothing in `Vixen.Ui.Renderer` binds it and no C# references it; the label a
+// control shows goes through `UiShape` → `DrawListBuilder` → `UiRenderer` to `UiText` in
+// `Platform/Vixen.Ui.Desktop/Shaders/Ui.rvn`. The difference is the same one and it is deliberate: the
+// distance range and the tint are *uniforms* here, so one draw is one run, and per vertex there, so one
+// draw is every glyph in the frame. A batch is what a user interface needs and it is the form that
+// stays.
+
+shader Msdf {
+    /// Whether to draw an outline behind the glyph.
+    [Permutation] val Outlined: bool = false
+
+    var projection: mat4
+    var atlas: Texture2D
+    var atlasSampler: Sampler
+
+    /// Distance range the atlas was generated with, in atlas pixels. Must match msdfgen's `-pxrange`.
+    var distanceRange: float = 4f
+
+    var tint: float4 = float4(1f, 1f, 1f, 1f)
+
+    var outlineColor: float4 = float4(0f, 0f, 0f, 1f)
+
+    /// Outline width as a fraction of the distance range.
+    var outlineWidth: float = 0.25f
+
+    /// Extra weight, for a faux-bold. Positive thickens, negative thins.
+    var weight: float = 0f
+
+    stream var uv: float2
+    stream var color: float4
+
+    [VertexShader]
+    [Semantic("SV_Position")]
+    func Vertex(position: float2, texcoord: float2, vertexColor: float4): float4 {
+        uv = texcoord
+        color = vertexColor
+        return projection * float4(position.x, position.y, 0f, 1f)
+    }
+
+    [FragmentShader]
+    [Semantic("SV_Target")]
+    func Fragment(): float4 {
+        val sampled = atlas.Sample(atlasSampler, uv).rgb
+        val distance = Median(sampled.r, sampled.g, sampled.b) - 0.5f + weight
+
+        // Converting the atlas-space distance to screen pixels is what makes one atlas serve every
+        // size: the derivative of the UV tells us how many pixels an atlas texel covers here.
+        val scale = distanceRange / max(UiCommon.PixelWidth(uv.x) * TextureWidth(), Const.Epsilon)
+        val pixelDistance = distance * scale
+
+        val glyph = saturate(pixelDistance + 0.5f)
+        var result = color * tint
+        result = float4(result.rgb, result.a * glyph)
+
+        if (Outlined) {
+            val outline = saturate(pixelDistance + 0.5f + outlineWidth * distanceRange)
+            val behind = float4(outlineColor.rgb, outlineColor.a * outline)
+            result = Over(result, behind)
+        }
+
+        return UiCommon.Premultiply(result)
+    }
+
+    /// The median of three, which is what reconstructs the true edge from the three fields.
+    ///
+    /// Branchless via min and max: three comparisons, no divergence. A sort would be the obvious
+    /// implementation and costs more for the same answer.
+    func Median(a: float, b: float, c: float): float => max(min(a, b), min(max(a, b), c))
+
+    /// The atlas width in pixels, needed to turn a UV derivative into texels.
+    ///
+    /// Level zero, because that is the level a glyph atlas is sampled at: an MSDF has no meaningful
+    /// mip chain — averaging distances across a reduction blurs the edge the field exists to describe
+    /// — so the atlas is authored and bound as a single level.
+    func TextureWidth(): float => float(atlas.GetDimensions(0).x)
+
+    /// Straight-alpha "source over", for compositing the outline under the glyph.
+    func Over(front: float4, back: float4): float4 {
+        val alpha = front.a + back.a * (1f - front.a)
+        val rgb = (front.rgb * front.a + back.rgb * back.a * (1f - front.a)) / max(alpha, Const.Epsilon)
+        return float4(rgb, alpha)
+    }
+}

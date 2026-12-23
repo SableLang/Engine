@@ -1,0 +1,164 @@
+module ShaderBindingsWriterTests
+
+import RavenCompiler
+import Sable.IO
+import Sable.Testing
+import Shaders.Raven
+
+let kept: String = "packages/shaders/tests/LightingBindings.sb"
+
+fn code() -> String => try! ShaderBindingsWriter.write(lighting(), moduleName: "LightingBindings")
+
+// LightingBindings.sb is what a build script would write of Lighting.rvn,
+// kept, so that the compiler checks it and LightingBindingsTests uses it.
+// `sable test --bless` writes it anew.
+@test
+fn theBindingsOfTheFixtureAreWhatIsKept() throws {
+    let code = code()
+    if Environment.variable("SABLE_UPDATE_SNAPSHOTS") == "1" {
+        try File.write(kept, code)
+        return
+    }
+
+    expect(code == (try File.read(kept).replacing("\r\n", with: "\n")))
+}
+
+@test
+fn aPermutationHasTheShadersTypeAndDefault() {
+    let code = code()
+    expect(code.contains(#"let `useShadows`: PermutationKey<Bool> = PermutationKey("Lighting.UseShadows", default: false)"#))
+    expect(code.contains(#"let `maxLights`: PermutationKey<I32> = PermutationKey("Lighting.MaxLights", default: 4)"#))
+}
+
+@test
+fn onlyThePermutationsThatChangeTheShaderSelectAVariant() {
+    let code = code()
+    expect(code.contains("/// The permutation `Unused`, which changes nothing in this variant."))
+    let used = require(code.split(separator: '\n').first(where: { $0.contains("usedPermutationKeys") }))
+    expect(used.contains("LightingKeys.`useShadows`.any"))
+    expect(used.contains("LightingKeys.`maxLights`.any"))
+    expect(!used.contains("unused"))
+}
+
+@test
+fn aResourceIsAKeyOfTheHandleThatIsBound() {
+    let code = code()
+    expect(code.contains("`albedo`: ParameterKey<TextureViewHandle>"))
+    expect(code.contains("`linear`: ParameterKey<SamplerHandle>"))
+    expect(code.contains("`overflow`: ParameterKey<BufferHandle>"))
+}
+
+// What Vixen wrote, and is right for one variant only.
+@test
+fn noNumberOfABindingIsWritten() {
+    let code = code().asciiLowercased()
+    expect(!code.contains("binding:"))
+    expect(!code.contains("location"))
+}
+
+@test(arguments: [("worldViewProjection", 0), ("normalMatrix", 64), ("ambient", 112), ("exposure", 124), ("lightCount", 128), ("enabled", 132)])
+fn eachValueIsWrittenWhereTheCompilerPutIt(name: String, offset: Int) {
+    expect(code().contains("        self.`\(name)`.write(to: &buffer, at: \(offset))\n"))
+}
+
+@test
+fn anArrayHasTheStrideOfTheCompiler() {
+    expect(code().contains("ShaderConstants.writeArray(self.`weights`, to: &buffer, at: 144, stride: 16, count: 4)"))
+}
+
+@test
+fn anArrayOfStructsIsATypeOfItsOwn() {
+    let code = code()
+    expect(code.contains("public struct LightingLightsElement {"))
+    expect(code.contains("public static let baseOffset: Int = 208"))
+    expect(code.contains("public static let stride: Int = 32"))
+    expect(code.contains("self.`color`.write(to: &buffer, at: start + 16)"))
+    let block = require(code.splitOnce("public struct LightingConstants")).1
+    expect(!block.contains("lightsColor"))
+    expect(!block.contains("overflow"))
+}
+
+@test
+fn aShaderWithNoBlockHasOnlyKeys() throws {
+    let code = try ShaderBindingsWriter.write("Bare", ShaderReflection(), moduleName: "Bare")
+    expect(code.contains("public enum BareKeys {"))
+    expect(!code.contains("struct"))
+    expect(!code.contains("VertexAttributeKey"))
+}
+
+fn float(_ name: String, slot: Int, scalar: String = "Float", rows: Int = 1, columns: Int = 1, offset: Int = 0, matrixStride: Int = 0, defaultValue: String = "") -> ReflectedParameter {
+    return ReflectedParameter(
+        name: name, type: ReflectedType(scalar: scalar, rows: rows, columns: columns), descriptorSet: slot, binding: 0, offset: offset, size: 4 * rows * columns,
+        matrixStride: matrixStride, defaultValue: defaultValue)
+}
+
+fn block(_ slot: Int, _ parameters: ReflectedParameter[]) -> ReflectedSet {
+    let members = parameters.map { ReflectedMember(name: $0.name, type: $0.type, offset: $0.offset, size: $0.size) }
+    return ReflectedSet(number: slot, bindings: [ReflectedBinding(binding: 0, name: "block", type: "UniformBuffer", stages: "Fragment", members: members, size: 32)])
+}
+
+fn written(_ parameters: ReflectedParameter[]) throws(RavenError) -> String {
+    var sets: ReflectedSet[] = []
+    for slot in 0..<8 {
+        let own = parameters.filter { $0.descriptorSet == slot }
+        if !own.isEmpty {
+            sets.append(block(slot, own))
+        }
+    }
+
+    return try ShaderBindingsWriter.write("Pass", ShaderReflection(sets: sets, parameters: parameters), moduleName: "Pass")
+}
+
+@test
+fn eachSetWithABlockHasAStruct() throws {
+    let code = try written([float("ambient", slot: 0), float("lightCount", slot: 3, scalar: "Int")])
+    expect(code.contains("public struct PassPerFrameConstants: ConstantBlock {"))
+    expect(code.contains("public struct PassPerDrawConstants: ConstantBlock {"))
+    expect(code.contains("public static let slot: DescriptorSetSlot = .PerDraw"))
+    expect(!code.contains("struct PassConstants"))
+    expect(code.contains("ParameterKey(\"Pass.ambient\")"))
+    expect(code.contains("ParameterKey(\"Pass.lightCount\")"))
+}
+
+@test
+fn aDeclaredValueIsWrittenInSable() throws {
+    let code = try written([
+        float("a", slot: 2, defaultValue: "0.1"), float("b", slot: 2, rows: 3, defaultValue: "1, 0.5, 0"), float("c", slot: 2, scalar: "Bool", defaultValue: "true"),
+        float("d", slot: 2, defaultValue: "nonsense"), float("e", slot: 2, scalar: "UInt", defaultValue: "-1"), float("f", slot: 2, rows: 2, defaultValue: "1, x"),
+    ])
+    expect(code.contains("public var `a`: F32 = 0.1\n"))
+    expect(code.contains("public var `b`: Vector3 = Vector3(1.0, 0.5, 0.0)\n"))
+    expect(code.contains("public var `c`: Bool = true\n"))
+    for name in ["d", "e", "f"] {
+        expect(code.contains("ParameterKey(\"Pass.\(name)\")\n"))
+    }
+}
+
+@test
+fn namesAreMadeToBeSables() throws {
+    let names = ["Fog.density", "UISize", "UI", "2D", "write", "fogDensity", "shaderName", "for"]
+    let code = try written(names.map { float($0, slot: 2) })
+    let fields = code.split(separator: '\n').filter { $0.contains("public var `") }.map { $0.trimmed() }
+    expect(
+        fields.map { $0.splitOnce("`")!.1.splitOnce("`")!.0 } == ["fogDensity", "uiSize", "ui", "parameter2D", "write2", "fogDensity2", "shaderName2", "for"])
+}
+
+// A matrix no key can be of is in the block all the same, unwritten.
+@test
+fn whatNoKeyIsOfIsLeftOut() throws {
+    expect(!(try written([float("m", slot: 2, rows: 2, columns: 2, matrixStride: 16)])).contains("`m`"))
+}
+
+@test
+fn whatCannotBeBoundIsSaid() {
+    let odd = expectThrows(RavenError.self) { _ = try written([float("m", slot: 2, rows: 3, columns: 3, matrixStride: 12)]) }
+    expect(odd?.description() == "'m' is a matrix whose columns are 12 bytes apart, not 16")
+    let far = expectThrows(RavenError.self) { _ = try written([float("m", slot: 7)]) }
+    expect(far?.description() == "'block' is in the descriptor set 7, and there are 5")
+    let unknown = ReflectedBinding(binding: 0, name: "beam", type: "Laser", stages: "Fragment")
+    let beam = expectThrows(RavenError.self) { _ = try ShaderBindingsWriter.write("P", ShaderReflection(sets: [ReflectedSet(number: 0, bindings: [unknown])]), moduleName: "P") }
+    expect(beam?.description() == "'beam' is a Laser, which no key is of")
+    let permutation = ReflectedPermutation(name: "Scale", type: ReflectedType(scalar: "Float"), defaultValue: "1")
+    let float = expectThrows(RavenError.self) { _ = try ShaderBindingsWriter.write("P", ShaderReflection(permutations: [permutation]), moduleName: "P") }
+    expect(float?.description() == "'Scale' is a permutation that is no bool, int or uint")
+}

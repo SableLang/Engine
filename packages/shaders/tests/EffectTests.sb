@@ -1,0 +1,170 @@
+module EffectTests
+
+import ComposedShader
+import LightingBindings
+import Platform.Graphics
+import Platform.Graphics.Null
+import RavenCompiler
+import Sable.Testing
+import Shaders
+import Shaders.Raven
+import Shaders.Translation
+import TestEffects
+
+fn load(_ compiled: RavenEffect, on device: NullDevice = NullDevice()) throws -> Effect {
+    return try EffectLoader(device).load(EffectTranslator.translate(compiled))
+}
+
+let linear: ParameterKey<SamplerHandle> = ParameterKey("Fogged.linear")
+let noise: ParameterKey<TextureViewHandle> = ParameterKey("Fogged.NoiseFog.aNoise")
+
+// What this package is for: two variants of one shader bind the same sampler
+// in two places, and one key finds it in both.
+@test
+fn aKeyFindsAResourceWhereverTheVariantBindsIt() throws {
+    let device = NullDevice()
+    let clear = try load(compiled(composedSource, "Fogged"), on: device)
+    let foggy = try load(compiled(composedSource, "Fogged", composes: ["fog=NoiseFog"]), on: device)
+    expect((try clear.binding(of: linear)).binding != (try foggy.binding(of: linear)).binding)
+    let sampler = try device.createSampler(SamplerDescription())
+    for lit in [clear, foggy] {
+        let descriptors = try device.createDescriptorSet(lit.setLayouts[2])
+        try device.updateDescriptorSet(descriptors, [lit.write(linear, sampler)])
+    }
+
+    // The number of the one is a texture's in the other.
+    let descriptors = try device.createDescriptorSet(foggy.setLayouts[2])
+    let wrong = try clear.write(linear, sampler)
+    expectThrows(GraphicsError.self) { try device.updateDescriptorSet(descriptors, [wrong]) }
+}
+
+@test
+fn whatAVariantDoesNotBindCannotBeBound() throws {
+    let clear = try load(compiled(composedSource, "Fogged"))
+    let foggy = try load(compiled(composedSource, "Fogged", composes: ["fog=NoiseFog"]))
+    expect(foggy.binds(noise))
+    expect(!clear.binds(noise))
+    let error = expectThrows(EffectError.self) { _ = try clear.write(noise, .null) }
+    expect(error?.description() == "the effect 'Fogged' has no 'Fogged.NoiseFog.aNoise'")
+    expect((try foggy.binding(named: "NoiseFog.aNoise")).kind == .SampledTexture)
+    expectThrows(EffectError.self) { _ = try clear.binding(named: "NoiseFog.aNoise") }
+}
+
+@test
+fn aBlockIsFoundByTheStructThatFillsIt() throws {
+    let lit = try load(lighting())
+    let block = try lit.block(of: LightingConstants.self)
+    expect(block.byteCount == 336)
+    expect(block.binding == 0)
+    expect(lit.block(in: .PerMaterial) == block)
+    expect(lit.block(in: .PerDraw) == none)
+    let exposure = require(block.members.first(where: { $0.key == LightingKeys.exposure.any }))
+    expect(exposure.offset == 124)
+}
+
+fn refusal(_ source: String, defines: String[] = []) throws -> String? {
+    let changed = try load(compiled(source, "Lighting", defines: defines))
+    return expectThrows(EffectError.self) { _ = try changed.block(of: LightingConstants.self) }?.description()
+}
+
+// The shader is edited, and the program that has its old struct still runs.
+@test
+fn aBlockLaidOutOtherwiseIsRefused() throws {
+    let name = "'Lighting.PerMaterial' was written for another layout than that of 'Lighting[Lighting.MaxLights=4,Lighting.UseShadows=false]': "
+    let source = lightingSource()
+    let swapped = source.replacing("var ambient: float3\n    var exposure: float = 1f\n", with: "var exposure: float = 1f\n    var ambient: float3\n")
+    require(swapped != source)
+    expect(try refusal(swapped)?.hasPrefix(name) == true)
+    let renamed = source.replacing("lightCount", with: "lightTotal")
+    expect(try refusal(renamed) == name + "'Lighting.lightCount' is gone")
+    expect(try refusal(source, defines: ["MaxLights=8"])?.contains("bytes, not 336") == true)
+}
+
+@test
+fn aBlockOfAnotherShaderOrNoneIsRefused() throws {
+    let foggy = try load(compiled(composedSource, "Fogged"))
+    let other = expectThrows(EffectError.self) { _ = try foggy.block(of: LightingConstants.self) }
+    expect(other?.description().hasSuffix("it is another shader's") == true)
+    let empty = try EffectLoader(NullDevice()).load(EffectData(shaderName: "Lighting", target: "spirv"))
+    let absent = expectThrows(EffectError.self) { _ = try empty.block(of: LightingConstants.self) }
+    expect(absent?.description() == "the effect 'Lighting' has no 'Lighting.PerMaterial'")
+}
+
+@test
+fn theKeysOfALoadedEffectAreThoseOfTheProgram() throws {
+    let lit = try load(lighting())
+    let parameters = ParameterCollection()
+    expect(lit.usedPermutationKeys.allSatisfy { LightingKeys.usedPermutationKeys.contains($0) })
+    expect(EffectKey("Lighting", parameters, using: lit.usedPermutationKeys) == lit.key)
+    parameters.set(LightingKeys.useShadows, true)
+    expect(EffectKey("Lighting", parameters, using: LightingKeys.usedPermutationKeys) == (try load(lighting(defines: ["UseShadows=true"]))).key)
+}
+
+@test
+fn eachResourceIsBoundAsTheShaderHasIt() throws {
+    let device = NullDevice()
+    let lit = try load(lighting(), on: device)
+    let descriptors = try device.createDescriptorSet(lit.setLayouts[2])
+    let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled))
+    let uniform = try device.createBuffer(BufferDescription(size: 1024, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    let storage = try device.createBuffer(BufferDescription(size: 1024, usage: .Storage, access: .HostUpload, name: "Lights"))
+    try device.updateDescriptorSet(
+        descriptors,
+        [
+            lit.write(LightingKeys.albedo, device.createTextureView(texture)), lit.write(LightingKeys.linear, device.createSampler(SamplerDescription())),
+            lit.write(LightingKeys.overflow, storage, offset: 256, size: 64), lit.write(lit.block(of: LightingConstants.self), uniform),
+        ])
+}
+
+@test
+fn anAccelerationStructureIsBoundByKey() throws {
+    let scene: ParameterKey<AccelerationStructureHandle> = ParameterKey("Traced.scene")
+    let traced = EffectData(shaderName: "Traced", target: "spirv", bindings: [EffectBinding(name: "scene", binding: 2, kind: .AccelerationStructure, stages: .Compute)])
+    let write = try EffectLoader(NullDevice()).load(traced).write(scene, .null)
+    expect(write.binding == 2)
+    expect(write.kind == .AccelerationStructure)
+}
+
+@test
+fn anAttributeIsReadFromWhereTheVariantSays() throws {
+    let lit = try load(lighting())
+    let position = require(lit.data.attributes.first(where: { $0.name == "position" }))
+    expect((try lit.location(of: LightingKeys.positionAttribute)) == position.location)
+    expectThrows(EffectError.self) { _ = try lit.location(of: VertexAttributeKey("Lighting", "colour")) }
+    expectThrows(EffectError.self) { _ = try lit.location(of: VertexAttributeKey("Fogged", "position")) }
+}
+
+@test
+fn aPushConstantIsFoundByName() throws {
+    var pushing = variant()
+    let world = EffectPushConstantMember(name: "world", offset: 0, byteCount: 64)
+    pushing.pushConstants = [EffectPushConstants(stages: .Vertex, offset: 16, byteCount: 64, members: [world])]
+    let lit = try EffectLoader(NullDevice()).load(pushing)
+    expect((try lit.pushConstantOffset(of: "world")) == 16)
+    expectThrows(EffectError.self) { _ = try lit.pushConstantOffset(of: "view") }
+}
+
+// A draw's values may be in a buffer with an element for each draw.
+@test
+fn anElementOfABufferHasItsValuesByKey() throws {
+    let lit = try load(lighting())
+    let light = try lit.element(of: LightingKeys.overflow)
+    expect(light.byteCount == 32)
+    expect(light.members.map { "\($0.key.name) \($0.offset)" } == ["Lighting.overflow.position 0", "Lighting.overflow.range 12", "Lighting.overflow.color 16", "Lighting.overflow.intensity 28"])
+    let raw = EffectBinding(name: "raw", kind: .StorageBuffer, stages: .Compute)
+    let bare = try EffectLoader(NullDevice()).load(EffectData(shaderName: "Bare", target: "spirv", bindings: [raw]))
+    let error = expectThrows(EffectError.self) { _ = try bare.element(of: ParameterKey("Bare.raw")) }
+    expect(error?.description() == "the effect 'Bare' has no 'Bare.raw[]'")
+}
+
+@test
+fn aPlaceholderSaysSo() throws {
+    let lit = try EffectLoader(NullDevice()).load(EffectData(shaderName: "Grey", target: "spirv", stages: [EffectStage(stage: .Vertex, bytecode: [1])]))
+    let standIn = lit.asPlaceholder()
+    expect(standIn.isPlaceholder)
+    expect(standIn.description() == "Grey (placeholder)")
+    expect(lit.description() == "Grey")
+    expect(standIn.layout == lit.layout)
+    expect(lit.stage(.Vertex)?.bytecode == [1])
+    expect(lit.stage(.Fragment) == none)
+}

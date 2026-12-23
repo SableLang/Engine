@@ -1,0 +1,290 @@
+module Shaders.Raven
+
+import Sable.Text
+
+/// Writes a shader's bindings as Sable: `<Shader>Keys`, with a key for each
+/// permutation, resource, attribute and value, and `<Shader>Constants`, a
+/// struct for each constant buffer that writes it.
+///
+/// No number of a binding is written. It would be this variant's, and another
+/// may bind the same thing elsewhere: `Shaders.Effect` says where, by key.
+/// Offsets are written, and `Effect.block(of:)` checks them. They are the
+/// compiler's, copied and never worked out again.
+///
+/// ```sable
+/// let code = try! ShaderBindingsWriter.write("Copy", ShaderReflection(), moduleName: "Copy")
+/// assert(code.contains("public enum CopyKeys {"))
+/// ```
+public struct ShaderBindingsWriter {
+    // The members each type has already.
+    static let keyMembers: String[] = ["shaderName", "usedPermutationKeys"]
+    static let blockMembers: String[] = ["shaderName", "slot", "byteCount", "members", "write", "bytes"]
+    static let elementMembers: String[] = ["count", "stride", "baseOffset", "write"]
+    static let slots: String[] = ["PerFrame", "PerView", "PerMaterial", "PerDraw", "Bindless"]
+
+    /// The bindings of a compiled shader, as a module.
+    public static fn write(_ compiled: RavenEffect, moduleName: String) throws(RavenError) -> String {
+        return try write(compiled.name, compiled.reflection, moduleName: moduleName)
+    }
+
+    /// The bindings of a shader, as a module.
+    public static fn write(_ shaderName: String, _ reflection: ShaderReflection, moduleName: String) throws(RavenError) -> String {
+        var code = "// Written by Shaders.Raven's ShaderBindingsWriter from what Raven compiled of\n// \(shaderName): change that.\nmodule \(moduleName)\n\n"
+        code += "import Platform.Graphics\nimport Sable.Math.Geometry\nimport Shaders\n\n"
+        code += try keys(shaderName, reflection)
+        let blocks = reflection.blocks
+        for (slot, binding) in blocks {
+            code += try constants(shaderName, reflection, slot, binding, isOnly: blocks.count == 1)
+        }
+
+        return code
+    }
+
+    static fn keys(_ shaderName: String, _ reflection: ShaderReflection) throws(RavenError) -> String {
+        var names = keyMembers
+        var code = "/// The parameters of the shader \(shaderName).\npublic enum \(shaderName)Keys {\n"
+        code += "    /// The shader's name.\n    public static let shaderName: String = \(literal(shaderName))\n"
+        var used: String[] = []
+        for permutation in reflection.permutations {
+            let value = permutation.type.valueName ?? ""
+            guard let type = ["Bool": "Bool", "Int": "I32", "UInt": "U32"][value], let text = scalar(value, permutation.defaultValue) else {
+                throw .Unsupported(name: permutation.name, what: "is a permutation that is no bool, int or uint")
+            }
+
+            let name = unique(identifier(permutation.name), &names)
+            let isUsed = reflection.usedPermutationKeys.contains(permutation.name)
+            code += "\n    /// The permutation `\(permutation.name)`\(isUsed ? "" : ", which changes nothing in this variant").\n"
+            code += "    public static let `\(name)`: PermutationKey<\(type)> = PermutationKey(\(literal("\(shaderName).\(permutation.name)")), default: \(text))\n"
+            if isUsed {
+                used.append("\(shaderName)Keys.`\(name)`.any")
+            }
+        }
+
+        code += "\n    /// The permutations that select a variant.\n    public static let usedPermutationKeys: AnyParameterKey[] = [\(used.joined(separator: ", "))]\n"
+        for group in reflection.sets {
+            for binding in group.bindings where binding.type != "UniformBuffer" {
+                let name = unique(identifier(binding.name), &names)
+                code += "\n    /// `\(binding.name)`\(binding.isWritable ? ", which the shader writes to" : "").\n"
+                code += "    public static let `\(name)`: ParameterKey<\(try handle(binding))> = ParameterKey(\(literal("\(shaderName).\(binding.name)")))\n"
+            }
+        }
+
+        for input in reflection.vertexInputs {
+            let name = unique("\(identifier(input.name))Attribute", &names)
+            code += "\n    /// The vertex attribute `\(input.name)`.\n    public static let `\(name)`: VertexAttributeKey = VertexAttributeKey(\(literal(shaderName)), \(literal(input.name)))\n"
+        }
+
+        for (slot, binding) in reflection.blocks {
+            for parameter in reflection.parameters where isKey(parameter, slot, binding) {
+                guard let value = try parameter.valueName() else {
+                    continue
+                }
+
+                let name = unique(identifier(parameter.name), &names)
+                let text = initial(parameter, value)
+                code += "\n    /// `\(parameter.name)`\(text == none ? "" : ", declared as \(comment(parameter.defaultValue))").\n"
+                code += "    public static let `\(name)`: ParameterKey<\(sableType(value))> = ParameterKey(\(literal("\(shaderName).\(parameter.name)"))"
+                code += text == none ? ")\n" : ", default: \(text!))\n"
+            }
+        }
+
+        return code + "}\n"
+    }
+
+    // An array is set through its struct, an element at a time or whole.
+    static fn isKey(_ parameter: ReflectedParameter, _ slot: Int, _ binding: ReflectedBinding) -> Bool {
+        return isIn(parameter, slot, binding) && !parameter.isInArray && parameter.type.arrayLength == none
+    }
+
+    static fn isIn(_ parameter: ReflectedParameter, _ slot: Int, _ binding: ReflectedBinding) -> Bool {
+        return parameter.descriptorSet == slot && parameter.binding == binding.binding
+    }
+
+    static fn constants(_ shaderName: String, _ reflection: ShaderReflection, _ slot: Int, _ binding: ReflectedBinding, isOnly: Bool) throws(RavenError) -> String {
+        if slot < 0 || slot >= slots.count {
+            throw .Unsupported(name: binding.name, what: "is in the descriptor set \(slot), and there are \(slots.count)")
+        }
+
+        let owned = reflection.parameters.filter { isIn($0, slot, binding) }
+        var code = ""
+        var fields = ""
+        var stores = ""
+        var members = ""
+        var names = blockMembers
+        for parameter in owned where !parameter.isInArray {
+            guard let value = try parameter.valueName() else {
+                continue
+            }
+
+            let type = sableType(value)
+            let name = unique(identifier(parameter.name), &names)
+            if let count = parameter.type.arrayLength {
+                fields += "    /// `\(parameter.name)`, of which the shader has \(count).\n    public var `\(name)`: \(type)[] = []\n\n"
+                stores += "        ShaderConstants.writeArray(self.`\(name)`, to: &buffer, at: \(parameter.offset), stride: \(parameter.arrayStride), count: \(count))\n"
+            } else {
+                fields += "    /// `\(parameter.name)`.\n    public var `\(name)`: \(type) = \(initial(parameter, value) ?? ".empty")\n\n"
+                stores += "        self.`\(name)`.write(to: &buffer, at: \(parameter.offset))\n"
+            }
+
+            members += "        ConstantMember(\(literal(parameter.name)), offset: \(parameter.offset), byteCount: \(parameter.size)),\n"
+        }
+
+        var elements: String[] = []
+        for array in binding.members {
+            guard let count = array.type.arrayLength, array.type.structName != none, !array.name.contains("[]") else {
+                continue
+            }
+
+            let inside = owned.filter { $0.name.hasPrefix("\(array.name)[].") }
+            for field in inside {
+                if try field.valueName() != none {
+                    members += "        ConstantMember(\(literal(field.name)), offset: \(field.offset), byteCount: \(field.size), stride: \(array.arrayStride), count: \(count)),\n"
+                }
+            }
+
+            code += try element(shaderName, array, inside, count, &elements)
+        }
+
+        let typeName = "\(shaderName)\(isOnly ? "" : slots[slot])Constants"
+        code += "\n/// The constant buffer of \(shaderName) that is bound \(phrase(slot)).\npublic struct \(typeName): ConstantBlock {\n"
+        code += "    public static let shaderName: String = \(literal(shaderName))\n    public static let slot: DescriptorSetSlot = .\(slots[slot])\n"
+        code += "    public static let byteCount: Int = \(binding.size)\n\n    public static let members: ConstantMember[] = [\n\(members)    ]\n\n"
+        code += fields
+        code += "    /// Every value as the shader declares it.\n    public init() { }\n\n    public fn write(to buffer: inout U8[:]) {\n"
+        code += "        precondition(buffer.count >= \(binding.size), \"the constants of \(shaderName) take \(binding.size) bytes, and there are \\(buffer.count)\")\n"
+        return code + stores + "    }\n}\n"
+    }
+
+    // The struct of an array, whose elements are written one at a time.
+    static fn element(_ shaderName: String, _ array: ReflectedMember, _ inside: ReflectedParameter[], _ count: Int, _ taken: inout String[]) throws(RavenError) -> String {
+        var names = elementMembers
+        var fields = ""
+        var stores = ""
+        for field in inside {
+            guard let value = try field.valueName() else {
+                continue
+            }
+
+            let own = field.name.dropFirst(array.name.count + 3)
+            if own.contains("[]") || field.type.arrayLength != none {
+                throw .Unsupported(name: field.name, what: "is an array within an array")
+            }
+
+            let name = unique(identifier(own), &names)
+            fields += "    /// `\(field.name)`.\n    public var `\(name)`: \(sableType(value)) = .empty\n\n"
+            stores += "        self.`\(name)`.write(to: &buffer, at: start + \(field.offset - array.offset))\n"
+        }
+
+        let typeName = unique("\(shaderName)\(capitalised(identifier(array.name)))Element", &taken)
+        var code = "\n/// One of `\(array.name)` in the constants of \(shaderName).\npublic struct \(typeName) {\n"
+        code += "    /// How many the shader has.\n    public static let count: Int = \(count)\n\n"
+        code += "    /// From one to the next, in bytes.\n    public static let stride: Int = \(array.arrayStride)\n\n"
+        code += "    /// The byte of the buffer the first begins at.\n    public static let baseOffset: Int = \(array.offset)\n\n"
+        code += fields + "    /// One whose values are empty.\n    public init() { }\n\n"
+        code += "    /// Writes it as the one with that number.\n    public fn write(to buffer: inout U8[:], index: Int) {\n"
+        code += "        precondition(index >= 0 && index < \(count), \"\(shaderName) has \(count) \(array.name), and none is number \\(index)\")\n"
+        return code + "        let start = \(array.offset) + index * \(array.arrayStride)\n" + stores + "    }\n}\n"
+    }
+
+    static fn phrase(_ slot: Int) -> String => ["for a frame", "for a view", "for a material", "for a draw", "with the table"][slot]
+
+    static fn handle(_ binding: ReflectedBinding) throws(RavenError) -> String {
+        return match binding.type {
+            case "SampledTexture", "DepthTexture", "StorageImage" => "TextureViewHandle"
+            case "Sampler", "ComparisonSampler"                   => "SamplerHandle"
+            case "StorageBuffer"                                  => "BufferHandle"
+            case "AccelerationStructure"                          => "AccelerationStructureHandle"
+            case _                                                => throw .Unsupported(name: binding.name, what: "is a \(binding.type), which no key is of")
+        }
+    }
+
+    static fn sableType(_ value: String) -> String {
+        return match value {
+            case "Float"  => "F32"
+            case "Float2" => "Vector2"
+            case "Float3" => "Vector3"
+            case "Float4" => "Vector4"
+            case "Int"    => "I32"
+            case "UInt"   => "U32"
+            case "Double" => "F64"
+            case _        => value
+        }
+    }
+
+    // The value a shader declares, in Sable, or none where it says nothing
+    // that can be written so.
+    static fn initial(_ parameter: ReflectedParameter, _ value: String) -> String? {
+        let type = parameter.type
+        if parameter.defaultValue.isEmpty || type.arrayLength != none || type.columns > 1 {
+            return none
+        }
+
+        if type.rows == 1 {
+            return scalar(value, parameter.defaultValue)
+        }
+
+        var lanes: String[] = []
+        for lane in parameter.defaultValue.split(separator: ',') {
+            guard let text = scalar(type.scalar, lane.trimmed()) else {
+                return none
+            }
+
+            lanes.append(text)
+        }
+
+        return lanes.count == type.rows ? "\(sableType(value))(\(lanes.joined(separator: ", ")))" : none
+    }
+
+    static fn scalar(_ value: String, _ text: String) -> String? {
+        match value {
+            case "Bool" => {
+                return text == "true" || text == "false" ? text : none
+            }
+            case "Int" => {
+                return (try? I32.parse(text)) == none ? none : text
+            }
+            case "UInt" => {
+                return (try? U32.parse(text)) == none ? none : text
+            }
+            case _ => {
+                guard let number = try? F64.parse(text), number.isFinite else {
+                    return none
+                }
+
+                return value == "Double" ? "\(number)" : "\(number as F32)"
+            }
+        }
+    }
+
+    // 'MetalRoughnessSurface.baseColor' is 'metalRoughnessSurfaceBaseColor',
+    // and 'UISize' is 'uiSize'.
+    static fn identifier(_ name: String) -> String {
+        var result = ""
+        for word in name.split(where: { !$0.isAsciiAlphanumeric }) {
+            result += result.isEmpty ? word : capitalised(word)
+        }
+
+        let capitals = result.prefix(while: { $0.isAsciiUppercase }).count
+        let lowered = capitals <= 1 || capitals == result.count ? capitals : capitals - 1
+        result = result.prefix(lowered).asciiLowercased() + result.dropFirst(lowered)
+        return result.isEmpty || result.prefix(1).allSatisfy { $0.isAsciiDigit } ? "parameter\(result)" : result
+    }
+
+    static fn capitalised(_ word: String) -> String => word.prefix(1).asciiUppercased() + word.dropFirst(1)
+
+    static fn unique(_ name: String, _ taken: inout String[]) -> String {
+        var candidate = name
+        var number = 2
+        while taken.contains(candidate) {
+            candidate = "\(name)\(number)"
+            number += 1
+        }
+
+        taken.append(candidate)
+        return candidate
+    }
+
+    static fn comment(_ text: String) -> String => text.map { $0.isControl ? " " : "\($0)" }.joined()
+
+    static fn literal(_ text: String) -> String => "\"\(text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\""))\""
+}

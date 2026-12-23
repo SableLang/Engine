@@ -20,6 +20,11 @@ is what to hold to while changing things. The plan is
 - **Simulation and drawing are separate packages.** `terrain` names no GPU
   type and `terrain-renderer` draws it, so a server builds no GPU code. Only
   a package with `gpu = true` in the layout imports `Platform.Graphics`.
+- **A shader lives in the package that binds it,** in `packages/<name>/shaders/`,
+  and imports only from packages its own may depend on. Where a core shader
+  needs a feature's, it has a `compose` slot: the protocol and its `No…`
+  filler are in the core package, the implementation in the feature's. Raven's
+  `Library/` is a frozen copy, test data for the compiler: change shaders here.
 - **A file has a virtual path.** Only `content` and `app` name a native one
   (`files = true` in the layout); everything else reads through
   `VirtualFileSystem`.

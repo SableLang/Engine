@@ -32,7 +32,7 @@ order it has to happen.
 A package is what a game or a server can leave out. This is the whole list,
 as decided in [#2](https://github.com/SableLang/Engine/issues/2); a package is
 made when its issue starts. So far there are `ecs`; `content`; `assets`; `input`;
-`engine`, which has the frame loop, behaviours and coroutines, transforms and
+`shaders`; `engine`, which has the frame loop, behaviours and coroutines, transforms and
 scenes; and
 `engine-pins`, which is not for programs: it pins the four repositories above
 and tries each with a test. None is published (`publish: false` in each
@@ -42,6 +42,10 @@ and tries each with a test. None is published (`publish: false` in each
 - **Simulation and drawing are separate,** so a server builds no GPU code:
   only the rendering core, `app`, XR and what draws may name a GPU type.
 - **A bridge is a package of its own,** and neither side knows of it.
+
+A package's shaders are in its `shaders/`, and keep to the same list. The whole
+of Vixen's shader library is here already, so a package not made yet may be a
+directory with nothing else. Raven's `Library/` is a frozen copy, for its tests.
 
 [layout.toml](layout.toml) says the same for `tools/check-layout.py`, with
 which CI fails on a package or a dependency that is not allowed.
@@ -102,7 +106,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `post-effects` | screen effects | `shaders`, `textures`, `renderer`; Platform | [#26](https://github.com/SableLang/Engine/issues/26) |
 | `distance-fields` | distance fields and irradiance fields | `content`, `shaders`, `textures`, `models`, `renderer`; Platform, Geometry | [#27](https://github.com/SableLang/Engine/issues/27) |
 | `global-illumination` | the surface cache, screen probes and reflections | `shaders`, `textures`, `models`, `renderer`, `distance-fields`; Platform | [#28](https://github.com/SableLang/Engine/issues/28) |
-| `virtual-geometry` | dense meshes as clusters | `content`, `shaders`, `textures`, `models`, `renderer`; Platform, Geometry | [#29](https://github.com/SableLang/Engine/issues/29) |
+| `virtual-geometry` | dense meshes as clusters | `content`, `shaders`, `textures`, `models`, `renderer`, `gpu-culling`; Platform, Geometry | [#29](https://github.com/SableLang/Engine/issues/29) |
 | `ray-tracing` | ray tracing on the hardware | `shaders`, `textures`, `models`, `renderer`; Platform | [#30](https://github.com/SableLang/Engine/issues/30) |
 | `ui-renderer` | Anbu's draw list on the GPU | `shaders`, `textures`, `renderer`; Platform, Anbu | [#42](https://github.com/SableLang/Engine/issues/42) |
 | `xr` | tracking, and rendering to a headset | `ecs`, `engine`, `input`, `renderer`, `world-renderer`; Platform | [#41](https://github.com/SableLang/Engine/issues/41) |

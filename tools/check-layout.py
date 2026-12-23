@@ -18,6 +18,11 @@ Sable.IO that are one. Sable.IO itself may be imported: a VirtualFileSystem is
 its FileSystem, and fails with its IoError. Dev-dependencies are left out, and so are packages of the kind
 "testing".
 
+The shaders, packages/<name>/shaders/**/*.rvn, also of a package that has no
+package.sb yet: each is in the Raven package named after its own (PostEffects
+for post-effects, and Renderer.Material for a subfolder), and imports only
+from those of packages its own may depend on.
+
 Exit status 1 when anything is wrong, 0 otherwise.
 """
 
@@ -39,6 +44,8 @@ NATIVE_FILE = re.compile(
     r"|KnownFolder|DirectoryWalk|DriveInfo|TempDirectory|TempFile)\b"
     r"|(?<![.\w])(?:File|Directory|Temp|Glob)\s*\."
 )
+RAVEN_PACKAGE = re.compile(r"^package\s+([\w.]+)", re.MULTILINE)
+RAVEN_IMPORT = re.compile(r"^import\s+([\w.]+)", re.MULTILINE)
 # A string first, so that '//' within one starts no comment.
 STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|//.*')
 
@@ -124,6 +131,41 @@ def check_packages(layout, members):
     return problems
 
 
+def raven_name(name):
+    """What a package's Raven package is called: 'PostEffects' for 'post-effects'."""
+    return "".join(word.capitalize() for word in name.split("-"))
+
+
+def check_shaders(layout, packages):
+    """How many shaders there are under a directory of packages, and what they do that the layout does not allow."""
+    problems = []
+    owners = {raven_name(name): name for name in layout}
+    shaders = sorted(packages.glob("*/shaders/**/*.rvn"))
+    for shader in shaders:
+        name = shader.relative_to(packages).parts[0]
+        where = shader.relative_to(packages / name).as_posix()
+        entry = layout.get(name)
+        if entry is None:
+            problems.append(f"{name}: has {where}, and is not in layout.toml: #2 decides what is a package")
+            continue
+        if not entry.get("gpu"):
+            problems.append(f"{name}: may not name a GPU type, and has {where}")
+
+        text = shader.read_text(encoding="utf-8")
+        folders = shader.relative_to(packages / name / "shaders").parts[:-1]
+        expected = ".".join([raven_name(name), *folders])
+        declared = RAVEN_PACKAGE.search(text)
+        if declared is None or declared[1] != expected:
+            problems.append(f"{name}: {where} is in '{declared[1] if declared else ''}', and belongs in '{expected}'")
+        for match in RAVEN_IMPORT.finditer(text):
+            owner = owners.get(match[1].split(".")[0])
+            if owner is None:
+                problems.append(f"{name}: {where} imports '{match[1]}', which is no package's")
+            elif owner != name and owner not in allowed(entry):
+                problems.append(f"{name}: {where} imports '{match[1]}', and layout.toml does not allow it '{owner}'")
+    return len(shaders), problems
+
+
 def main():
     layout = tomllib.loads(pathlib.Path("layout.toml").read_text(encoding="utf-8"))
     problems = check_layout(layout)
@@ -136,12 +178,14 @@ def main():
             return tree.returncode
         members = json.loads(tree.stdout)["members"]
         problems = check_packages(layout, members)
+        shaders, more = check_shaders(layout, pathlib.Path("packages"))
+        problems += more
 
     for problem in problems:
         print(problem)
     if problems:
         return 1
-    print(f"{len(members)} package(s) keep to the layout, which has {len(layout)}")
+    print(f"{len(members)} package(s) and {shaders} shader(s) keep to the layout, which has {len(layout)}")
     return 0
 
 

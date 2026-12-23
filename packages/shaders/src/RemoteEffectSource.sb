@@ -1,0 +1,129 @@
+module Shaders
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Time
+
+/// Variants compiled by another program, in development: for a phone or a
+/// console, which has neither the shaders nor the compiler.
+///
+/// It keeps one connection, and connects again once where that has closed.
+/// `EffectMessages` says what goes over it.
+///
+/// It blocks the thread until there is an answer, as a compiler in the program
+/// does, and so it is no work for a task: fetch from the main thread, or from
+/// one of its own (`EffectSystem.takePending`).
+///
+/// ```sable
+/// let remote = RemoteEffectSource(host: "192.168.0.10", port: 4777, target: "spirv")
+/// assert(remote.compiler == "192.168.0.10:4777" && remote.served == 0)
+/// ```
+@immutable
+public final class RemoteEffectSource: EffectSource {
+    /// Where the compiler is, for messages.
+    public let compiler: String
+
+    /// What to compile for, as Raven names it, or empty for the compiler's
+    /// own.
+    public let target: String
+
+    /// How long an answer may take, connecting included.
+    public let timeout: Duration
+
+    let connect: @Sendable async () throws -> any EffectConnection
+    let open: AsyncMutex = AsyncMutex()
+    let state: Mutex<RemoteState> = Mutex(RemoteState())
+
+    /// A compiler that listens for TCP connections. Nothing connects before
+    /// the first variant is asked for.
+    public init(host: String, port: Int, target: String = "", timeout: Duration = Duration.seconds(30)) {
+        compiler = "\(host):\(port)"
+        self.target = target
+        self.timeout = timeout
+        connect = {
+            let stream = try await TcpStream.connect(host: host, port: port)
+            try stream.setNoDelay(true)
+            return stream
+        }
+    }
+
+    /// A compiler reached in another way, by what connects to it.
+    public init(compiler: String, target: String = "", timeout: Duration = Duration.seconds(30), connect: @escaping @Sendable async () throws -> any EffectConnection) {
+        self.compiler = compiler
+        self.target = target
+        self.timeout = timeout
+        self.connect = connect
+    }
+
+    /// How many variants it has got.
+    public var served: Int => state.withLock { $0.served }
+
+    /// Asks the compiler. Throws where the compiler could not be asked, and
+    /// where it could not compile the shader; none is for one that has no such
+    /// shader and says nothing.
+    public fn data(for key: EffectKey) throws(EffectError) -> EffectData? {
+        let request = EffectCompileRequest(variant: EffectRequest(key), target: target)
+        let response = try Thread.blockOn { () async throws(EffectError) in try await self.ask(request) }
+        if let data = response.data {
+            state.withLock { $0.served += 1 }
+            return data
+        }
+
+        if !response.messages.isEmpty {
+            throw .NotCompiled(variant: key.description(), messages: response.messages)
+        }
+
+        return none
+    }
+
+    /// Closes the connection. The next variant asked for opens another.
+    public fn close() {
+        let connection = state.withLock { (s: inout RemoteState) in
+            let connection = s.connection
+            s.connection = none
+            return connection
+        }
+
+        connection?.close()
+    }
+
+    // One at a time. A connection that was open may have been closed since by
+    // a compiler that started again, so the first failure on it is tried again.
+    fn ask(_ request: EffectCompileRequest) async throws(EffectError) -> EffectCompileResponse {
+        return try await open.withLock { () async throws(EffectError) in
+            while true {
+                let wasOpen = self.state.withLock { $0.connection != none }
+                do {
+                    return try await withTimeout(self.timeout) { try await self.exchange(request) }
+                } catch {
+                    self.close()
+                    if !wasOpen || error is TimeoutError {
+                        throw .Unreachable(compiler: self.compiler, reason: error.description())
+                    }
+                }
+            }
+        }
+    }
+
+    fn exchange(_ request: EffectCompileRequest) async throws -> EffectCompileResponse {
+        var connection = state.withLock { $0.connection }
+        if connection == none {
+            let made = try await connect()
+            state.withLock { $0.connection = made }
+            connection = made
+        }
+
+        try await EffectMessages.write(request, to: connection!)
+        guard let response = try await EffectMessages.read(EffectCompileResponse.self, from: connection!) else {
+            throw EffectError.Malformed(what: "it closed the connection without an answer")
+        }
+
+        return response
+    }
+}
+
+struct RemoteState: Sendable {
+    var connection: (any EffectConnection)? = none
+    var served: Int = 0
+}

@@ -1,0 +1,186 @@
+module RemoteEffectSourceTests
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Testing
+import Sable.Time
+import Shaders
+import TestEffects
+
+// One end of two pipes.
+@immutable
+final class PipeConnection: EffectConnection {
+    let input: PipeReader
+    let output: PipeWriter
+
+    init(_ input: Pipe, _ output: Pipe) {
+        self.input = input.reader
+        self.output = output.writer
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] => try await input.read(upTo: count)
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        try await output.write(bytes)
+    }
+
+    fn close() {
+        _ = Task.detached { await self.output.complete() }
+    }
+}
+
+// A compiler that takes connections: `answers` in turn, one for each request,
+// and none hangs up instead.
+@immutable
+final class FakeCompiler {
+    let answers: Mutex<EffectCompileResponse?[]>
+    let requests: Mutex<EffectCompileRequest[]> = Mutex([])
+    let connections: Mutex<Int> = Mutex(0)
+
+    init(_ answers: EffectCompileResponse?[]) {
+        self.answers = Mutex(answers)
+    }
+
+    fn connect() -> any EffectConnection {
+        let there = Pipe()
+        let back = Pipe()
+        connections.withLock { $0 += 1 }
+        _ = Task.detached { await self.serve(PipeConnection(there, back)) }
+        return PipeConnection(back, there)
+    }
+
+    fn serve(_ connection: PipeConnection) async {
+        while let found = try? await EffectMessages.read(EffectCompileRequest.self, from: connection), let request = found {
+            requests.withLock { $0.append(request) }
+            let next = answers.withLock { (all: inout EffectCompileResponse?[]) in all.isEmpty ? none : all.remove(at: 0) }
+            guard let answer = next else {
+                break
+            }
+
+            _ = try? await EffectMessages.write(answer, to: connection)
+        }
+
+        await connection.output.complete()
+    }
+}
+
+fn remote(_ compiler: FakeCompiler) -> RemoteEffectSource {
+    return RemoteEffectSource(compiler: "the test", target: "msl") { compiler.connect() }
+}
+
+@test
+fn aCompilerElsewhereIsAskedOverOneConnection() throws {
+    let compiler = FakeCompiler([EffectCompileResponse(data: variant()), EffectCompileResponse(data: variant(shadows: false))])
+    let source = remote(compiler)
+    expect((try source.data(for: variant().key)) == variant())
+    expect((try source.data(for: variant(shadows: false).key)) == variant(shadows: false))
+    expect(source.served == 2)
+    expect(compiler.connections.withLock { $0 } == 1)
+    let asked = compiler.requests.withLock { $0 }
+    expect(asked.map { $0.variant.key } == [variant().key, variant(shadows: false).key])
+    expect(asked[0].target == "msl")
+}
+
+@test
+fn whatTheCompilerSaysIsTheError() throws {
+    let source = remote(FakeCompiler([EffectCompileResponse(messages: ["Lit.rvn(3,1): error"]), EffectCompileResponse()]))
+    let error = expectThrows(EffectError.self) { _ = try source.data(for: EffectKey("Lit")) }
+    expect(error?.description() == "'Lit' did not compile: Lit.rvn(3,1): error")
+    expect((try source.data(for: EffectKey("Unknown"))) == none)
+    expect(source.served == 0)
+}
+
+@test
+fn aCompilerThatStartedAgainIsConnectedToAgain() throws {
+    let compiler = FakeCompiler([EffectCompileResponse(data: variant()), none, EffectCompileResponse(data: variant())])
+    let source = remote(compiler)
+    expect((try source.data(for: variant().key)) != none)
+    expect((try source.data(for: variant().key)) != none)
+    expect(compiler.connections.withLock { $0 } == 2)
+}
+
+@test
+fn oneThatHangsUpAtOnceIsNotAskedForever() {
+    let compiler = FakeCompiler([])
+    let source = remote(compiler)
+    let error = expectThrows(EffectError.self) { _ = try source.data(for: EffectKey("Lit")) }
+    expect(error?.description() == "the shader compiler at the test did not answer: it closed the connection without an answer")
+    expect(compiler.connections.withLock { $0 } == 1)
+}
+
+@test
+fn closingEndsTheConnectionAndNotTheSource() throws {
+    let compiler = FakeCompiler([EffectCompileResponse(data: variant()), EffectCompileResponse(data: variant())])
+    let source = remote(compiler)
+    source.close()
+    _ = try source.data(for: variant().key)
+    source.close()
+    expect((try source.data(for: variant().key)) != none)
+    expect(compiler.connections.withLock { $0 } == 2)
+}
+
+@test
+fn oneThatCannotBeReachedIsSaid() {
+    let source = RemoteEffectSource(compiler: "nowhere") {
+        throw EffectError.Malformed(what: "no route")
+    }
+
+    let error = expectThrows(EffectError.self) { _ = try source.data(for: EffectKey("Lit")) }
+    expect(error?.description() == "the shader compiler at nowhere did not answer: no route")
+}
+
+// One that is connected to, and never says anything.
+@immutable
+final class SilentConnection: EffectConnection {
+    init() { }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        _ = try? await sleep(.hours(1))
+        return []
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) { }
+
+    fn close() { }
+}
+
+// It never answers, so however slow the machine is, the time runs out.
+@test
+fn oneThatDoesNotAnswerIsGivenUp() {
+    let source = RemoteEffectSource(compiler: "asleep", timeout: .milliseconds(1)) { SilentConnection() }
+    let error = expectThrows(EffectError.self) { _ = try source.data(for: EffectKey("Lit")) }
+    expect(error?.description().hasPrefix("the shader compiler at asleep did not answer: ") == true)
+}
+
+@test
+fn aMessageMayComeInPieces() async throws {
+    let whole = Pipe()
+    try await EffectMessages.write(EffectCompileRequest(variant: EffectRequest(variant().key)), to: whole.writer)
+    await whole.writer.complete()
+    let bytes = try await whole.reader.read(upTo: 1 << 16)
+    let pieces = Pipe()
+    let sending = Task.detached {
+        for byte in bytes {
+            _ = try? await pieces.writer.write([byte])
+        }
+
+        await pieces.writer.complete()
+    }
+
+    expect((try await EffectMessages.read(EffectCompileRequest.self, from: pieces.reader))?.variant.key == variant().key)
+    expect((try await EffectMessages.read(EffectCompileRequest.self, from: pieces.reader)) == none)
+    await sending.value
+}
+
+@test(arguments: [([1, 0], "a message was cut short"), ([9, 0, 0, 0], "a message was cut short"), ([9, 0, 0, 0, 1, 2], "a message was cut short"), ([255, 255, 255, 255], "a message of 4294967295 bytes was announced, which is no message of a shader compiler")])
+fn whatIsNoMessageIsRefused(sent: U8[], message: String) async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write(sent)
+    await pipe.writer.complete()
+    do {
+        _ = try await EffectMessages.read(EffectCompileResponse.self, from: pipe.reader)
+        fail("nothing thrown")
+    } catch {
+        expect(error.description() == message)
+    }
+}

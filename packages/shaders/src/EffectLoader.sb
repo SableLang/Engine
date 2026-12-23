@@ -1,0 +1,175 @@
+module Shaders
+
+import Platform.Graphics
+
+/// Makes effects on a device of what was compiled.
+///
+/// The layouts are shared: two shaders that bind the same things in a set get
+/// one layout of it, so a set made for one is bound with the other, and a
+/// frame's or a view's is bound once for all of them. So are the layouts of
+/// pipelines.
+///
+/// It belongs to whoever owns the device, and is used from there.
+///
+/// ```sable
+/// fn copy(on device: any GraphicsDevice) throws -> Effect {
+///     let loader = EffectLoader(device)
+///     return try loader.load(EffectData(shaderName: "Copy", target: "spirv"))
+/// }
+/// ```
+public final class EffectLoader {
+    // A pipeline binds four sets, and a fifth where the shader has a table
+    // with no length.
+    static let slots: DescriptorSetSlot[] = [.PerFrame, .PerView, .PerMaterial, .PerDraw, .Bindless]
+
+    /// The device.
+    public let device: any GraphicsDevice
+
+    /// How many descriptors an array with no length is given: fewer where the
+    /// device has not so many for all that a shader has.
+    public var bindlessCapacity: Int = BindlessTable.conventionalCapacity
+
+    // By what they are made of, their names left out.
+    var layouts: [DescriptorSetLayoutDescription: DescriptorSetLayoutHandle] = [:]
+    var pipelineLayouts: [PipelineLayoutDescription: PipelineLayoutHandle] = [:]
+
+    /// A loader for a device, which outlives it.
+    public init(_ device: any GraphicsDevice) {
+        self.device = device
+    }
+
+    /// How many layouts of sets there are.
+    public var layoutCount: Int => layouts.count
+
+    /// How many layouts of pipelines there are.
+    public var pipelineLayoutCount: Int => pipelineLayouts.count
+
+    /// Makes the effect. Throws where the device refuses a layout of it, or
+    /// where a parameter's name is another kind of parameter already: the
+    /// shader has changed since the bindings in the program were written.
+    public fn load(_ data: EffectData) throws(EffectError) -> Effect {
+        let key = data.key
+        var places: [AnyParameterKey: Int] = [:]
+        for (index, binding) in data.bindings.enumerated() where !binding.isBlock {
+            places[try AnyParameterKey.intern("\(data.shaderName).\(binding.name)", binding.parameterKind, isPermutation: false)] = index
+        }
+
+        let blocks = try blocks(of: data)
+        var used: AnyParameterKey[] = []
+        for permutation in data.permutations {
+            used.append(try permutationKey(permutation))
+        }
+
+        let capacity = capacity(for: data)
+        var sets: DescriptorSetLayoutHandle[] = []
+        let hasTable = data.bindings.contains(where: { $0.slot == .Bindless })
+        for slot in EffectLoader.slots where slot != .Bindless || hasTable {
+            sets.append(try layout(of: data, slot, capacity))
+        }
+
+        let ranges = data.pushConstants.filter { $0.isDeclared }.map { PushConstantRange(stages: $0.stages, offset: $0.offset, size: $0.byteCount) }
+        let layout = try pipelineLayout(sets, ranges, data.shaderName)
+        return Effect(data, key: key, setLayouts: sets, layout: layout, usedPermutationKeys: used, blocks: blocks, places: places)
+    }
+
+    /// Destroys every layout it has made, and forgets them. No effect it
+    /// loaded is of use after.
+    public fn release() {
+        for (_, layout) in pipelineLayouts {
+            device.destroy(layout)
+        }
+
+        for (_, layout) in layouts {
+            device.destroy(layout)
+        }
+
+        pipelineLayouts.removeAll()
+        layouts.removeAll()
+    }
+
+    // One for each constant buffer, and for each buffer of structs.
+    fn blocks(of data: EffectData) throws(EffectError) -> EffectBlock[] {
+        var blocks: EffectBlock[] = []
+        for binding in data.bindings where binding.isBlock || (binding.kind == .StorageBuffer && binding.byteCount > 0) {
+            var members: EffectParameter[] = []
+            for value in data.values where value.slot == binding.slot && value.binding == binding.binding {
+                if value.kind.isValue {
+                    members.append(
+                        EffectParameter(key: try AnyParameterKey.intern(value.name, value.kind, isPermutation: false), offset: value.offset, byteCount: value.byteCount))
+                }
+            }
+
+            if binding.isBlock || !members.isEmpty {
+                blocks.append(EffectBlock(slot: binding.slot, binding: binding.binding, kind: binding.kind, byteCount: binding.byteCount, members: members))
+            }
+        }
+
+        return blocks
+    }
+
+    fn permutationKey(_ permutation: EffectPermutation) throws(EffectError) -> AnyParameterKey {
+        let text = permutation.defaultValue
+        return match permutation.kind {
+            case .Int  => (try PermutationKey.named(permutation.name, default: I32.of(permutationText: text) ?? 0)).any
+            case .UInt => (try PermutationKey.named(permutation.name, default: U32.of(permutationText: text) ?? 0)).any
+            case _     => (try PermutationKey.named(permutation.name, default: Bool.of(permutationText: text) ?? false)).any
+        }
+    }
+
+    // What each array with no length is given: what was asked for, or an equal
+    // share of what the device has once the textures with a place are off it.
+    fn capacity(for data: EffectData) -> Int {
+        var unbounded = 0
+        var bounded = 0
+        for binding in data.bindings {
+            if binding.descriptor.isUnbounded {
+                unbounded += 1
+            } else if binding.kind == .SampledTexture {
+                bounded += binding.count
+            }
+        }
+
+        let most = device.features.maxBindlessDescriptors
+        if unbounded == 0 || most <= 0 {
+            return bindlessCapacity
+        }
+
+        return bindlessCapacity.min(other: ((most - bounded) / unbounded).max(other: 1))
+    }
+
+    fn layout(of data: EffectData, _ slot: DescriptorSetSlot, _ capacity: Int) throws(EffectError) -> DescriptorSetLayoutHandle {
+        var bindings = data.bindings.filter { $0.slot == slot }.map { $0.descriptor }
+        bindings.sort { $0.binding < $1.binding }
+        let stated = bindings.contains(where: { $0.isUnbounded }) ? capacity : 0
+        var description = DescriptorSetLayoutDescription(slot: slot, bindings: bindings, bindlessCapacity: stated)
+        if let found = layouts[description] {
+            return found
+        }
+
+        let shape = description
+        description.name = "\(data.shaderName).\(slot)"
+        do {
+            try description.validate()
+            let made = try device.createDescriptorSetLayout(description)
+            layouts[shape] = made
+            return made
+        } catch {
+            throw .Device(error)
+        }
+    }
+
+    fn pipelineLayout(_ sets: DescriptorSetLayoutHandle[], _ ranges: PushConstantRange[], _ name: String) throws(EffectError) -> PipelineLayoutHandle {
+        let shape = PipelineLayoutDescription(sets: sets, pushConstants: ranges)
+        if let found = pipelineLayouts[shape] {
+            return found
+        }
+
+        do {
+            let made = try device.createPipelineLayout(PipelineLayoutDescription(sets: sets, pushConstants: ranges, name: name))
+            pipelineLayouts[shape] = made
+            return made
+        } catch {
+            throw .Device(error)
+        }
+    }
+}

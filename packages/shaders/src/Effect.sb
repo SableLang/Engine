@@ -1,0 +1,197 @@
+module Shaders
+
+import Platform.Graphics
+
+/// One variant of a shader on a device: its code, the layouts a pipeline of it
+/// is made with, and where everything it is given goes.
+///
+/// `EffectLoader` makes one. Where a resource is bound is asked of the effect,
+/// with the key the shader's bindings were written with, because it differs
+/// between variants: a permutation or a slot that adds a resource moves those
+/// after it. A name the variant does not have throws, and so does a constant
+/// buffer that is laid out otherwise than the code that fills it was written
+/// for.
+///
+/// ```sable
+/// fn bind(_ view: TextureViewHandle, to lit: Effect, on device: any GraphicsDevice, _ descriptors: DescriptorSetHandle) throws {
+///     let albedo: ParameterKey<TextureViewHandle> = ParameterKey("Lit.albedo")
+///     try device.updateDescriptorSet(descriptors, [lit.write(albedo, view)])
+/// }
+/// ```
+@immutable
+public final class Effect {
+    /// The variant.
+    public let key: EffectKey
+
+    /// What it was made of.
+    public let data: EffectData
+
+    /// The layout of each descriptor set, by number.
+    public let setLayouts: DescriptorSetLayoutHandle[]
+
+    /// The layout of every pipeline of it.
+    public let layout: PipelineLayoutHandle
+
+    /// The permutations the shader reads: what the next key is made with.
+    public let usedPermutationKeys: AnyParameterKey[]
+
+    /// Whether it only stands in for the variant asked for, which is not
+    /// here yet.
+    public let isPlaceholder: Bool
+
+    let blocks: EffectBlock[]
+    let places: [AnyParameterKey: Int]
+
+    init(
+        _ data: EffectData, key: EffectKey, setLayouts: DescriptorSetLayoutHandle[], layout: PipelineLayoutHandle, usedPermutationKeys: AnyParameterKey[], blocks: EffectBlock[],
+        places: [AnyParameterKey: Int], isPlaceholder: Bool = false
+    ) {
+        self.data = data
+        self.key = key
+        self.setLayouts = setLayouts
+        self.layout = layout
+        self.usedPermutationKeys = usedPermutationKeys
+        self.blocks = blocks
+        self.places = places
+        self.isPlaceholder = isPlaceholder
+    }
+
+    /// The same, as what is drawn with until another is here.
+    public fn asPlaceholder() -> Effect {
+        return Effect(data, key: key, setLayouts: setLayouts, layout: layout, usedPermutationKeys: usedPermutationKeys, blocks: blocks, places: places, isPlaceholder: true)
+    }
+
+    /// The code of a stage, or none where it has no such stage.
+    public fn stage(_ stage: ShaderStage) -> EffectStage? => data.stages.first(where: { $0.stage == stage })
+
+    /// Whether this variant binds the resource: one behind a permutation may
+    /// be gone.
+    public fn binds<T: ShaderParameter>(_ key: ParameterKey<T>) -> Bool => places[key.any] != none
+
+    /// Where a resource is bound. Throws where this variant has none of the
+    /// name.
+    public fn binding<T: ShaderParameter>(of key: ParameterKey<T>) throws(EffectError) -> EffectBinding {
+        guard let index = places[key.any] else {
+            throw .NotInEffect(name: key.name, variant: self.key.description())
+        }
+
+        return data.bindings[index]
+    }
+
+    /// Where a resource is bound, by the shader's own name for it: for one of
+    /// a shader that fills a slot, `GlobalDistanceField.levels`, whichever
+    /// shader has the slot.
+    public fn binding(named name: String) throws(EffectError) -> EffectBinding {
+        guard let binding = data.bindings.first(where: { $0.name == name }) else {
+            throw .NotInEffect(name: name, variant: key.description())
+        }
+
+        return binding
+    }
+
+    /// What binds a texture there, sampled or written to as the shader has it.
+    public fn write(_ key: ParameterKey<TextureViewHandle>, _ view: TextureViewHandle, arrayIndex: Int = 0) throws(EffectError) -> DescriptorWrite {
+        let binding = try binding(of: key)
+        return DescriptorWrite(binding: binding.binding, kind: binding.kind, textureView: view, arrayIndex: arrayIndex)
+    }
+
+    /// What binds a sampler there.
+    public fn write(_ key: ParameterKey<SamplerHandle>, _ sampler: SamplerHandle) throws(EffectError) -> DescriptorWrite {
+        let binding = try binding(of: key)
+        return DescriptorWrite(binding: binding.binding, kind: binding.kind, sampler: sampler)
+    }
+
+    /// What binds a buffer there, from a byte on: `size` bytes, or with 0 all
+    /// that follow.
+    public fn write(_ key: ParameterKey<BufferHandle>, _ buffer: BufferHandle, offset: Int = 0, size: Int = 0) throws(EffectError) -> DescriptorWrite {
+        let binding = try binding(of: key)
+        return DescriptorWrite(binding: binding.binding, kind: binding.kind, buffer: buffer, offset: offset, size: size)
+    }
+
+    /// What binds an acceleration structure there.
+    public fn write(_ key: ParameterKey<AccelerationStructureHandle>, _ structure: AccelerationStructureHandle) throws(EffectError) -> DescriptorWrite {
+        let binding = try binding(of: key)
+        return DescriptorWrite(binding: binding.binding, kind: binding.kind, structure: structure)
+    }
+
+    /// What binds the buffer of a block, from a byte on.
+    public fn write(_ block: EffectBlock, _ buffer: BufferHandle, offset: Int = 0) -> DescriptorWrite {
+        return DescriptorWrite(binding: block.binding, kind: block.kind, buffer: buffer, offset: offset, size: block.byteCount)
+    }
+
+    /// The constant buffer of a set, or none.
+    public fn block(in slot: DescriptorSetSlot) -> EffectBlock? => blocks.first(where: { $0.slot == slot && $0.kind != .StorageBuffer })
+
+    /// One element of a buffer of structs: how long it is, and where its
+    /// values are. Throws where this variant has no such buffer.
+    public fn element(of key: ParameterKey<BufferHandle>) throws(EffectError) -> EffectBlock {
+        let binding = try binding(of: key)
+        guard let element = blocks.first(where: { $0.slot == binding.slot && $0.binding == binding.binding }) else {
+            throw .NotInEffect(name: "\(key.name)[]", variant: self.key.description())
+        }
+
+        return element
+    }
+
+    /// The constant buffer a generated struct fills. Throws where this variant
+    /// has none, or keeps any of the values elsewhere than the struct writes
+    /// them. Ask once for each effect, not for each draw.
+    public fn block<T: ConstantBlock>(of type: T.Type) throws(EffectError) -> EffectBlock {
+        let name = "\(T.shaderName).\(T.slot)"
+        guard let block = block(in: T.slot) else {
+            throw .NotInEffect(name: name, variant: key.description())
+        }
+
+        if T.shaderName != data.shaderName {
+            throw .LayoutChanged(block: name, variant: key.description(), detail: "it is another shader's")
+        }
+
+        if block.byteCount != T.byteCount {
+            throw .LayoutChanged(block: name, variant: key.description(), detail: "it is \(block.byteCount) bytes, not \(T.byteCount)")
+        }
+
+        for member in T.members {
+            // The first and the last element, since those between lie between.
+            for index in member.count > 1 ? [0, member.count - 1] : [0] {
+                let place = "\(data.shaderName).\(member.name.replacing("[]", with: "[\(index)]"))"
+                let offset = member.offset + index * member.stride
+                guard let value = data.values.first(where: { $0.slot == T.slot && $0.binding == block.binding && $0.name == place }) else {
+                    throw .LayoutChanged(block: name, variant: key.description(), detail: "'\(place)' is gone")
+                }
+
+                if value.offset != offset || value.byteCount != member.byteCount {
+                    throw .LayoutChanged(
+                        block: name, variant: key.description(),
+                        detail: "'\(place)' is \(value.byteCount) bytes at \(value.offset), not \(member.byteCount) at \(offset)")
+                }
+            }
+        }
+
+        return block
+    }
+
+    /// Where the vertex stage reads an attribute from. Throws where this
+    /// variant does not read it.
+    public fn location(of attribute: VertexAttributeKey) throws(EffectError) -> U32 {
+        guard attribute.shaderName == data.shaderName, let found = data.attributes.first(where: { $0.name == attribute.name }) else {
+            throw .NotInEffect(name: "\(attribute.shaderName).\(attribute.name)", variant: key.description())
+        }
+
+        return found.location
+    }
+
+    /// The byte a push constant begins at, counted from the first of them.
+    /// Throws where this variant has none of the name.
+    public fn pushConstantOffset(of name: String) throws(EffectError) -> Int {
+        for range in data.pushConstants where range.isDeclared {
+            if let offset = range.offset(of: name) {
+                return offset
+            }
+        }
+
+        throw .NotInEffect(name: name, variant: key.description())
+    }
+
+    /// Its key, and whether it is a placeholder.
+    public fn description() -> String => isPlaceholder ? "\(key.description()) (placeholder)" : key.description()
+}

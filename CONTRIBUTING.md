@@ -14,9 +14,10 @@
 | `packages/<package>/src/<Module>/<Module>.sb` | another module's index |
 | `packages/<package>/src/<Module>/<Type>.sb` | one file per type of that module |
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests`, in the folder mirroring the type's under `src/` |
+| `packages/<package>/shaders/<Shader>.rvn` | its shaders, in the Raven package named after it (`PostEffects` for `post-effects`); a subfolder is a Raven package of its own (`Renderer.Material`) |
 | `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
 | `tools/check.py` | `sable check`, failing on any warning in this repository's files |
-| `tools/check-layout.py` | fails on a package or a dependency `layout.toml` does not allow, and on a native file name outside the packages with `files = true` |
+| `tools/check-layout.py` | fails on a package, a dependency or a shader's import `layout.toml` does not allow, and on a native file name outside the packages with `files = true` |
 | `tools/members.py` | the packages a change reaches, as options for `sable test` |
 | `tools/check-type-files.py` | fails on a type used outside the file of another type it is declared in |
 | `tools/check-coverage.py` | fails when a package's tests cover too little of it |

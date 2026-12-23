@@ -1,0 +1,170 @@
+module EffectLoaderTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Sable.Testing
+import Shaders
+import TestEffects
+
+fn data(_ bindings: EffectBinding[], shader: String = "Surface") -> EffectData {
+    return EffectData(shaderName: shader, target: "spirv", stages: [EffectStage(stage: .Fragment, bytecode: [1, 2, 3, 4])], bindings: bindings)
+}
+
+fn block(_ slot: DescriptorSetSlot, _ kind: DescriptorKind = .UniformBuffer) -> EffectBinding {
+    return EffectBinding(name: "lights", slot: slot, kind: kind, stages: ShaderStage.Vertex | .Fragment, byteCount: 256)
+}
+
+fn table() -> EffectBinding => EffectBinding(name: "materialTextures", slot: .Bindless, kind: .SampledTexture, stages: .Fragment, count: 0)
+
+fn map(_ binding: U32, count: Int = 1) -> EffectBinding => EffectBinding(name: "map\(binding)", binding: binding, kind: .SampledTexture, stages: .Fragment, count: count)
+
+fn view(_ device: NullDevice) throws -> TextureViewHandle {
+    return try device.createTextureView(device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled)))
+}
+
+// The last place there is, and the first there is not: written to, as that is
+// what a capacity is for.
+fn expectCapacity(_ device: NullDevice, _ layout: DescriptorSetLayoutHandle, _ binding: U32, _ capacity: Int) throws {
+    let descriptors = try device.createDescriptorSet(layout)
+    let view = try view(device)
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(binding, view, arrayIndex: capacity - 1)])
+    expectThrows(GraphicsError.self) { try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(binding, view, arrayIndex: capacity)]) }
+}
+
+@test
+fn twoEffectsWithTheSameSetsShareTheirLayouts() throws {
+    let device = NullDevice()
+    let loader = EffectLoader(device)
+    let first = try loader.load(variant(shadows: true))
+    let settled = device.liveResourceCount
+    let second = try loader.load(variant("Other", shadows: false))
+    expect(first.setLayouts == second.setLayouts)
+    expect(first.layout == second.layout)
+    expect(first.setLayouts.count == 4)
+    expect(first.setLayouts.allSatisfy { $0.isValid })
+    expect(loader.layoutCount == 4)
+    expect(loader.pipelineLayoutCount == 1)
+    expect(device.liveResourceCount == settled)
+}
+
+@test
+fn otherPushConstantsAreAnotherPipelineLayout() throws {
+    let loader = EffectLoader(NullDevice())
+    var pushing = variant()
+    pushing.pushConstants = [EffectPushConstants(stages: .Vertex, offset: 0, byteCount: 64)]
+    var wider = variant()
+    wider.pushConstants = [EffectPushConstants(stages: .Vertex, offset: 0, byteCount: 128)]
+    var empty = variant()
+    empty.pushConstants = [EffectPushConstants(stages: .None, offset: 0, byteCount: 64), EffectPushConstants(stages: .Vertex, offset: 0, byteCount: 0)]
+    let plain = try loader.load(variant())
+    let first = try loader.load(pushing)
+    let second = try loader.load(wider)
+    expect(plain.layout != first.layout)
+    expect(first.layout != second.layout)
+    expect((try loader.load(empty)).layout == plain.layout)
+    expect(loader.pipelineLayoutCount == 3)
+    expect(loader.layoutCount == 4)
+}
+
+@test
+fn aReleasedLoaderGivesEveryLayoutBack() throws {
+    let device = NullDevice()
+    let loader = EffectLoader(device)
+    let before = device.liveResourceCount
+    _ = try loader.load(variant())
+    expect(device.liveResourceCount == before + 5)
+    loader.release()
+    expect(device.liveResourceCount == before)
+    expect(loader.layoutCount == 0)
+    expect(loader.pipelineLayoutCount == 0)
+    _ = try loader.load(variant())
+    expect(loader.pipelineLayoutCount == 1)
+}
+
+@test
+fn oneThatComparesHasAnotherLayout() throws {
+    let loader = EffectLoader(NullDevice())
+    for kind in [DescriptorKind.SampledTexture, .Sampler] {
+        let colour = EffectBinding(name: "\(kind)", kind: kind, stages: .Fragment)
+        let depth = EffectBinding(name: "\(kind)", kind: kind, stages: .Fragment, sampleType: .Depth)
+        expect((try loader.load(data([colour]))).setLayouts[2] != (try loader.load(data([depth]))).setLayouts[2])
+    }
+}
+
+@test
+fn onlyAShaderWithATableHasAFifthSet() throws {
+    let loader = EffectLoader(NullDevice())
+    expect((try loader.load(data([block(.PerMaterial)]))).setLayouts.count == 4)
+    let table = try loader.load(data([block(.PerMaterial), table()]))
+    expect(table.setLayouts.count == 5)
+    expect(table.setLayouts[4].isValid)
+}
+
+@test
+fn aTableHasTheCapacityTheLoaderIsGiven() throws {
+    let device = NullDevice()
+    let loader = EffectLoader(device)
+    loader.bindlessCapacity = 64
+    let small = (try loader.load(data([table()]))).setLayouts[4]
+    loader.bindlessCapacity = 256
+    let large = (try loader.load(data([table()]))).setLayouts[4]
+    expect(small != large)
+    try expectCapacity(device, small, 0, 64)
+    try expectCapacity(device, large, 0, 256)
+}
+
+// The arrays of a terrain's layers are in a material's set.
+@test
+fn soHasAnArrayWithNoLengthInAnotherSet() throws {
+    let device = NullDevice()
+    let loader = EffectLoader(device)
+    loader.bindlessCapacity = 64
+    let lit = try loader.load(data([map(1), map(2, count: 0), map(3, count: 0), map(4), map(5, count: 0)]))
+    try expectCapacity(device, lit.setLayouts[2], 2, 64)
+}
+
+@test
+fn theArraysShareWhatTheDeviceHas() throws {
+    var features = GraphicsDeviceFeatures.minimum
+    features.hasBindless = true
+    features.maxBindlessDescriptors = 100
+    let device = NullDevice(NullDeviceOptions(features: features))
+    let lit = try EffectLoader(device).load(data([map(1), map(2, count: 0), map(3, count: 0), map(4), map(5, count: 0)]))
+    try expectCapacity(device, lit.setLayouts[2], 3, 32)
+}
+
+@test
+fn aBlockWhoseOffsetMovesHasALayoutThatSaysSo() throws {
+    let device = NullDevice()
+    let lit = try EffectLoader(device).load(data([block(.PerDraw, .DynamicUniformBuffer)]))
+    let found = require(lit.block(in: .PerDraw))
+    expect(found.kind == .DynamicUniformBuffer)
+    let descriptors = try device.createDescriptorSet(lit.setLayouts[3])
+    let buffer = try device.createBuffer(BufferDescription(size: 1024, usage: .Uniform, access: .HostUpload, name: "Lights"))
+    try device.updateDescriptorSet(descriptors, [lit.write(found, buffer)])
+    let error = expectThrows(GraphicsError.self) { try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(found.binding, buffer, size: 256)]) }
+    expect(error?.message.contains("DynamicUniformBuffer") == true)
+}
+
+@test
+fn aDeviceThatRefusesIsSaid() {
+    let device = NullDevice()
+    device.refuseAfter = 0
+    let error = expectThrows(EffectError.self) { _ = try EffectLoader(device).load(variant()) }
+    if case .Some(.Device(_)) = error { } else {
+        fail("\(error?.description() ?? "nothing thrown")")
+    }
+}
+
+@test
+fn twoBindingsInOnePlaceAreRefused() {
+    expectThrows(EffectError.self) { _ = try EffectLoader(NullDevice()).load(data([map(1), EffectBinding(name: "b", binding: 1, kind: .Sampler)])) }
+}
+
+// A shader that has changed since the program's bindings were written.
+@test
+fn aParameterOfAnotherKindIsRefused() {
+    let kept: ParameterKey<SamplerHandle> = ParameterKey("Changed.map1")
+    let error = expectThrows(EffectError.self) { _ = try EffectLoader(NullDevice()).load(data([map(1)], shader: "Changed")) }
+    expect(error?.description() == "'\(kept.name)' is a value key of Sampler already, and cannot be a value key of Texture too")
+}

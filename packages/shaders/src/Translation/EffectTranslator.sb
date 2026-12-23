@@ -1,0 +1,159 @@
+module Shaders.Translation
+
+import Platform.Graphics
+import Shaders
+import Shaders.Raven
+
+/// Makes an `EffectData` of what Raven compiled.
+///
+/// ```sable
+/// let compiled = RavenEffect(name: "Copy", target: "spirv")
+/// assert(try! EffectTranslator.translate(compiled).key == EffectKey("Copy"))
+/// ```
+public struct EffectTranslator {
+    /// The variant. `composition` is what the key is to have of the shader's
+    /// slots. Left out, it is what the compiler was told of them, each shader
+    /// by its name without its package.
+    public static fn translate(_ compiled: RavenEffect, composition: ShaderComposition? = none) throws(RavenError) -> EffectData {
+        let reflection = compiled.reflection
+        var stages: EffectStage[] = []
+        for unit in compiled.modules {
+            stages.append(EffectStage(stage: try stage(unit.stage), bytecode: unit.bytes))
+        }
+
+        var bindings: EffectBinding[] = []
+        var values: EffectValue[] = []
+        for group in reflection.sets {
+            for binding in group.bindings {
+                bindings.append(try translate(binding, in: try slot(group.number, binding.name)))
+                // Those of a buffer of structs too, where one element has them.
+                if binding.isBlock || binding.type == "StorageBuffer" {
+                    for parameter in reflection.parameters where parameter.descriptorSet == group.number && parameter.binding == binding.binding {
+                        try append(parameter, of: binding, in: try slot(group.number, binding.name), compiled.name, to: &values)
+                    }
+                }
+            }
+        }
+
+        var ranges: EffectPushConstants[] = []
+        for range in reflection.pushConstants {
+            ranges.append(
+                EffectPushConstants(
+                    stages: try EffectTranslator.stages(range.stages), offset: range.offset, byteCount: range.size,
+                    members: range.members.map { EffectPushConstantMember(name: $0.name, offset: $0.offset, byteCount: $0.size) }))
+        }
+
+        return EffectData(
+            shaderName: compiled.name, target: compiled.target, sourceHash: compiled.sourceHash, permutations: try permutations(compiled),
+            composition: (composition ?? slots(compiled)).slots, stages: stages, bindings: bindings, values: values, pushConstants: ranges,
+            attributes: reflection.vertexInputs.map { EffectAttribute(name: $0.name, location: $0.location unchecked as U32, kind: kind($0.type)) })
+    }
+
+    // Only those it reads, each with the value it had: the compiler says
+    // 'default' where it was given none.
+    static fn permutations(_ compiled: RavenEffect) throws(RavenError) -> EffectPermutation[] {
+        var result: EffectPermutation[] = []
+        for name in compiled.reflection.usedPermutationKeys {
+            guard let declared = compiled.reflection.permutations.first(where: { $0.name == name }), let value = compiled.permutationKey[name] else {
+                throw .Malformed(what: "'\(compiled.name)' reads the permutation '\(name)', and does not say what it is")
+            }
+
+            result.append(
+                EffectPermutation(
+                    name: "\(compiled.name).\(name)", value: value == "default" ? declared.defaultValue : value, kind: kind(declared.type), defaultValue: declared.defaultValue))
+        }
+
+        return result
+    }
+
+    // What is in the key and is no permutation is a slot: 'Shader.slot', and
+    // the shader in it with its package.
+    static fn slots(_ compiled: RavenEffect) -> ShaderComposition {
+        var slots: NamedValue[] = []
+        for (name, shader) in compiled.permutationKey where !compiled.reflection.usedPermutationKeys.contains(name) {
+            slots.append(NamedValue(lastName(name), lastName(shader)))
+        }
+
+        return ShaderComposition(slots)
+    }
+
+    static fn lastName(_ name: String) -> String => name.split(separator: '.').last ?? name
+
+    static fn translate(_ binding: ReflectedBinding, in slot: DescriptorSetSlot) throws(RavenError) -> EffectBinding {
+        return EffectBinding(
+            name: binding.name, slot: slot, binding: binding.binding unchecked as U32, kind: try descriptor(binding), stages: try stages(binding.stages), count: binding.count,
+            byteCount: binding.size,
+            // A shader that compares takes a texture of depths and a sampler
+            // that compares, and a layout without that is another one.
+            sampleType: binding.type == "DepthTexture" || binding.type == "ComparisonSampler" ? .Depth : .Float)
+    }
+
+    static fn descriptor(_ binding: ReflectedBinding) throws(RavenError) -> DescriptorKind {
+        return match binding.type {
+            case "UniformBuffer"                  => binding.isDynamicOffset ? .DynamicUniformBuffer : .UniformBuffer
+            case "StorageBuffer"                  => .StorageBuffer
+            case "SampledTexture", "DepthTexture" => .SampledTexture
+            case "Sampler", "ComparisonSampler"   => .Sampler
+            case "StorageImage"                   => .StorageTexture
+            case "AccelerationStructure"          => .AccelerationStructure
+            case _                                => throw .Unsupported(name: binding.name, what: "is a \(binding.type), which is not bound")
+        }
+    }
+
+    // An array is as many values as it has elements, each at its own place.
+    static fn append(_ parameter: ReflectedParameter, of binding: ReflectedBinding, in slot: DescriptorSetSlot, _ shaderName: String, to values: inout EffectValue[]) throws(RavenError) {
+        guard let value = try parameter.valueName(), let kind = ParameterKind.named(value) else {
+            return
+        }
+
+        guard let (array, field) = parameter.name.splitOnce("[]") else {
+            values.append(EffectValue(name: "\(shaderName).\(parameter.name)", kind: kind, offset: parameter.offset, byteCount: parameter.size, slot: slot, binding: binding.binding unchecked as U32))
+            return
+        }
+
+        let count = binding.members.first(where: { $0.name == array })?.type.arrayLength ?? 0
+        for index in 0..<count {
+            values.append(
+                EffectValue(
+                    name: "\(shaderName).\(array)[\(index)]\(field)", kind: kind, offset: parameter.offset + index * parameter.arrayStride, byteCount: parameter.size, slot: slot, binding: binding.binding unchecked as U32))
+        }
+    }
+
+    static fn kind(_ type: ReflectedType) -> ParameterKind {
+        guard let name = type.valueName else {
+            return .Unknown
+        }
+
+        return ParameterKind.named(name) ?? .Unknown
+    }
+
+    static fn slot(_ number: Int, _ name: String) throws(RavenError) -> DescriptorSetSlot {
+        guard number >= 0 && number < 256, let slot = (number unchecked as U8) as? DescriptorSetSlot else {
+            throw .Unsupported(name: name, what: "is in the descriptor set \(number), which there is none of")
+        }
+
+        return slot
+    }
+
+    static fn stage(_ name: String) throws(RavenError) -> ShaderStage {
+        return match name {
+            case "Vertex"   => .Vertex
+            case "Fragment" => .Fragment
+            case "Geometry" => .Geometry
+            case "Compute"  => .Compute
+            case _          => throw .Unsupported(name: name, what: "is no stage of a pipeline here")
+        }
+    }
+
+    static fn stages(_ names: String) throws(RavenError) -> ShaderStage {
+        var result = ShaderStage.None
+        for name in names.split(separator: ',') {
+            let name = name.trimmed()
+            if name != "None" {
+                result = result | (try stage(name))
+            }
+        }
+
+        return result
+    }
+}

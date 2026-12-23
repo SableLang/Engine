@@ -1,0 +1,206 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package VirtualShadows
+
+import Shaders.Core
+import Shaders.Geometry
+
+// Phase 7 of `docs/plan/22-virtualized-geometry.md`: which shadow pages this frame actually needs.
+//
+// **The pass that makes a shadow map virtual.** A cascade renders four fixed volumes whether or not
+// anything in them is on screen; this reads the frame's own depth, asks each pixel which page of which
+// map would shadow it, and sets one bit. Only the pages some pixel asked for are ever allocated, and
+// only the ones newly allocated or invalidated are ever drawn — which is why the steady state of a
+// virtual shadow map is a handful of page draws a frame against a cascade's whole-level redraw.
+//
+// **The level is chosen per pixel from what that pixel needs**, which is the thing four cascades
+// cannot do. A screen texel covers `2d / (screenHeightScale · height)` world units at distance `d`, and
+// the level taken is the finest whose own texels are no finer than that. Rounding upward wastes no
+// pages; rounding downward would be a soft edge, which is the artefact.
+//
+// **A bitset and not a request list.** The whole virtual address space is sixteen maps of a thousand
+// and twenty-four pages, so one bit each is sixty-four kilobytes and a readback of two kilobytes of
+// words — against a compacted list that would need an atomic per pixel and would still have to be
+// deduplicated. A million pixels asking for the same page is one `atomicOr` that changes nothing, which
+// is the cheapest possible answer to the question this pass is actually asking.
+
+shader VirtualShadowMark {
+    /// The frame's depth, as the camera left it.
+    var sceneDepth: Texture2D
+
+    /// One record per map, clipmap levels first.
+    var levels: Buffer<VirtualShadowLevel>
+
+    /// One bit per virtual page. Cleared by the host each frame.
+    var marks: RWBuffer<uint>
+
+    /// The camera's inverse view-projection, for turning a depth sample back into a world position.
+    var inverseViewProjection: mat4
+
+    var viewPosition: float3
+
+    /// `1 / tan(fov / 2)`, which is what turns a distance into a pixel's world footprint.
+    var screenHeightScale: float
+
+    /// The screen, in pixels.
+    var screen: int2
+
+    /// How many maps `levels` holds, and how many of them are the directional clipmap's.
+    var levelCount: int
+
+    var clipmapLevels: int
+
+    /// How many world units one texel of clipmap level zero covers.
+    var firstTexel: float
+
+    /// One workgroup per thirty-two-pixel square of the screen, one invocation per `Vsm.MarkBlock`
+    /// square of pixels within it.
+    ///
+    /// **Every pixel is still read, and the level is still a function of that pixel's own depth.**
+    /// A block straddling a wall and the floor behind it asks for both pages, exactly as sixteen
+    /// separate invocations did — what the block changes is only how many times the answer is written.
+    ///
+    /// ⚠ **Sampling one pixel per block instead is the tempting version, and it loses most of the
+    /// pages.** The argument for it is that a page is a hundred and twenty-eight texels and a level is
+    /// chosen so a texel is no finer than a pixel, so a page must be a hundred and twenty-eight pixels
+    /// across — but that bound holds only for a surface facing the camera, and it scales with the
+    /// cosine of the obliquity, which goes to zero on a floor receding to the horizon. Measured rather
+    /// than argued: a four-by-four block sampling only its centre marks forty pages a frame in sample
+    /// 13 where reading all sixteen marks a hundred and thirteen, and most of what it loses is in the
+    /// middle of a marked run rather than at its edge. The pixels that lose the page are precisely the
+    /// ones whose lookup wanted it.
+    ///
+    /// **What the block is actually for is the atomic.** Marking is a write of one bit into a bitset
+    /// twenty-three words wide in a real frame, so five and three quarter million invocations were
+    /// serialising a quarter of a million read-modify-writes onto each of a couple of dozen words.
+    /// Sixteen pixels of a block almost always want the same word, so they coalesce into one write in
+    /// a register before any of them reaches memory.
+    [ComputeShader(64)]
+    func Main([Semantic("SV_GroupID")] group: uint3, [Semantic("SV_GroupIndex")] lane: uint) {
+        val block = int2(int(group.x), int(group.y)) * 8 + int2(int(lane) % 8, int(lane) / 8)
+        val origin = block * Vsm.MarkBlock
+
+        // The write this invocation is part-way through: which word of the bitset, and which of its
+        // bits the pixels so far have asked for. A negative word is "nothing accumulated yet", which
+        // is not a value a real word index can take.
+        var word = -1
+        var mask = 0u
+
+        for (step in 0 .. (Vsm.MarkBlock * Vsm.MarkBlock) - 1) {
+            val pixel = origin + int2(step % Vsm.MarkBlock, step / Vsm.MarkBlock)
+
+            if (pixel.x >= screen.x || pixel.y >= screen.y) {
+                continue
+            }
+
+            val depth = sceneDepth.Load(int3(pixel.x, pixel.y, 0)).x
+
+            // Reverse-Z: zero is the far plane, which is a pixel nothing drew. The sky needs no shadow
+            // page, and marking one would allocate the coarsest level of the clipmap for every pixel
+            // of it.
+            if (depth <= 0f) {
+                continue
+            }
+
+            val centre = float2(float(pixel.x), float(pixel.y)) + float2(0.5f, 0.5f)
+            val uv = centre / float2(float(screen.x), float(screen.y))
+
+            val world = Transform.UvDepthToWorld(inverseViewProjection, uv, depth)
+            val texel = Vsm.WorldTexelSize(length(world - viewPosition), screenHeightScale, screen.y)
+
+            // Source zero is the clipmap, whose one level this pixel's own footprint chooses; the rest
+            // are the spots, because a pixel may be inside more than one of them and a spot has no
+            // level to choose. One loop rather than a call and a loop, because the accumulator below
+            // has to be a local of this function — see the remarks on `Bit`.
+            //
+            // ⚠ **One level and not also `index + 1`, which is a deliberate refusal and not an
+            // oversight.** `VirtualShadowLookup.Sample` falls back to the next level out when the page
+            // it wanted is absent, so marking the coarser page here would make that fallback always
+            // find something — and the block accumulator makes it nearly free to write, since
+            // consecutive pixels share a coarse word even more than a fine one. Measured in sample 13
+            // with a walking camera, it is still the wrong trade: it asks for 26% more pages a frame,
+            // the pool goes from 913 of 1024 resident to 1001, and the pages answered *at the level
+            // the pixel asked for* fall from 69% to 64% — the coarse duplicates win the sixteen draws
+            // a frame away from the fine pages that the fallback exists to cover for. The misses are
+            // budget-starvation, not marking: `pagesPerFrame` from 16 to 64 takes the same 69% to 83%.
+            // See the fallback in `VirtualShadows.rvn` for the whole measurement.
+            for (source in 0 .. Vsm.MaxLevels) {
+                var index = -1
+
+                if (source == 0) {
+                    if (clipmapLevels > 0) {
+                        index = Vsm.LevelFor(texel, firstTexel, clipmapLevels)
+                    }
+                } else {
+                    index = clipmapLevels + source - 1
+
+                    if (index >= levelCount) {
+                        break
+                    }
+                }
+
+                val bit = Bit(index, world)
+
+                if (bit >= 0) {
+                    // A new word ends the run and starts another. The words are rows of a level's page
+                    // grid, so a block that stays on one surface never leaves its word and a block that
+                    // crosses to another writes the first one out — never more atomics than the one per
+                    // page per pixel marking paid unconditionally before, and usually one for sixteen.
+                    if (bit / 32 != word) {
+                        if (word >= 0) {
+                            val ended = atomicOr(marks[word], mask)
+                        }
+
+                        word = bit / 32
+                        mask = 0u
+                    }
+
+                    mask = mask | (1u << (bit % 32))
+                }
+            }
+        }
+
+        // A million pixels asking for the same page is still one bit that changes nothing — what this
+        // no longer is is a million writes to say so. A compacted list would need the same atomic and
+        // a deduplication pass after it.
+        if (word >= 0) {
+            val last = atomicOr(marks[word], mask)
+        }
+    }
+
+    /// Which bit of the mark bitset is the page of `index` covering a world position, or a negative
+    /// number where that map does not cover it at all.
+    ///
+    /// ⚠ **A query and not a writer, and the accumulator it feeds is a local of `Main`.** The obvious
+    /// shape is a `Mark` that takes the running word and mask as `inout` and updates them; written
+    /// that way, sample 13's marked set differed from the per-pixel pass's by a page a frame. Every
+    /// one of those pages was at the *edge* of a marked run — a pixel whose `uv · 32` sat within an
+    /// ULP of a page seam, resolving to one side or the other depending on how the compiler contracted
+    /// the arithmetic around it, which rearranging the function changes. Nothing was dropped and
+    /// `inout` was not at fault. This shape is kept because it is the one measured bit-identical over
+    /// three hundred and ninety-nine frames, which is the only way that agreement can be claimed.
+    func Bit(index: int, position: float3): int {
+        if (index < 0 || index >= levels.Length) {
+            return -1
+        }
+
+        val level = levels[index]
+        val page = Vsm.PageOf(level.viewProjection, position)
+
+        if (page.z == 0) {
+            return -1
+        }
+
+        // The address and not the window cell — see `Vsm.Toroidal`. The lookup takes the same step on
+        // the same record, and a pass that asked for one page while the lookup read another is a
+        // shadow of real geometry drawn in the wrong place.
+        val bit = Vsm.IndexOf(level.first, Vsm.Toroidal(level.origin, page))
+
+        if (bit < 0 || bit >= marks.Length * 32) {
+            return -1
+        }
+
+        return bit
+    }
+}

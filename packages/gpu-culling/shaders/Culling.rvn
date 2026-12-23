@@ -1,0 +1,1096 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package GpuCulling
+
+import Shaders.Core
+import Shaders.Geometry
+
+// View culling: the frustum test for every object in the scene, against every view of it.
+//
+// The device-side half of `GpuVisibilityGroup` — [docs/plan/06] asks for "object bounds uploaded once,
+// frustum ... culling in compute", and this is that dispatch. The answer it produces is the same
+// answer `VisibilityGroup` produces on the job system: one bit per object per view, so nothing
+// downstream can tell which of the two filled it in.
+//
+// **One invocation per *word*, not per object.** Thirty-two objects each, because a bit is the unit of
+// the answer and a `uint` is the smallest thing a shader can store — an invocation per object would
+// need thirty-two invocations to agree on one write, which means an atomic `or` per object. Owning a
+// whole word instead removes the sharing rather than synchronising it, which is the same trade
+// `ClusterCulling` makes and the same one the CPU path's batch size is a multiple of 64 for.
+//
+// **Thirty-two rather than sixty-four**, though the host packs its bitset in `ulong`s. A 64-bit integer
+// is an optional capability on Vulkan and absent from WebGPU, and the pairing is free: two of these
+// words side by side *are* one of the host's, so `GpuCulling.Unpack` reassembles them with a shift.
+//
+// **The per-view numbers travel in the view record**, not in a uniform block, which is why this shader
+// declares no scalars at all. A dispatch covering every view at once has no single object count to put
+// in a push constant, and a block written per view would mean a dispatch per view. Two buffers and no
+// uniforms is also two descriptor writes and nothing to keep in step.
+
+/// One object as the culler sees it: a sphere, the stages it appears in, and whether it is there.
+///
+/// The fields are the three rejections in the order they are applied, and nothing else. A material,
+/// a mesh or a transform would make every object's record bigger for data this pass never reads —
+/// the same argument `RenderObject` makes on the host, where this is packed from.
+struct CullObject {
+    var center: float3
+    var radius: float
+
+    /// `RenderStageMask` split in two, low half first: a 64-bit integer is optional on Vulkan and
+    /// unavailable on WebGPU, and a set intersection is the same test done twice.
+    var stagesLow: uint
+    var stagesHigh: uint
+
+    /// `Cull.Alive` when the slot holds a live object.
+    var flags: uint
+
+    /// Declared rather than left to the compiler, so the record is 32 bytes on both sides.
+    var padding: uint
+}
+
+/// One view: the volume, the cutoff, the stages it draws, and how much of the buffers it covers.
+///
+/// The counts are per view because they are what bounds the loops, and putting them here is what lets
+/// one dispatch answer for every view — see the file comment.
+struct CullView {
+    /// Six inward-facing planes as `(normal.xyz, d)`, in `BoundingFrustum`'s order: near, far, left,
+    /// right, top, bottom. The order is immaterial to the test and is preserved so a debugger's view
+    /// of the buffer means something.
+    var planes: float4[6]
+
+    var position: float3
+
+    /// Objects further than this are culled whatever the frustum says. Zero disables it.
+    var maximumDistance: float
+
+    var stagesLow: uint
+    var stagesHigh: uint
+
+    /// How many object slots the store holds — the tail of the buffer beyond it is stale.
+    var objectCount: uint
+
+    /// How many words this view's answer occupies, which is also the stride between views.
+    var wordCount: uint
+
+    /// The matrix the depth pyramid was rendered with.
+    ///
+    /// *Which* frame's depends on the phase, and that is the whole difference between the two. The
+    /// main pass runs before anything is drawn, so the newest depth it can have is last frame's and
+    /// this is last frame's matrix. The late pass runs after the main pass's draws have been reduced
+    /// into the pyramid again, so the depth is *this* frame's and so is this. Either way it is the
+    /// matrix the depth was drawn with, which is the only one the rectangle may be projected by —
+    /// projecting this frame's rectangle onto last frame's pixels compares a screen position against
+    /// depths from somewhere else. See `Occluded`.
+    var occluderProjection: mat4
+
+    /// How many levels the pyramid has, so a level can be clamped to one that exists.
+    var occluderLevels: uint
+
+    /// `Cull.Occluders` when this view has a pyramid and a matrix to project with.
+    var flags: uint
+
+    /// `screenHeight / (2 tan(fov / 2))` — what an object-space error is multiplied by to reach
+    /// pixels, once divided by the distance. `Clusters` only.
+    ///
+    /// Precomputed on the host rather than derived from the projection matrix here, because it is one
+    /// number per view per frame either way and the host already has the field of view in the form it
+    /// was authored in. It is also the number the "projecting error with the wrong view" sabotage
+    /// changes, which is worth being one field rather than a derivation.
+    var errorScale: float
+
+    /// How many pixels of deviation a cluster may have before it is refined. `Clusters` only.
+    ///
+    /// The level count, the flags and the two error fields are exactly one sixteen-byte row, which is
+    /// what the two of them are doing here rather than at the end. A field added after them costs
+    /// sixteen bytes, and the row below is that cost paid deliberately.
+    var errorThreshold: float
+
+    /// How wide a cluster may be on screen, in pixels, before it goes to the hardware raster.
+    ///
+    /// **Zero is off, and off is the default** — see `docs/plan/22-virtualized-geometry.md` phase 6, which
+    /// says the software raster is worth turning on once profiling shows sub-pixel triangles dominating
+    /// and not before. The host also forces it to zero on a device with no 64-bit atomics, which is the
+    /// whole of the capability gate: a view that routes nothing to software is a frame that draws
+    /// exactly what phase 4 drew.
+    ///
+    /// Measured as the cluster bound's screen *diameter*, so a hundred-and-twenty-eight-triangle cluster
+    /// under a threshold of `t` has triangles of roughly `t / 11` pixels a side. The comparison is
+    /// against the same `errorScale` the error metric is projected with, so one number describes both.
+    var softwareThreshold: float
+
+    /// Three words of tail padding, so the record is two hundred and twenty-four bytes on both sides.
+    ///
+    /// `CullInstance`'s padding earned its comment the hard way and this one is that lesson applied in
+    /// advance: a `float3` member aligns this record to sixteen, so a row with one field in it is a row
+    /// either way — and a stride the host and the device disagree about reads view one out of the
+    /// middle of view zero.
+    var padding0: float
+
+    var padding1: float
+
+    var padding2: float
+}
+
+/// One cluster of a cluster DAG, as the traversal sees it.
+///
+/// The runtime half of `Meshlet` — bounds, cone, the two errors and the DAG edge — and nothing that
+/// is only needed once a cluster has been *accepted*. Where its geometry is lives in the page
+/// placement, which this pass reads only to ask whether it has arrived: a traversal has to test a
+/// cluster before it can know whether it wants its bytes, which is why the records are resident and
+/// the geometry is paged. See `docs/plan/22-virtualized-geometry.md` phase 2.
+struct CullCluster {
+    /// The bind-pose bound, in the mesh's own space.
+    var center: float3
+    var radius: float
+
+    /// The axis of the cone every triangle's normal lies inside, area-weighted.
+    var coneAxis: float3
+
+    /// The cosine of the cone's half-angle. **Negative means the cone is useless** — a cluster whose
+    /// normals span more than a hemisphere can never be rejected as backfacing, and a test that
+    /// pretended otherwise would cull geometry that is facing the camera.
+    var coneCosine: float
+
+    /// The bound of the *group* whose simplification produced this cluster.
+    ///
+    /// **Not the cluster's own bound, and the difference is the whole of why a cut does not tear.**
+    /// A group's simplification produces several parents, every one of which replaces *all* of the
+    /// group's children — so all of them have to reach the same refinement decision, or one refines
+    /// while its sibling does not and the surface is covered twice in one place and once in another.
+    /// They share an error already; what they also have to share is the distance it is projected at,
+    /// and their own bounds are in different places. So the error is projected at the group's bound,
+    /// which every parent of the group carries identically.
+    var errorCenter: float3
+
+    var errorRadius: float
+
+    /// How far this cluster's surface may deviate from the original mesh, in object space.
+    var error: float
+
+    /// The error of the group this cluster is simplified into, or a very large number for a root.
+    ///
+    /// The traversal never reads it — it descends when a cluster's *own* error is too large, and it
+    /// only reached the cluster because its parent's was too — but the CPU mirror's brute-force
+    /// oracle does, and the two have to be reading the same record.
+    var parentError: float
+
+    /// Where this cluster's children start in `children`, and how many there are.
+    ///
+    /// The children of the group that *produced* this cluster: refining means replacing this cluster
+    /// with all of them, never some. Zero of them is a leaf — level zero, the original mesh.
+    var firstChild: uint
+    var childCount: uint
+
+    /// Which page holds its geometry.
+    var page: uint
+
+    /// `Cull.ClusterRoot` when nothing simplifies this cluster further.
+    var flags: uint
+
+    /// The lowest-indexed parent of the group that produced this cluster — the one that pushes.
+    ///
+    /// **Every parent of a group refines into the same children**, by construction, and the shared
+    /// `errorCenter` guarantees they all decide to at once — so a push per parent enqueues the whole
+    /// child set once per parent, and the duplication *compounds* per level: an 87-cluster sphere
+    /// produced a visible list of a thousand and sixteen, thirty-four of them distinct. The cut was
+    /// still a cut — every path held one visible cluster — which is exactly why no property test saw
+    /// it; what gave it away was a sample logging more accepted clusters than the mesh has. So one
+    /// parent is designated here, at flatten time, and it alone pushes and requests; the rest accept
+    /// themselves when the group cannot refine and otherwise contribute nothing, because their
+    /// replacement is the same child set the lead already enqueued.
+    var groupLead: uint
+
+    /// Four bytes of tail padding the shader declares and never reads, so the record is eighty bytes
+    /// on both sides and every `float3` in it starts a sixteen-byte row.
+    var padding: uint
+}
+
+/// One instance of a cluster DAG: which clusters, where, and how big it is on screen.
+///
+/// The traversal is per instance per view, so this is what turns a mesh's object-space errors into
+/// this instance's screen-space ones. A whole matrix is not needed and is not carried: what the tests
+/// want is a world-space sphere and a scale, and a record that carried a matrix would make every
+/// instance's record four times the size for a transform this pass would only use to derive them.
+struct CullInstance {
+    /// Where the instance's clusters start in `clusters`.
+    var firstCluster: uint
+
+    /// How many it has, so a traversal cannot walk off into another instance's DAG.
+    var clusterCount: uint
+
+    /// Where its roots start in `roots`, and how many.
+    var firstRoot: uint
+    var rootCount: uint
+
+    /// The instance's world transform, as the three numbers the tests actually use.
+    var position: float3
+
+    /// The largest scale factor any axis has, which is what an object-space length is multiplied by.
+    var scale: float
+
+    /// Which stages this instance appears in.
+    var stagesLow: uint
+    var stagesHigh: uint
+
+    /// `Cull.Alive` when the slot holds a live instance.
+    var flags: uint
+
+    /// Which mesh's quantization grid this instance's geometry decodes against.
+    ///
+    /// The word that used to be padding, and it earns its place in phase 4: a page holds positions as
+    /// integers on a grid the *mesh* owns, so a raster that has a cluster still needs the grid to turn
+    /// those integers back into object space. The traversal never reads it — deciding whether to draw a
+    /// cluster is about bounds and error, not about vertices — which is why it rides here rather than in
+    /// the cluster record: one word per instance against one per cluster.
+    var mesh: uint
+
+    /// Where this instance's bone matrices start in the frame's palette, or `Cull.NoBones`.
+    ///
+    /// The traversal does not read this one either, for the same reason. What reads it is the raster and
+    /// the resolve, and it rides in the record because one indirect draw covers every cluster of every
+    /// instance — there is no per-object command left to push a per-object index through.
+    var firstBone: uint
+
+    /// How far this instance's pose can move its geometry away from its bind pose, in object space.
+    ///
+    /// **This one the traversal does read**, and it has to: every bound in the DAG is a bind-pose bound,
+    /// so an animating cluster tested as it stands is tested against where it is not. Zero for a rigid
+    /// instance and for a skinned one in its rest pose, so what this costs is paid by motion rather than
+    /// by having a skeleton at all.
+    var motionRadius: float
+
+    /// Where this instance's blend-shape weights start in the frame's weight buffer, or `NoWeights`.
+    ///
+    /// The traversal does not read this one, as it does not read `mesh` or `firstBone`. What reads it
+    /// is the raster and the resolve, and it rides here for their reason: one indirect draw covers
+    /// every cluster of every instance, so there is no per-object command to push a per-object index
+    /// through.
+    ///
+    /// ⚠ **This was `padding0`**, so the record is still 64 bytes and the stride is unchanged — which
+    /// matters, because a stride that disagrees does not fail, it reads instance one out of the middle
+    /// of instance zero. `CullObject`'s padding exists for the same reason and this record's was
+    /// earned the hard way.
+    var firstWeight: uint
+
+    /// Declared rather than left to the compiler, so the record is 64 bytes on both sides.
+    var padding1: uint
+}
+
+/// The constants and the tests both sides of the culler have to agree on.
+struct Cull {
+    /// How many objects one word of the answer holds.
+    const val WordSize = 32
+
+    /// The bit of `CullObject.flags` that says the slot holds a live object.
+    const val Alive = 1u
+
+    /// What `CullInstance.firstBone` holds when an instance is not skinned.
+    ///
+    /// Zero, which the frame's palette makes available by beginning with an identity no instance points
+    /// at. A record nobody filled is then unskinned rather than weighted to whichever matrix happened to
+    /// be first, and that is worth more than the one index it spends.
+    const val NoBones = 0u
+
+    /// What `CullInstance.firstWeight` holds when an instance has no blend-shape weights this frame.
+    ///
+    /// Zero, and for exactly `NoBones`' reason: the frame's weight buffer begins with a slot no
+    /// instance points at, so a record nobody filled is unmorphed rather than reading whichever
+    /// instance's expression happened to be first. Every zero-initialized record — a dead slot, a draw
+    /// nobody filled, a struct a test forgot a field of — is then at rest.
+    const val NoWeights = 0u
+
+    /// The bit of `CullView.flags` that says the view has a usable depth pyramid this frame.
+    ///
+    /// Per view rather than per dispatch: a view that is new this frame — a probe face that has just
+    /// started rendering, or the very first frame of any of them — has no previous depth and no
+    /// previous matrix, and testing it against another view's would occlude by arithmetic that was
+    /// never about it.
+    const val Occluders = 1u
+
+    /// `MathUtil.RoundingSlack`, and it has to be the same number.
+    ///
+    /// The host's sphere-versus-plane test widens the plane by this much times the magnitudes it just
+    /// cancelled, so that a sphere sitting exactly on a plane is kept rather than being decided by the
+    /// last bit of a dot product. Culling has to be conservative in that direction — a false positive
+    /// is a draw call and a false negative is an object that vanishes — and a shader that used a
+    /// tighter test than the host's oracle would disagree with it precisely at tangency, which is
+    /// where a randomised comparison spends most of its interesting cases.
+    const val RoundingSlack = 4.7683716e-07f
+
+    /// Whether a sphere is entirely on the outer side of a plane, within the rounding slack.
+    static func Outside(plane: float4, center: float3, radius: float): bool {
+        val distance = dot(plane.xyz, center) + plane.w
+        val slack = RoundingSlack * (radius + dot(abs(center), abs(plane.xyz)) + abs(plane.w))
+        return distance < -radius - slack
+    }
+
+    /// Which way one axis of a corner goes, from the bit of the corner index that decides it.
+    ///
+    /// A function because the eight corners are a loop rather than eight lines, and a loop needs the
+    /// bit test to be an expression.
+    static func Sign(bits: uint, mask: uint): float => (bits & mask) == 0u ? -1f : 1f
+
+    /// Whether the two stage masks have a stage in common.
+    static func Shares(objectLow: uint, objectHigh: uint, viewLow: uint, viewHigh: uint): bool {
+        return (objectLow & viewLow) != 0u || (objectHigh & viewHigh) != 0u
+    }
+
+    /// The bit of `CullCluster.flags` that says nothing simplifies this cluster further.
+    const val ClusterRoot = 1u
+
+    /// What the slot table holds for a page whose bytes are not in the pool.
+    ///
+    /// All ones rather than zero, because zero is a real slot — the first one — and a table initialised
+    /// to zero would say every page of every mesh was sitting in slot zero. That draws the whole scene
+    /// out of one page's bytes, at the right places, which looks like corrupt assets.
+    const val PageAbsent = 0xFFFFFFFFu
+
+    /// How many clusters one workgroup's queue holds.
+    ///
+    /// A shared array, which is what `groupshared` is for and what this whole traversal was blocked
+    /// on — see `docs/plan/22-virtualized-geometry.md` § B1. A queue with a local head is one atomic on
+    /// memory the group owns; the alternative is a global atomic per child and a dispatch that
+    /// spends its life in memory traffic.
+    ///
+    /// A thousand and twenty-four is four kilobytes of the sixteen a device has to offer, which
+    /// leaves room for a second consumer in the same shader and is far more than a breadth-first
+    /// front over a DAG of a hundred and twenty-eight-triangle clusters ever reaches.
+    const val QueueCapacity = 1024
+
+    /// Whether a cluster's normals all face away from a point.
+    ///
+    /// A cone `{n : dot(n, axis) >= cosine}` is entirely backfacing from `eye` when the angle between
+    /// the axis and the direction *to* the eye exceeds ninety degrees plus the half-angle — which is
+    /// `dot(axis, toEye) < -sin(halfAngle)`. Widened by the cluster's own extent, because the eye
+    /// direction is measured from the centre and the cluster is not a point.
+    ///
+    /// **A negative cosine can never reject**, and that is the honest answer rather than a clamp: a
+    /// cluster whose normals span more than a hemisphere — a closed cap, a crumpled fold — has some
+    /// triangle facing every direction, so no eye position makes all of them backfacing. A test that
+    /// clamped the cosine to something usable would cull geometry that is facing the camera.
+    static func Backfacing(center: float3, radius: float, axis: float3, cosine: float, eye: float3): bool {
+        if (cosine < 0f) {
+            return false
+        }
+
+        val offset = eye - center
+        val distance = length(offset)
+
+        if (distance <= radius) {
+            return false
+        }
+
+        val sine = sqrt(max(1f - cosine * cosine, 0f))
+        return dot(axis, offset / distance) < -sine - radius / distance
+    }
+
+    /// How many pixels of screen an object-space deviation covers, at a distance.
+    ///
+    /// `errorScale` is `screenHeight / (2 tan(fov / 2))`, computed once per view on the host — so this
+    /// is the perspective divide and nothing else. Perpendicular to the view direction is the worst
+    /// case and is the case taken: a deviation along the view direction covers no pixels at all, and a
+    /// metric that assumed the average orientation would be right on average and visibly wrong on the
+    /// silhouette, which is the only place anybody looks.
+    ///
+    /// The same arithmetic as `MeshletCut.PixelError`, which is what the offline cut is chosen with.
+    static func PixelError(error: float, distance: float, errorScale: float): float {
+        if (distance <= 0f) {
+            // Behind or at the eye covers the whole screen, which is what refines rather than accepts.
+        return 3.4e38f
+        }
+
+        return error * errorScale / distance
+    }
+
+    /// How many words of header the visible list carries before its first entry.
+    ///
+    /// **Three, because the list is written from both ends.** Phase 6 routes a cluster to the software
+    /// raster or the hardware one during the traversal, and the hardware raster is a *single instanced
+    /// draw over a prefix* — so the clusters it draws have to be contiguous from the front and the ones
+    /// it does not must be somewhere else. They go at the back of the same buffer, which costs no second
+    /// binding and no second identity format: a pixel names an entry, and an entry is an entry wherever
+    /// it sits.
+    ///
+    /// | word | |
+    /// |---|---|
+    /// | 0 | how many clusters went to the hardware raster — the draw's own instance count |
+    /// | 1 | how many went to the software raster — its dispatch's workgroup count |
+    /// | 2 | how many were accepted at all, which is what bounds the two ends apart |
+    ///
+    /// **The third counter is not a duplicate of the other two.** A hardware append knows its own index
+    /// and can only *read* the software count, which is stale-low — so a bound computed from the pair
+    /// is optimistic exactly at the point where the two regions are about to meet, and two clusters
+    /// written to one word is a cluster drawn out of another's page. A single exact reservation before
+    /// either append makes the sum provably at most the capacity, and the ends provably cannot touch.
+    const val VisibleBase = 3
+
+    /// Where the hardware count sits.
+    const val VisibleHardware = 0
+
+    /// Where the software count sits.
+    const val VisibleSoftware = 1
+
+    /// Where the shared reservation sits.
+    const val VisibleReserved = 2
+
+    /// An instance index and a cluster index, as one word.
+    ///
+    /// Sixteen bits each, and the high half is the **instance** rather than its cluster base — which
+    /// looks like the same thing and is not. A raster needs the instance's transform as well as its
+    /// cluster record, and an index reaches both (`instances[i].firstCluster` is right there) where a
+    /// base reaches only the second. Sixty-five thousand instances and sixty-five thousand clusters per
+    /// DAG are the bounds; the build's own level cap reaches a single root long before the second.
+    static func PackVisible(instance: uint, cluster: uint): uint => (instance << 16u) | (cluster & 0xFFFFu)
+
+    /// Which instance a visible word names.
+    static func VisibleInstance(packed: uint): uint => packed >> 16u
+
+    /// Which of that instance's clusters it names.
+    static func VisibleCluster(packed: uint): uint => packed & 0xFFFFu
+
+    /// Whether a sphere reaches within `maximum` of a point.
+    ///
+    /// Measured to the sphere's *surface*, so a large object does not pop out while it is still
+    /// visibly on screen. Squared, because a square root here is paid once per object per view.
+    static func WithinDistance(from: float3, center: float3, radius: float, maximum: float): bool {
+        val reach = maximum + radius
+        val offset = center - from
+        return dot(offset, offset) <= reach * reach
+    }
+}
+
+shader Culling {
+    /// Whether the pass tests against last frame's depth as well as against the frustum.
+    ///
+    /// A permutation rather than a uniform because it removes the projection of eight corners, the
+    /// four taps and the branch from every object in a frame that is not occlusion culling — which
+    /// is every frame on a target with no depth pass.
+    ///
+    /// **What it does not remove is the binding.** The declaration below survives into both
+    /// variants, so a host still has to fill `occluders` with something when it has no pyramid; a
+    /// device is what says so, since a set with a hole in it is a validation error there and nothing
+    /// at all in a compilation. `GpuVisibilityGroup` binds one texel and clears `Cull.Occluders` in
+    /// every view.
+    [Permutation] val Occlusion: bool = false
+
+    /// Whether this dispatch walks a cluster DAG rather than a flat array of objects.
+    ///
+    /// **A permutation of this shader and not a shader of its own**, which is improvement 3 of
+    /// `docs/plan/22-virtualized-geometry.md`. Objects and clusters are the same hierarchy at different
+    /// depths: the `Main`/`Late` split, the Hi-Z projection, the per-view records and the rounding
+    /// slack are the same decisions either way, and two implementations of "visible against last
+    /// frame's pyramid" is two places for the definition to drift. What the cluster path adds is a
+    /// normal cone, a screen-space error, and a walk — and what it shares is everything else,
+    /// including `Occluded`, which now takes a sphere precisely so both callers can hand it one.
+    [Permutation] val Clusters: bool = false
+
+    /// Whether this is the *second* pass of a two-phase cull, which answers a different question.
+    ///
+    /// The main pass answers "what is visible", against a pyramid a frame old. This one answers
+    /// "**what else** is visible", against a pyramid rebuilt from the depth the main pass's draws
+    /// just left behind — so an object that was hidden last frame and is not now is drawn in the
+    /// frame it became visible rather than the frame after. That is the whole of what two-phase
+    /// occlusion buys, and the price is a second dispatch and a second set of draws.
+    ///
+    /// **It reads `visibility` before it writes it**, which is why the buffer is the same one and
+    /// not a second. An invocation owns a whole word, so the read-modify-write is one thread's — the
+    /// same ownership that makes the main pass need no atomic. Bits already set are objects the main
+    /// pass drew; they are cleared here rather than kept, because what the late draws must be given
+    /// is the *difference*. Drawing the union again would draw every visible object twice.
+    ///
+    /// Meaningful only with `Occlusion`. Without a pyramid there is nothing a second test could
+    /// learn that the first did not, and the host asks for the two keys together.
+    [Permutation] val Late: bool = false
+
+    /// One record per object slot, indexed by `RenderObjectId`.
+    var objects: Buffer<CullObject>
+
+    /// One record per view, indexed by `RenderView.Index`. The dispatch's `y` extent is its count.
+    var views: Buffer<CullView>
+
+    /// The answer: `wordCount` words per view, view-major. Read back into the host's bitset.
+    var visibility: RWBuffer<uint>
+
+    /// One record per cluster of every DAG in the scene, concatenated. `Clusters` only.
+    ///
+    /// **Records, not geometry**, and the name says so because the distinction is the phase's: a
+    /// traversal has to test a cluster — its bounds, its cone, its error — before it can know whether
+    /// it wants its bytes, so the hierarchy is resident and the geometry is paged. See
+    /// `docs/plan/22-virtualized-geometry.md` phase 2.
+    var clusterRecords: Buffer<CullCluster>
+
+    /// One record per instance. The dispatch's `x` extent is its count. `Clusters` only.
+    var instances: Buffer<CullInstance>
+
+    /// Every cluster's children, concatenated — `CullCluster.firstChild` indexes this.
+    var children: Buffer<uint>
+
+    /// Every instance's roots, concatenated — `CullInstance.firstRoot` indexes this.
+    var roots: Buffer<uint>
+
+    /// The clusters the traversal accepted, appended: instance in the high sixteen bits, cluster in
+    /// the low. The first three words are counters — see `Cull.VisibleBase`.
+    ///
+    /// **Written from both ends.** The clusters the hardware raster draws are a prefix, because that
+    /// raster is one instanced draw over one; the ones the software raster draws are a suffix. Word
+    /// zero is the first count, which is what an indirect draw reads.
+    var visible: RWBuffer<uint>
+
+    /// The pages the traversal wanted and did not have, appended the same way. Element zero counts.
+    ///
+    /// **This is what makes streaming demand-driven rather than predictive.** A page is asked for
+    /// because a cut actually wanted a cluster in it this frame, from this view — not because a
+    /// heuristic about distance guessed it might. See `docs/plan/22-virtualized-geometry.md` phase 2.
+    var requests: RWBuffer<uint>
+
+    /// Where each page is in the pool: one word per page, `Cull.PageAbsent` when it is not there.
+    ///
+    /// **A slot table and not a bitset**, though the traversal only ever asks the yes-or-no question. The
+    /// raster of phase 4 needs the slot to find a cluster's bytes, so a bitset here would mean two tables
+    /// that have to agree about whether a page is present — and two authorities on one fact is how a
+    /// cluster comes to be drawn out of a slot holding another page's geometry. One table, asked two
+    /// ways.
+    var residency: Buffer<uint>
+
+    /// Last frame's depth, min-reduced — `HiZReduce.rvn` builds it and `HiZPyramid` owns it.
+    ///
+    /// Level 0 is half the depth buffer in each dimension, which is why an extent measured in its
+    /// texels is what picks the level. Sampled with `Load` rather than through a sampler: the test
+    /// wants the texel, and a bilinear tap between two of them is a depth no surface has.
+    var occluders: Texture2D
+
+    /// One invocation per word of one view's answer.
+    ///
+    /// The dispatch is `(ceil(wordCount / 64), viewCount, 1)`, so `y` is the view exactly and only `x`
+    /// has a tail to test for. Both targets leave an out-of-range buffer access undefined, which on a
+    /// GPU means a wrong value on one driver and a device loss on another.
+    [ComputeShader(64)]
+    func Main(
+        [Semantic("SV_DispatchThreadID")] id: uint3,
+        [Semantic("SV_GroupID")] group: uint3,
+        [Semantic("SV_GroupIndex")] lane: uint
+    ) {
+        // One entry point and two dispatch shapes, which is what a permutation is for: the branch is
+        // folded before lowering, so the object variant carries no queue, no barrier and no shared
+        // memory, and the cluster variant carries no per-word loop. Two entry points would have been
+        // the other reading and the language refuses it — a shader has one compute stage — which is
+        // the constraint agreeing with improvement 3 rather than fighting it.
+        if (Clusters) {
+            Traverse(group, lane)
+            return
+        }
+
+        val viewIndex = int(id.y)
+
+        if (viewIndex >= views.Length) {
+            return
+        }
+
+        val view = views[viewIndex]
+        val word = int(id.x)
+
+        if (word >= int(view.wordCount)) {
+            return
+        }
+
+        val first = word * Cull.WordSize
+        val slot = viewIndex * int(view.wordCount) + word
+
+        // The main pass's answer for this word, and only in the pass that has one to read. A whole
+        // word is this invocation's, so nothing else is writing it while this reads it.
+        var already = 0u
+
+        if (Late) {
+            already = visibility[slot]
+        }
+
+        var bits = 0u
+
+        for (i in 0 .. 31) {
+            val index = first + i
+
+            if (index >= int(view.objectCount) || index >= objects.Length) {
+                break
+            }
+
+            // Already drawn is already done: the late pass owes the draws the *difference*, not the
+            // union. In the main pass `already` is zero and this is the whole word.
+            val drawn = (already & (1u << i)) != 0u
+
+            if (!drawn && Visible(objects[index], view)) {
+                bits = bits | (1u << i)
+            }
+        }
+
+        visibility[slot] = bits
+    }
+
+    /// Whether one object is visible in one view — the whole of the culling decision.
+    ///
+    /// Three rejections before any geometry: dead, in no stage this view draws, and beyond the view's
+    /// own distance. Each is cheaper than the frustum test and each removes objects the frustum would
+    /// have accepted, and they are in the same order here as in `VisibilityGroup.CullJob` so that
+    /// reading one explains the other.
+    func Visible(candidate: CullObject, view: CullView): bool {
+        if ((candidate.flags & Cull.Alive) == 0u) {
+            return false
+        }
+
+        if (!Cull.Shares(candidate.stagesLow, candidate.stagesHigh, view.stagesLow, view.stagesHigh)) {
+            return false
+        }
+
+        val cutoff = view.maximumDistance
+
+        if (cutoff > 0f && !Cull.WithinDistance(view.position, candidate.center, candidate.radius, cutoff)) {
+            return false
+        }
+
+        var inside = true
+
+        for (i in 0 .. 5) {
+            if (Cull.Outside(view.planes[i], candidate.center, candidate.radius)) {
+                inside = false
+                break
+            }
+        }
+
+        if (!inside) {
+            return false
+        }
+
+        if (Occlusion && (view.flags & Cull.Occluders) != 0u) {
+            return !Occluded(candidate.center, candidate.radius, view)
+        }
+
+        return true
+    }
+
+    /// Whether last frame's depth says nothing inside this sphere could have been seen.
+    ///
+    /// **A sphere and not an object**, which is improvement 3 of `docs/plan/22-virtualized-geometry.md` made
+    /// concrete: the object cull and the cluster traversal ask the same question of the same pyramid
+    /// with the same matrix, and two implementations of "visible against last frame's pyramid" is two
+    /// places for the definition to drift. What differs between the callers is which sphere.
+    ///
+    ///
+    /// The classic Hi-Z test, and every part of it errs towards keeping the object:
+    ///
+    ///   - the *box* around the sphere is projected, not the sphere, because a sphere's screen bound
+    ///     is not the projection of its centre and the box's is never smaller;
+    ///   - anything reaching behind the near plane is kept outright, because its projection wraps
+    ///     around the screen rather than growing, and a clamped rectangle from it means nothing;
+    ///   - the level is chosen so the rectangle spans at most two texels, so four taps cover it — one
+    ///     level finer would leave part of the rectangle untested, which is what culls a visible
+    ///     object;
+    ///   - the comparison is against the *furthest* depth in the tile and the object's *nearest*
+    ///     point, which is the only pair that makes "definitely behind everything" true.
+    ///
+    /// What it cannot be conservative about is time, and that is what `Late` is for. Run once, the
+    /// depth is a frame old and something that was hidden last frame and is not now appears a frame
+    /// late. Run again after the first pass's draws have been reduced back into the pyramid, and the
+    /// depth is this frame's — so the second answer is late by nothing.
+    func Occluded(center: float3, radius: float, view: CullView): bool {
+
+        var minimum = float3(1f, 1f, 1f)
+        var maximum = float3(0f, 0f, 0f)
+        var started = false
+        var behind = false
+
+        for (i in 0 .. 7) {
+            val bits = uint(i)
+            val offset = float3(Cull.Sign(bits, 1u), Cull.Sign(bits, 2u), Cull.Sign(bits, 4u)) * radius
+            val clip = view.occluderProjection * float4(center + offset, 1f)
+
+            if (clip.w <= Const.Epsilon) {
+                behind = true
+                break
+            }
+
+            val ndc = clip.xyz / clip.w
+            val uv = Transform.NdcToUv(ndc)
+            val point = float3(uv.x, uv.y, ndc.z)
+
+            minimum = started ? min(minimum, point) : point
+            maximum = started ? max(maximum, point) : point
+            started = true
+        }
+
+        if (behind) {
+            return false
+        }
+
+        val lowest = saturate(float2(minimum.x, minimum.y))
+        val highest = saturate(float2(maximum.x, maximum.y))
+        val size = occluders.GetDimensions(0)
+
+        // The rectangle in level-0 texels, and the level at which two of them cover it.
+        val extent = (highest - lowest) * float2(float(size.x), float(size.y))
+        val span = max(max(extent.x, extent.y), 1f)
+        val level = clamp(int(ceil(log2(span))), 0, int(view.occluderLevels) - 1)
+        // ⚠ Shifted rather than queried. `GetDimensions(level)` is `OpImageQuerySizeLod` with a
+        // *variable* lod, and llvmpipe does not answer it the way MoltenVK does — the levels it
+        // reported put the taps in the wrong texels for seven objects in sixty. A mip chain halves by
+        // flooring, and flooring repeatedly is a shift, so this is the same number by arithmetic the
+        // CPU mirror already does: `GpuCulling.LevelSize` is this expression. Two implementations of
+        // one size is what let them disagree at all.
+        val levelSize = int2(max(1, size.x >> level), max(1, size.y >> level))
+
+        val x0 = clamp(int(lowest.x * float(levelSize.x)), 0, levelSize.x - 1)
+        val y0 = clamp(int(lowest.y * float(levelSize.y)), 0, levelSize.y - 1)
+        val x1 = clamp(int(highest.x * float(levelSize.x)), 0, levelSize.x - 1)
+        val y1 = clamp(int(highest.y * float(levelSize.y)), 0, levelSize.y - 1)
+
+        val a = occluders.Load(int3(x0, y0, level)).x
+        val b = occluders.Load(int3(x1, y0, level)).x
+        val c = occluders.Load(int3(x0, y1, level)).x
+        val d = occluders.Load(int3(x1, y1, level)).x
+
+        // Reverse-Z: the tile's furthest surface is its smallest value, and the object's nearest
+        // point is its largest. Strictly less, so a surface at exactly the object's depth — the
+        // object itself, last frame — does not occlude it.
+        return maximum.z < min(min(a, b), min(c, d))
+    }
+
+    // --- The cluster traversal ---------------------------------------------
+
+    /// The workgroup's breadth-first front: the clusters it has yet to test.
+    ///
+    /// **The reason this phase was blocked on workgroup-shared memory.** A traversal pops a node,
+    /// tests its children and pushes the survivors, which is a queue with a local head — one atomic
+    /// on memory the group owns. Without it the head is a global atomic and every push is a round
+    /// trip to device memory, for a dispatch whose whole shape is pushes.
+    groupshared var queue: uint[Cull.QueueCapacity]
+
+    /// How many clusters are in the queue, and how many have been taken out of it.
+    ///
+    /// Two counters and not one, because the front is a range rather than a stack: everything between
+    /// `taken` and `pushed` is what this round has to test, and a round ends when the group has taken
+    /// all of it. A stack would work and would visit the DAG depth-first, which is the wrong order
+    /// for a front that wants to be wide enough to fill sixty-four lanes.
+    groupshared var pushed: uint
+
+    groupshared var taken: uint
+
+    /// Whether the queue overflowed, so the group knows to stop refining rather than to lose nodes.
+    groupshared var overflowed: uint
+
+    /// One workgroup per instance per view, walking the DAG from its roots.
+    ///
+    /// **A rejected subtree costs one test**, which is the whole point of the hierarchy and the whole
+    /// difference from `Main`: a cluster that fails the frustum, the cone or the pyramid takes its
+    /// children with it, and a mesh of a hundred thousand clusters behind the camera costs as many
+    /// tests as it has roots.
+    ///
+    /// **Accept or refine, never both.** A cluster is drawn when its own error is under the threshold,
+    /// and the walk only reached it because its parent's was not — which is `Error <= t < ParentError`
+    /// arrived at from the top rather than tested per cluster. That is what makes the answer a cut:
+    /// along any path through the DAG exactly one cluster satisfies it.
+    func Traverse(group: uint3, lane: uint) {
+        val instanceIndex = int(group.x)
+        val viewIndex = int(group.y)
+
+        if (instanceIndex >= instances.Length || viewIndex >= views.Length) {
+            return
+        }
+
+        val instance = instances[instanceIndex]
+        val view = views[viewIndex]
+
+        // One invocation initialises the queue's state and the rest wait for it. The barrier is not
+        // optional and not a formality: without it a lane can read `pushed` before lane zero has
+        // written it, which is a workgroup that decides its front is empty and returns.
+        if (lane == 0u) {
+            pushed = 0u
+            taken = 0u
+            overflowed = 0u
+        }
+
+        barrier()
+
+        if ((instance.flags & Cull.Alive) == 0u) {
+            return
+        }
+
+        if (!Cull.Shares(instance.stagesLow, instance.stagesHigh, view.stagesLow, view.stagesHigh)) {
+            return
+        }
+
+        // The roots, one per lane until they run out. Seeded before the loop rather than inside it so
+        // the first round is as wide as the rest.
+        for (i in 0 .. Cull.QueueCapacity - 1) {
+            val at = uint(i) * 64u + lane
+
+            if (at >= instance.rootCount) {
+                break
+            }
+
+            Push(roots[int(instance.firstRoot + at)])
+        }
+
+        barrier()
+
+        // Rounds, not recursion. Each round takes the whole front, tests it, and leaves the survivors'
+        // children as the next one; the group stops when a round adds nothing. The bound is the DAG's
+        // depth, which is logarithmic in its cluster count because every level halves it.
+        for (round in 0 .. 31) {
+            val front = pushed
+            val start = taken
+
+            if (start >= front) {
+                break
+            }
+
+            barrier()
+
+            for (i in 0 .. Cull.QueueCapacity - 1) {
+                val at = start + uint(i) * 64u + lane
+
+                if (at >= front) {
+                    break
+                }
+
+                Visit(queue[int(at % uint(Cull.QueueCapacity))], uint(instanceIndex), instance, view)
+            }
+
+            // Everybody has finished testing this round's front before the head moves, or a lane
+            // still reading `queue[at]` reads a slot the next round has already written.
+            barrier()
+
+            if (lane == 0u) {
+                taken = front
+            }
+
+            barrier()
+        }
+    }
+
+    /// Tests one cluster and either accepts it, refines it, or drops it with its subtree.
+    func Visit(cluster: uint, owner: uint, instance: CullInstance, view: CullView) {
+        val record = clusterRecords[int(instance.firstCluster + cluster)]
+
+        // The bind-pose bound placed and scaled. A rotation is not applied and does not need to be:
+        // the bound is a sphere, and a sphere is what every test below takes.
+        //
+        // The pose is what the second term is for. `motionRadius` bounds how far *any* point of the mesh
+        // can be moved by this frame's palette, so adding it to every cluster covers the deformation
+        // without a per-cluster read — the loose form of improvement 1, which expands each cluster by
+        // the bones of its own range instead. It can only ever keep a cluster the bind pose would have
+        // rejected, which is the direction a bound is allowed to be wrong in.
+        val center = instance.position + record.center * instance.scale
+        val radius = (record.radius + instance.motionRadius) * instance.scale
+
+        val cutoff = view.maximumDistance
+
+        if (cutoff > 0f && !Cull.WithinDistance(view.position, center, radius, cutoff)) {
+            return
+        }
+
+        for (i in 0 .. 5) {
+            if (Cull.Outside(view.planes[i], center, radius)) {
+                return
+            }
+        }
+
+        if (Cull.Backfacing(center, radius, record.coneAxis, record.coneCosine, view.position)) {
+            return
+        }
+
+        if (Occlusion && (view.flags & Cull.Occluders) != 0u && Occluded(center, radius, view)) {
+            return
+        }
+
+        // The error is projected at the *group's* bound and not at this cluster's, so every parent of
+        // the group decides identically — see `CullCluster.errorCenter`. Measured to the surface
+        // rather than to the centre: at the centre a large group's error reads smaller than it is
+        // where anybody is looking, which is the silhouette.
+        val errorCenter = instance.position + record.errorCenter * instance.scale
+        val errorRadius = record.errorRadius * instance.scale
+        val distance = max(length(errorCenter - view.position) - errorRadius, Const.Epsilon)
+        val pixels = Cull.PixelError(record.error * instance.scale, distance, view.errorScale)
+
+        // Fine enough, or as fine as this frame can draw it: a leaf has nothing below it, and a
+        // cluster whose children are not resident is drawn rather than refined into geometry that is
+        // not there. Both are the same decision — draw what there is — and the second is what makes
+        // streaming degrade rather than fail.
+        if (pixels <= view.errorThreshold || record.childCount == 0u || overflowed != 0u) {
+            Accept(cluster, owner, record, center, radius, view)
+            return
+        }
+
+        if (!Refine(cluster, record, instance)) {
+            Accept(cluster, owner, record, center, radius, view)
+        }
+    }
+
+    /// Pushes a cluster's children, or answers false when any of them is not there to be drawn.
+    ///
+    /// **All or none**, which is the same rule the offline cut follows and for the same reason: the
+    /// boundary between a refined cluster and its unrefined neighbour was locked at one level and
+    /// simplified at the other, so refining half a group is a crack.
+    ///
+    /// **And once per group, not once per parent** — see `CullCluster.groupLead`. Every parent of a
+    /// group answers the residency question identically, because it is a question about the same
+    /// children; only the lead acts on the answer, by pushing when the group refines and by
+    /// requesting when it cannot. A non-lead parent still answers false when the children are
+    /// absent, because what it does with that answer — accept itself — is about its own surface.
+    func Refine(cluster: uint, record: CullCluster, instance: CullInstance): bool {
+        val lead = cluster == record.groupLead
+        var ready = true
+
+        for (i in 0 .. Cull.QueueCapacity - 1) {
+            if (uint(i) >= record.childCount) {
+                break
+            }
+
+            val child = children[int(record.firstChild + uint(i))]
+            val page = clusterRecords[int(instance.firstCluster + child)].page
+
+            if (!Resident(page)) {
+                if (lead) {
+                    Request(page)
+                }
+
+                ready = false
+            }
+        }
+
+        if (!ready) {
+            return false
+        }
+
+        // Before the lead early-out, so every parent of the group reaches the same answer: a front
+        // that cannot take the children makes all of them accept themselves, rather than the lead
+        // accepting alone while its siblings vanish into a refinement nobody pushed. The count is
+        // read while other lanes push, so it is approximate — `Push` still has the last word, and a
+        // group that slips past both is what the overflowed flag is for.
+        if (pushed - taken + record.childCount > uint(Cull.QueueCapacity)) {
+            overflowed = 1u
+            return false
+        }
+
+        if (!lead) {
+            return true
+        }
+
+        for (i in 0 .. Cull.QueueCapacity - 1) {
+            if (uint(i) >= record.childCount) {
+                break
+            }
+
+            Push(children[int(record.firstChild + uint(i))])
+        }
+
+        return true
+    }
+
+    /// Appends a cluster to the workgroup's front.
+    ///
+    /// The overflow is a flag rather than a drop: a group whose front does not fit stops refining and
+    /// draws what it has, which is a coarser cut. Dropping the node instead would be a hole, and
+    /// growing the queue is not something a shader can do.
+    func Push(cluster: uint) {
+        val at = atomicAdd(pushed, 1u)
+
+        if (at - taken >= uint(Cull.QueueCapacity)) {
+            overflowed = 1u
+            return
+        }
+
+        queue[int(at % uint(Cull.QueueCapacity))] = cluster
+    }
+
+    /// Appends an accepted cluster to whichever end of the visible list will draw it.
+    ///
+    /// A global atomic and not a shared one, because the list is the dispatch's rather than the
+    /// group's — and it is one atomic per *accepted* cluster, which is a small fraction of the
+    /// clusters tested. That is the trade the whole hierarchy exists to make.
+    ///
+    /// **Two atomics per accepted cluster now, and the first one is what makes the two ends safe.**
+    /// The reservation is exact and is taken before either append, so the number of clusters that get
+    /// past it is at most the number of entries there are — which means the prefix the hardware raster
+    /// draws and the suffix the software raster reads cannot reach each other. See `Cull.VisibleBase`.
+    func Accept(cluster: uint, owner: uint, record: CullCluster, center: float3, radius: float, view: CullView) {
+        if (!Resident(record.page)) {
+            Request(record.page)
+            return
+        }
+
+        val reserved = atomicAdd(visible[Cull.VisibleReserved], 1u)
+
+        if (reserved + uint(Cull.VisibleBase) >= uint(visible.Length)) {
+            return
+        }
+
+        val packed = Cull.PackVisible(owner, cluster)
+
+        // The back of the list, descending. The entry index is what a pixel's identity names either
+        // way, so nothing downstream has to know which raster drew it — see `Raster.Pack`.
+        if (Software(center, radius, view)) {
+            val at = atomicAdd(visible[Cull.VisibleSoftware], 1u)
+            visible[visible.Length - 1 - int(at)] = packed
+            return
+        }
+
+        val at = atomicAdd(visible[Cull.VisibleHardware], 1u)
+        visible[int(at) + Cull.VisibleBase] = packed
+    }
+
+    /// Whether a cluster is small enough on screen to be worth rasterizing in compute.
+    ///
+    /// **Phase 6's routing decision, taken here because here is where the projection already is.**
+    /// Hardware rasterizers shade in quads, so a triangle smaller than one wastes roughly four fifths
+    /// of the fragments it launches; a scanline raster in compute pays per covered pixel instead. The
+    /// crossover is a measurement rather than a constant, which is why the threshold is a view's number
+    /// and not a permutation — and why zero, meaning "never", is the default.
+    ///
+    /// Three ways to answer no, and the third is the load-bearing one:
+    ///
+    ///   - the threshold is off, or the view does no screen-size work at all (`errorScale` is zero for
+    ///     a shadow cascade and a probe face, and a zero scale would make every cluster read as
+    ///     infinitely small rather than as unmeasured);
+    ///   - the cluster is wider on screen than the threshold;
+    ///   - **any part of it reaches the near plane.** The software raster does not clip, and a triangle
+    ///     with a corner behind the eye projects to a position that means nothing. Requiring the whole
+    ///     bound to be in front of the near plane is what makes `w > 0` true of every corner of every
+    ///     triangle the software path will ever see, rather than a check it would have to fail safely.
+    func Software(center: float3, radius: float, view: CullView): bool {
+        if (view.softwareThreshold <= 0f || view.errorScale <= 0f) {
+            return false
+        }
+
+        // The near plane is inward-facing and first in `BoundingFrustum`'s order, so the whole sphere is
+        // in front of it exactly when its centre clears it by the radius.
+        if (dot(view.planes[0].xyz, center) + view.planes[0].w < radius) {
+            return false
+        }
+
+        val distance = max(length(center - view.position) - radius, Const.Epsilon)
+
+        return 2f * radius * view.errorScale / distance <= view.softwareThreshold
+    }
+
+    /// Records that a page was wanted and was not there.
+    func Request(page: uint) {
+        if (int(page) >= residency.Length) {
+            return
+        }
+
+        val at = atomicAdd(requests[0], 1u)
+
+        if (at + 1u < uint(requests.Length)) {
+            requests[int(at + 1u)] = page
+        }
+    }
+
+    /// Whether a page's bytes are in the pool.
+    func Resident(page: uint): bool {
+        if (int(page) >= residency.Length) {
+            return false
+        }
+
+        return residency[int(page)] != Cull.PageAbsent
+    }
+
+}

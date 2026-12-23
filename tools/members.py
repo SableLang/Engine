@@ -8,7 +8,8 @@ Run from the repository root. A package is reached when a file under its
 directory changed since the merge base of HEAD and the given commit (commits,
 edits and new files), when its own entry in sable.lock changed, or when
 anything it depends on is reached: a package of this workspace, or one of
-another repository whose pin moved. workspace.sb and sable-toolchain reach
+another repository whose pin moved. A shader of any package reaches 'shaders',
+whose tests compile them all. workspace.sb and sable-toolchain reach
 every package. Prints an empty line when none is reached.
 
 'sable test --affected' alone is not enough here: it takes a change to any
@@ -58,8 +59,11 @@ def main():
     if EVERY_PACKAGE.intersection(changed):
         reached = set(members)
     else:
-        parts = (path.split("/") for path in changed)
+        parts = [path.split("/") for path in changed]
         reached = {part[1] for part in parts if part[0] == "packages" and len(part) > 2}
+        # The tests of 'shaders' compile the shaders of every package.
+        if any(part[0] == "packages" and part[2:3] == ["shaders"] and len(part) > 3 for part in parts):
+            reached.add("shaders")
         if "sable.lock" in changed:
             # A base without a lock file has none of the entries.
             exists = git("ls-tree", "--name-only", base, "--", "sable.lock").strip()

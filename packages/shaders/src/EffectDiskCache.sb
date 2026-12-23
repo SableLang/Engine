@@ -1,0 +1,117 @@
+module Shaders
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Serialize.Cbor
+import Sable.Text
+
+/// Keeps what another source made in files, so that the next run does not
+/// compile it again.
+///
+/// There is a file for each variant, named by a hash of its key, the target
+/// and the form it is written in. One that is damaged, or of another source
+/// than expected, is as good as none and is written anew. That it cannot be
+/// written is no failure: the variant is there all the same.
+///
+/// The files are any `FileSystem`'s, such as `Content.VirtualFileSystem`'s
+/// `/cache`.
+///
+/// ```sable
+/// let compiler = EffectStore()
+/// try! compiler.add(EffectData(shaderName: "Copy", target: "spirv"))
+/// let files = InMemoryFileSystem()
+/// let cache = EffectDiskCache(files, directory: "/cache/effects", target: "spirv", source: compiler)
+/// _ = try! cache.data(for: EffectKey("Copy"))
+/// let later = EffectDiskCache(files, directory: "/cache/effects", target: "spirv")
+/// let kept = try! later.data(for: EffectKey("Copy"))
+/// assert(kept != none && later.hits == 1)
+/// ```
+@immutable
+public final class EffectDiskCache: EffectSource {
+    /// What its files end in.
+    public static let fileExtension: String = ".vxfx"
+
+    let files: any FileSystem
+    let source: (any EffectSource)?
+    let counts: Mutex<CacheCounts> = Mutex(CacheCounts())
+
+    /// Where the files are.
+    public let directory: String
+
+    /// What the variants are for, as Raven names it.
+    public let target: String
+
+    /// The hash of the source a file must have been compiled from, or empty
+    /// to take any: a game that ships has no source to hash.
+    public let expectedSourceHash: String
+
+    /// A cache in a directory, which is made when something is first written.
+    /// What is not there is asked of `source`, if there is one.
+    public init(_ files: any FileSystem, directory: String, target: String, source: (any EffectSource)? = none, expectedSourceHash: String = "") {
+        self.files = files
+        self.directory = directory
+        self.target = target
+        self.source = source
+        self.expectedSourceHash = expectedSourceHash
+    }
+
+    /// How many variants were read from files.
+    public var hits: Int => counts.withLock { $0.hits }
+
+    /// How many were written.
+    public var writes: Int => counts.withLock { $0.writes }
+
+    public fn data(for key: EffectKey) throws(EffectError) -> EffectData? {
+        if let kept = read(key) {
+            counts.withLock { $0.hits += 1 }
+            return kept
+        }
+
+        guard let source = source, let made = try source.data(for: key) else {
+            return none
+        }
+
+        write(made, key)
+        return made
+    }
+
+    /// Writes a variant without being asked for it.
+    public fn store(_ variant: EffectData) {
+        write(variant, variant.key)
+    }
+
+    /// The file of a variant.
+    public fn path(of key: EffectKey) -> String {
+        let name = Sha256.hash("\(EffectData.formatVersion)\n\(target)\n\(key.description())".utf8Bytes())
+        return "\(directory)/\(name)\(EffectDiskCache.fileExtension)"
+    }
+
+    fn read(_ key: EffectKey) -> EffectData? {
+        guard let bytes = try? files.readBytes(path(of: key)), let variant = try? Cbor.decode(EffectData.self, from: bytes) else {
+            return none
+        }
+
+        return expectedSourceHash.isEmpty || variant.sourceHash == expectedSourceHash ? variant : none
+    }
+
+    // Under another name first, so that no reader sees half a file, nor two
+    // writers each other's.
+    fn write(_ variant: EffectData, _ key: EffectKey) {
+        let path = path(of: key)
+        let partial = "\(path).\(UUID.random().compactString())"
+        do {
+            try files.createDirectory(directory, recursive: true)
+            try files.writeBytes(partial, try! Cbor.encode(variant))
+            try files.rename(from: partial, to: path, overwrite: true)
+            counts.withLock { $0.writes += 1 }
+        } catch {
+            _ = try? files.removeFile(partial)
+        }
+    }
+}
+
+struct CacheCounts: Sendable {
+    var hits: Int = 0
+    var writes: Int = 0
+}

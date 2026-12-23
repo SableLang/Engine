@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package RayTracing
+
+import Shaders.Core
+import Renderer.FrameLighting
+
+// The hardware tracer — doc 19 § L6's sentence "nothing above it changes", made true.
+//
+// An alternative `IDistanceFieldSource` whose trace is a ray query against a two-level
+// acceleration structure instead of a march through a clipmap. Every kernel that composes the
+// `distanceField` slot — the probes, the reflections, the radiosity, the ambient occlusion —
+// takes this without changing a line, which is the whole architectural claim of § L6 and the
+// reason the protocol carries the marches rather than the passes.
+//
+// `Vixen.Rendering.RayTracing.QueriedField` is the same answers on the CPU, over the
+// `TriangleBvh` whose traversal is held hit-for-hit against brute force — and where the two
+// disagree, the C# is right and this is wrong.
+//
+// **An acceleration structure holds surfaces, not distances**, and the honest answers follow.
+// The trace and the shadow are queries and exact. The point questions are not askable: sampling
+// answers "nothing is near" — `NoDistanceField`'s own answer, a step any march may safely take —
+// and the gradient answers up, because a position alone names no triangle. A hit's true surface
+// normal is the committed triangle's, reachable from the primitive index the query already
+// returns plus the vertex buffer the structure was built from; that read is owed, and the CPU
+// referee is where its reference lands first.
+//
+// The referee has landed: `QueriedHit` carries `Normal` and `Primitive`, and
+// `QueriedField.GradientField(in QueriedHit)` is the overload this protocol has to grow.
+//
+// What is still owed is issue 1169's device half, and it is a change to `DistanceFieldHit` rather
+// than to this file alone. `TraceField` below still drops `answer.y` and `answer.z` one line after
+// the intrinsic answered them, because the struct has nowhere to put either — and all three
+// consumers (`ScreenProbeTrace`, `ReflectionTrace`, `SurfaceCacheGather`) ask
+// `GradientField(hit.position)`, which is a position and names no triangle.
+//
+// It is not blocked on the language, which is worth knowing before anybody designs around it.
+// Raven has a read-only `Buffer<T>`, so the vertex and index buffers can be declared beside
+// `sceneStructure` and the cross product taken here; the primitive index survives the `float4`
+// exactly below 2^24, which is more primitives than a BLAS may hold. What is missing is a runner
+// with the ray-query extension: `AccelerationStructureDeviceTests` skips on MoltenVK and on
+// llvmpipe, so the correction would land where nothing in this repository can referee it.
+//
+// And the second half of "nothing can referee it", which is worth having before the protocol is
+// widened across the library: **nothing composes this shader into a production frame either.**
+// `MaterialCompiler.OptionalSlots` fills every `distanceField` declaration with `NoDistanceField`,
+// `StandardFrame` names `GlobalDistanceField` — the marching clipmap — and the only place in the
+// tree that puts `RayQueryField` in the slot is `AccelerationStructureDeviceTests`, through the
+// `MaterialCompiler.RayQueryFieldShader` constant, which has no other reader. No `.vxpreset`,
+// `.vxlook` or compositor asset names it and no device-capability switch chooses it. So the wrong
+// colour issue 1169 describes reaches no frame today.
+//
+// ⚠ **And the switch is not the first move, which is the correction issue 1246 earned.** The
+// paragraph above used to end on "a `HasRayQuery` switch beside the clipmap, and only then widen
+// `DistanceFieldHit`". A switch selecting this shader names `sceneStructure` below — and nothing in
+// the engine builds an acceleration structure to fill it. `CreateAccelerationStructure`,
+// `BuildAccelerationStructure` and `GetAccelerationStructureAddress` have no caller outside the
+// backends implementing them and one render-graph test double; the only binding of this name in the
+// tree is `AccelerationStructureDeviceTests`', written by hand. A composed slot's bindings are named
+// for the shader filling it, so selecting this one writes the pass's set short and every dispatch
+// composing it is refused — on precisely the hardware that supports ray query, and nowhere else,
+// because on everything else the switch never fires. The producer comes first: a scene top level
+// published under `<pass>.RayQueryField.sceneStructure` the way `GlobalDistanceFieldRenderer`
+// publishes the clipmap's. Then the switch, then the protocol.
+
+shader RayQueryField : IDistanceFieldSource {
+    /// Further than any march is allowed to go — `NoDistanceField.Nothing`, by value.
+    const val Nothing = 1e8f
+
+    /// The scene's top level, built and made readable by the host before anything dispatches.
+    [PerFrame] var sceneStructure: AccelerationStructure
+
+    func SampleField(world: float3): float => Nothing
+
+    func GradientField(world: float3): float3 => float3(0f, 1f, 0f)
+
+    /// The march's parameters belong to marches: a query needs no step budget, no threshold and
+    /// no scale, so they are accepted and unread — the price of one protocol serving two tracers,
+    /// paid here rather than as a branch in every pass.
+    func TraceField(origin: float3, direction: float3, maxDistance: float, maxSteps: int, threshold: float, stepScale: float): DistanceFieldHit {
+        val answer = sceneStructure.Trace(origin, 0f, direction, maxDistance)
+
+        if (answer.w > 0f) {
+            return DistanceFieldHit(true, answer.x, origin + direction * answer.x, 1)
+        }
+
+        return DistanceFieldHit(false, maxDistance, origin + direction * maxDistance, 1)
+    }
+
+    /// Hard, deliberately: a query answers *whether*, and the penumbra the field derives from how
+    /// near a march grazed is exactly what a hierarchy of triangles does not carry. The bias is
+    /// the query's own minimum distance, where the field form steps off the surface instead.
+    func ShadowField(origin: float3, toLight: float3, lightDistance: float, softness: float, bias: float, maxSteps: int, threshold: float, stepScale: float): float {
+        val answer = sceneStructure.Trace(origin, bias, toLight, lightDistance)
+
+        if (answer.w > 0f) {
+            return 0f
+        }
+
+        return 1f
+    }
+
+    /// Fully open, always — enclosure is a distance question.
+    func OcclusionField(position: float3, normal: float3, radius: float, samples: int, strength: float): float => 1f
+}
