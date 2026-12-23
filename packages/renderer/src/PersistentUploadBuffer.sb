@@ -1,0 +1,192 @@
+module Rendering
+
+import Platform.Graphics
+
+/// A buffer of records that mostly stay as they are, of which only what
+/// changed is written: of a hundred thousand objects where one moves, one.
+///
+/// Every record is set in every frame, and what is as it was costs a
+/// comparison. Each region of the ring knows what it has missed.
+///
+/// ```sable
+/// import Platform.Graphics
+///
+/// fn upload(_ depths: F32[], _ buffer: PersistentUploadBuffer<F32>) throws(GraphicsError) -> Int {
+///     buffer.begin(depths.count)
+///     buffer.set(0, depths[0...])
+///     try buffer.upload()
+///     return buffer.lastUploadBytes
+/// }
+/// ```
+public final class PersistentUploadBuffer<T: PlainData> {
+    /// How many unchanged records are written along with those around them,
+    /// at most, as that is cheaper than another write.
+    public static const mergeGap = 16
+
+    var ring: UploadRing
+    var records: T[] = []
+
+    // One being set, where its bytes can be looked at.
+    var probe: T[] = PersistentUploadBuffer.zeros(1)
+
+    // A bit for each record a region has not been written, region after region.
+    var dirty: U64[] = []
+    var wordsPerSlot: Int = 1
+
+    public private(set) var count: Int = 0
+
+    /// How many bytes the last `upload` wrote.
+    public private(set) var lastUploadBytes: Int = 0
+
+    /// How many writes that took.
+    public private(set) var lastUploadRegions: Int = 0
+
+    public init(_ device: any GraphicsDevice, _ name: String, usage: BufferUsage = .Storage) {
+        precondition(MemoryLayout<T>.stride % 4 == 0, "a device is written to in words of 4 bytes, and '\(name)' has records of \(MemoryLayout<T>.stride)")
+        ring = UploadRing(device, name, usage)
+    }
+
+    deinit {
+        ring.destroy()
+    }
+
+    /// The buffer; null until something was uploaded. It is another once it
+    /// has grown, so ask after `upload`.
+    public var buffer: BufferHandle => ring.buffer
+
+    /// Where this frame's records are in it, in bytes.
+    public var offset: Int => ring.offset
+
+    /// How many bytes each frame has.
+    public var stride: Int => ring.stride
+
+    /// How many frames it has room for.
+    public var slots: Int => ring.slots
+
+    /// How many records there is room for before it grows.
+    public var capacity: Int => ring.capacity
+
+    /// This frame's records.
+    public var items: T[:] => records[0..<count]
+
+    /// Begins a frame of so many records, and turns to the next region. The
+    /// records are as they were; a new one is all zero, but is to be set.
+    public fn begin(_ count: Int) {
+        precondition(count >= 0, "a frame cannot have \(count) records")
+        ring.advance()
+        self.count = count
+        if records.count < count {
+            // Grown as the buffer is, so that both grow at once.
+            let room = count.max(other: records.count * 2).max(other: 256)
+            records.append(contentsOf: PersistentUploadBuffer.zeros(room - records.count)[0...])
+        }
+    }
+
+    /// Sets a record, if it is other than it was. Many at once are cheaper.
+    public fn set(_ index: Int, _ value: T) {
+        precondition(index >= 0 && index < count, "there is no record \(index) of \(count)")
+        probe[0] = value
+        if probe.bytes != records[index..<index + 1].bytes {
+            records[index] = value
+            markDirty(index)
+        }
+    }
+
+    /// Sets records one after another from `first` on, those that are other
+    /// than they were.
+    public fn set(_ first: Int, _ values: T[:]) {
+        precondition(first >= 0 && first + values.count <= count, "there is no record \(first < 0 ? first : first + values.count - 1) of \(count)")
+        // By their bytes, so that what is not a number is as it was too; and
+        // several at a time, as most are what they were.
+        var start = 0
+        while start < values.count {
+            let end = (start + 32).min(other: values.count)
+            if values[start..<end].bytes != records[first + start..<first + end].bytes {
+                for i in start..<end where values[i..<i + 1].bytes != records[first + i..<first + i + 1].bytes {
+                    records[first + i] = values[i]
+                    markDirty(first + i)
+                }
+            }
+
+            start = end
+        }
+    }
+
+    /// Writes what this frame's region has missed.
+    public fn upload() throws(GraphicsError) {
+        lastUploadBytes = 0
+        lastUploadRegions = 0
+        if count == 0 {
+            return
+        }
+
+        if try ring.reserve(records.count, elementSize: MemoryLayout<T>.stride) {
+            // Other memory, with nothing in it: every record is to be written,
+            // one that is zero too.
+            wordsPerSlot = (ring.capacity + 63) >> 6
+            dirty = U64[](repeating: .max, count: wordsPerSlot * ring.slots)
+        }
+
+        var next = nextDirty(from: 0, to: count)
+        while let start = next {
+            var end = start + 1
+            next = nextDirty(from: end, to: count)
+            while let near = next, near - end <= PersistentUploadBuffer.mergeGap {
+                end = near + 1
+                next = nextDirty(from: end, to: count)
+            }
+
+            try ring.write(records[start..<end], at: start)
+            clear(start, end)
+            lastUploadBytes += (end - start) * MemoryLayout<T>.stride
+            lastUploadRegions += 1
+        }
+    }
+
+    // Owed to every region.
+    fn markDirty(_ index: Int) {
+        let bit: U64 = 1 << U64(index & 63)
+        var word = index >> 6
+        while word < dirty.count {
+            dirty[word] |= bit
+            word += wordsPerSlot
+        }
+    }
+
+    // The first record from here on that this frame's region has missed.
+    fn nextDirty(from: Int, to end: Int) -> Int? {
+        if from >= end {
+            return none
+        }
+
+        let base = ring.slot * wordsPerSlot
+        var word = from >> 6
+        var bits = dirty[base + word] >> U64(from & 63) << U64(from & 63)
+        while bits == 0 {
+            word += 1
+            if (word << 6) >= end {
+                return none
+            }
+
+            bits = dirty[base + word]
+        }
+
+        let found = (word << 6) + bits.trailingZeroCount
+        return found < end ? found : none
+    }
+
+    fn clear(_ start: Int, _ end: Int) {
+        let base = ring.slot * wordsPerSlot
+        var index = start
+        while index < end {
+            let word = index >> 6
+            let last = end.min(other: (word + 1) << 6)
+            let run = last - index
+            let mask = run == 64 ? U64.max : ((1 << U64(run)) - 1) << U64(index & 63)
+            dirty[base + word] &= ~mask
+            index = last
+        }
+    }
+
+    static fn zeros(_ count: Int) -> T[] => U8[](repeating: 0, count: count * MemoryLayout<T>.stride).reinterpreted(as: T.self).toArray()
+}

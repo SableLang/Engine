@@ -1,0 +1,476 @@
+module RenderSystemTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import TestScenes
+
+fn drawn(_ system: RenderSystem, _ view: RenderView, _ stage: RenderStage) -> RenderObjectId[] => system.nodes(view, stage).map { $0.object }
+
+// ---- Stages and views -----------------------------------------------------
+
+@test
+fn aStageTakesTheNextIndexAndAMaskOfItsOwn() {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let transparent = system.add(RenderStage("Transparent", .BackToFront))
+    expect(opaque.index == 0)
+    expect(transparent.index == 1)
+    expect(!opaque.mask.intersects(transparent.mask))
+    expect(system.stage(named: "Opaque") === opaque)
+    expect(system.stage(named: "Shadow") == none)
+}
+
+@test
+fn aViewCollectsOnlyTheStagesItEnables() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let casters = system.add(RenderStage("ShadowCaster"))
+    _ = system.objects.add(at(10, opaque.mask | casters.mask))
+    _ = system.objects.add(at(20, opaque.mask))
+    let main = camera(opaque.mask)
+    let shadow = camera(casters.mask, "shadow")
+    system.setViews([main, shadow])
+    try system.draw()
+    expect(system.nodes(main, opaque).count == 2)
+    expect(system.nodes(shadow, casters).count == 1)
+    expect(system.nodes(shadow, opaque).isEmpty)
+}
+
+@test
+fn moreStagesThanAMaskHoldsAreRefused() {
+    let system = RenderSystem()
+    for i in 0..<RenderStageMask.capacity {
+        system.add(RenderStage("Stage\(i)"))
+    }
+
+    expectPanic("RenderStageMask") { system.add(RenderStage("OneTooMany")) }
+}
+
+@test
+fn anObjectIsInTheStagesThatNeedNoMoreThanItIs() {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque", draws: .Opaque))
+    let casters = system.add(RenderStage("ShadowCaster", draws: .CastsShadow))
+    let motion = system.add(RenderStage("Motion", draws: [.Opaque, .Moves]))
+    let byHand = system.add(RenderStage("Outline"))
+    expect(system.stages(for: .Opaque) == opaque.mask)
+    expect(system.stages(for: [.Opaque, .CastsShadow]) == (opaque.mask | casters.mask))
+    expect(system.stages(for: [.Opaque, .Moves]) == (opaque.mask | motion.mask))
+    expect(system.stages(for: .None).isEmpty)
+    expect(!system.stages(for: [.Opaque, .Transparent, .CastsShadow, .Moves]).intersects(byHand.mask))
+}
+
+@test
+fn whatIsKeptForAViewIsEmptiedWhenTheViewsChange() {
+    let system = RenderSystem()
+    let kept: RenderDataKey<I32> = system.viewData.register(-1)
+    let first = camera()
+    system.setViews([first, camera()])
+    system.viewData[kept][1] = 7
+    system.setViews([camera(), first])
+    expect(first.index == 1)
+    expect(system.viewData[kept][1] == -1)
+}
+
+@test
+fn aViewIsInTheFrameOnceAndAskedAboutOnlyThen() {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let main = camera()
+    expectPanic("is there twice") { system.setViews([main, main]) }
+    system.setViews([camera()])
+    expectPanic("not one of the frame's") { _ = system.nodes(camera(.of(0), "other"), opaque) }
+    // Set and not drawn yet.
+    let late = camera()
+    system.setViews([late])
+    expect(system.nodes(late, opaque).isEmpty)
+}
+
+// ---- Sorting --------------------------------------------------------------
+
+@test
+fn anOpaqueStageDrawsNearBeforeFar() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let far = system.objects.add(at(100))
+    let near = system.objects.add(at(5))
+    let middle = system.objects.add(at(50))
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    expect(drawn(system, main, opaque) == [near, middle, far])
+}
+
+@test
+fn aTransparentStageDrawsFarBeforeNearWhateverTheGroup() throws {
+    let system = RenderSystem()
+    let blended = system.add(RenderStage("Transparent", .BackToFront))
+    let near = system.objects.add(at(5, group: 99))
+    let far = system.objects.add(at(100))
+    let nearest = system.objects.add(at(2))
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    expect(drawn(system, main, blended) == [far, near, nearest])
+}
+
+@test
+fn groupingOutranksDepthAndDepthOrdersWithinAGroup() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let oneFar = system.objects.add(at(90, group: 1))
+    let twoNear = system.objects.add(at(5, group: 2))
+    let oneNear = system.objects.add(at(10, group: 1))
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    expect(drawn(system, main, opaque) == [oneNear, oneFar, twoNear])
+}
+
+@test
+fn aStageByGroupLeavesDepthOut() throws {
+    let system = RenderSystem()
+    let stage = system.add(RenderStage("Picking", .ByGroup))
+    let far = system.objects.add(at(90, group: 1))
+    let near = system.objects.add(at(5, group: 1))
+    let first = system.objects.add(at(50))
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    expect(drawn(system, main, stage) == [first, far, near])
+}
+
+@test
+fn equalKeysOrderByIndex() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    // Enough to be sorted each way there is.
+    for count in [3, 300] {
+        system.objects.clear()
+        let added = (0..<count).map { _ in system.objects.add(at(20)) }
+        let main = camera()
+        system.setViews([main])
+        try system.draw()
+        expect(drawn(system, main, opaque) == added)
+    }
+}
+
+@test
+fn aCulledObjectIsNotDrawn() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let ahead = system.objects.add(at(10))
+    _ = system.objects.add(at(-10))
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    expect(drawn(system, main, opaque) == [ahead])
+}
+
+@test
+fn drawingTwiceDoesNotDoubleTheWork() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    _ = system.objects.add(at(10))
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    try system.draw()
+    expect(system.nodes(main, opaque).count == 1)
+}
+
+// What each view draws in each stage of a scene, worked out the slow way.
+fn expected(_ system: RenderSystem, _ view: RenderView, _ stage: RenderStage) -> RenderObjectId[] {
+    var found: (key: SortKey, index: Int)[] = []
+    for (index, object) in system.objects.all.enumerated() {
+        // Which are seen is FrustumVisibilityGroupTests' to say.
+        if !object.stages.intersects(view.stages & stage.mask) || !system.visibility.isVisible(RenderObjectId(index), in: view.index) {
+            continue
+        }
+
+        let distance = (object.bounds.center.distance(to: view.position) - object.bounds.radius).maximum(0)
+        let key: SortKey = match stage.sortMode {
+            case .FrontToBack => .frontToBack(group: object.sortGroup, distance: distance)
+            case .BackToFront => .backToFront(distance: distance)
+            case .ByGroup     => .byGroup(object.sortGroup)
+        }
+
+        found.append((key: key, index: index))
+    }
+
+    let sorted = found.sorted(by: { $0.key < $1.key || $0.key == $1.key && $0.index < $1.index })
+    return sorted.map { RenderObjectId($0.index) }
+}
+
+@test(arguments: [40, 1_000, 5_000])
+fn theOrderIsTheSameEveryTimeAndOnAnyNumberOfThreads(_ count: Int) throws {
+    var first: RenderNode[][] = []
+    for threads in [1, 2, 3, 8, 0, 0] {
+        let system = RenderSystem(threads: threads)
+        let opaque = system.add(RenderStage("Opaque"))
+        let blended = system.add(RenderStage("Transparent", .BackToFront))
+        let byGroup = system.add(RenderStage("Picking", .ByGroup))
+        let all = opaque.mask | blended.mask | byGroup.mask
+        for object in scatter(count, all, seed: 7) {
+            _ = system.objects.add(object)
+        }
+
+        for index in stride(from: 0, to: count, by: 11) {
+            system.objects.remove(RenderObjectId(index))
+        }
+
+        let views = [camera(all), camera(opaque.mask, "opaque"), camera(blended.mask | byGroup.mask, "rest")]
+        system.setViews(views)
+        // The second frame has the memory of the first.
+        try system.draw()
+        try system.draw()
+        var lists: RenderNode[][] = []
+        for view in views {
+            for stage in system.stages {
+                lists.append(system.nodes(view, stage).toArray())
+                expect(drawn(system, view, stage) == expected(system, view, stage))
+            }
+        }
+
+        if first.isEmpty {
+            first = lists
+        }
+
+        expect(lists == first)
+    }
+}
+
+// ---- Features -------------------------------------------------------------
+
+final class CountingFeature: RootRenderFeature {
+    var calls: String[] = []
+    var groups: RenderDataKey<U32>? = none
+
+    init() { super.init("Counting") }
+
+    override fn initialize(_ system: RenderSystem) {
+        calls.append("initialize")
+        groups = system.objects.data.register(0)
+    }
+
+    override fn extract(_ _system: RenderSystem) throws { calls.append("extract") }
+
+    override fn prepare(_ _system: RenderSystem) throws { calls.append("prepare") }
+
+    override fn sortGroups(in stage: RenderStage) -> RenderDataKey<U32>? => stage.name == "Own" ? none : groups
+}
+
+final class CountingSubFeature: SubRenderFeature {
+    var calls: String[] = []
+
+    init() { super.init("CountingSub") }
+
+    override fn initialize(_ _system: RenderSystem) { calls.append("initialize") }
+
+    override fn extract(_ _system: RenderSystem) throws { calls.append("extract") }
+
+    override fn prepare(_ _system: RenderSystem) throws { calls.append("prepare") }
+}
+
+@test
+fn aFeatureExtractsAndPreparesOnceAFrame() throws {
+    let system = RenderSystem()
+    let feature = system.add(CountingFeature())
+    system.setViews([])
+    try system.draw()
+    expect(feature.calls == ["initialize", "extract", "prepare"])
+    expect(feature.system === system)
+    expect(system.feature(CountingFeature.self) === feature)
+}
+
+@test
+fn aSubFeatureIsInitialisedWheneverItWasAdded() throws {
+    let system = RenderSystem()
+    let feature = CountingFeature()
+    let before = CountingSubFeature()
+    feature.add(before)
+    expect(before.calls.isEmpty)
+    system.add(feature)
+    let after = CountingSubFeature()
+    feature.add(after)
+    system.setViews([])
+    try system.draw()
+    expect(before.calls == ["initialize", "extract", "prepare"])
+    expect(after.calls == before.calls)
+}
+
+@test
+fn whatBelongsToOneIsNotGivenToAnother() {
+    let first = CountingFeature()
+    let second = CountingFeature()
+    let part = CountingSubFeature()
+    first.add(part)
+    expect(part.parent === first)
+    expectPanic("belongs to 'Counting' already") { second.add(part) }
+
+    let system = RenderSystem()
+    system.add(first)
+    expectPanic("in a renderer already") { RenderSystem().add(first) }
+    let stage = system.add(RenderStage("Opaque"))
+    expectPanic("in a renderer already") { RenderSystem().add(stage) }
+}
+
+@test
+fn aFeatureSaysHowItsObjectsAreGroupedInAStage() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let own = system.add(RenderStage("Own"))
+    let feature = system.add(CountingFeature())
+    let both = opaque.mask | own.mask
+    let near = system.objects.add(at(5, both, feature: feature.index))
+    let far = system.objects.add(at(100, both, feature: feature.index))
+
+    // The far one is in the earlier group, which outranks its depth.
+    let groups = system.objects.data[feature.groups!]
+    groups[far.index] = 1
+    groups[near.index] = 2
+    let main = camera(both)
+    system.setViews([main])
+    try system.draw()
+    expect(drawn(system, main, opaque) == [far, near])
+    // Where it says nothing, the objects' own group counts.
+    expect(drawn(system, main, own) == [near, far])
+}
+
+// A group may be the greatest there is, which is as much as a key has bits for.
+@test
+fn everyByteOfAGroupCounts() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    for i in 0..<400 {
+        _ = system.objects.add(at(10, group: U32(i % 4) * 0x5555_5555 + U32(i % 7) * 0))
+    }
+
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    expect(drawn(system, main, opaque) == expected(system, main, opaque))
+}
+
+struct Broken: Error { }
+
+final class BrokenFeature: RootRenderFeature {
+    init() { super.init("Broken") }
+
+    override fn prepare(_ _system: RenderSystem) throws { throw Broken() }
+}
+
+@test
+fn whatAFeatureThrowsEndsTheFrame() {
+    let system = RenderSystem()
+    system.add(BrokenFeature())
+    system.setViews([])
+    expectThrows(Broken.self) { try system.draw() }
+}
+
+// ---- Recording ------------------------------------------------------------
+
+final class SpyFeature: RootRenderFeature {
+    var runs: RenderObjectId[][] = []
+    var places: String[] = []
+
+    override fn draw(_ _system: RenderSystem, _ context: RenderDrawContext, _ nodes: RenderNode[:]) throws {
+        runs.append(nodes.map { $0.object })
+        places.append("\(context.view!.name)/\(context.stage!.name)")
+        for _ in nodes {
+            context.commands.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0)
+        }
+    }
+}
+
+@test
+fn aFeatureIsGivenItsNodesAndToldWhereItIs() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let feature = system.add(SpyFeature("Meshes"))
+    _ = system.objects.add(at(10))
+    _ = system.objects.add(at(20))
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+
+    let device = NullDevice(NullDeviceOptions(record: true))
+    let context = try recording(device)
+    try system.record(main, opaque, context)
+    context.commands.endRenderPass()
+    context.commands.finish()
+    device.graphicsQueue.submit([context.commands])
+    expect(feature.runs.map { $0.count } == [2])
+    expect(feature.places == ["camera/Opaque"])
+    expect(device.recorder!.countOf(.Draw) == 2)
+    // What the context says is of the recording alone.
+    expect(context.view == none && context.stage == none)
+}
+
+@test
+fn runsFollowTheOrderRatherThanGatherAFeature() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let meshes = system.add(SpyFeature("Meshes"))
+    let sprites = system.add(SpyFeature("Sprites"))
+    let near = system.objects.add(at(5, feature: meshes.index))
+    let middle = system.objects.add(at(15, feature: sprites.index))
+    let far = system.objects.add(at(25, feature: meshes.index))
+    // Of a feature there is not: drawn by none.
+    _ = system.objects.add(at(30, feature: 9))
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    try system.record(main, opaque, recording(NullDevice()))
+    expect(meshes.runs == [[near], [far]])
+    expect(sprites.runs == [[middle]])
+}
+
+@test
+fn aGroupArrivesInOneRun() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let feature = system.add(SpyFeature("Meshes"))
+    for i in 0..<8 {
+        _ = system.objects.add(at(10 + F32(i), group: 1))
+    }
+
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    try system.record(main, opaque, recording(NullDevice()))
+    expect(feature.runs.map { $0.count } == [8])
+}
+
+@test
+fn aStageWithNothingInItRecordsNothing() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let feature = system.add(SpyFeature("Meshes"))
+    _ = system.objects.add(at(-10))
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    try system.record(main, opaque, recording(NullDevice()))
+    expect(feature.runs.isEmpty)
+}
+
+@test
+fn eachViewAndStageIsRecordedOnItsOwn() throws {
+    let system = RenderSystem()
+    let opaque = system.add(RenderStage("Opaque"))
+    let casters = system.add(RenderStage("ShadowCaster"))
+    let feature = system.add(SpyFeature("Meshes"))
+    _ = system.objects.add(at(10, opaque.mask | casters.mask))
+    let main = camera(opaque.mask)
+    let shadow = camera(casters.mask, "shadow")
+    system.setViews([main, shadow])
+    try system.draw()
+    let device = NullDevice()
+    try system.record(main, opaque, recording(device))
+    try system.record(shadow, casters, recording(device))
+    expect(feature.places == ["camera/Opaque", "shadow/ShadowCaster"])
+}

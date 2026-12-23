@@ -1,0 +1,137 @@
+module Rendering
+
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// Which objects each view sees, by the sphere around each: not where it is
+/// in no stage of the view, beyond the view's distance, or outside its
+/// frustum.
+///
+/// It is worked out 64 objects at a time, a word of bits for each view, so
+/// that no two threads write to one and the answer is the same on any number.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let store = RenderObjectStore()
+/// let far = store.add(RenderObject(BoundingSphere(Vector3(0, 0, -60), 1), stages: .of(0)))
+/// let view = RenderView("Main", stages: .of(0))
+/// view.camera = RenderCamera()
+/// view.maximumDistance = 50
+///
+/// let visibility = FrustumVisibilityGroup()
+/// visibility.cull(store, [view])
+/// assert(!visibility.isVisible(far, in: 0))
+/// ```
+public final class FrustumVisibilityGroup: VisibilityGroup {
+    // How many words a thread takes at a time, at least: 1024 objects.
+    static const grain = 16
+
+    // Those of the first view, then of the second.
+    var bits: U64[] = []
+    var stride: Int = 0
+
+    public private(set) var viewCount: Int = 0
+
+    public init() { }
+
+    public fn words(of view: Int) -> U64[:] {
+        return view >= 0 && view < viewCount ? bits[view * stride..<(view + 1) * stride] : []
+    }
+
+    public fn hide(_ object: RenderObjectId, in view: Int) {
+        let word = object.index >> 6
+        if object.isValid && word < stride && view >= 0 && view < viewCount {
+            bits[view * stride + word] &= ~(1 << U64(object.index & 63))
+        }
+    }
+
+    public fn cull(_ store: RenderObjectStore, _ views: RenderView[], threads: Int = 0) {
+        viewCount = views.count
+        stride = (store.count + 63) >> 6
+        let total = viewCount * stride
+        bits.removeLast((bits.count - total).max(other: 0))
+        while bits.count < total {
+            bits.append(0)
+        }
+
+        if total == 0 {
+            return
+        }
+
+        let objects = store.all
+        let tests = views.map { CullTest($0) }
+        // A row for each view, and so a column for each 64 objects: they are
+        // read once, and every view asked while they are at hand.
+        bits.parallelModifyChunks(columnsOf: stride, degree: threads, grain: FrustumVisibilityGroup.grain) { column in
+            let first = column.startIndex << 6
+            let seen = objects[first..<(first + 64).min(other: objects.count)]
+            for view in 0..<column.count {
+                column[view] = tests[view].word(of: seen)
+            }
+        }
+    }
+}
+
+// What a view asks of an object, with no branch on the answer: which of its
+// objects a view sees is not something a processor can guess.
+struct CullTest: Sendable {
+    // How much rounding may take from the distance to a plane, for each metre
+    // that went into it: what BoundingSphere.side(of:) allows.
+    static const slack: F32 = 0.000000476837158203125
+
+    let stages: RenderStageMask
+    let position: Vector3
+    let maximumDistance: F32
+
+    // The planes, a part of all six in each, and two again for the lanes left.
+    let x: SIMD<F32, 8>
+    let y: SIMD<F32, 8>
+    let z: SIMD<F32, 8>
+    let d: SIMD<F32, 8>
+
+    init(_ view: RenderView) {
+        stages = view.stages
+        position = view.position
+        maximumDistance = view.maximumDistance
+        let frustum = view.frustum
+        let planes = [frustum.left, frustum.right, frustum.bottom, frustum.top, frustum.near, frustum.far, frustum.near, frustum.far]
+        x = SIMD(planes.map { $0.normal.x }[0...])
+        y = SIMD(planes.map { $0.normal.y }[0...])
+        z = SIMD(planes.map { $0.normal.z }[0...])
+        d = SIMD(planes.map { $0.d + CullTest.slack * $0.d.abs() }[0...])
+    }
+
+    fn word(of objects: RenderObject[:]) -> U64 {
+        // One that is gone is in no stage.
+        var word: U64 = 0
+        for i in 0..<objects.count {
+            let object = objects[i]
+            let bounds = object.bounds
+            let isIn = object.stages.intersects(stages)
+            let isNear = maximumDistance <= 0 || isWithin(bounds)
+            word |= (isIn & isNear & isInFront(bounds) ? 1 : 0) << U64(i)
+        }
+
+        return word
+    }
+
+    // To the nearest of it, or something large would go while it is still
+    // plainly on the screen.
+    @inline(always)
+    fn isWithin(_ bounds: BoundingSphere) -> Bool {
+        let reach = maximumDistance + bounds.radius
+        return bounds.center.distanceSquared(to: position) <= reach * reach
+    }
+
+    // Whether no plane has all of the sphere behind it, by more than rounding.
+    // As BoundingFrustum.intersects, but for a slack that is a little greater,
+    // being the same for every plane.
+    @inline(always)
+    fn isInFront(_ bounds: BoundingSphere) -> Bool {
+        let center = bounds.center
+        let slack = CullTest.slack * (bounds.radius + center.x.abs() + center.y.abs() + center.z.abs())
+        let distances = x * center.x + y * center.y + z * center.z + d
+        return distances.reduceMin() >= -bounds.radius - slack
+    }
+}

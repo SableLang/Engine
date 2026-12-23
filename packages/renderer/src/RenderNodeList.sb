@@ -1,0 +1,125 @@
+module Rendering
+
+import Sable.Math.Geometry
+
+// What one stage of one view draws: collected, then sorted. One thread's while
+// that is done.
+struct RenderNodeList: Sendable {
+    // Fewer than this are sorted by insertion, as a pass of the other goes
+    // through 256 counts however few there are.
+    static const few = 64
+
+    var nodes: RenderNode[] = []
+
+    // Where the radix sort puts them in turn. Kept, as the nodes are.
+    var spare: RenderNode[] = []
+
+    // What the view and the stage are, copied so that no thread touches them.
+    var mask: RenderStageMask = .empty
+    var position: Vector3 = .zero
+    var mode: RenderSortMode = .FrontToBack
+    var words: U64[:] = []
+
+    // By feature, those that say how their objects are grouped here.
+    var groups: U32[]?[] = []
+
+    mutating fn collect(from objects: RenderObject[]) {
+        nodes.removeAll(keepingCapacity: true)
+        for w in 0..<words.count {
+            var rest = words[w]
+            while rest != 0 {
+                let index = (w << 6) + rest.trailingZeroCount
+                rest &= rest &- 1
+                let object = objects[index]
+                if object.stages.intersects(mask) {
+                    nodes.append(RenderNode(RenderObjectId(index), key(of: object, index)))
+                }
+            }
+        }
+    }
+
+    @inline(always)
+    fn key(of object: RenderObject, _ index: Int) -> SortKey => match mode {
+        case .FrontToBack => .frontToBack(group: group(of: object, index), distance: distance(to: object))
+        case .BackToFront => .backToFront(distance: distance(to: object))
+        case .ByGroup     => .byGroup(group(of: object, index))
+    }
+
+    @inline(always)
+    fn group(of object: RenderObject, _ index: Int) -> U32 {
+        let feature = Int(object.feature)
+        if feature < groups.count, let own = groups[feature] {
+            return own[index]
+        }
+
+        return object.sortGroup
+    }
+
+    // To the nearest of it, and 0 within.
+    @inline(always)
+    fn distance(to object: RenderObject) -> F32 => (object.bounds.center.distance(to: position) - object.bounds.radius).maximum(0)
+
+    // By key, and where two are one, as they were: by index, since that is the
+    // order they were collected in. So a frame is the same every time.
+    mutating fn sort() {
+        if nodes.count < RenderNodeList.few {
+            sortFew()
+            return
+        }
+
+        // Which bits differ at all: a pass over a byte that does not would
+        // move nothing.
+        var any: U64 = 0
+        var all = U64.max
+        for node in nodes {
+            any |= node.key.value
+            all &= node.key.value
+        }
+
+        let differing = any ^ all
+        spare.removeAll(keepingCapacity: true)
+        spare.append(contentsOf: nodes)
+        for byte in 0..<8 {
+            let shift = U64(byte * 8)
+            if (differing >> shift & 0xFF) != 0 {
+                RenderNodeList.pass(nodes, &spare, shift)
+                Memory.swap(&nodes, &spare)
+            }
+        }
+    }
+
+    // Each put before those it is less than, and after its like.
+    mutating fn sortFew() {
+        for i in 1..<nodes.count.max(other: 1) {
+            let node = nodes[i]
+            var place = i
+            while place > 0 && nodes[place - 1].key.value > node.key.value {
+                nodes[place] = nodes[place - 1]
+                place -= 1
+            }
+
+            nodes[place] = node
+        }
+    }
+
+    // One pass of the sort, by eight bits, keeping the order of those alike.
+    static fn pass(_ source: RenderNode[], _ target: inout RenderNode[], _ shift: U64) {
+        var places = Int[256](repeating: 0)
+        for node in source {
+            places[Int.truncating(node.key.value >> shift & 0xFF)] += 1
+        }
+
+        var next = 0
+        for digit in 0..<256 {
+            let count = places[digit]
+            places[digit] = next
+            next += count
+        }
+
+        for node in source {
+            let digit = Int.truncating(node.key.value >> shift & 0xFF)
+            target[places[digit]] = node
+            places[digit] += 1
+        }
+    }
+}

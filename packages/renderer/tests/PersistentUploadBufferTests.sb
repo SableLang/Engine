@@ -1,0 +1,209 @@
+module PersistentUploadBufferTests
+
+import Platform.Graphics.Null
+import Rendering
+import Sable.Testing
+
+// Public, for nothing here reads what is in one: the buffer looks at the bytes.
+public struct Record { public var value: F32; public var other: I32 }
+
+const size = 8
+
+fn buffer() -> PersistentUploadBuffer<Record> => PersistentUploadBuffer(NullDevice(NullDeviceOptions(framesInFlight: 3)), "Test")
+
+/// A frame of so many records, each its index but those of `changed`.
+fn frame(_ buffer: PersistentUploadBuffer<Record>, _ count: Int, changed: Int[] = [], to value: F32 = -1) throws {
+    buffer.begin(count)
+    for i in 0..<count {
+        buffer.set(i, Record(value: changed.contains(i) ? value : F32(i), other: 0))
+    }
+
+    try buffer.upload()
+}
+
+/// Writes every region, so that what follows is a frame like any other.
+fn settle(_ buffer: PersistentUploadBuffer<Record>, _ count: Int) throws {
+    for _ in 0..<buffer.slots + 1 {
+        try frame(buffer, count)
+    }
+
+    expect(buffer.lastUploadBytes == 0)
+}
+
+@test
+fn theFirstFrameWritesItAll() throws {
+    let buffer = buffer()
+    try frame(buffer, 16)
+    expect(buffer.lastUploadBytes == 16 * size)
+    expect(buffer.lastUploadRegions == 1)
+}
+
+@test
+fn aFrameLikeTheOneBeforeWritesNothing() throws {
+    let buffer = buffer()
+    try settle(buffer, 16)
+    try frame(buffer, 16)
+    expect(buffer.lastUploadBytes == 0)
+    expect(buffer.lastUploadRegions == 0)
+}
+
+// What is not a number is not itself, but its bytes are.
+@test
+fn whatIsNotANumberIsWrittenOnce() throws {
+    let buffer = buffer()
+    for _ in 0..<4 {
+        try frame(buffer, 16, changed: [3], to: .nan)
+    }
+
+    expect(buffer.lastUploadBytes == 0)
+}
+
+@test
+fn aChangeReachesEveryRegionOnce() throws {
+    let buffer = buffer()
+    try settle(buffer, 16)
+    for _ in 0..<buffer.slots {
+        try frame(buffer, 16, changed: [4])
+        expect(buffer.lastUploadBytes == size)
+    }
+
+    try frame(buffer, 16, changed: [4])
+    expect(buffer.lastUploadBytes == 0)
+}
+
+@test
+fn aRecordNewToARegionIsWrittenThoughItIsZero() throws {
+    let buffer = buffer()
+    try settle(buffer, 16)
+    buffer.begin(17)
+    for i in 0..<17 {
+        buffer.set(i, Record(value: i == 16 ? 0 : F32(i), other: 0))
+    }
+
+    try buffer.upload()
+    expect(buffer.lastUploadBytes == size)
+}
+
+@test
+fn runsNearEachOtherAreOneWrite() throws {
+    let buffer = buffer()
+    let gap = PersistentUploadBuffer<Record>.mergeGap
+    try settle(buffer, 256)
+    // Across the end of a word, with as many between as still join them.
+    try frame(buffer, 256, changed: [60, 60 + gap + 1])
+    expect(buffer.lastUploadRegions == 1)
+    expect(buffer.lastUploadBytes == (gap + 2) * size)
+
+    try settle(buffer, 256)
+    try frame(buffer, 256, changed: [60, 60 + gap + 2, 255], to: -2)
+    expect(buffer.lastUploadRegions == 3)
+    expect(buffer.lastUploadBytes == 3 * size)
+}
+
+@test
+fn growingWritesItAllAgain() throws {
+    let buffer = buffer()
+    try settle(buffer, 16)
+    let grown = buffer.capacity + 1
+    try frame(buffer, grown)
+    expect(buffer.lastUploadBytes == grown * size)
+    expect(buffer.lastUploadRegions == 1)
+}
+
+@test
+fn shrinkingAndGrowingBackWritesNothing() throws {
+    let buffer = buffer()
+    try settle(buffer, 100)
+    try frame(buffer, 8)
+    expect(buffer.lastUploadBytes == 0)
+    expect(buffer.items.count == 8)
+    try frame(buffer, 100)
+    expect(buffer.lastUploadBytes == 0)
+}
+
+@test
+fn eachFrameIsBoundAtItsOwnRegion() throws {
+    let buffer = buffer()
+    try settle(buffer, 16)
+    var offsets: Int[] = []
+    for _ in 0..<buffer.slots {
+        try frame(buffer, 16)
+        expect(buffer.offset % 256 == 0)
+        expect(!offsets.contains(buffer.offset))
+        offsets.append(buffer.offset)
+    }
+}
+
+@test
+fn noRecordsAreNoWrite() throws {
+    let buffer = buffer()
+    try frame(buffer, 0)
+    expect(buffer.lastUploadBytes == 0)
+    expect(!buffer.buffer.isValid)
+}
+
+// As one at a time does, whatever changed and wherever they begin.
+@test
+fn manyAtOnceAreAsEachAlone() throws {
+    let one = buffer()
+    let many = buffer()
+    for changed in [[], [0], [31, 32, 33], [99], [], [5, 64]] as Int[][] {
+        try frame(one, 100, changed: changed)
+        many.begin(100)
+        let values = (0..<100).map { Record(value: changed.contains($0) ? -1 : F32($0), other: 0) }
+        many.set(0, values[..<7])
+        many.set(7, values[7...])
+        many.set(100, [])
+        try many.upload()
+        expect(many.lastUploadBytes == one.lastUploadBytes)
+        expect(many.lastUploadRegions == one.lastUploadRegions)
+        expect(many.items.bytes == one.items.bytes)
+    }
+}
+
+@test
+fn aRecordOutsideTheFrameIsRefused() {
+    let buffer = buffer()
+    buffer.begin(4)
+    expectPanic("there is no record 4 of 4") { buffer.set(4, Record(value: 0, other: 0)) }
+    expectPanic("there is no record 5 of 4") { buffer.set(2, Record[](repeating: Record(value: 0, other: 0), count: 4)[0...]) }
+    expectPanic("there is no record -1 of 4") { buffer.set(-1, Record(value: 0, other: 0)) }
+}
+
+// Against a list of what each region has missed, gone through in order.
+@test(tags: ["property"])
+fn aFrameWritesWhatItsRegionHasMissedAndNoMore() {
+    forAll(Gen.number(in: 0...299).array(count: 0...12).array(count: 1...8)) { frames in
+        let buffer = buffer()
+        try! settle(buffer, 300)
+        var values = (0..<300).map { F32($0) }
+        var missed = Bool[][](repeating: Bool[](repeating: false, count: 300), count: buffer.slots)
+        for (index, changed) in frames.enumerated() {
+            let slot = index % buffer.slots
+            for i in 0..<300 {
+                let value = changed.contains(i) ? F32(-1 - index) : F32(i)
+                if values[i] != value {
+                    values[i] = value
+                    for other in 0..<buffer.slots {
+                        missed[other][i] = true
+                    }
+                }
+            }
+
+            var written = 0
+            var writes = 0
+            var last = -1_000
+            for i in 0..<300 where missed[slot][i] {
+                let isJoined = i - last - 1 <= PersistentUploadBuffer<Record>.mergeGap
+                written += isJoined ? i - last : 1
+                writes += isJoined ? 0 : 1
+                last = i
+                missed[slot][i] = false
+            }
+
+            try! frame(buffer, 300, changed: changed, to: F32(-1 - index))
+            expect(buffer.lastUploadBytes == written * size)
+            expect(buffer.lastUploadRegions == writes)
+        }
+    }
+}

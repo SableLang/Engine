@@ -1,0 +1,241 @@
+module Rendering
+
+import Sable.Concurrency
+
+/// The objects, views, stages and features of a renderer, and the frame that
+/// joins them: what each view draws in each stage, in order.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let system = RenderSystem()
+/// let opaque = system.add(RenderStage("Opaque", draws: .Opaque))
+/// let far = system.objects.add(RenderObject(BoundingSphere(Vector3(0, 0, -50), 1), stages: opaque.mask))
+/// let near = system.objects.add(RenderObject(BoundingSphere(Vector3(0, 0, -5), 1), stages: opaque.mask))
+///
+/// let view = RenderView("Main", stages: opaque.mask)
+/// view.camera = RenderCamera()
+/// system.setViews([view])
+/// try! system.draw()
+/// assert(system.nodes(view, opaque).map { $0.object } == [near, far])
+/// ```
+public final class RenderSystem {
+    // With fewer places than this, one thread is done before others begin.
+    static const few = 1024
+
+    public let objects: RenderObjectStore = RenderObjectStore()
+
+    /// What features keep for each view, at its index. Emptied as the views
+    /// are set, for an index is then another's.
+    public let viewData: RenderDataHolder = RenderDataHolder()
+
+    /// What says which objects a view sees.
+    public var visibility: any VisibilityGroup = FrustumVisibilityGroup()
+
+    /// How many threads cull and sort at most; 0 for as many as there are
+    /// workers. The frame is the same on any number.
+    public let threads: Int
+
+    public private(set) var stages: RenderStage[] = []
+
+    public private(set) var views: RenderView[] = []
+
+    public private(set) var features: RootRenderFeature[] = []
+
+    // For each view, its stages. The memory is kept from frame to frame.
+    var lists: RenderNodeList[] = []
+
+    public init(threads: Int = 0) {
+        precondition(threads >= 0, "a renderer cannot run on \(threads) threads")
+        self.threads = threads
+    }
+
+    // ---- What it is made of ----------------------------------------------
+
+    /// Adds a stage, and gives it its index.
+    @discardable
+    public fn add(_ stage: RenderStage) -> RenderStage {
+        precondition(stage.index < 0, "the stage '\(stage.name)' is in a renderer already")
+        precondition(stages.count < RenderStageMask.capacity, "the stage '\(stage.name)' is one more than a RenderStageMask has bits for: \(RenderStageMask.capacity)")
+        stage.index = stages.count
+        stages.append(stage)
+        return stage
+    }
+
+    /// Adds a feature, gives it its index and initialises it, and then its
+    /// sub-features.
+    @discardable
+    public fn add<F: RootRenderFeature>(_ feature: F) -> F {
+        precondition(feature.system == none, "the feature '\(feature.name)' is in a renderer already")
+        feature.index = features.count
+        feature.system = self
+        features.append(feature)
+        feature.initialize(self)
+        for part in feature.subFeatures {
+            part.initialize(self)
+        }
+
+        return feature
+    }
+
+    /// The first stage of a name.
+    public fn stage(named name: String) -> RenderStage? => stages.first(where: { $0.name == name })
+
+    /// The feature of a type, for what adds to it.
+    public fn feature<F: RootRenderFeature>(_ type: F.Type) -> F? {
+        for feature in features {
+            if let found = feature as? F {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// The stages that draw what an object is: all that need no more than it
+    /// has. What extracts objects asks, and so fills a stage a package added.
+    public fn stages(for traits: RenderObjectTraits) -> RenderStageMask {
+        var mask = RenderStageMask.empty
+        for stage in stages where stage.draws != .None && traits.contains(stage.draws) {
+            mask = mask | stage.mask
+        }
+
+        return mask
+    }
+
+    /// Says where the scene is seen from, in this frame and until it is said
+    /// again, and gives each view its index.
+    public fn setViews(_ views: RenderView[]) {
+        for view in self.views {
+            view.index = -1
+        }
+
+        self.views = views
+        viewData.ensureCapacity(views.count)
+        for (index, view) in views.enumerated() {
+            precondition(view.index < 0, "the view '\(view.name)' is there twice")
+            view.index = index
+            viewData.clear(index)
+        }
+    }
+
+    // ---- A frame ---------------------------------------------------------
+
+    /// Runs a frame up to where it is recorded: extracts, culls, prepares and
+    /// sorts. Each needs what the one before it made.
+    public fn draw() throws {
+        try extract()
+        cull()
+        try prepare()
+        sort()
+    }
+
+    /// Has the features copy what changed.
+    public fn extract() throws {
+        for feature in features {
+            try feature.extract(self)
+            for part in feature.subFeatures {
+                try part.extract(self)
+            }
+        }
+    }
+
+    /// Works out what each view sees.
+    public fn cull() {
+        visibility.cull(objects, views, threads: threads(for: objects.count))
+    }
+
+    /// Has the features work out what the visible need.
+    public fn prepare() throws {
+        for feature in features {
+            try feature.prepare(self)
+            for part in feature.subFeatures {
+                try part.prepare(self)
+            }
+        }
+    }
+
+    /// Puts what each view sees in the order of each of its stages.
+    public fn sort() {
+        let groups = stages.map { stage in
+            features.map { groups(of: $0, in: stage) }
+        }
+
+        let needed = views.count * stages.count
+        while lists.count < needed {
+            lists.append(RenderNodeList())
+        }
+
+        for view in views {
+            let words = visibility.words(of: view.index)
+            for stage in stages {
+                let list = view.index * stages.count + stage.index
+                let isDrawn = view.stages.contains(stage.index)
+                lists[list].mask = stage.mask
+                lists[list].mode = stage.sortMode
+                lists[list].position = view.position
+                lists[list].words = isDrawn ? words : []
+                lists[list].groups = groups[stage.index]
+            }
+        }
+
+        let all = objects.all
+        lists.parallelModify(degree: threads(for: objects.count)) { list in
+            list.collect(from: all)
+            list.sort()
+            // Held no longer, or the next frame's writes would copy them.
+            list.words = []
+            list.groups = []
+        }
+    }
+
+    /// What a view draws in a stage, in order, as `sort` left it.
+    public fn nodes(_ view: RenderView, _ stage: RenderStage) -> RenderNode[:] {
+        precondition(view.index >= 0 && view.index < views.count && views[view.index] === view, "the view '\(view.name)' is not one of the frame's")
+        precondition(stage.index >= 0 && stage.index < stages.count && stages[stage.index] === stage, "the stage '\(stage.name)' is another renderer's")
+        let list = view.index * stages.count + stage.index
+        return list < lists.count ? lists[list].nodes[0...] : []
+    }
+
+    /// Records a stage of a view, in a pass already begun: each feature is
+    /// given its objects, a run at a time.
+    ///
+    /// The runs keep the stage's order. To gather each feature's would save
+    /// calls, and draw what is blended in the wrong order.
+    public fn record(_ view: RenderView, _ stage: RenderStage, _ context: RenderDrawContext) throws {
+        let nodes = nodes(view, stage)
+        context.view = view
+        context.stage = stage
+        defer {
+            context.view = none
+            context.stage = none
+            context.variant = none
+        }
+
+        var start = 0
+        while start < nodes.count {
+            let index = objects.all[nodes[start].object.index].feature
+            var end = start + 1
+            while end < nodes.count && objects.all[nodes[end].object.index].feature == index {
+                end += 1
+            }
+
+            // An object of no feature is culled and sorted, and drawn by none.
+            if Int(index) < features.count {
+                try features[Int(index)].draw(self, context, nodes[start..<end])
+            }
+
+            start = end
+        }
+    }
+
+    fn threads(for count: Int) -> Int => count < RenderSystem.few ? 1 : threads
+
+    fn groups(of feature: RootRenderFeature, in stage: RenderStage) -> U32[]? {
+        guard let key = feature.sortGroups(in: stage) else {
+            return none
+        }
+
+        return objects.data[key].values
+    }
+}

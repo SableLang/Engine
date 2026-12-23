@@ -1,0 +1,137 @@
+module RenderSetupTests
+
+import Platform.Graphics.Null
+import Rendering
+import Sable.Testing
+import TestScenes
+
+let tint: RenderSlot<F32> = RenderSlot("tint")
+let label: RenderSlot<String> = RenderSlot("label")
+
+// A package that does what the test says.
+struct TestPackage: RenderPackage {
+    let name: String
+    let registering: (RenderSetup) throws(FrameError) -> Void
+
+    init(_ name: String, _ registering: @escaping (RenderSetup) throws(FrameError) -> Void) {
+        self.name = name
+        self.registering = registering
+    }
+
+    fn register(in setup: RenderSetup) throws(FrameError) { try registering(setup) }
+}
+
+fn setup(_ packages: (any RenderPackage)[]) throws(FrameError) -> RenderSetup => try RenderSetup(NullDevice(), packages)
+
+@test
+fn withNoPackagesThereIsARenderer() throws {
+    let setup = try setup([])
+    expect(setup.system.features.isEmpty && setup.system.stages.isEmpty)
+    expect(setup.value(of: tint) == none)
+    expect(setup.system.visibility is FrustumVisibilityGroup)
+}
+
+@test
+fn packagesRegisterInTheProgramsOrder() throws {
+    let water = TestPackage("water") { setup throws(FrameError) in
+        _ = try setup.stage("Water", .BackToFront, draws: .Transparent)
+        setup.add(RootRenderFeature("Water"))
+        _ = setup.objects.register(0)
+    }
+
+    let terrain = TestPackage("terrain") { setup throws(FrameError) in
+        _ = try setup.stage("Terrain", draws: .Opaque)
+        setup.add(RootRenderFeature("Terrain"))
+        _ = setup.views.register(0)
+    }
+
+    let one = try setup([water, terrain])
+    expect(one.packages.map { $0.name } == ["water", "terrain"])
+    expect(one.system.features.map { $0.name } == ["Water", "Terrain"])
+    expect(one.system.stages.map { $0.name } == ["Water", "Terrain"])
+    expect(one.system.objects.data.count == 1 && one.system.viewData.count == 1)
+    expect(try setup([terrain, water]).system.stages.map { $0.name } == ["Terrain", "Water"])
+    // Extraction, which knows of neither, fills the stage.
+    expect(one.system.stages(for: .Opaque) == one.system.stage(named: "Terrain")!.mask)
+}
+
+@test
+fn aSlotIsReadWhicheverPackageCameFirst() throws {
+    let filling = TestPackage("filling") { setup throws(FrameError) in
+        try setup.fill(tint, 0.5)
+        try setup.fill(label, "half")
+    }
+
+    let other = TestPackage("other") { _ throws(FrameError) in }
+    for packages in [[filling, other], [other, filling]] {
+        let setup = try setup(packages.map { $0 as any RenderPackage })
+        expect(setup.value(of: tint) == 0.5)
+        expect(setup.value(of: label) == "half")
+        // One of the same name and type is another slot.
+        expect(setup.value(of: RenderSlot<F32>("tint")) == none)
+    }
+}
+
+@test
+fn aSlotIsNotReadWhilePackagesRegister() {
+    let early = TestPackage("early") { setup throws(FrameError) in _ = setup.value(of: tint) }
+    expectPanic("'early' read the slot 'tint'") { _ = try! setup([early]) }
+}
+
+@test
+fn twoOfAThingAreAnErrorThatNamesBoth() {
+    let red = TestPackage("red") { setup throws(FrameError) in
+        try setup.fill(tint, 1)
+        _ = try setup.stage("Outline")
+    }
+
+    let blue = TestPackage("blue") { setup throws(FrameError) in try setup.fill(tint, 0) }
+    let green = TestPackage("green") { setup throws(FrameError) in _ = try setup.stage("Outline") }
+    let slot = expectThrows(FrameError.self) { _ = try setup([red, blue]) }
+    expect(slot == .SlotTaken(slot: "tint", by: "red", and: "blue"))
+    let stage = expectThrows(FrameError.self) { _ = try setup([red, green]) }
+    expect(stage?.description() == "the stage 'Outline' is added by red and by green")
+    let package = expectThrows(FrameError.self) { _ = try setup([green, green]) }
+    expect(package?.description() == "the package 'green' is listed twice")
+}
+
+@test
+fn whatAPackageThrowsIsThrown() {
+    let ray = TestPackage("rays") { _ throws(FrameError) in
+        throw .Failed(package: "rays", reason: "the device traces none")
+    }
+
+    let error = expectThrows(FrameError.self) { _ = try setup([ray]) }
+    expect(error?.description() == "the package 'rays' cannot be used: the device traces none")
+}
+
+// Sees every object, as a stand-in for what culls on the GPU.
+final class AllVisible: VisibilityGroup {
+    var viewCount: Int = 0
+    var bits: U64[] = []
+
+    fn words(of _view: Int) -> U64[:] => bits[0...]
+
+    fn hide(_ _object: RenderObjectId, in _view: Int) { }
+
+    fn cull(_ store: RenderObjectStore, _ views: RenderView[], threads _threads: Int) {
+        viewCount = views.count
+        bits = U64[](repeating: .max, count: store.count / 64)
+        bits.append((1 << U64(store.count % 64)) - 1)
+    }
+}
+
+@test
+fn aPackageReplacesWhatCulls() throws {
+    let culling = TestPackage("gpu-culling") { setup throws(FrameError) in try setup.fill(RenderSlots.visibility, AllVisible()) }
+    let system = try setup([culling]).system
+    let opaque = system.add(RenderStage("Opaque"))
+    for z in 1...70 {
+        _ = system.objects.add(at(-F32(z)))
+    }
+
+    let main = camera()
+    system.setViews([main])
+    try system.draw()
+    expect(system.nodes(main, opaque).count == 70)
+}
