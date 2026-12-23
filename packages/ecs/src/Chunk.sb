@@ -1,0 +1,128 @@
+module Ecs
+
+/// A run of an archetype's entities, with each of their components side by
+/// side: what a system goes through. Given to a query's body, and of no use
+/// after it.
+///
+/// ```sable
+/// @component
+/// struct Speed { var value: F32 }
+///
+/// var world = World()
+/// _ = world.create(Speed(value: 1))
+/// _ = world.create(Speed(value: 2))
+/// let moving = QueryDescription().withAll(Speed.self)
+/// world.forEachChunk(moving) { chunk in
+///     var speeds = chunk.mutableValues(Speed.self)
+///     for i in 0..<speeds.count {
+///         speeds[i].value *= 2
+///     }
+/// }
+///
+/// var total: F32 = 0
+/// world.forEachChunk(moving) { chunk in
+///     for speed in chunk.values(Speed.self) {
+///         total += speed.value
+///     }
+/// }
+///
+/// assert(total == 6)
+/// ```
+public struct Chunk {
+    /// Its place among the chunks the loop goes through, from 0: the same for
+    /// the same world and query, whatever thread has it.
+    public let index: Int
+
+    let storage: ChunkStorage
+
+    // The version its writes are marked with: the world's.
+    let version: U32
+
+    // Whether other threads go through the world's other chunks meanwhile.
+    let isShared: Bool
+
+    @inline(always)
+    init(_ storage: ChunkStorage, _ version: U32, index: Int, isShared: Bool = false) {
+        self.storage = storage
+        self.version = version
+        self.index = index
+        self.isShared = isShared
+    }
+
+    /// The components every entity in it has.
+    public var signature: ComponentSignature => storage.layout.signature
+
+    /// How many entities it holds.
+    public var count: Int => storage.count
+
+    /// Its entities.
+    public var entities: Entity[:] => storage.lend(Entity.self, 0)
+
+    /// A component's values side by side, an entity each, to read. They stay
+    /// as they are now, whatever is written after. Of a component that holds
+    /// references, they are copied out of the world's store.
+    @inline(always)
+    public fn values<T: Component>(_ type: T.Type) -> T[:] {
+        let column = required(type)
+        if let store = managedStore(type, column) {
+            return storage.managedValues(type, column, store)[0...]
+        }
+
+        return storage.lend(type, column)
+    }
+
+    /// A component's values side by side, to change, marked changed. Nothing
+    /// else reaches them while they are held. Those of a component that holds
+    /// references are copied out and back, and cannot be changed so on several
+    /// threads, as they are the world's.
+    @inline(always)
+    public fn mutableValues<T: Component>(_ type: T.Type) -> MutableValues<T> {
+        let column = required(type)
+        if let store = managedStore(type, column) {
+            return MutableValues(openManaged(type, column, store), storage, column, store)
+        }
+
+        return MutableValues(storage.open(type, column, version), storage, column, none)
+    }
+
+    fn openManaged<T: Component>(_ type: T.Type, _ column: Int, _ store: ManagedStore<T>) -> Column<T> {
+        if isShared {
+            fatalError("\(type) holds references, so several threads cannot change it: record the change in a command buffer")
+        }
+
+        return storage.openManaged(type, column, version, store)
+    }
+
+    @inline(always)
+    fn managedStore<T: Component>(_ type: T.Type, _ column: Int) -> ManagedStore<T>? => ComponentType.isManaged(type) ? storage.layout.stores[column] as? ManagedStore<T> : none
+
+    /// Whether any entity's value of the component may have changed after the
+    /// version. False for a component the chunk has no column of.
+    public fn hasChanged(_ type: Type, since version: U32) -> Bool {
+        guard let component = signature.component(type) else {
+            return false
+        }
+
+        let column = storage.address.column(of: component.id)
+        return column > 0 && storage.version(column) > version
+    }
+
+    @inline(always)
+    fn required<T: Component>(_ type: T.Type) -> Int {
+        let column = storage.address.column(of: T.componentId)
+        if column <= 0 {
+            refuse(type)
+        }
+
+        return column
+    }
+
+    @inline(never)
+    fn refuse(_ type: Type) -> Never {
+        if signature.contains(type) {
+            fatalError("\(type.name) is a tag and has no values: every entity of this chunk has it")
+        }
+
+        fatalError("this chunk's archetype \(signature.debugDescription()) has no \(type.name): a query that uses it has to require it, with 'withAll'")
+    }
+}

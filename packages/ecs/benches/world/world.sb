@@ -1,0 +1,176 @@
+module WorldBench
+
+// Against Vixen's EcsBenchmarks, of 1,000 and of 100,000 entities: Vixen at
+// 7d70c4fcb by BenchmarkDotNet's short job, in process, and then this, on one
+// M1 Max with other work going on, so a few hundredths either way mean nothing.
+//
+//                       Vixen                  here
+//   a loop, by query    493 ns    53.9 µs      372 ns    49.2 µs
+//   a loop, by chunk    427 ns    51.4 µs      387 ns    55.3 µs
+//   read                6.92 µs   725 µs       1.71 µs   195 µs
+//   set                 7.36 µs   765 µs       5.75 µs   580 µs
+//   create              52.2 µs   8.18 ms      43.6 µs   4.26 ms
+//   add, then remove    127 µs    13.7 ms      72.5 µs   7.06 ms
+//
+// Creating 100,000 is of an earlier run of Vixen's, the last having varied by
+// a fifth. Loops allocate nothing.
+//
+// A loop over 100,000 reads 2.4 MB, more than any L1 cache has, and is held to
+// what memory gives: the same sum over the same bytes in pieces of a chunk's
+// size with nothing else to do takes 44 µs, and with no pieces 36 µs. Chunks
+// of 16 KB fit in L1 and cost little of that; of 64 KB they would gain 5 %.
+//
+// 'iterateParallel' is slower than one thread: adding two numbers is too
+// little work to share out, and says what sharing it costs.
+
+import Ecs
+import Sable.Testing
+
+@component
+struct Position { var x: F32; var y: F32; var z: F32 }
+
+@component
+struct Velocity { var x: F32; var y: F32; var z: F32 }
+
+@component
+struct Health { var value: I32 }
+
+@component
+struct Frozen { }
+
+@component
+struct Mover { var speed: F32; var isOn: Bool }
+
+@query
+struct Moving { var position: Position; let velocity: Velocity }
+
+@query
+struct Two { var position: Position; var health: Health; let velocity: Velocity }
+
+@query
+struct Movers { var position: Position; let mover: Mover }
+
+final class Filled {
+    var world: World = World("benchmark")
+    var entities: Entity[] = []
+
+    init(_ count: Int, withMovers: Bool = false) {
+        if withMovers {
+            for _ in 0..<count {
+                entities.append(world.create(Position(x: 0, y: 0, z: 0), Mover(speed: 1, isOn: true)))
+            }
+
+            return
+        }
+
+        for i in 0..<count {
+            entities.append(world.create(Position(x: 0, y: 0, z: 0), Velocity(x: 1, y: 0, z: 0), Health(value: I32(i))))
+        }
+    }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn iterateQuery(_ b: Bencher, _ count: Int) {
+    let filled = Filled(count)
+    b.iterate { Moving.forEach(in: &filled.world) { p, v in p.x += v.x } }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn iterateParallel(_ b: Bencher, _ count: Int) {
+    let filled = Filled(count)
+    b.iterate { Moving.parallelForEach(in: &filled.world) { p, v in p.x += v.x } }
+}
+
+fn integrate(_ positions: inout Position[:], _ velocities: Velocity[:], _ count: Int) {
+    guard positions.count >= count && velocities.count >= count else { return }
+    for i in 0..<count {
+        var position = positions[i]
+        position.x += velocities[i].x
+        positions[i] = position
+    }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn iterateChunks(_ b: Bencher, _ count: Int) {
+    let filled = Filled(count)
+    let moving = QueryDescription().withAll(Position.self, Velocity.self)
+    b.iterate {
+        filled.world.forEachChunk(moving) { chunk in
+            let velocities = chunk.values(Velocity.self)
+            var positions = chunk.mutableValues(Position.self)
+            integrate(&positions.column.values, velocities, chunk.count)
+        }
+    }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn iterateTwoChanged(_ b: Bencher, _ count: Int) {
+    let filled = Filled(count)
+    b.iterate { Two.forEach(in: &filled.world) { p, h, v in
+        p.x += v.x
+        // Wrapping, as C# adds: a check of each sum is not the loop's to pay for.
+        h.value &+= 1
+    } }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn iterateNotPlain(_ b: Bencher, _ count: Int) {
+    let filled = Filled(count, withMovers: true)
+    b.iterate { Movers.forEach(in: &filled.world) { p, m in p.x += m.speed } }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn read(_ b: Bencher, _ count: Int) {
+    let filled = Filled(count)
+    b.iterate {
+        var total: F32 = 0
+        for entity in filled.entities {
+            total += filled.world.read(Position.self, of: entity).x
+        }
+
+        return total
+    }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn set(_ b: Bencher, _ count: Int) {
+    let filled = Filled(count)
+    b.iterate {
+        for entity in filled.entities {
+            filled.world.set(Position(x: 1, y: 2, z: 3), on: entity)
+        }
+    }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn modify(_ b: Bencher, _ count: Int) {
+    let filled = Filled(count)
+    b.iterate {
+        for entity in filled.entities {
+            filled.world.modify(Position.self, of: entity) { $0.x += 1 }
+        }
+    }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn create(_ b: Bencher, _ count: Int) {
+    b.iterate {
+        var fresh = World("create")
+        for i in 0..<count {
+            _ = fresh.create(Position(x: 0, y: 0, z: 0), Velocity(x: 1, y: 0, z: 0), Health(value: I32(i)))
+        }
+
+        return fresh.entityCount
+    }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn addThenRemove(_ b: Bencher, _ count: Int) {
+    let filled = Filled(count)
+    b.iterate {
+        for entity in filled.entities {
+            filled.world.add(Frozen(), to: entity)
+            filled.world.remove(Frozen.self, from: entity)
+        }
+    }
+}

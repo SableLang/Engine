@@ -1,0 +1,266 @@
+module Ecs
+
+// A chunk's rows: a run of bytes a column, always packed. What is past the
+// last row is of rows since gone, so one that is added is cleared, but where
+// it is written whole at once.
+//
+// `Sable.Collections.Archetypes` has a block much like it, which finds a
+// column by its type at every access, and gives no slice of a component with
+// a Bool or an enum in it. Here a column is known by its place, and the
+// addresses of the columns are kept beside them.
+final class ChunkStorage {
+    let layout: ChunkLayout
+    let columns: (any AnyColumn)[]
+
+    // Where its head is, and the columns' after it.
+    let address: ChunkAddress
+    let heads: RawPtr<ColumnHead>
+
+    // The columns again, each to be loaded as the type it has: a cast to it
+    // would look the type up, a chunk at a time, in every loop.
+    let objects: RawPtr<Int>
+    var count: Int => address.count
+
+    init(_ layout: ChunkLayout, archetype: Int, index: Int) {
+        self.layout = layout
+        var made: (any AnyColumn)[] = []
+        for make in layout.makers {
+            made.append(make(layout.capacity))
+        }
+
+        columns = made
+        unsafe {
+            let block = NativeMemory.allocate(byteCount: ChunkAddress.headSize + made.count * MemoryLayout<ColumnHead>.stride)
+            block.cast(to: ChunkHead.self).initialize(to: ChunkHead(table: layout.table.address, limit: I32(layout.limit), columns: I32(made.count), count: 0, widths: layout.widths.address, archetype: I32(archetype), index: I32(index)))
+            address = ChunkAddress(address: block.address)
+            heads = address.columnHead(0)
+            objects = .allocate(count: made.count)
+            for i in 0..<made.count {
+                heads.initialize(to: ColumnHead(start: made[i].ownedStart(), version: 0, isLent: false, isOpen: false), at: i)
+                made[i].keep(at: (objects + i).address)
+            }
+        }
+    }
+
+    deinit {
+        unsafe {
+            for i in 0..<columns.count {
+                columns[i].letGo(at: (objects + i).address)
+            }
+
+            objects.deallocate()
+            RawPtr<U8>(address: address.address).deallocate()
+        }
+    }
+
+    // ---- Rows -------------------------------------------------------------
+
+    // Copies one column of a row from a column of another chunk.
+    @inline(always)
+    fn copy(column: Int, at target: Int, from source: ChunkStorage, column sourceColumn: Int, at row: Int) {
+        let stride = layout.strides[column]
+        copyBytes(source.start(sourceColumn) + row * stride, writable(column) + target * stride, stride)
+    }
+
+    // ---- Values -----------------------------------------------------------
+
+    @inline(always)
+    fn read<T>(_ type: T.Type, _ column: Int, _ row: Int) -> T {
+        unsafe {
+            return place(type, start(column), row).load()
+        }
+    }
+
+    // Stores a value without marking it.
+    @inline(always)
+    fn store<T>(_ value: T, _ column: Int, _ row: Int) {
+        unsafe {
+            place(T.self, writable(column), row).store(value)
+        }
+    }
+
+    @inline(always)
+    fn start(_ column: Int) -> Int {
+        unsafe {
+            return heads.load(at: column).start
+        }
+    }
+
+    // Where a column may be written: its own bytes, whoever holds a slice.
+    @inline(always)
+    fn writable(_ column: Int) -> Int {
+        unsafe {
+            let head = heads.load(at: column)
+            return head.isLent || head.isOpen ? makeWritable(column) : head.start
+        }
+    }
+
+    @inline(never)
+    fn makeWritable(_ column: Int) -> Int {
+        unsafe {
+            var head = heads.load(at: column)
+            if head.isOpen {
+                refuseOpen(column)
+            }
+
+            head.start = columns[column].ownedStart()
+            head.isLent = false
+            heads.store(head, at: column)
+            return head.start
+        }
+    }
+
+    // A column's values, for a slice: they are copied before they are written
+    // again, if the slice is still held then.
+    @inline(always)
+    fn lend<T>(_ type: T.Type, _ column: Int) -> T[:] {
+        unsafe {
+            var head = heads.load(at: column)
+            if head.isOpen {
+                refuseOpen(column)
+            }
+
+            if !head.isLent {
+                head.isLent = true
+                heads.store(head, at: column)
+            }
+        }
+
+        return typed(type, column).values[0..<count]
+    }
+
+    // Gives a column to be changed where it is, and marks it. Nothing else
+    // reaches it until it is closed.
+    @inline(always)
+    fn open<T>(_ type: T.Type, _ column: Int, _ version: U32) -> Column<T> {
+        markOpen(column, version)
+        return typed(type, column)
+    }
+
+    @inline(always)
+    fn close<T>(_ column: Int, _ held: Column<T>) {
+        if held.values.count != held.capacity {
+            refuseLength(column, held.values.count)
+        }
+
+        unsafe {
+            // Where the values lie may have changed, and whoever changed them
+            // may have kept them: both are looked at before the next write.
+            var head = heads.load(at: column)
+            head.isOpen = false
+            head.isLent = true
+            heads.store(head, at: column)
+        }
+    }
+
+    @inline(always)
+    fn markOpen(_ column: Int, _ version: U32) {
+        unsafe {
+            var head = heads.load(at: column)
+            if head.isOpen {
+                refuseOpen(column)
+            }
+
+            head.version = version
+            head.isOpen = true
+            heads.store(head, at: column)
+        }
+    }
+
+    // As 'open' and 'close', for a component that has references: its values
+    // are copied out of the world's store, and back.
+    fn openManaged<T: Component>(_ type: T.Type, _ column: Int, _ version: U32, _ store: ManagedStore<T>) -> Column<T> {
+        let values = managedValues(type, column, store)
+        markOpen(column, version)
+        return Column(values)
+    }
+
+    fn closeManaged<T: Component>(_ column: Int, _ values: T[], _ store: ManagedStore<T>) {
+        if values.count != count {
+            refuseLength(column, values.count)
+        }
+
+        for (row, slot) in typed(I32.self, column).values[0..<count].enumerated() {
+            store.set(values[row], at: slot)
+        }
+
+        unsafe {
+            var head = heads.load(at: column)
+            head.isOpen = false
+            heads.store(head, at: column)
+        }
+    }
+
+    // The values of a component that has references, each entity's having one.
+    fn managedValues<T: Component>(_ type: T.Type, _ column: Int, _ store: ManagedStore<T>) -> T[] {
+        var values: T[] = []
+        for (row, slot) in lend(I32.self, column).enumerated() {
+            guard let value = store.value(at: slot) else {
+                fatalError("\(read(Entity.self, 0, row))'s \(type) was never given a value")
+            }
+
+            values.append(value)
+        }
+
+        return values
+    }
+
+    @inline(always)
+    fn typed<T>(_ type: T.Type, _ column: Int) -> Column<T> {
+        unsafe {
+            return RawPtr<Column<T>>(address: (objects + column).address).load()
+        }
+    }
+
+    @inline(never)
+    fn refuseLength(_ column: Int, _ length: Int) -> Never => fatalError("the values of \(layout.types[column].name) lent to a loop changed in number: it left \(length)")
+
+    @inline(never)
+    fn refuseOpen(_ column: Int) -> Never => fatalError("\(layout.types[column].name) is being changed by a loop over this chunk: reach it by what the loop is given")
+
+    // ---- Versions ---------------------------------------------------------
+
+    @inline(always)
+    fn version(_ column: Int) -> U32 {
+        unsafe {
+            return heads.load(at: column).version
+        }
+    }
+
+    @inline(always)
+    fn mark(_ column: Int, _ version: U32) {
+        unsafe {
+            var head = heads.load(at: column)
+            head.version = version
+            heads.store(head, at: column)
+        }
+    }
+}
+
+// A row's place in a column: the row was checked, so nothing here overflows,
+// and a loop is kept free of a check of it.
+@inline(always)
+fn place<T>(_ type: T.Type, _ start: Int, _ row: Int) -> RawPtr<T> => RawPtr(address: start &+ row &* MemoryLayout<T>.stride)
+
+// Copies a value's bytes. Most values are small, and a call costs more than
+// the copy of one of those does.
+@inline(always)
+fn copyBytes(_ from: Int, _ to: Int, _ count: Int) {
+    unsafe {
+        if count == 12 {
+            RawPtr<U64>(address: to).store(RawPtr<U64>(address: from).load())
+            RawPtr<U32>(address: to &+ 8).store(RawPtr<U32>(address: from &+ 8).load())
+        } else if count == 4 {
+            RawPtr<U32>(address: to).store(RawPtr<U32>(address: from).load())
+        } else if count == 8 {
+            RawPtr<U64>(address: to).store(RawPtr<U64>(address: from).load())
+        } else if count == 16 {
+            let first = RawPtr<U64>(address: from).load()
+            let second = RawPtr<U64>(address: from &+ 8).load()
+            RawPtr<U64>(address: to).store(first)
+            RawPtr<U64>(address: to &+ 8).store(second)
+        } else {
+            NativeMemory.copy(from: RawPtr<U8>(address: from), to: RawPtr<U8>(address: to), byteCount: count)
+        }
+    }
+}

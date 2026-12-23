@@ -11,6 +11,10 @@ thresholds of AGENTS.md: 85% of lines and 70% of branches. Each is held to
 them alone, so that a well tested package does not hide another. Exit status 1
 when one is below a threshold, 0 otherwise.
 
+What a generator wrote (target/generated/) is left out: it is of no package's
+files, much of it is of the tests' own types, and a generator is held to its
+snapshots.
+
 'sable test --coverage' writes no report when no package it tested has code.
 That passes only while no package has any: once one does, a missing report is
 a failure.
@@ -41,11 +45,15 @@ def main():
         return 0
 
     packages = {}
-    totals = None
+    totals = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         record, _, value = line.partition(":")
         if record == "SF":
-            found = re.search(r"(?:^|/)packages/([^/]+)/", value.replace("\\", "/"))
+            source = value.replace("\\", "/")
+            if re.search(r"(?:^|/)target/generated/", source):
+                totals = {}
+                continue
+            found = re.search(r"(?:^|/)packages/([^/]+)/", source)
             if not found:
                 print(f"{value} is in no package")
                 return 1

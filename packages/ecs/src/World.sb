@@ -1,0 +1,818 @@
+module Ecs
+
+import Sable.Collections
+import Sable.Concurrency
+
+/// Everything that exists: the entities, the archetypes their components are
+/// in, and the version by which a system skips what has not changed.
+///
+/// A world has one owner, and is lent to what works on it. What goes through
+/// its entities takes it `inout`, so making, destroying, adding or removing in
+/// the middle is refused when it is compiled (S3062); such changes are written
+/// to a `CommandBuffer` and played back after.
+///
+/// A handle that is stale or of another world, and a component an entity does
+/// not have, are mistakes in the program, and stop it. Ask `isAlive`, `has` or
+/// `find` where they may be expected.
+///
+/// ```sable
+/// @component
+/// struct Position { var x: F32; var y: F32 }
+///
+/// @component
+/// struct Velocity { var x: F32; var y: F32 }
+///
+/// var world = World()
+/// let entity = world.create(Position(x: 1, y: 2))
+/// world.add(Velocity(x: 3, y: 4), to: entity)
+/// world.modify(Position.self, of: entity) { $0.x += 10 }
+/// assert(world.read(Position.self, of: entity).x == 11)
+/// assert(world.find(Velocity.self, of: entity)?.y == 4)
+/// world.destroy(entity)
+/// assert(world.entityCount == 0)
+/// ```
+@noncopy
+public struct World {
+    // Where each entity is, by its slot; slot 0 is never used.
+    var slots: EntitySlot[] = [EntitySlot()]
+    var freeSlots: I32[] = []
+
+    // The next slot never used.
+    var nextSlot: Int = 1
+
+    var stored: Archetype[] = []
+    var bySignature: [ComponentSignature: Int] = [:]
+
+    // What matched each description, for as long as anyone has it.
+    var queries: WeakKeyDictionary<QueryDescription, Query> = WeakKeyDictionary()
+    var stores: [Type: any AnyManagedStore] = [:]
+    var observers: ((World, WorldEvent) -> Void)[] = []
+
+    /// The world's number, which every handle to an entity of it has.
+    public let id: U32
+
+    /// What it is called, in messages.
+    public let name: String
+
+    /// How many entities there are.
+    public private(set) var entityCount: Int = 0
+
+    /// The version changes are marked with now.
+    public private(set) var version: U32 = 1
+
+    static let nextId: Atomic<U32> = Atomic(1)
+
+    /// An empty world.
+    public init(_ name: String = "World") {
+        self.name = name
+        id = World.nextId.add(1)
+        _ = archetypeIndex(of: .empty)
+    }
+
+    /// Every archetype an entity has needed so far.
+    public var archetypes: Archetype[:] => stored
+
+    /// The archetype of entities with no component.
+    public var emptyArchetype: Archetype => stored[0]
+
+    /// Moves the version on, and gives it: a system's turn's.
+    public mutating fn advanceVersion() -> U32 {
+        version += 1
+        return version
+    }
+
+    /// Has the observer told of what happens, in the order it happens, given
+    /// the world to read. It costs a check of each change while there is none.
+    public mutating fn observe(_ observer: @escaping (World, WorldEvent) -> Void) {
+        observers.append(observer)
+    }
+
+    // ---- Entities ---------------------------------------------------------
+
+    /// Makes an entity with no component.
+    public mutating fn create() -> Entity {
+        let entity = allocate(0, isGiven: false)
+        raiseCreated(entity)
+        return entity
+    }
+
+    /// Makes an entity with a component.
+    public mutating fn create<A: Component>(_ a: A) -> Entity {
+        var archetype = 0
+        archetype = edge(of: archetype, adding: A.self).target
+        let entity = allocate(archetype, isGiven: true)
+        put(a, on: entity)
+        raiseCreated(entity)
+        return entity
+    }
+
+    /// Makes an entity with two components.
+    public mutating fn create<A: Component, B: Component>(_ a: A, _ b: B) -> Entity {
+        var archetype = 0
+        archetype = edge(of: archetype, adding: A.self).target
+        archetype = edge(of: archetype, adding: B.self).target
+        let entity = allocate(archetype, isGiven: true)
+        put(a, on: entity)
+        put(b, on: entity)
+        raiseCreated(entity)
+        return entity
+    }
+
+    /// Makes an entity with three components.
+    public mutating fn create<A: Component, B: Component, C: Component>(_ a: A, _ b: B, _ c: C) -> Entity {
+        var archetype = 0
+        archetype = edge(of: archetype, adding: A.self).target
+        archetype = edge(of: archetype, adding: B.self).target
+        archetype = edge(of: archetype, adding: C.self).target
+        let entity = allocate(archetype, isGiven: true)
+        put(a, on: entity)
+        put(b, on: entity)
+        put(c, on: entity)
+        raiseCreated(entity)
+        return entity
+    }
+
+    /// Makes an entity with four components.
+    public mutating fn create<A: Component, B: Component, C: Component, D: Component>(_ a: A, _ b: B, _ c: C, _ d: D) -> Entity {
+        var archetype = 0
+        archetype = edge(of: archetype, adding: A.self).target
+        archetype = edge(of: archetype, adding: B.self).target
+        archetype = edge(of: archetype, adding: C.self).target
+        archetype = edge(of: archetype, adding: D.self).target
+        let entity = allocate(archetype, isGiven: true)
+        put(a, on: entity)
+        put(b, on: entity)
+        put(c, on: entity)
+        put(d, on: entity)
+        raiseCreated(entity)
+        return entity
+    }
+
+    /// Makes an entity of the archetype. Its components' bytes are zero, and
+    /// those with references have no value until they are set.
+    public mutating fn create(in archetype: Archetype) -> Entity {
+        check(archetype)
+        let entity = allocate(archetype.index, isGiven: false)
+        raiseCreated(entity)
+        return entity
+    }
+
+    /// Whether the handle names an entity of this world that is there.
+    public fn isAlive(_ entity: Entity) -> Bool {
+        let slot = Int(entity.id)
+        return entity.worldId == id && slot > 0 && slot < nextSlot && !slots[slot].chunk.isNone && slots[slot].version == entity.version
+    }
+
+    /// Destroys an entity. Its handle names nothing from now on.
+    public mutating fn destroy(_ entity: Entity) {
+        let place = live(entity)
+        let head = place.chunk.head
+        let archetype = stored[Int(head.archetype)]
+        raiseDestroying(entity)
+        archetype.releaseManaged(Int(head.index), Int(place.row))
+        removeRow(archetype, place.chunk, Int(place.row))
+        let slot = Int(entity.id)
+        slots[slot].chunk = ChunkAddress(address: 0)
+        slots[slot].version += 1
+        freeSlots.append(entity.id)
+        entityCount -= 1
+    }
+
+    /// Whether a destroyed entity can be brought back with the handle it had:
+    /// not once its slot has been used again.
+    public fn canRecreate(_ entity: Entity) -> Bool {
+        let slot = Int(entity.id)
+        return entity.worldId == id && slot > 0 && slot < nextSlot && slots[slot].chunk.isNone && slots[slot].version == entity.version + 1
+    }
+
+    /// Brings a destroyed entity back with the handle it had, for an undo, and
+    /// gives whether it could. Its components are as `create(in:)` leaves them.
+    public mutating fn recreate(_ entity: Entity, in archetype: Archetype) -> Bool {
+        check(archetype)
+        guard canRecreate(entity), let place = freeSlots.lastIndex(of: entity.id) else {
+            return false
+        }
+
+        freeSlots.remove(at: place)
+        slots[Int(entity.id)].version = entity.version
+        fill(entity, archetype.index, isGiven: false)
+        raiseCreated(entity)
+        return true
+    }
+
+    /// Destroys every entity.
+    public mutating fn clear() {
+        raiseClearing()
+        for archetype in stored {
+            archetype.removeAll()
+        }
+
+        for (_, store) in stores {
+            store.removeAll()
+        }
+
+        for slot in 1..<nextSlot {
+            if !slots[slot].chunk.isNone {
+                slots[slot].chunk = ChunkAddress(address: 0)
+                slots[slot].version += 1
+            }
+        }
+
+        freeSlots.removeAll()
+        nextSlot = 1
+        entityCount = 0
+    }
+
+    // ---- Components -------------------------------------------------------
+
+    /// The archetype an entity is in.
+    public fn archetype(of entity: Entity) -> Archetype => stored[Int(live(entity).chunk.head.archetype)]
+
+    /// The archetype of the components, made if no entity has needed it.
+    public mutating fn archetype(with components: ComponentType...) -> Archetype {
+        // Found first: finding it may make it, and the list longer.
+        let index = archetypeIndex(of: ComponentSignature(components))
+        return stored[index]
+    }
+
+    /// Whether an entity has the component.
+    public fn has<T: Component>(_ type: T.Type, on entity: Entity) -> Bool => live(entity).chunk.column(of: T.componentId) != 0
+
+    /// An entity's component, which it must have.
+    @inline(always)
+    public fn read<T: Component>(_ type: T.Type, of entity: Entity) -> T {
+        if let value = find(type, of: entity) {
+            return value
+        }
+
+        refuse(type, entity)
+    }
+
+    /// An entity's component, or none if it does not have it or it was never
+    /// given a value.
+    @inline(always)
+    public fn find<T: Component>(_ type: T.Type, of entity: Entity) -> T? {
+        let place = live(entity)
+        let column = place.chunk.column(of: T.componentId)
+        if column <= 0 {
+            return none
+        }
+
+        if ComponentType.isManaged(type) {
+            return (stored[Int(place.chunk.head.archetype)].layout.stores[column] as? ManagedStore<T>)?.value(at: place.chunk.read(I32.self, column, Int(place.row)))
+        }
+
+        return place.chunk.read(type, column, Int(place.row))
+    }
+
+    /// Stores a component an entity has already, and marks it changed.
+    @inline(always)
+    public mutating fn set<T: Component>(_ value: T, on entity: Entity) {
+        write(value, on: entity)
+        raise(.ComponentSet(entity, T.self))
+    }
+
+    /// Calls the body with an entity's component, to change where it is, and
+    /// marks it changed.
+    @inline(always)
+    public mutating fn modify<T: Component, R>(_ type: T.Type, of entity: Entity, _ body: (inout T) -> R) -> R {
+        return change(type, of: entity, body)
+    }
+
+    // None of these is 'mutating': what they change is an archetype's, and one
+    // that was could not refuse (Engine#49).
+    @inline(always)
+    fn write<T: Component>(_ value: T, on entity: Entity) {
+        let place = live(entity)
+        let column = place.chunk.column(of: T.componentId)
+        if column <= 0 {
+            refuse(T.self, entity)
+        }
+
+        put(value, column, place)
+    }
+
+    @inline(always)
+    fn change<T: Component, R>(_ type: T.Type, of entity: Entity, _ body: (inout T) -> R) -> R {
+        if ComponentType.isManaged(type) {
+            return modifyManaged(type, of: entity, body)
+        }
+
+        let place = live(entity)
+        let column = place.chunk.column(of: T.componentId)
+        if column <= 0 {
+            refuse(type, entity)
+        }
+
+        unsafe {
+            var value = place.chunk.read(type, column, Int(place.row))
+            let result = body(&value)
+            Ecs.place(type, writable(column, place.chunk), Int(place.row)).store(value)
+            return result
+        }
+    }
+
+    // Where a column of a chunk may be written, the column marked changed.
+    @inline(always)
+    fn writable(_ column: Int, _ chunk: ChunkAddress) -> Int {
+        unsafe {
+            let place = chunk.columnHead(column)
+            var head = place.load()
+            if head.isLent || head.isOpen {
+                head = makeWritable(column, chunk)
+            }
+
+            // Most writes are of a chunk another marked just before.
+            if head.version != version {
+                head.version = version
+                place.store(head)
+            }
+
+            return head.start
+        }
+    }
+
+    @inline(never)
+    fn makeWritable(_ column: Int, _ chunk: ChunkAddress) -> ColumnHead {
+        let head = chunk.head
+        _ = stored[Int(head.archetype)].chunks[Int(head.index)].makeWritable(column)
+        unsafe {
+            return chunk.columnHead(column).load()
+        }
+    }
+
+    fn modifyManaged<T: Component, R>(_ type: T.Type, of entity: Entity, _ body: (inout T) -> R) -> R {
+        var value = read(type, of: entity)
+        let result = body(&value)
+        put(value, on: entity)
+        return result
+    }
+
+    /// Gives an entity a component it does not have. A structural change: the
+    /// entity moves to the archetype that has it.
+    public mutating fn add<T: Component>(_ value: T, to entity: Entity) {
+        let place = live(entity)
+        relocate(entity, place, along: edge(of: Int(place.chunk.head.archetype), adding: T.self, to: entity))
+        put(value, on: entity)
+        raise(.ComponentAdded(entity, T.self))
+    }
+
+    /// Gives an entity a component it does not have, of its default value.
+    public mutating fn addDefault<T: DefaultComponent>(_ type: T.Type, to entity: Entity) {
+        add(T.defaultValue, to: entity)
+    }
+
+    /// Takes a component from an entity, which must have it.
+    public mutating fn remove<T: Component>(_ type: T.Type, from entity: Entity) {
+        let place = live(entity)
+        let edge = edge(of: Int(place.chunk.head.archetype), removing: type, from: entity)
+        raise(.ComponentRemoved(entity, type))
+        if ComponentType.isManaged(type) {
+            let head = place.chunk.head
+            stored[Int(head.archetype)].release(place.chunk.column(of: T.componentId), Int(head.index), Int(place.row))
+        }
+
+        relocate(entity, place, along: edge)
+    }
+
+    /// Copies the values of the components an entity has in common with one of
+    /// another world.
+    public mutating fn copyComponents(to entity: Entity, from other: World, of source: Entity) {
+        let place = live(entity)
+        let target = stored[Int(place.chunk.head.archetype)]
+        let from = other.live(source)
+        let origin = other.stored[Int(from.chunk.head.archetype)]
+        let into = target.chunks[Int(place.chunk.head.index)]
+        let theirs = origin.chunks[Int(from.chunk.head.index)]
+        for sourceColumn in 1..<origin.layout.ids.count {
+            let column = target.layout.column(of: origin.layout.ids[sourceColumn])
+            if column <= 0 {
+                continue
+            }
+
+            if let store = target.layout.stores[column], let originals = origin.layout.stores[sourceColumn] {
+                store.release(into.read(I32.self, column, Int(place.row)))
+                into.store(store.takeCopy(of: theirs.read(I32.self, sourceColumn, Int(from.row)), from: originals), column, Int(place.row))
+            } else {
+                into.copy(column: column, at: Int(place.row), from: theirs, column: sourceColumn, at: Int(from.row))
+            }
+
+            into.mark(column, version)
+        }
+    }
+
+    // ---- Queries ----------------------------------------------------------
+
+    /// How many entities a query is of, whatever its change filter.
+    public mutating fn entityCount(matching description: QueryDescription) -> Int => query(description).entityCount
+
+    /// Calls the body with each chunk of the entities a query is of, none of
+    /// them empty. With a change filter, only those changed after `since`: the
+    /// version the caller last saw, or 0 for all.
+    @inline(always)
+    public mutating fn forEachChunk(_ description: QueryDescription, since: U32 = 0, _ body: (Chunk) -> Void) {
+        var chunks = chunks(description, since: since)
+        while let chunk = chunks.next() {
+            body(chunk)
+        }
+    }
+
+    /// The chunks `forEachChunk` goes through, for a loop of one's own. The
+    /// world must not be changed until it is done.
+    public mutating fn chunks(_ description: QueryDescription, since: U32 = 0) -> Chunks {
+        return Chunks(description, query(description).matched, since: since, version: version)
+    }
+
+    /// As `forEachChunk`, several chunks at a time and in no order, on at most
+    /// `degree` threads (0: as many as there are workers). A chunk is one
+    /// thread's while the body has it.
+    ///
+    /// ```sable
+    /// @component
+    /// struct Heat { var value: F32 }
+    ///
+    /// var world = World()
+    /// for _ in 0..<10_000 {
+    ///     _ = world.create(Heat(value: 1))
+    /// }
+    ///
+    /// let warm = QueryDescription().withAll(Heat.self)
+    /// world.parallelForEachChunk(warm) { chunk in
+    ///     var values = chunk.mutableValues(Heat.self)
+    ///     for i in 0..<values.count {
+    ///         values[i].value += 1
+    ///     }
+    /// }
+    ///
+    /// var total: F32 = 0
+    /// world.forEachChunk(warm) { chunk in
+    ///     total += chunk.values(Heat.self).reduce(0) { $0 + $1.value }
+    /// }
+    ///
+    /// assert(total == 20_000)
+    /// ```
+    public mutating fn parallelForEachChunk(_ description: QueryDescription, since: U32 = 0, degree: Int = 0, _ body: @Sendable (Chunk) -> Void) {
+        var found: Chunk[] = []
+        forEachChunk(description, since: since) { found.append(Chunk($0.storage, $0.version, index: $0.index, isShared: true)) }
+        let chunks = found
+        unsafe {
+            // Each thread counts the chunks it is given.
+            Runtime.share(chunks)
+            // Several at a time: one is a microsecond's work or less.
+            parallelFor(0..<chunks.count, degree: degree, grain: 4) { index in
+                body(chunks[index])
+            }
+        }
+    }
+
+    mutating fn query(_ description: QueryDescription) -> Query {
+        let known = queries.orInsertWith(description) { Query() }
+        if known.seen < stored.count {
+            known.refresh(description, stored)
+        }
+
+        return known
+    }
+
+    // ---- Rows -------------------------------------------------------------
+
+    // A new handle, and a row for it: 'isGiven' where all its components are
+    // about to be stored.
+    mutating fn allocate(_ archetype: Int, isGiven: Bool) -> Entity {
+        let slot: I32
+        if let free = freeSlots.popLast() {
+            slot = free
+        } else {
+            slot = I32(nextSlot)
+            nextSlot += 1
+            if slots.count < nextSlot {
+                slots.append(EntitySlot())
+            }
+        }
+
+        let entity = Entity(id: slot, version: slots[Int(slot)].version, worldId: id)
+        fill(entity, archetype, isGiven: isGiven)
+        return entity
+    }
+
+    // Gives a handle whose slot is empty a row, every column marked changed.
+    mutating fn fill(_ entity: Entity, _ archetype: Int, isGiven: Bool) {
+        let home = stored[archetype]
+        let (chunk, row) = home.append()
+        unsafe {
+            Ecs.place(Entity.self, writable(0, chunk), row).store(entity)
+        }
+
+        clear(home, chunk, row, isGiven: isGiven)
+        slots[Int(entity.id)] = EntitySlot(chunk: chunk, version: entity.version, row: I32(row))
+        entityCount += 1
+    }
+
+    // This and the two after it change bytes and not the world, and are not
+    // 'mutating': the methods that are could not call them in a loop or a
+    // branch (Engine#49).
+
+    // Clears a new row: of one that is given its components, only the places
+    // of those in the world's stores.
+    @inline(always)
+    fn clear(_ home: Archetype, _ chunk: ChunkAddress, _ row: Int, isGiven: Bool) {
+        if isGiven {
+            for column in home.managedColumns {
+                clear(column, chunk, row)
+            }
+
+            return
+        }
+
+        for column in 1..<home.layout.strides.count {
+            clear(column, chunk, row)
+        }
+    }
+
+    // Copies what two archetypes share, and clears the column that is new.
+    @inline(always)
+    fn carry(_ from: ChunkAddress, _ row: Int, to into: ChunkAddress, _ target: Int, along edge: ArchetypeEdge) {
+        for copy in edge.copies {
+            copyBytes(from.start(copy.from) &+ row &* copy.width, writable(copy.to, into) &+ target &* copy.width, copy.width)
+        }
+
+        if edge.fresh > 0 {
+            clear(edge.fresh, into, target)
+        }
+    }
+
+    // Puts the last row in the place of another, and gives the slot of the
+    // entity that moved: 0 if the row is the last itself.
+    @inline(always)
+    fn fillHole(_ tail: ChunkAddress, _ chunk: ChunkAddress, _ row: Int) -> Int {
+        let head = tail.head
+        let last = Int(head.count) - 1
+        if tail.address == chunk.address && row == last {
+            return 0
+        }
+
+        unsafe {
+            let widths = RawPtr<I32>(address: head.widths)
+            var column = 0
+            let columns = Int(head.columns)
+            while column < columns {
+                let width = Int(widths.load(at: column))
+                copyBytes(tail.start(column) &+ last &* width, writable(column, chunk) &+ row &* width, width)
+                column += 1
+            }
+        }
+
+        return Int(chunk.read(Entity.self, 0, row).id)
+    }
+
+    // Makes a value zeros, and marks its column.
+    fn clear(_ column: Int, _ chunk: ChunkAddress, _ row: Int) {
+        unsafe {
+            let width = Int(RawPtr<I32>(address: chunk.head.widths).load(at: column))
+            NativeMemory.fill(RawPtr<U8>(address: writable(column, chunk) + row * width), with: 0, byteCount: width)
+        }
+    }
+
+    // Moves an entity's row along an edge, with what the two archetypes share.
+    mutating fn relocate(_ entity: Entity, _ place: EntitySlot, along edge: ArchetypeEdge) {
+        let from = place.chunk
+        let row = Int(place.row)
+        let (into, target) = stored[edge.target].append()
+        carry(from, row, to: into, target, along: edge)
+        removeRow(stored[Int(from.head.archetype)], from, row)
+        slots[Int(entity.id)] = EntitySlot(chunk: into, version: entity.version, row: I32(target))
+    }
+
+    // Takes a row out, the last one put in its place, and notes where the
+    // entity that moved now is.
+    @inline(always)
+    mutating fn removeRow(_ archetype: Archetype, _ chunk: ChunkAddress, _ row: Int) {
+        let moved = fillHole(archetype.tail, chunk, row)
+        if moved > 0 {
+            slots[moved].chunk = chunk
+            slots[moved].row = I32(row)
+        }
+
+        archetype.removeLast()
+    }
+
+    // Stores a live entity's component: nothing for a tag, asked here (Engine#49).
+    @inline(always)
+    fn put<T: Component>(_ value: T, on entity: Entity) {
+        if MemoryLayout<T>.size == 0 {
+            return
+        }
+
+        let place = slots[Int(entity.id)]
+        put(value, place.chunk.column(of: T.componentId), place)
+    }
+
+    @inline(always)
+    fn put<T: Component>(_ value: T, _ column: Int, _ place: EntitySlot) {
+        unsafe {
+            if ComponentType.isManaged(T.self) {
+                let slot = Ecs.place(I32.self, writable(column, place.chunk), Int(place.row))
+                if let values = stored[Int(place.chunk.head.archetype)].layout.stores[column] as? ManagedStore<T> {
+                    if slot.load() == 0 {
+                        slot.store(values.take(value))
+                    } else {
+                        values.set(value, at: slot.load())
+                    }
+                }
+            } else {
+                Ecs.place(T.self, writable(column, place.chunk), Int(place.row)).store(value)
+            }
+        }
+    }
+
+    // ---- Archetypes -------------------------------------------------------
+
+    // The way from an archetype to the one with the component too. One that is
+    // there already says the archetype has it not, so that is asked but once.
+    @inline(always)
+    mutating fn edge<T: Component>(of source: Int, adding type: T.Type, to entity: Entity = .null) -> ArchetypeEdge {
+        let id = T.componentId
+        for edge in stored[source].added {
+            if edge.id == id {
+                return edge
+            }
+        }
+
+        return makeEdge(of: stored[source], adding: ComponentType(type), to: entity)
+    }
+
+    @inline(never)
+    mutating fn makeEdge(of from: Archetype, adding component: ComponentType, to entity: Entity) -> ArchetypeEdge {
+        if from.signature.contains(id: component.id) {
+            if entity.isNull {
+                fatalError("an entity is made with two of \(component.type)")
+            }
+
+            fatalError("\(entity) already has \(component.type): adding is a structural change; use 'set' to change the value")
+        }
+
+        let target = archetypeIndex(of: from.signature.adding(component))
+        let made = ArchetypeEdge(component.id, from: from, to: stored[target])
+        from.added.append(made)
+        return made
+    }
+
+    // The same, to the one without a component it has.
+    @inline(always)
+    mutating fn edge<T: Component>(of source: Int, removing type: T.Type, from entity: Entity) -> ArchetypeEdge {
+        let id = T.componentId
+        for edge in stored[source].removed {
+            if edge.id == id {
+                return edge
+            }
+        }
+
+        return makeEdge(of: stored[source], removing: ComponentType(type), from: entity)
+    }
+
+    @inline(never)
+    mutating fn makeEdge(of from: Archetype, removing component: ComponentType, from entity: Entity) -> ArchetypeEdge {
+        if !from.signature.contains(id: component.id) {
+            fatalError("\(entity) has no \(component.type): it has \(from.signature.debugDescription())")
+        }
+
+        let target = archetypeIndex(of: from.signature.removing(component.type))
+        let made = ArchetypeEdge(component.id, from: from, to: stored[target])
+        from.removed.append(made)
+        return made
+    }
+
+    mutating fn archetypeIndex(of signature: ComponentSignature) -> Int {
+        if let known = bySignature[signature] {
+            return known
+        }
+
+        let index = stored.count
+        var columnStores: (any AnyManagedStore)?[] = [none]
+        for component in signature.components {
+            if let makeStore = component.makeStore {
+                let store = stores[component.type] ?? makeStore()
+                stores[component.type] = store
+                columnStores.append(store)
+            } else if !component.isTag {
+                columnStores.append(none)
+            }
+        }
+
+        stored.append(Archetype(signature, index: index, worldId: id, stores: columnStores))
+        bySignature[signature] = index
+        return index
+    }
+
+    // ---- Events -----------------------------------------------------------
+
+    // Each asks for itself whether anyone observes. A mutating method that
+    // asked, and then called one that only reads, does not compile in a build
+    // that is not optimised (Engine#49).
+
+    @inline(always)
+    fn raise(_ event: WorldEvent) {
+        if observers.isEmpty {
+            return
+        }
+
+        tell(event)
+    }
+
+    @inline(never)
+    fn tell(_ event: WorldEvent) {
+        for observer in observers {
+            observer(self, event)
+        }
+    }
+
+    fn raiseCreated(_ entity: Entity) {
+        if observers.isEmpty {
+            return
+        }
+
+        raise(.EntityCreated(entity))
+        for component in archetype(of: entity).signature.components {
+            raise(.ComponentAdded(entity, component.type))
+        }
+    }
+
+    fn raiseDestroying(_ entity: Entity) {
+        if observers.isEmpty {
+            return
+        }
+
+        for component in archetype(of: entity).signature.components {
+            raise(.ComponentRemoved(entity, component.type))
+        }
+
+        raise(.EntityDestroyed(entity))
+    }
+
+    fn raiseClearing() {
+        if observers.isEmpty {
+            return
+        }
+
+        for slot in 1..<nextSlot {
+            if !slots[slot].chunk.isNone {
+                raiseDestroying(Entity(id: I32(slot), version: slots[slot].version, worldId: id))
+            }
+        }
+    }
+
+    // ---- Checks -----------------------------------------------------------
+
+    // Where a live entity is. Traps for a handle that names none.
+    @inline(always)
+    fn live(_ entity: Entity) -> EntitySlot {
+        let slot = Int(entity.id)
+        // A slot not given out yet has no chunk either.
+        if entity.worldId == id && slot > 0 && slot < slots.count {
+            let place = slots[slot]
+            if !place.chunk.isNone && place.version == entity.version {
+                return place
+            }
+        }
+
+        refuse(entity)
+    }
+
+    @inline(never)
+    fn refuse(_ entity: Entity) -> Never {
+        let slot = Int(entity.id)
+        if entity.worldId != id {
+            fatalError("\(entity) belongs to world \(entity.worldId), and this is world \(id) ('\(name)')")
+        }
+
+        if slot <= 0 || slot >= nextSlot {
+            fatalError("\(entity) was never created in this world")
+        }
+
+        if slots[slot].chunk.isNone {
+            fatalError("\(entity) has been destroyed")
+        }
+
+        fatalError("\(entity) is a stale handle: slot \(slot) is now on version \(slots[slot].version)")
+    }
+
+    @inline(never)
+    fn refuse(_ type: Type, _ entity: Entity) -> Never {
+        let signature = archetype(of: entity).signature
+        if !signature.contains(type) {
+            fatalError("\(entity) has no \(type.name): it has \(signature.debugDescription())")
+        }
+
+        if type.size == 0 {
+            fatalError("\(type.name) is a tag: \(entity) has it, and it stores no value to read or write; ask 'has' instead")
+        }
+
+        fatalError("\(entity)'s \(type.name) was never given a value")
+    }
+
+    fn check(_ archetype: Archetype) {
+        if archetype.worldId != id {
+            fatalError("archetype \(archetype.signature.debugDescription()) belongs to world \(archetype.worldId), and this is world \(id) ('\(name)')")
+        }
+    }
+}

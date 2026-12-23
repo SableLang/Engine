@@ -1,0 +1,179 @@
+module WorldDigestTests
+
+// Vixen's DeterminismTests: two worlds given one log of input, one changing at
+// once and one through a command buffer, end in one state.
+
+import Ecs
+import Sable.Testing
+import TestComponents
+
+let steps = 10_000
+
+let moving: QueryDescription = QueryDescription().withAll(Position.self, Velocity.self).withNone(Frozen.self)
+
+struct Input {
+    let spawn: Int
+    let destroy: Int
+    let freeze: Bool
+}
+
+fn inputLog() -> Input[] {
+    var state: U32 = 0x9E37_79B9
+    fn next(_ bound: U32) -> Int {
+        state ^= state << 13
+        state ^= state >> 17
+        state ^= state << 5
+        return Int(state % bound)
+    }
+
+    var log: Input[] = []
+    for _ in 0..<steps {
+        let spawn = next(4)
+        let destroy = next(3)
+        log.append(Input(spawn: spawn, destroy: destroy, freeze: next(8) == 0))
+    }
+
+    return log
+}
+
+fn destroys(_ before: Int, _ input: Input) -> Int {
+    let most = before + input.spawn - 8
+    return input.destroy < most ? input.destroy : (most > 0 ? most : 0)
+}
+
+fn step(_ world: inout World) {
+    world.forEachChunk(moving) { chunk in
+        let velocities = chunk.values(Velocity.self)
+        var positions = chunk.mutableValues(Position.self)
+        for row in 0..<positions.count {
+            // A power of two, so the sum is exact.
+            positions[row].x += velocities[row].x * 0.25
+        }
+    }
+}
+
+fn runDirect(_ world: inout World, _ entities: inout Entity[], _ input: Input) {
+    let target = input.freeze ? entities.last : none
+    let count = destroys(entities.count, input)
+    let spawned = entities.count
+    for index in 0..<input.spawn {
+        entities.append(world.create(Position(F32(spawned + index), 0, 0), Velocity(1, 0, 0)))
+    }
+
+    for _ in 0..<count {
+        world.destroy(entities.remove(at: 0))
+    }
+
+    if let target {
+        if world.isAlive(target) && !world.has(Frozen.self, on: target) {
+            world.add(Frozen(), to: target)
+        }
+    }
+
+    step(&world)
+}
+
+fn runBuffered(_ world: inout World, _ commands: inout CommandBuffer, _ entities: inout Entity[], _ input: Input) {
+    let target = input.freeze ? entities.last : none
+    let count = destroys(entities.count, input)
+    let spawned = entities.count
+    for index in 0..<input.spawn {
+        let made = commands.create()
+        entities.append(made)
+        commands.add(Position(F32(spawned + index), 0, 0), to: made)
+        commands.add(Velocity(1, 0, 0), to: made)
+    }
+
+    for _ in 0..<count {
+        commands.destroy(entities.remove(at: 0))
+    }
+
+    if let target {
+        commands.add(Frozen(), to: target)
+    }
+
+    commands.playback(into: &world)
+    for index in 0..<entities.count {
+        entities[index] = commands.resolve(entities[index])
+    }
+
+    step(&world)
+}
+
+@test
+fn twoWorldsFedTheSameInputEndInTheSameState() {
+    var direct = World("direct")
+    var buffered = World("buffered")
+    var directEntities: Entity[] = []
+    var bufferedEntities: Entity[] = []
+    var commands = CommandBuffer()
+    for (index, input) in inputLog().enumerated() {
+        runDirect(&direct, &directEntities, input)
+        runBuffered(&buffered, &commands, &bufferedEntities, input)
+        if index % 1000 == 0 {
+            expect(WorldDigest.agree(direct, buffered))
+        }
+    }
+
+    expect(WorldDigest.compute(direct) == WorldDigest.compute(buffered))
+    expect(direct.entityCount == buffered.entityCount)
+    expect(direct.entityCount > 0)
+}
+
+@test
+fn itIgnoresTheOrderThingsHappenedIn() {
+    var forwards = World()
+    var backwards = World()
+    var forwardEntities: Entity[] = []
+    var backwardEntities: Entity[] = []
+    for index in 0..<200 {
+        forwardEntities.append(forwards.create(Position(F32(index), 0, 0), Health(I32(index))))
+        backwardEntities.append(backwards.create(Position(F32(index), 0, 0), Health(I32(index))))
+    }
+
+    // The same destroyed in opposite orders, so the others' rows differ.
+    for index in 0...66 {
+        forwards.destroy(forwardEntities[index * 3])
+        backwards.destroy(backwardEntities[198 - index * 3])
+    }
+
+    expect(WorldDigest.agree(forwards, backwards))
+}
+
+@test
+fn itNoticesADifference() {
+    var left = World()
+    var right = World()
+    let entity = left.create(Position(1, 2, 3))
+    _ = right.create(Position(1, 2, 3))
+    expect(WorldDigest.agree(left, right))
+    left.modify(Position.self, of: entity) { $0.y = 4 }
+    expect(!WorldDigest.agree(left, right))
+    left.set(Position(1, 2, 3), on: entity)
+    left.add(Frozen(), to: entity)
+    expect(!WorldDigest.agree(left, right))
+}
+
+@test
+fn itLeavesOutWhatIsBetweenFields() {
+    var left = World()
+    var right = World()
+    let entity = left.create(Door(1, true))
+    _ = right.create(Door(1, true))
+    left.set(Door(3, false), on: entity)
+    left.set(Door(1, true), on: entity)
+    expect(WorldDigest.agree(left, right))
+    left.set(Door(1, false), on: entity)
+    expect(!WorldDigest.agree(left, right))
+}
+
+@test
+fn aComponentWithReferencesCountsForBeingThere() {
+    var left = World()
+    var right = World()
+    let entity = left.create(Named("a"))
+    _ = right.create(Named("b"))
+    expect(WorldDigest.agree(left, right))
+    left.remove(Named.self, from: entity)
+    expect(!WorldDigest.agree(left, right))
+}

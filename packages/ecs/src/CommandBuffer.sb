@@ -1,0 +1,170 @@
+module Ecs
+
+import Sable.Concurrency
+
+/// Changes to a world written down to be made later: what a loop over its
+/// entities does in place of making, destroying, adding and removing, which
+/// it cannot while the world is lent to it.
+///
+/// What records cannot see what else will have happened by then, so playing
+/// back is lenient where the world is strict: a command for an entity that is
+/// gone is skipped, adding a component the entity has sets it, and removing
+/// one it has not does nothing. Only setting a component the entity does not
+/// have is a mistake still.
+///
+/// ```sable
+/// @component
+/// struct Life { var value: I32 }
+///
+/// var world = World()
+/// for value in 0..<4 {
+///     _ = world.create(Life(value: I32(value)))
+/// }
+///
+/// let living = QueryDescription().withAll(Life.self)
+/// var commands = CommandBuffer()
+/// world.forEachChunk(living) { chunk in
+///     for (row, health) in chunk.values(Life.self).enumerated() {
+///         if health.value == 0 {
+///             commands.destroy(chunk.entities[row])
+///         }
+///     }
+/// }
+///
+/// let made = commands.create()
+/// commands.add(Life(value: 9), to: made)
+/// commands.playback(into: &world)
+/// assert(world.entityCount == 4)
+/// assert(world.read(Life.self, of: commands.resolve(made)).value == 9)
+/// ```
+@noncopy
+public struct CommandBuffer {
+    // Told apart by the entities they hand out, so that one is never taken for
+    // another's.
+    static let nextId: Atomic<U32> = Atomic(1)
+
+    let id: U32
+    var commands: Command[] = []
+    var values: (any AnyCommandValues)[] = []
+
+    // How many entities it has said it will make, and what the last playback
+    // made of each.
+    var created: Int = 0
+    var made: Entity[] = []
+
+    /// A buffer with nothing recorded.
+    public init() {
+        id = CommandBuffer.nextId.add(1)
+    }
+
+    /// How many changes are recorded.
+    public var count: Int => commands.count
+
+    /// Whether nothing is recorded.
+    public var isEmpty: Bool => commands.isEmpty
+
+    // ---- Recording --------------------------------------------------------
+
+    /// Makes an entity. What it gives stands for the entity in this buffer
+    /// alone, until played back; `resolve` then says which it is.
+    public mutating fn create() -> Entity {
+        created += 1
+        let entity = Entity(id: -I32(created), version: 0, worldId: id)
+        commands.append(Command(kind: .Create, entity: entity, component: -1, slot: -1))
+        return entity
+    }
+
+    /// Destroys an entity.
+    public mutating fn destroy(_ entity: Entity) {
+        commands.append(Command(kind: .Destroy, entity: entity, component: -1, slot: -1))
+    }
+
+    /// Gives an entity a component, or sets the one it has.
+    public mutating fn add<T: Component>(_ value: T, to entity: Entity) {
+        record(.Add, value, entity)
+    }
+
+    /// Sets a component the entity will have by then.
+    public mutating fn set<T: Component>(_ value: T, on entity: Entity) {
+        record(.Set, value, entity)
+    }
+
+    /// Takes a component from an entity, if it has it.
+    public mutating fn remove<T: Component>(_ type: T.Type, from entity: Entity) {
+        commands.append(Command(kind: .Remove, entity: entity, component: place(of: type), slot: -1))
+    }
+
+    /// Forgets what is recorded. What the last playback made is still
+    /// answered for by `resolve`.
+    public mutating fn clear() {
+        commands.removeAll()
+        values.removeAll()
+        created = 0
+    }
+
+    // ---- Playing back -----------------------------------------------------
+
+    /// Makes the changes, in the order they were recorded, and forgets them.
+    public mutating fn playback(into world: inout World) {
+        made = Entity[](repeating: .null, count: created)
+        for command in commands {
+            if command.kind == .Create {
+                made[CommandBuffer.place(of: command.entity)] = world.create()
+                continue
+            }
+
+            let entity = CommandBuffer.resolve(command.entity, made, of: id)
+            if !world.isAlive(entity) {
+                continue
+            }
+
+            if command.kind == .Destroy {
+                world.destroy(entity)
+            } else {
+                values[command.component].play(command.kind, command.slot, on: entity, in: &world)
+            }
+        }
+
+        clear()
+    }
+
+    /// The entity the last playback made for one of this buffer's `create`,
+    /// or no entity if it has not; any other entity is itself.
+    public fn resolve(_ entity: Entity) -> Entity => CommandBuffer.resolve(entity, made, of: id)
+
+    // Static, as 'playback' is mutating and asks it in a branch (Engine#49).
+    static fn resolve(_ entity: Entity, _ made: Entity[], of id: U32) -> Entity {
+        if entity.id >= 0 {
+            return entity
+        }
+
+        if entity.worldId != id {
+            fatalError("this entity is one another command buffer is yet to make: only that buffer knows it")
+        }
+
+        let place = place(of: entity)
+        return place < made.count ? made[place] : .null
+    }
+
+    static fn place(of entity: Entity) -> Int => -Int(entity.id) - 1
+
+    mutating fn record<T: Component>(_ kind: CommandKind, _ value: T, _ entity: Entity) {
+        let component = place(of: T.self)
+        let recorded = values[component] as! CommandValues<T>
+        commands.append(Command(kind: kind, entity: entity, component: component, slot: recorded.values.count))
+        recorded.values.append(value)
+    }
+
+    // Which of the buffer's components it is; one more, if it is new.
+    mutating fn place<T: Component>(of type: T.Type) -> Int {
+        let wanted = T.componentId
+        for (index, recorded) in values.enumerated() {
+            if recorded.id == wanted {
+                return index
+            }
+        }
+
+        values.append(CommandValues<T>())
+        return values.count - 1
+    }
+}

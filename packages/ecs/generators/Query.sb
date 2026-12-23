@@ -1,0 +1,176 @@
+module EcsGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// '@query': the loops over the components a struct's fields name, and what
+// they read and change (see src/QueryRow.sb).
+@generator("query")
+fn query(_ declaration: Declaration, into output: inout Output) {
+    if declaration.keyword != "struct" || !declaration.typeParameters.isEmpty {
+        output.error("a query is a struct with no generic parameters")
+        return
+    }
+
+    let components = declaration.fields.filter { !isEntity($0) }
+    if components.isEmpty {
+        output.error("'\(declaration.name)' has no field that is a component, so there is nothing to go through")
+        return
+    }
+
+    if !check(declaration, &output) {
+        return
+    }
+
+    let access = declaration.isPublic ? "public " : ""
+    let signature = declaration.fields.map { ($0.isMutable ? "inout " : "") + $0.type }.joined(separator: ", ")
+    let body = TextBuilder()
+    let holder = declaration.qualifiedName.split(separator: '.').joined(separator: "") + "Description"
+    body.appendLine("// The query's description, made once: an extension stores nothing.")
+    body.appendLine("private enum \(holder) {")
+    body.appendLine("    static let value: QueryDescription = \(description(declaration, components))")
+    body.appendLine("}")
+    body.appendLine("")
+    body.appendLine("extension \(declaration.qualifiedName): QueryRow {")
+    body.appendLine("    \(access)static var description: QueryDescription => \(holder).value")
+    body.appendLine("    \(access)static var reads: Type[] => \(types(components.filter { !$0.isMutable }))")
+    body.appendLine("    \(access)static var writes: Type[] => \(types(components.filter { $0.isMutable }))")
+    body.appendLine("")
+    body.appendLine("    /// Calls the body for each entity, with its components: in chunks changed after")
+    body.appendLine("    /// `since`, where the query asks for a change.")
+    body.appendLine("    @inline(always)")
+    body.appendLine("    \(access)static fn forEach(in world: inout World, since: U32 = 0, _ body: (\(signature)) -> Void) {")
+    body.appendLine("        var chunks = world.chunks(description, since: since)")
+    body.appendLine("        while let chunk = chunks.next() {")
+    body.appendLine("            visit(chunk, body)")
+    body.appendLine("        }")
+    body.appendLine("    }")
+    body.appendLine("")
+    body.appendLine("    /// As `forEach`, several chunks at a time and in no order, on at most `degree`")
+    body.appendLine("    /// threads (0: as many as there are workers).")
+    body.appendLine("    @inline(always)")
+    body.appendLine("    \(access)static fn parallelForEach(in world: inout World, since: U32 = 0, degree: Int = 0, _ body: @Sendable (\(signature)) -> Void) {")
+    body.appendLine("        world.parallelForEachChunk(description, since: since, degree: degree) { visit($0, body) }")
+    body.appendLine("    }")
+    body.appendLine("")
+    body.appendLine("    /// Calls the body for each entity of a chunk.")
+    body.appendLine("    @inline(always)")
+    body.appendLine("    \(access)static fn visit(_ chunk: Chunk, _ body: (\(signature)) -> Void) {")
+    writeLoop(declaration.fields, body)
+    body.appendLine("    }")
+    body.appendLine("")
+    writeRows(declaration.fields, signature, body)
+    body.appendLine("}")
+    output.add(file: "\(fileName(declaration)).query.sb", body.build())
+}
+
+// By how it is written where it does not resolve, as this package's own types
+// do not in a snapshot of its generators.
+fn isEntity(_ field: Field) -> Bool {
+    if field.resolved.kind == "unresolved" {
+        return field.type == "Entity" || field.type == "Ecs.Entity"
+    }
+
+    return field.resolved.name == "Entity" && field.resolved.moduleName == "Ecs"
+}
+
+// Reports what cannot be gone through, and gives whether there was nothing.
+fn check(_ declaration: Declaration, _ output: inout Output) -> Bool {
+    var isFine = true
+    for (index, field) in declaration.fields.enumerated() {
+        if isEntity(field) {
+            if field.isMutable {
+                output.error("'\(field.name)' is the entity itself, which a query cannot change: declare it 'let'", at: field.location)
+                isFine = false
+            }
+        } else if !field.resolved.conforms(to: "Component") && !field.resolved.has(attribute: "component") {
+            output.error("'\(field.name)' is a '\(field.type)', which is no component", at: field.location)
+            isFine = false
+        }
+
+        for other in declaration.fields[0..<index] {
+            if other.resolved.text == field.resolved.text {
+                output.error("'\(field.name)' is the same component as '\(other.name)'", at: field.location)
+                isFine = false
+            }
+        }
+    }
+
+    return isFine
+}
+
+fn types(_ fields: Field[]) -> String => "[" + fields.map { "\($0.type).self" }.joined(separator: ", ") + "]"
+
+// The description: every component a field names, and the attribute's filters.
+fn description(_ declaration: Declaration, _ components: Field[]) -> String {
+    var text = "QueryDescription().withAll(" + components.map { "\($0.type).self" }.joined(separator: ", ") + ")"
+    for (label, method) in [("all", "withAll"), ("any", "withAny"), ("none", "withNone")] {
+        let listed = elements(declaration, label)
+        if !listed.isEmpty {
+            text += ".\(method)(\(listed))"
+        }
+    }
+
+    let changed = elements(declaration, "changed")
+    if !changed.isEmpty {
+        for type in changed.split(separator: ',') {
+            text += ".withChanged(\(type.trimmed()))"
+        }
+    }
+
+    return text
+}
+
+// What is between the brackets of an argument that is an array.
+fn elements(_ declaration: Declaration, _ label: String) -> String {
+    guard let text = declaration.trigger.argument(named: label) else {
+        return ""
+    }
+
+    return text.trimmed(where: (c) => c == '[' || c == ']' || c.isWhitespace)
+}
+
+// The loop, in a function of its own that is lent each changed component's
+// values: having them alone, it compiles to far better code than one that
+// reaches them through what holds them. A row's are copied out and back, and
+// the lengths compared once, so that no row's place is checked in the loop.
+fn writeLoop(_ fields: Field[], _ body: TextBuilder) {
+    var lent: String[] = []
+    for (index, field) in fields.enumerated() {
+        if field.isMutable {
+            body.appendLine("        var c\(index) = chunk.mutableValues(\(field.type).self)")
+            lent.append("&c\(index).column.values")
+        } else {
+            lent.append(isEntity(field) ? "chunk.entities" : "chunk.values(\(field.type).self)")
+        }
+    }
+
+    body.appendLine("        visitRows(\(lent.joined(separator: ", ")), chunk.count, body)")
+}
+
+fn writeRows(_ fields: Field[], _ signature: String, _ body: TextBuilder) {
+    var parameters: String[] = []
+    var counts: String[] = []
+    var arguments: String[] = []
+    for (index, field) in fields.enumerated() {
+        parameters.append("_ c\(index): \(field.isMutable ? "inout " : "")\(field.type)[:]")
+        arguments.append(field.isMutable ? "&v\(index)" : "c\(index)[row]")
+        counts.append("c\(index).count >= count")
+    }
+
+    body.appendLine("    @inline(always)")
+    body.appendLine("    private static fn visitRows(\(parameters.joined(separator: ", ")), _ count: Int, _ body: (\(signature)) -> Void) {")
+    body.appendLine("        guard \(counts.joined(separator: " && ")) else { return }")
+    body.appendLine("        for row in 0..<count {")
+    for (index, field) in fields.enumerated() where field.isMutable {
+        body.appendLine("            var v\(index) = c\(index)[row]")
+    }
+
+    body.appendLine("            body(\(arguments.joined(separator: ", ")))")
+    for (index, field) in fields.enumerated() where field.isMutable {
+        body.appendLine("            c\(index)[row] = v\(index)")
+    }
+
+    body.appendLine("        }")
+    body.appendLine("    }")
+}
