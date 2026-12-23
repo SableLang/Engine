@@ -1,0 +1,472 @@
+module Engine
+
+import Ecs
+
+/// The behaviours of a world, and what tells them of its frames. `EngineLoop`
+/// has one and runs it.
+///
+/// What adds, enables or destroys one is seen to as the next frame begins, by
+/// `runLifecycle`, so a frame is through with the ones it began with. An
+/// entity may be destroyed at any time by anyone: its behaviours are updated
+/// no more, and are told in the next frame.
+///
+/// ```sable
+/// import Ecs
+///
+/// final class Greeter: Behavior {
+///     var greeted: Int = 0
+///     override fn start() { greeted += 1 }
+/// }
+///
+/// var world = World()
+/// let behaviors = BehaviorStore(for: world)
+/// let entity = world.create()
+/// let greeter = behaviors.add(Greeter(), to: entity, in: &world)
+/// behaviors.runLifecycle(in: &world)
+/// assert(greeter.isAwake && greeter.greeted == 0)
+/// behaviors.runLifecycle(in: &world)
+/// assert(greeter.greeted == 1)
+/// assert(behaviors.find(Greeter.self, on: entity, in: world) === greeter)
+/// ```
+public final class BehaviorStore {
+    /// Where the coroutines of the behaviours wait.
+    public let coroutines: CoroutineScheduler = CoroutineScheduler()
+
+    /// How many passes over a type's behaviours were given to several threads.
+    public private(set) var parallelPasses: Int = 0
+
+    let stage: BehaviorStage = BehaviorStage()
+    let worldId: U32
+
+    // By type, and in the order of the first of each.
+    var buckets: BehaviorBucket[] = []
+    var bucketOf: [Type: BehaviorBucket] = [:]
+
+    // What is to be done in 'runLifecycle'. None is in the place of one that
+    // was removed while they are gone through.
+    var added: Behavior?[] = []
+    var awakening: Behavior?[] = []
+    var toStart: Behavior?[] = []
+    var starting: Behavior?[] = []
+    var changed: Behavior?[] = []
+    var changing: Behavior?[] = []
+    var destroyed: Behavior?[] = []
+    var destroying: Behavior?[] = []
+
+    // Whether buckets are gone through, so that none may be taken out.
+    var isWalking: Bool = false
+
+    /// A store with no behaviour, for this world alone.
+    public init(for world: World&) {
+        worldId = world.id
+    }
+
+    /// How many behaviours there are.
+    public var count: Int {
+        get {
+            var total = 0
+            for bucket in buckets {
+                total += bucket.items.count
+            }
+
+            return total
+        }
+    }
+
+    /// How many there are of each type, the most numerous first and then by
+    /// name.
+    public var population: BehaviorPopulation[] {
+        get {
+            let all = buckets.filter { !$0.items.isEmpty }.map { BehaviorPopulation(type: $0.type, total: $0.items.count, enabled: $0.enabled) }
+            return all.sorted { $0.total != $1.total ? $0.total > $1.total : $0.type.name < $1.type.name }
+        }
+    }
+
+    // ---- Having them ------------------------------------------------------
+
+    /// Puts a behaviour on an entity. It is told as the next frame begins.
+    @discardable
+    public fn add<B: Behavior>(_ behavior: B, to entity: Entity, in world: inout World) -> B {
+        check(world)
+        precondition(behavior.store == none && !behavior.isDestroyed, "a behaviour is on one entity, once: make another")
+        var items = world.isAlive(entity) ? BehaviorStore.items(of: entity, in: world) : []
+        items.append(behavior)
+        // Which refuses an entity that is no more.
+        if world.has(BehaviorRef.self, on: entity) {
+            world.set(BehaviorRef(items: items), on: entity)
+        } else {
+            world.add(BehaviorRef(items: items), to: entity)
+        }
+
+        behavior.entity = entity
+        behavior.store = self
+        behavior.place = stage
+        bucket(of: behavior).add(behavior)
+        added.append(behavior)
+        return behavior
+    }
+
+    /// The first behaviour of the type an entity has.
+    public fn find<B: Behavior>(_ type: B.Type, on entity: Entity, in world: World) -> B? {
+        for behavior in all(on: entity, in: world) {
+            if let found = behavior as? B {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// The behaviours an entity has, but for those destroyed.
+    public fn all(on entity: Entity, in world: World) -> Behavior[] {
+        if !world.isAlive(entity) {
+            return []
+        }
+
+        return BehaviorStore.items(of: entity, in: world).filter { $0.store === self && !$0.isDestroyed }
+    }
+
+    /// Destroys a behaviour as the next frame begins, when it is told. Gives
+    /// whether it was this store's to destroy.
+    @discardable
+    public fn destroy(_ behavior: Behavior) -> Bool {
+        if behavior.isDestroyed || behavior.store !== self {
+            return false
+        }
+
+        behavior.isDestroyed = true
+        destroyed.append(behavior)
+        return true
+    }
+
+    /// Takes a behaviour from its entity at once and ends its coroutines, and
+    /// does not tell it: for an editor. Gives whether it was this store's.
+    @discardable
+    public fn remove(_ behavior: Behavior, in world: inout World) -> Bool {
+        var isRemoved = false
+        lend(&world) { isRemoved = remove(behavior) }
+        return isRemoved
+    }
+
+    /// The same, for a behaviour to call.
+    @discardable
+    public fn remove(_ behavior: Behavior) -> Bool {
+        precondition(stage.isLent, "no behaviour has its turn, so the world is to be given too")
+        if behavior.isDestroyed || behavior.store !== self {
+            return false
+        }
+
+        detach(behavior)
+        forget(behavior, &added)
+        forget(behavior, &awakening)
+        forget(behavior, &toStart)
+        forget(behavior, &starting)
+        forget(behavior, &changed)
+        forget(behavior, &changing)
+        return true
+    }
+
+    // ---- A frame ----------------------------------------------------------
+
+    /// Begins a frame.
+    public fn beginFrame(_ time: GameTime) {
+        stage.time = time
+        coroutines.beginFrame(time)
+    }
+
+    /// Tells the behaviours what has become of them since it was last called:
+    /// which were destroyed, are new, were enabled or disabled, and are to
+    /// start.
+    public fn runLifecycle(in world: inout World) {
+        if !buckets.isEmpty {
+            lend(&world) { runLifecycle() }
+        }
+    }
+
+    /// Updates those that have started, on at most `threads` threads where
+    /// several may (0: as many as there are workers).
+    public fn runUpdate(in world: inout World, threads: Int = 0) {
+        runPass(&world, threads, isLate: false)
+    }
+
+    /// Updates them again, once all are.
+    public fn runLateUpdate(in world: inout World, threads: Int = 0) {
+        runPass(&world, threads, isLate: true)
+    }
+
+    /// Lets the coroutines go on that wait for the point.
+    public fn runCoroutines(at point: ResumePoint, in world: inout World) {
+        if coroutines.waitingCount(point) > 0 {
+            lend(&world) { coroutines.drain(point) }
+        }
+    }
+
+    /// Ends all coroutines, and lends their `defer`s the world: for before a
+    /// loop is let go of, which ends them too, but as if every entity were gone.
+    public fn endCoroutines(in world: inout World) {
+        if coroutines.runningCount > 0 {
+            lend(&world) { coroutines.cancelAll() }
+        }
+    }
+
+    // ---- The world --------------------------------------------------------
+
+    fn check(_ world: World) {
+        // Read first, as 'precondition' takes closures (Engine#52).
+        let id = world.id
+        precondition(id == worldId, "these behaviours are of world \(worldId), and this is world \(id)")
+    }
+
+    // Has the world on the stage while the body runs.
+    fn lend(_ world: inout World, _ body: () -> Void) {
+        precondition(!stage.isLent, "a behaviour has its turn, and behaviours are run by it: leave that to 'stage.afterwards'")
+        check(world)
+        stage.world.exchange(with: &world)
+        stage.isLent = true
+        body()
+        stage.isLent = false
+        stage.world.exchange(with: &world)
+        while !stage.afterwards.isEmpty {
+            let work = stage.afterwards
+            stage.afterwards = []
+            for each in work {
+                each(&world)
+            }
+        }
+    }
+
+    static fn items(of entity: Entity, in world: World) -> Behavior[] => world.find(BehaviorRef.self, of: entity)?.items ?? []
+
+    // Those of an entity that are not destroyed, whatever store has them.
+    static fn living(on entity: Entity, in world: World) -> Behavior[] => items(of: entity, in: world).filter { $0.store != none && !$0.isDestroyed }
+
+    // Destroys those of the entities, and tells them now, while those are
+    // there.
+    fn end(on entities: Entity[], in world: inout World) {
+        for entity in entities {
+            for behavior in all(on: entity, in: world) {
+                destroy(behavior)
+            }
+        }
+
+        lend(&world) {
+            isWalking = true
+            endDestroyed()
+            isWalking = false
+            dropEmpty()
+        }
+    }
+
+    // ---- Telling them -----------------------------------------------------
+
+    fn runLifecycle() {
+        isWalking = true
+        for bucket in buckets {
+            for behavior in bucket.items {
+                if !stage.world.isAlive(behavior.entity) {
+                    destroy(behavior)
+                }
+            }
+        }
+
+        // What was queued by now is seen to, and what these calls queue is the
+        // next frame's.
+        starting.append(contentsOf: toStart)
+        toStart.removeAll(keepingCapacity: true)
+        endDestroyed()
+        wakeAdded()
+        tellChanged()
+        startAwake()
+        isWalking = false
+        dropEmpty()
+    }
+
+    fn endDestroyed() {
+        Memory.swap(&destroyed, &destroying)
+        for index in 0..<destroying.count {
+            guard let behavior = destroying[index] else {
+                continue
+            }
+
+            if behavior.isActive {
+                behavior.onDisable()
+            }
+
+            if behavior.isAwake {
+                behavior.onDestroy()
+            }
+
+            detach(behavior)
+        }
+
+        destroying.removeAll(keepingCapacity: true)
+    }
+
+    // All awake before any is enabled.
+    fn wakeAdded() {
+        Memory.swap(&added, &awakening)
+        for index in 0..<awakening.count {
+            // One that was removed and put back is awake, and may have started.
+            if let behavior = awakening[index], !behavior.isDestroyed && !behavior.isAwake {
+                behavior.isAwake = true
+                behavior.awake()
+            }
+        }
+
+        for index in 0..<awakening.count {
+            if let behavior = awakening[index], !behavior.isDestroyed {
+                if !behavior.isStarted {
+                    toStart.append(behavior)
+                }
+
+                tellEnabled(behavior)
+            }
+        }
+
+        awakening.removeAll(keepingCapacity: true)
+    }
+
+    fn tellChanged() {
+        Memory.swap(&changed, &changing)
+        for index in 0..<changing.count {
+            if let behavior = changing[index], !behavior.isDestroyed && behavior.isAwake {
+                tellEnabled(behavior)
+            }
+        }
+
+        changing.removeAll(keepingCapacity: true)
+    }
+
+    // One that was enabled and disabled again meanwhile is told nothing.
+    fn tellEnabled(_ behavior: Behavior) {
+        if behavior.wanted == behavior.isActive {
+            return
+        }
+
+        behavior.isActive = behavior.wanted
+        let bucket = bucket(of: behavior)
+        if behavior.wanted {
+            bucket.enable(behavior)
+            behavior.onEnable()
+        } else {
+            bucket.disable(behavior)
+            behavior.onDisable()
+        }
+    }
+
+    // One that is not enabled keeps its place until it is.
+    fn startAwake() {
+        var kept: Behavior?[] = []
+        for index in 0..<starting.count {
+            guard let behavior = starting[index], !behavior.isDestroyed else {
+                continue
+            }
+
+            if !behavior.isActive {
+                kept.append(behavior)
+                continue
+            }
+
+            behavior.isStarted = true
+            behavior.start()
+        }
+
+        starting.removeAll(keepingCapacity: true)
+        for behavior in kept {
+            // One after it may have removed it.
+            if behavior?.store === self {
+                starting.append(behavior)
+            }
+        }
+    }
+
+    fn changeEnabled(_ behavior: Behavior) {
+        changed.append(behavior)
+    }
+
+    // ---- Updating them ----------------------------------------------------
+
+    fn runPass(_ world: inout World, _ threads: Int, isLate: Bool) {
+        if buckets.isEmpty {
+            return
+        }
+
+        lend(&world) {
+            isWalking = true
+            var index = 0
+            while index < buckets.count {
+                let bucket = buckets[index]
+                index += 1
+                if bucket.isParallel {
+                    parallelPasses += threads != 1 && bucket.enabled > 1 ? 1 : 0
+                    bucket.updateInParallel(stage, isLate: isLate, threads: threads)
+                } else {
+                    bucket.update(stage, isLate: isLate)
+                }
+            }
+
+            isWalking = false
+            dropEmpty()
+        }
+    }
+
+    // ---- Letting go of them -----------------------------------------------
+
+    fn bucket(of behavior: Behavior) -> BehaviorBucket {
+        let type = type(of: behavior)
+        if let known = bucketOf[type] {
+            return known
+        }
+
+        let made = BehaviorBucket(behavior, type)
+        bucketOf[type] = made
+        buckets.append(made)
+        return made
+    }
+
+    fn detach(_ behavior: Behavior) {
+        if behavior.hasCoroutines {
+            coroutines.cancel(behavior)
+        }
+
+        bucket(of: behavior).remove(behavior)
+        behavior.isActive = false
+        behavior.store = none
+        dropEmpty()
+        if !stage.world.isAlive(behavior.entity) {
+            return
+        }
+
+        let left = BehaviorStore.items(of: behavior.entity, in: stage.world).filter { $0 !== behavior }
+        if left.isEmpty {
+            stage.world.remove(BehaviorRef.self, from: behavior.entity)
+        } else {
+            stage.world.set(BehaviorRef(items: left), on: behavior.entity)
+        }
+    }
+
+    fn dropEmpty() {
+        if isWalking {
+            return
+        }
+
+        for bucket in buckets where bucket.items.isEmpty {
+            bucketOf.remove(bucket.type)
+        }
+
+        buckets.removeAll { $0.items.isEmpty }
+    }
+
+    fn forget(_ behavior: Behavior, _ queue: inout Behavior?[]) {
+        if !isWalking {
+            queue.removeAll { $0 === behavior }
+            return
+        }
+
+        for index in 0..<queue.count {
+            if queue[index] === behavior {
+                queue[index] = none
+            }
+        }
+    }
+}

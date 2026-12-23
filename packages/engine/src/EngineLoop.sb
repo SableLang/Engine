@@ -6,6 +6,10 @@ import Sable.Time
 /// A world, its systems and its clock, a frame at a time: what a game, an
 /// editor playing one and a test all run.
 ///
+/// In a phase behaviours have their turn before its systems, and coroutines
+/// after them: the lifecycle in `.EarlyUpdate`, `update` in `.Update`,
+/// `lateUpdate` in `.LateUpdate`, and the end of the frame in `.PostRender`.
+///
 /// It has no clock of its own but is told how much time has passed, so the
 /// same times give the same frames, whether from a player's machine or a
 /// recording of one.
@@ -45,6 +49,14 @@ public struct EngineLoop {
     /// The systems, by phase.
     public var systems: SystemRunner
 
+    /// The behaviours on its entities, and their coroutines.
+    public let behaviors: BehaviorStore
+
+    let threads: Int
+
+    // Made once, as each frame goes through them.
+    static let phases: SystemPhase[] = SystemPhase.cases()
+
     /// What makes steps of frames.
     public var fixedStep: FixedStepAccumulator
 
@@ -54,9 +66,11 @@ public struct EngineLoop {
     /// How many steps the last frame ran.
     public private(set) var lastFixedSteps: Int = 0
 
-    /// A loop with no system, whose systems run on at most `threads` threads
+    /// A loop with no system, whose systems and parallel behaviours run on at most `threads` threads
     /// (0: as many as there are workers).
     public init(world: consuming World = World("Game"), fixedStep: FixedStepAccumulator = FixedStepAccumulator(), threads: Int = 0) {
+        behaviors = BehaviorStore(for: world)
+        self.threads = threads
         self.world = world
         self.fixedStep = fixedStep
         systems = SystemRunner(threads: threads)
@@ -72,8 +86,12 @@ public struct EngineLoop {
     /// and a scale of 0 a pause, in which no step is run.
     public mutating fn frame(_ elapsed: Duration, timeScale: F32 = 1) {
         time = time.advanced(by: elapsed, timeScale: timeScale)
-        for phase in SystemPhase.cases() {
+        // Before anything runs, so that a wait begun by a behaviour's 'start'
+        // is for the next frame and not for later in this one.
+        behaviors.beginFrame(time)
+        for phase in EngineLoop.phases {
             if phase != .FixedUpdate {
+                runBehaviors(in: phase)
                 systems.run(phase, in: &world, at: time)
                 continue
             }
@@ -83,8 +101,33 @@ public struct EngineLoop {
             lastFixedSteps = fixedStep.advance(by: time.elapsed)
             let step = fixedStep.time(in: time)
             for _ in 0..<lastFixedSteps {
+                behaviors.coroutines.beginStep()
+                behaviors.runCoroutines(at: .FixedStep, in: &world)
                 systems.run(.FixedUpdate, in: &world, at: step)
             }
         }
+    }
+
+    // What behaviours have of a phase, before its systems.
+    mutating fn runBehaviors(in phase: SystemPhase) {
+        match phase {
+            case .EarlyUpdate => behaviors.runLifecycle(in: &world)
+            case .Update => {
+                behaviors.runUpdate(in: &world, threads: threads)
+                behaviors.runCoroutines(at: .Update, in: &world)
+            }
+            case .LateUpdate => {
+                behaviors.runLateUpdate(in: &world, threads: threads)
+                behaviors.runCoroutines(at: .LateUpdate, in: &world)
+            }
+            case .PostRender => behaviors.runCoroutines(at: .EndOfFrame, in: &world)
+            default          => { }
+        }
+    }
+
+    deinit {
+        // Without the world, as a 'deinit' cannot lend a part of what it ends
+        // (Engine#55): to their 'defer's, every entity is gone.
+        behaviors.coroutines.cancelAll()
     }
 }

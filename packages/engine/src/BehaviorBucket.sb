@@ -1,0 +1,142 @@
+module Engine
+
+import Ecs
+import Sable.Concurrency
+
+// All behaviours of a type, the enabled ones first, to be updated together.
+final class BehaviorBucket {
+    let type: Type
+    let isParallel: Bool
+    var items: Behavior[] = []
+    var enabled: Int = 0
+
+    init(_ behavior: Behavior, _ type: Type) {
+        self.type = type
+        isParallel = behavior is any ParallelBehavior
+    }
+
+    // After the enabled ones, so a loop over those is not disturbed.
+    fn add(_ behavior: Behavior) {
+        behavior.slot = items.count
+        items.append(behavior)
+    }
+
+    fn enable(_ behavior: Behavior) {
+        if behavior.slot >= enabled {
+            exchange(behavior.slot, enabled)
+            enabled += 1
+        }
+    }
+
+    fn disable(_ behavior: Behavior) {
+        if behavior.slot < enabled {
+            enabled -= 1
+            exchange(behavior.slot, enabled)
+        }
+    }
+
+    fn remove(_ behavior: Behavior) {
+        disable(behavior)
+        exchange(behavior.slot, items.count - 1)
+        items.removeLast()
+    }
+
+    fn exchange(_ left: Int, _ right: Int) {
+        if left != right {
+            items.swapAt(left, right)
+            items[left].slot = left
+            items[right].slot = right
+        }
+    }
+
+    // One whose entity another destroyed in this frame has had its last turn.
+    fn isUpdated(_ behavior: Behavior, _ stage: BehaviorStage) -> Bool => behavior.isStarted && !behavior.isDestroyed && stage.world.isAlive(behavior.entity)
+
+    fn update(_ stage: BehaviorStage, isLate: Bool) {
+        var index = 0
+        while index < enabled {
+            let behavior = items[index]
+            index += 1
+            if isUpdated(behavior, stage) {
+                if isLate {
+                    behavior.lateUpdate()
+                } else {
+                    behavior.update()
+                }
+            }
+        }
+    }
+
+    // How many go to a thread at a time.
+    static const grain = 32
+
+    fn updateInParallel(_ stage: BehaviorStage, isLate: Bool, threads: Int) {
+        var turns: ParallelItem[] = []
+        for behavior in items[0..<enabled] {
+            if isUpdated(behavior, stage) {
+                turns.append(ParallelItem(behavior: behavior as! any ParallelBehavior, entity: behavior.entity, place: stage.world.place(of: behavior.entity)))
+            }
+        }
+
+        let work = ParallelWork(items: turns, time: stage.time)
+        unsafe {
+            // Each thread counts those it is given.
+            Runtime.share(work)
+            parallelForChunks(0..<turns.count, degree: threads, grain: BehaviorBucket.grain) { range in
+                work.run(range, isLate: isLate)
+            }
+        }
+
+        // In the order of the behaviours, whichever thread was first.
+        for turn in work.recorded() {
+            turn.commands.playback(into: &stage.world)
+        }
+    }
+}
+
+struct ParallelItem {
+    let behavior: any ParallelBehavior
+    let entity: Entity
+    let place: QueryPlace
+}
+
+// The behaviours of a pass. Each is one thread's alone, which is what makes it
+// safe to share them.
+final class ParallelWork {
+    let items: ParallelItem[]
+    let time: GameTime
+    let turns: Mutex<ParallelTurn[]> = Mutex([])
+
+    init(items: ParallelItem[], time: GameTime) {
+        self.items = items
+        self.time = time
+    }
+
+    fn run(_ range: Range<Int>, isLate: Bool) {
+        if range.isEmpty {
+            return
+        }
+
+        let turn = ParallelTurn(time, items[range.lowerBound].place, key: range.lowerBound)
+        for index in range {
+            let item = items[index]
+            turn.entity = item.entity
+            turn.place = item.place
+            if isLate {
+                item.behavior.lateUpdate(turn)
+            } else {
+                item.behavior.update(turn)
+            }
+        }
+
+        if !turn.commands.isEmpty {
+            unsafe {
+                // Played back by another thread, which counts what it holds.
+                Runtime.share(turn)
+                turns.withLock { $0.append(turn) }
+            }
+        }
+    }
+
+    fn recorded() -> ParallelTurn[] => turns.withLock { $0 }.sorted { $0.key < $1.key }
+}

@@ -1,0 +1,424 @@
+module CoroutineSchedulerTests
+
+import Ecs
+import Engine
+import Sable.Testing
+import Sable.Time
+
+let sixtieth: Duration = .microseconds(16_667)
+
+final class Clock {
+    var time: GameTime = .zero
+    let scheduler: CoroutineScheduler = CoroutineScheduler()
+
+    fn begin(_ timeScale: F32 = 1) {
+        time = time.advanced(by: sixtieth, timeScale: timeScale)
+        scheduler.beginFrame(time)
+    }
+
+    fn frame(_ count: Int = 1, timeScale: F32 = 1, at point: ResumePoint = .Update) {
+        for _ in 0..<count {
+            begin(timeScale)
+            scheduler.drain(point)
+        }
+    }
+}
+
+final class Seen {
+    var count: Int = 0
+    var ended: Int = 0
+    var isOpen: Bool = false
+    var asked: Int = 0
+    var other: CoroutineHandle? = none
+    var log: Int[] = []
+}
+
+struct Failure: Error {
+    let what: String
+
+    fn description() -> String => what
+}
+
+fn once(_ wait: Wait, _ seen: Seen) -> some Sequence<Wait> {
+    defer {
+        seen.ended += 1
+    }
+
+    yield wait
+    seen.count += 1
+}
+
+fn always(_ wait: Wait, _ seen: Seen) -> some Sequence<Wait> {
+    defer {
+        seen.ended += 1
+    }
+
+    while true {
+        yield wait
+        seen.count += 1
+    }
+}
+
+fn frames(_ count: Int) -> some Sequence<Wait> {
+    for _ in 0..<count {
+        yield .nextFrame
+    }
+}
+
+fn failing(_ what: String) throws -> some Sequence<Wait> {
+    yield .nextFrame
+    throw Failure(what: what)
+}
+
+@test
+fn nothingGoesOnInTheFrameItWaitedIn() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(once(.seconds(0), seen))
+    clock.scheduler.drain(.Update)
+    expect(seen.count == 0)
+    clock.frame()
+    expect(seen.count == 1)
+}
+
+@test
+fn aFrameIsOneTurn() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(always(.nextFrame, seen))
+    clock.frame(5)
+    clock.scheduler.drain(.Update)
+    expect(seen.count == 5)
+}
+
+@test
+fn aPauseStopsTheTimeOfTheGameAlone() {
+    let clock = Clock()
+    let scaled = Seen()
+    let unscaled = Seen()
+    clock.begin()
+    clock.scheduler.run(once(.seconds(0.5), scaled))
+    clock.scheduler.run(once(.unscaledSeconds(0.5), unscaled))
+    clock.frame(20, timeScale: 0)
+    expect(unscaled.count == 0)
+    clock.frame(20, timeScale: 0)
+    expect(scaled.count == 0 && unscaled.count == 1)
+    clock.frame(40)
+    expect(scaled.count == 1)
+}
+
+fn conditions(_ seen: Seen) -> some Sequence<Wait> {
+    yield .until {
+        seen.asked += 1
+        return seen.isOpen
+    }
+
+    seen.count += 1
+    yield .while { seen.isOpen }
+    seen.count += 1
+}
+
+@test
+fn aConditionIsAskedOnceAFrame() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(conditions(seen))
+    clock.frame(3)
+    expect(seen.asked == 3 && seen.count == 0)
+    seen.isOpen = true
+    clock.frame()
+    expect(seen.count == 1)
+    clock.frame()
+    expect(seen.count == 1)
+    seen.isOpen = false
+    clock.frame()
+    expect(seen.count == 2)
+}
+
+fn counted(_ index: Int, _ seen: Seen) -> some Sequence<Wait> {
+    yield .nextFrame
+    if index % 2 == 1 {
+        yield .nextFrame
+    }
+
+    seen.log.append(index)
+}
+
+@test
+fn theyGoOnInTheOrderTheyWaited() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    for index in 0..<8 {
+        clock.scheduler.run(counted(index, seen))
+    }
+
+    clock.frame()
+    expect(seen.log == [0, 2, 4, 6])
+    clock.frame()
+    expect(seen.log == [0, 2, 4, 6, 1, 3, 5, 7])
+}
+
+@test
+fn aFixedStepIsATurnOfItsOwn() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(always(.next(.FixedStep), seen))
+    clock.begin()
+    for _ in 0..<3 {
+        clock.scheduler.beginStep()
+        clock.scheduler.drain(.FixedStep)
+    }
+
+    expect(seen.count == 3)
+    clock.frame()
+    clock.scheduler.drain(.FixedStep)
+    expect(seen.count == 3)
+}
+
+fn late(_ clock: Clock, _ seen: Seen) -> some Sequence<Wait> {
+    yield .next(.LateUpdate)
+    seen.count = clock.scheduler.currentPoint == .LateUpdate ? 1 : -1
+    yield .nextFrame
+}
+
+@test
+fn aWaitThatNamesNoPointKeepsIts() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(late(clock, seen))
+    clock.frame(at: .LateUpdate)
+    expect(seen.count == 1 && clock.scheduler.currentPoint == .Update)
+    expect(clock.scheduler.waitingCount(.LateUpdate) == 1 && clock.scheduler.waitingCount(.Update) == 0)
+}
+
+fn middle(_ seen: Seen) -> some Sequence<Wait> {
+    defer {
+        seen.log.append(2)
+    }
+
+    for _ in 0..<1000 {
+        yield .nextFrame
+        seen.count += 1
+    }
+}
+
+fn outer(_ seen: Seen) -> some Sequence<Wait> {
+    defer {
+        seen.log.append(1)
+    }
+
+    for wait in middle(seen) {
+        yield wait
+    }
+
+    seen.isOpen = true
+}
+
+@test
+fn oneInAnotherIsCancelledWithIt() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(outer(seen))
+    clock.frame(3)
+    expect(seen.count == 3 && seen.log.isEmpty)
+    clock.scheduler.cancelAll()
+    expect(seen.log == [2, 1] && !seen.isOpen && clock.scheduler.runningCount == 0)
+}
+
+@test
+fn anErrorStopsTheProgramOnceTheOthersHadTheirTurn() {
+    expectPanic("a coroutine failed: ") {
+        let clock = Clock()
+        clock.begin()
+        clock.scheduler.run(failing("first"))
+        clock.frame()
+    }
+}
+
+@test
+fn anErrorIsTakenByWhoWantsIt() {
+    let clock = Clock()
+    let seen = Seen()
+    var caught: String[] = []
+    clock.scheduler.onError = { error in caught.append((error as! Failure).what) }
+    clock.begin()
+    let handle = clock.scheduler.run(failing("first"))
+    clock.scheduler.run(once(.nextFrame, seen))
+    clock.scheduler.run(once(.nextFrame, seen))
+    clock.frame()
+    expect(caught == ["first"] && seen.count == 2)
+    expect(!handle.isRunning && clock.scheduler.runningCount == 0)
+}
+
+@test
+fn aHandleSaysWhetherItStillGoesOn() {
+    let clock = Clock()
+    clock.begin()
+    let handle = clock.scheduler.run(frames(1))
+    expect(handle.isRunning)
+    clock.frame()
+    expect(!handle.isRunning)
+    clock.scheduler.run(frames(1))
+    expect(!handle.isRunning && clock.scheduler.runningCount == 1)
+}
+
+fn barely(_ seen: Seen) -> some Sequence<Wait> {
+    seen.count += 1
+    if seen.count > 1 {
+        yield .nextFrame
+    }
+}
+
+@test
+fn oneThatNeverWaitsIsOver() {
+    let clock = Clock()
+    let seen = Seen()
+    let handle = clock.scheduler.run(barely(seen))
+    expect(seen.count == 1 && !handle.isRunning && clock.scheduler.runningCount == 0)
+}
+
+fn both(_ clock: Clock, _ seen: Seen) -> some Sequence<Wait> {
+    let long = clock.scheduler.run(frames(4))
+    let short = clock.scheduler.run(frames(1))
+    yield .finished(long, short)
+    seen.count += 1
+    yield .finished()
+    seen.count += 1
+}
+
+@test
+fn allOfSeveralAreWaitedFor() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(both(clock, seen))
+    clock.frame(3)
+    expect(seen.count == 0)
+    clock.frame()
+    expect(seen.count == 1)
+    clock.frame()
+    expect(seen.count == 2 && clock.scheduler.runningCount == 0)
+}
+
+fn waiting(_ seen: Seen) -> some Sequence<Wait> {
+    yield .nextFrame
+    yield .finished(seen.other!)
+    seen.count += 1
+}
+
+// The wait was made first, so it is asked first, while the other still runs.
+@test
+fn oneWaitedForMayEndLaterInTheSameDrain() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(waiting(seen))
+    seen.other = clock.scheduler.run(frames(2))
+    clock.frame()
+    expect(seen.count == 0)
+    clock.frame()
+    expect(seen.count == 1)
+}
+
+fn draining(_ clock: Clock) -> some Sequence<Wait> {
+    yield .nextFrame
+    clock.scheduler.drain(.Update)
+}
+
+@test
+fn aDrainIsNotEnteredTwice() {
+    expectPanic("coroutines are being drained") {
+        let clock = Clock()
+        clock.begin()
+        clock.scheduler.run(draining(clock))
+        clock.frame()
+    }
+}
+
+fn ender(_ clock: Clock, _ seen: Seen) -> some Sequence<Wait> {
+    defer {
+        seen.log.append(1)
+    }
+
+    yield .nextFrame
+    clock.scheduler.cancelAll()
+    seen.log.append(2)
+    yield .nextFrame
+    seen.log.append(3)
+}
+
+// One that ends all, itself included, in a drain: the others do no more, and
+// it goes on to its next wait and no further.
+@test
+fn oneMayCancelAllInADrain() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(always(.nextFrame, seen))
+    clock.scheduler.run(ender(clock, seen))
+    clock.scheduler.run(always(.nextFrame, seen))
+    clock.scheduler.run(always(.seconds(100), seen))
+    clock.frame()
+    expect(seen.count == 1 && seen.ended == 3 && seen.log == [2])
+    clock.scheduler.cancelAll()
+    expect(seen.log == [2, 1] && clock.scheduler.runningCount == 0)
+}
+
+// ---- Allocations ----------------------------------------------------------
+
+fn allocations(_ body: () -> Void) -> Int {
+    for _ in 0..<100 {
+        body()
+    }
+
+    let before = MemoryStatistics.current().allocations
+    for _ in 0..<1000 {
+        body()
+    }
+
+    return MemoryStatistics.current().allocations - before
+}
+
+@test(arguments: [1, 1000])
+fn goingOnAllocatesNothing(_ count: Int) {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    for _ in 0..<count {
+        clock.scheduler.run(always(.nextFrame, seen))
+    }
+
+    expect(allocations { clock.frame() } == 0)
+    expect(seen.count == 1100 * count)
+}
+
+@test
+fn aTimedWaitAllocatesNothing() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    clock.scheduler.run(always(.seconds(0.05), seen))
+    expect(allocations { clock.frame() } == 0)
+    expect(seen.count > 200)
+}
+
+@test
+fn startingOneAllocatesNoMoreThanIt() {
+    let clock = Clock()
+    let seen = Seen()
+    clock.begin()
+    let each = allocations {
+        clock.scheduler.run(once(.nextFrame, seen))
+        clock.frame()
+    }
+
+    expect(seen.count == 1100)
+    expect(each <= 5 * 1000)
+}

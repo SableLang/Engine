@@ -1,0 +1,205 @@
+module Engine
+
+import Ecs
+import Sable.Math.Geometry
+
+/// An object that lives on an entity and is told as its life goes on: the
+/// scripts of a game. What there are thousands of is better a system.
+///
+/// It is told to `awake` once, and `onEnable`, in the first frame it is there
+/// for; to `start` in the next, and from then on to `update` and `lateUpdate`
+/// in each. All of those of a type are updated together. When it is destroyed,
+/// or its entity is, it is told `onDisable` and `onDestroy` as the next frame
+/// begins, and nothing in between.
+///
+/// Data others are to see belongs in a component, not here. One with
+/// `@behavior` can be in a scene's file.
+///
+/// ```sable
+/// import Ecs
+/// import Sable.Math.Geometry
+/// import Sable.Time
+///
+/// final class Lift: Behavior {
+///     override fn start() {
+///         run(ride())
+///     }
+///
+///     // 'position' is the entity's; the loop ends with the behaviour.
+///     fn ride() -> some Sequence<Wait> {
+///         while true {
+///             yield .seconds(1)
+///             localPosition += Vector3(0, 3, 0)
+///         }
+///     }
+/// }
+///
+/// var loop = EngineLoop()
+/// let cabin = Hierarchy.createTransform(in: &loop.world)
+/// loop.behaviors.add(Lift(), to: cabin, in: &loop.world)
+/// for _ in 0..<10 {
+///     loop.frame(.milliseconds(250))
+/// }
+///
+/// assert(loop.world.read(LocalTransform.self, of: cabin).position.y == 6)
+/// ```
+public open class Behavior {
+    /// The entity it is on.
+    public internal(set) var entity: Entity = .null
+
+    /// Whether it was destroyed, though it may not have been told yet.
+    public internal(set) var isDestroyed: Bool = false
+
+    /// Whether `awake` has been called.
+    public internal(set) var isAwake: Bool = false
+
+    /// Whether `start` has been called, so that it is updated.
+    public internal(set) var isStarted: Bool = false
+
+    weak var store: BehaviorStore? = none
+
+    // Not counted, so that sharing a behaviour with other threads does not
+    // share the world.
+    unowned var place: BehaviorStage = .nowhere
+
+    // Where its bucket has it.
+    var slot: Int = 0
+
+    // What it is to be, and no more until the store sees to it.
+    var wanted: Bool = true
+
+    // Whether it is among those that are updated, as it has been told.
+    var isActive: Bool = false
+
+    // Whether it ever ran a coroutine, there being none to look for if not.
+    var hasCoroutines: Bool = false
+
+    public init() { }
+
+    // ---- What it is told --------------------------------------------------
+
+    /// It is on its entity, as others of the same frame are. Called once, even
+    /// if it is not enabled.
+    public open fn awake() { }
+
+    /// It is enabled: after `awake`, and whenever it is enabled again.
+    public open fn onEnable() { }
+
+    /// The first frame it is to be updated in has begun. Called once, and not
+    /// before it is enabled.
+    public open fn start() { }
+
+    /// A frame, before its transforms are worked out.
+    public open fn update() { }
+
+    /// A frame, once all behaviours were told to `update`.
+    public open fn lateUpdate() { }
+
+    /// It is no more enabled, or about to be destroyed. Its entity may be gone:
+    /// ask `isEntityAlive`.
+    public open fn onDisable() { }
+
+    /// It is destroyed. Its entity may be gone: ask `isEntityAlive`.
+    public open fn onDestroy() { }
+
+    // ---- Where it is ------------------------------------------------------
+
+    /// The world it is in, and the clock. It has the world only while a
+    /// behaviour has its turn.
+    public var stage: BehaviorStage {
+        get {
+            precondition(store != none, "a behaviour that no store has is in no world")
+            return place
+        }
+    }
+
+    /// Whether its entity is still there.
+    public var isEntityAlive: Bool => store != none && place.world.isAlive(entity)
+
+    /// Whether it is to be updated. A change shows as the next frame begins,
+    /// when it is told.
+    public var isEnabled: Bool {
+        get => wanted
+        set {
+            if wanted == newValue || isDestroyed {
+                return
+            }
+
+            wanted = newValue
+            store?.changeEnabled(self)
+        }
+    }
+
+    // Whether its coroutines are to end.
+    var isGone: Bool => isDestroyed || store == none || (place.isLent && !isEntityAlive)
+
+    // ---- Its entity -------------------------------------------------------
+
+    /// A component of its entity.
+    public fn read<T: Component>(_ type: T.Type) -> T => stage.world.read(type, of: entity)
+
+    /// Whether its entity has a component.
+    public fn has<T: Component>(_ type: T.Type) -> Bool => stage.world.has(type, on: entity)
+
+    /// Changes a component of its entity.
+    @discardable
+    public fn modify<T: Component, R>(_ type: T.Type, _ body: (inout T) -> R) -> R => stage.world.modify(type, of: entity, body)
+
+    /// Another behaviour of its entity.
+    public fn sibling<B: Behavior>(_ type: B.Type) -> B? => store?.find(type, on: entity, in: place.world)
+
+    /// Where its entity is in what it hangs from.
+    public var localPosition: Vector3 {
+        get => read(LocalTransform.self).position
+        set {
+            modify(LocalTransform.self) { $0.position = newValue }
+        }
+    }
+
+    /// How its entity is turned in what it hangs from.
+    public var localRotation: Quaternion {
+        get => read(LocalTransform.self).rotation
+        set {
+            modify(LocalTransform.self) { $0.rotation = newValue }
+        }
+    }
+
+    /// Where its entity is in the world, as `TransformSystem` last had it: a
+    /// change is seen in the next frame.
+    public var position: Vector3 {
+        get => Transforms.position(of: entity, in: stage.world)
+        set { Transforms.setPosition(of: entity, to: newValue, in: &stage.world) }
+    }
+
+    /// How its entity is turned in the world, as `position` has it.
+    public var rotation: Quaternion {
+        get => Transforms.rotation(of: entity, in: stage.world)
+        set { Transforms.setRotation(of: entity, to: newValue, in: &stage.world) }
+    }
+
+    // ---- Its life ---------------------------------------------------------
+
+    /// Destroys it, and not its entity, as the next frame begins.
+    public fn destroy() {
+        store?.destroy(self)
+    }
+
+    /// Starts a coroutine that ends with this at the latest. It runs to its
+    /// first wait at once.
+    @discardable
+    public fn run<S: Sequence>(_ coroutine: S) -> CoroutineHandle where S.Element == Wait {
+        guard let store else {
+            fatalError("a behaviour that no store has can run no coroutine")
+        }
+
+        hasCoroutines = true
+        return store.coroutines.run(coroutine, for: self)
+    }
+
+    /// Ends its coroutines that wait, now. One that calls this goes on.
+    public fn stopCoroutines() {
+        if hasCoroutines {
+            store?.coroutines.cancel(self)
+        }
+    }
+}

@@ -1,0 +1,302 @@
+module Engine
+
+import Ecs
+import Sable.Time
+
+/// Where coroutines wait, and what lets them go on, at known points of a
+/// frame, in the order they began to wait.
+///
+/// A coroutine is a function that gives `some Sequence<Wait>` and says with
+/// `yield` what it waits for. It is run by whoever drains the point, on that
+/// thread alone, so the same frames give the same turns. One waits for another
+/// with `for wait in other() { yield wait }`, or starts it and waits with
+/// `.finished`. Where it is cancelled it ends at the `yield` it waits at, and
+/// its `defer`s run.
+///
+/// Going on allocates nothing; starting one does.
+///
+/// ```sable
+/// import Ecs
+/// import Sable.Time
+///
+/// final class Counter {
+///     var value: Int = 0
+///
+///     fn count() -> some Sequence<Wait> {
+///         while true {
+///             yield .nextFrame
+///             value += 1
+///         }
+///     }
+/// }
+///
+/// let counter = Counter()
+/// let coroutines = CoroutineScheduler()
+/// coroutines.run(counter.count())
+/// var time = GameTime.zero
+/// for _ in 0..<3 {
+///     time = time.advanced(by: .milliseconds(16))
+///     coroutines.beginFrame(time)
+///     coroutines.drain(.Update)
+/// }
+///
+/// assert(counter.value == 3 && coroutines.runningCount == 1)
+/// coroutines.cancelAll()
+/// ```
+public final class CoroutineScheduler {
+    // By the point they wait for.
+    var waiting: RunningCoroutine[][] = [[], [], [], []]
+
+    // Those that go on in this drain. Kept, so that nothing is allocated.
+    var ready: RunningCoroutine[] = []
+
+    // How many turns each point has had: frames, but for steps.
+    var frame: Int = 0
+    var fixedStep: Int = 0
+    var time: GameTime = .zero
+    var unscaledTotal: Duration = .zero
+    var isDraining: Bool = false
+
+    // The first error no one took, until the drain is over.
+    var failure: String? = none
+
+    /// The point being drained, and `.Update` when none is: where a wait that
+    /// names none goes on.
+    public private(set) var currentPoint: ResumePoint = .Update
+
+    /// How many have begun and not ended.
+    public private(set) var runningCount: Int = 0
+
+    /// What is done with an error a coroutine throws. With none the program
+    /// stops, once the others of the same drain have had their turn: no one
+    /// else would hear of it.
+    public var onError: ((any Error) -> Void)? = none
+
+    public init() { }
+
+    /// Begins a frame: once for each, before anything of it.
+    public fn beginFrame(_ time: GameTime) {
+        frame += 1
+        self.time = time
+        unscaledTotal += time.unscaledElapsed
+    }
+
+    /// Begins a fixed step, before `.FixedStep` is drained.
+    public fn beginStep() {
+        fixedStep += 1
+    }
+
+    /// Starts a coroutine, which runs to its first wait at once. One given a
+    /// behaviour goes with it.
+    @discardable
+    public fn run<S: Sequence>(_ coroutine: S, for owner: Behavior? = none) -> CoroutineHandle where S.Element == Wait {
+        var steps = coroutine.makeIterator()
+        let running = RunningCoroutine({ try steps.next() }, owner)
+        runningCount += 1
+        resume(running)
+        // In a drain, once that is over: the others are to have their turn.
+        if !isDraining {
+            stopForFailure()
+        }
+
+        return CoroutineHandle(coroutine: running)
+    }
+
+    /// Lets those go on that wait for the point and have what they wait for.
+    /// One that waits again waits for its next turn.
+    public fn drain(_ point: ResumePoint) {
+        precondition(!isDraining, "coroutines are being drained: one of them cannot do it too")
+        let index = point as Int
+        if waiting[index].isEmpty {
+            return
+        }
+
+        isDraining = true
+        currentPoint = point
+        // Who goes on is known before any does.
+        take(index) { isReady($0) }
+        resumeReady()
+        // Those that waited for one of these to end.
+        while take(index, { isReleased($0) }) {
+            resumeReady()
+        }
+
+        currentPoint = .Update
+        isDraining = false
+        stopForFailure()
+    }
+
+    /// Ends all of a behaviour's that wait, now, and gives how many. The one
+    /// that calls this goes on.
+    @discardable
+    public fn cancel(_ owner: Behavior) -> Int {
+        if runningCount == 0 {
+            return 0
+        }
+
+        return end { $0.owner === owner }
+    }
+
+    /// Ends all that wait, now.
+    public fn cancelAll() {
+        end { _ in true }
+    }
+
+    /// How many wait for a point.
+    public fn waitingCount(_ point: ResumePoint) -> Int => waiting[point as Int].count
+
+    // ---- Waiting ----------------------------------------------------------
+
+    // Moves those that do from the ones that wait to those that go on, both in
+    // their order, and gives whether there was one.
+    @discardable
+    fn take(_ index: Int, _ isTaken: (RunningCoroutine) -> Bool) -> Bool {
+        var kept = 0
+        for place in 0..<waiting[index].count {
+            let coroutine = waiting[index][place]
+            if isTaken(coroutine) {
+                ready.append(coroutine)
+            } else {
+                waiting[index][kept] = coroutine
+                kept += 1
+            }
+        }
+
+        waiting[index].removeLast(waiting[index].count - kept)
+        return !ready.isEmpty
+    }
+
+    fn resumeReady() {
+        var index = 0
+        while index < ready.count {
+            let coroutine = ready[index]
+            index += 1
+            // One before it may have ended it.
+            if coroutine.isDone {
+                continue
+            }
+
+            if coroutine.isOrphan {
+                finish(coroutine)
+            } else {
+                resume(coroutine)
+            }
+        }
+
+        ready.removeAll(keepingCapacity: true)
+    }
+
+    fn turn(_ point: ResumePoint) -> Int => point == .FixedStep ? fixedStep : frame
+
+    fn isReady(_ coroutine: RunningCoroutine) -> Bool {
+        // Whatever it waits for: its 'defer's are not to wait ten seconds.
+        if coroutine.isOrphan {
+            return true
+        }
+
+        if turn(coroutine.point) < coroutine.turn {
+            return false
+        }
+
+        return match coroutine.kind {
+            case .Turn                     => true
+            case .Time(_)                  => time.total >= coroutine.due
+            case .UnscaledTime(_)          => unscaledTotal >= coroutine.due
+            case .Until(let condition)     => condition()
+            case .Finished(let coroutines) => coroutines.allSatisfy { !$0.isRunning }
+        }
+    }
+
+    fn isReleased(_ coroutine: RunningCoroutine) -> Bool {
+        if case .Finished(_) = coroutine.kind {
+            return isReady(coroutine)
+        }
+
+        return false
+    }
+
+    // ---- Running ----------------------------------------------------------
+
+    fn resume(_ coroutine: RunningCoroutine) {
+        guard let step = coroutine.step else {
+            return
+        }
+
+        coroutine.isStepping = true
+        var next: Wait? = none
+        do {
+            next = try step()
+        } catch {
+            fail(error)
+        }
+
+        coroutine.isStepping = false
+        // One that ended what it goes with goes no further.
+        guard let wait = next, !coroutine.isOrphan else {
+            finish(coroutine)
+            return
+        }
+
+        let point = wait.point ?? currentPoint
+        coroutine.kind = wait.kind
+        coroutine.point = point
+        coroutine.turn = turn(point) + 1
+        match wait.kind {
+            case .Time(let length)         => coroutine.due = time.total + length
+            case .UnscaledTime(let length) => coroutine.due = unscaledTotal + length
+            default                        => { }
+        }
+
+        waiting[point as Int].append(coroutine)
+    }
+
+    fn fail(_ error: any Error) {
+        if let onError {
+            onError(error)
+        } else if failure == none {
+            failure = "a coroutine failed: \(error)"
+        }
+    }
+
+    fn stopForFailure() {
+        if let failure {
+            fatalError(failure)
+        }
+    }
+
+    // Out of the lists already, as its 'defer's may do anything.
+    fn finish(_ coroutine: RunningCoroutine) {
+        coroutine.isDone = true
+        runningCount -= 1
+        coroutine.kind = .Turn
+        coroutine.step = none
+        coroutine.owner = none
+    }
+
+    @discardable
+    fn end(_ isEnded: (RunningCoroutine) -> Bool) -> Int {
+        var ended: RunningCoroutine[] = []
+        for index in 0..<waiting.count {
+            for coroutine in waiting[index] {
+                if isEnded(coroutine) {
+                    ended.append(coroutine)
+                }
+            }
+
+            waiting[index].removeAll(where: isEnded)
+        }
+
+        // And those that were to go on in this drain. They stay in its list.
+        for coroutine in ready {
+            if !coroutine.isDone && !coroutine.isStepping && isEnded(coroutine) && !ended.contains(where: { $0 === coroutine }) {
+                ended.append(coroutine)
+            }
+        }
+
+        for coroutine in ended {
+            finish(coroutine)
+        }
+
+        return ended.count
+    }
+}
