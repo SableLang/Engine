@@ -1,0 +1,136 @@
+module Animation.Constraints
+
+import Animation
+import Sable.Math.Geometry
+
+/// Gives each goal its share: those of the highest priority all that they
+/// weigh, and the others what is left.
+///
+/// ```sable
+/// import Animation
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Head")]))
+/// let (left, right) = (Quaternion(axis: .up, angle: 1), Quaternion(axis: .up, angle: -1))
+/// let goals = [
+///     ResolvedGoal(ConstraintGoal(.Orientation(OrientationGoal(left)), on: 0), .identity, weight: 1),
+///     ResolvedGoal(ConstraintGoal(.Orientation(OrientationGoal(right)), on: 0, GoalTerms(priority: 1)), .identity, weight: 1),
+/// ]
+/// var (pose, residuals) = (skeleton.bindPose, goals.map { ConstraintResidual.nothing($0.goal.kind) })
+/// var model = pose
+/// ShareArbiter.shared.solve(goals[0...], ConstraintSolve(skeleton, LimbSolver.shared, seconds: 0), &pose, &model, &residuals)
+/// assert(pose[0].rotation.sameRotation(as: right) && residuals[1].isSatisfied && !residuals[0].hasRun)
+/// ```
+@immutable
+public final class ShareArbiter: ConstraintArbiter, Sendable {
+    // How often a chain is solved at most for a point off its last joint.
+    static const passes = 4
+
+    /// The one there needs to be.
+    public static let shared: ShareArbiter = ShareArbiter()
+
+    public init() { }
+
+    public fn solve(_ goals: ResolvedGoal[:], _ solve: ConstraintSolve, _ pose: inout Transform[:], _ model: inout Transform[:], _ residuals: inout ConstraintResidual[:]) {
+        var start = 0
+        while start < goals.count {
+            let chain = goals[start].goal.chain
+            var end = start + 1
+            while end < goals.count && goals[end].goal.chain == chain {
+                end += 1
+            }
+
+            if chain.effector >= 0 && chain.effector < model.count {
+                bend(chain, goals[start..<end], solve, &pose, &model, &residuals[start..<end])
+            }
+
+            start = end
+        }
+
+        // Of the pose as it is in the end, which a later chain may have changed.
+        for index in 0..<goals.count {
+            let joint = goals[index].goal.chain.effector
+            if joint >= 0 && joint < model.count {
+                GoalBlend.measure(goals[index], model[joint], model, &residuals[index])
+            }
+        }
+    }
+
+    fn bend(_ chain: ChainSpec, _ goals: ResolvedGoal[:], _ solve: ConstraintSolve, _ pose: inout Transform[:], _ model: inout Transform[:], _ residuals: inout ConstraintResidual[:]) {
+        let joint = chain.effector
+        let animated = model[joint]
+        let local = pose[joint].rotation
+        GoalBlend.weigh(goals, isTurn: false, animated, model, &residuals)
+        GoalBlend.note(goals, animated, model, &residuals)
+        let pole = ShareArbiter.pole(goals, residuals)
+        // Where the joint has to be for a point off it to be somewhere depends
+        // on how it is turned, and that on where it is.
+        let passes = GoalBlend.hasOffsets(goals) ? ShareArbiter.passes : 1
+        var turned = animated.rotation
+        for pass in 0..<passes {
+            let place = GoalBlend.place(goals, residuals, animated, turned: turned, model)
+            if place == none && pass > 0 {
+                break
+            }
+
+            if let place {
+                pose[joint].rotation = local
+                if !solve.solver.solve(solve.skeleton, ChainRequest(chain, position: place, pole: pole), &pose, &model) && pass > 0 {
+                    solve.skeleton.updateModelSpace(pose, from: joint, into: &model)
+                }
+            }
+
+            GoalBlend.weigh(goals, isTurn: true, model[joint], model, &residuals)
+            if let rotation = GoalBlend.turn(goals, residuals, model[joint]) {
+                solve.solver.solve(solve.skeleton, ChainRequest(ChainSpec(joint), rotation: rotation), &pose, &model)
+            }
+
+            if model[joint].rotation.sameRotation(as: turned, tolerance: 0.00001) {
+                break
+            }
+
+            turned = model[joint].rotation
+        }
+
+        ShareArbiter.hold(chain, solve.skeleton, &pose, &model)
+    }
+
+    // That of the goal that has the most to say.
+    static fn pole(_ goals: ResolvedGoal[:], _ residuals: ConstraintResidual[:]) -> Vector3? {
+        var most: F32 = 0
+        var found: Vector3? = none
+        for index in 0..<goals.count {
+            if residuals[index].share > most, case .Position(let goal) = goals[index].goal.demand {
+                if let pole = goal.pole {
+                    found = pole
+                    most = residuals[index].share
+                }
+            }
+        }
+
+        return found
+    }
+
+    // Takes the chain's joints back to how far they turn.
+    static fn hold(_ chain: ChainSpec, _ skeleton: Skeleton, _ pose: inout Transform[:], _ model: inout Transform[:]) {
+        if !skeleton.hasLimits {
+            return
+        }
+
+        var joint = chain.effector
+        var highest = -1
+        while joint >= chain.first && joint >= 0 {
+            if let held = skeleton.limit(of: joint).clamped(pose[joint].rotation, bind: skeleton.bindPose[joint].rotation) {
+                pose[joint].rotation = held
+                highest = joint
+            }
+
+            joint = skeleton.parents[joint]
+        }
+
+        if highest >= 0 {
+            skeleton.updateModelSpace(pose, from: highest, into: &model)
+        }
+    }
+}

@@ -1,0 +1,347 @@
+module Animation.Constraints
+
+import Animation.Shapes
+import Sable.Math
+import Sable.Math.Geometry
+
+// What several goals of one body come to: where they want it, and how turned.
+// Absolute ones are averaged by their shares, and additive ones summed on top.
+enum GoalBlend {
+    static const small: F32 = 0.00001
+
+    // The shares of the goals of a place, or of those of a turn, where the body
+    // is `effector` now.
+    static fn weigh(_ goals: ResolvedGoal[:], isTurn: Bool, _ effector: Transform, _ model: Transform[:], _ residuals: inout ConstraintResidual[:]) {
+        for index in 0..<goals.count {
+            let kind = goals[index].goal.kind
+            if (kind == .Orientation || kind == .Aim) == isTurn {
+                residuals[index] = ConstraintResidual(kind)
+                // For now it is what it weighs, where it pulls at all.
+                residuals[index].share = saturate(goals[index].weight)
+                if isIdle(goals[index], effector, model) {
+                    residuals[index].applied = residuals[index].share
+                    residuals[index].share = 0
+                } else if !isPossible(goals[index].goal, model) {
+                    residuals[index].share = 0
+                }
+            }
+        }
+
+        // From what they weigh to their shares: `applied` has those that are
+        // done, as the rest are worked out of what all of them weigh.
+        for index in 0..<goals.count {
+            let kind = goals[index].goal.kind
+            if (kind == .Orientation || kind == .Aim) == isTurn && residuals[index].share > 0 {
+                residuals[index].applied = residuals[index].share * left(goals, residuals, index)
+            }
+        }
+
+        for index in 0..<goals.count {
+            let kind = goals[index].goal.kind
+            if (kind == .Orientation || kind == .Aim) == isTurn && residuals[index].share > 0 {
+                residuals[index].share = residuals[index].applied
+            }
+        }
+    }
+
+    // What the goals of higher priorities leave for one, each tier taking of
+    // what the one before it left.
+    static fn left(_ goals: ResolvedGoal[:], _ residuals: ConstraintResidual[:], _ index: Int) -> F32 {
+        let mine = goals[index].goal
+        var left: F32 = 1
+        var below = Int.max
+        while left > 0 {
+            var tier = mine.terms.priority
+            var weight: F32 = 0
+            for other in 0..<goals.count {
+                let goal = goals[other].goal
+                // What is added takes nothing from what is there.
+                let priority = goal.terms.priority
+                if priority <= mine.terms.priority || priority >= below || priority < tier || residuals[other].share <= 0 || goal.terms.mode == .Additive || !compete(goal.kind, mine.kind) {
+                    continue
+                }
+
+                if priority > tier {
+                    tier = priority
+                    weight = 0
+                }
+
+                weight += residuals[other].share
+            }
+
+            if tier == mine.terms.priority {
+                return left
+            }
+
+            left *= 1 - saturate(weight)
+            below = tier
+        }
+
+        return 0
+    }
+
+    // How far two joints are apart is a matter of where one is.
+    static fn compete(_ one: GoalKind, _ other: GoalKind) -> Bool {
+        let (isPlace, isOther) = (one == .Position || one == .Distance, other == .Position || other == .Distance)
+        return isPlace && isOther || one == other
+    }
+
+    static fn isPossible(_ goal: ConstraintGoal, _ model: Transform[:]) -> Bool {
+        if case .Distance(let distance) = goal.demand {
+            return distance.other >= 0 && distance.other < model.count
+        }
+
+        return true
+    }
+
+    // Whether a goal has nothing to ask for: it is inside what will do.
+    static fn isIdle(_ resolved: ResolvedGoal, _ effector: Transform, _ model: Transform[:]) -> Bool {
+        if resolved.goal.terms.mode == .Additive {
+            return false
+        }
+
+        match resolved.goal.demand {
+            case .Position(let goal) => {
+                if goal.slack.isZero {
+                    return false
+                }
+
+                let here = effector.transformPosition(goal.effectorOffset)
+                return (goal.nearest(resolved.frame, from: here) - here).lengthSquared <= 0.00000001
+            }
+            case .Distance(let goal) => {
+                return isPossible(resolved.goal, model) && goal.excess((effector.translation - model[goal.other].translation).length).abs() <= small
+            }
+            case .Orientation(let goal) => {
+                return goal.tolerance > 0 && apart(effector.rotation, goal.rotation * resolved.frame.rotation) <= goal.tolerance
+            }
+            case .Aim(let goal) => {
+                return goal.tolerance > 0 && miss(goal, resolved.frame, effector) <= 0
+            }
+        }
+    }
+
+    // Whether where the body goes depends on how it is turned.
+    static fn hasOffsets(_ goals: ResolvedGoal[:]) -> Bool {
+        for resolved in goals {
+            if case .Position(let goal) = resolved.goal.demand {
+                if !goal.effectorOffset.isZero {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    // Where the body is wanted, of how it was animated and how it is turned in
+    // the end. None where nothing wants it elsewhere.
+    static fn place(_ goals: ResolvedGoal[:], _ residuals: ConstraintResidual[:], _ animated: Transform, turned: Quaternion, _ model: Transform[:]) -> Vector3? {
+        var (total, from, to) = (0 as F32, Vector3.zero, Vector3.zero)
+        var (addedTotal, addedFrom, added) = (0 as F32, Vector3.zero, Vector3.zero)
+        for index in 0..<goals.count {
+            let share = residuals[index].share
+            if share <= small {
+                continue
+            }
+
+            let isAdditive = goals[index].goal.terms.mode == .Additive
+            var (point, offset, wanted) = (animated.translation, Vector3.zero, Vector3.zero)
+            match goals[index].goal.demand {
+                case .Position(let goal) => {
+                    point = animated.transformPosition(goal.effectorOffset)
+                    offset = turned.transform(goal.effectorOffset * animated.scale)
+                    wanted = isAdditive ? goals[index].frame.rotation.transform(goal.offset) : goal.nearest(goals[index].frame, from: point)
+                }
+                case .Distance(let goal) => {
+                    let other = model[goal.other].translation
+                    let way = animated.translation - other
+                    // Of two joints in one place there is no way apart.
+                    let direction = way.length > small ? way.normalized() : .up
+                    wanted = isAdditive ? direction * goal.addition : other + direction * (way.length - goal.excess(way.length))
+                }
+                default => {
+                    continue
+                }
+            }
+
+            if isAdditive {
+                addedTotal += share
+                addedFrom += (point - offset) * share
+                added += wanted * share
+            } else {
+                total += share
+                from += (point - offset) * share
+                to += (wanted - offset) * share
+            }
+        }
+
+        if total > small {
+            return (from / total).lerp(to: to / total, by: saturate(total)) + added
+        }
+
+        return addedTotal > small ? addedFrom / addedTotal + added : none
+    }
+
+    // How the body is wanted, of where it is and how it is turned now.
+    static fn turn(_ goals: ResolvedGoal[:], _ residuals: ConstraintResidual[:], _ body: Transform) -> Quaternion? {
+        var isTurned = false
+        var (total, wanted) = (0 as F32, body.rotation)
+        for index in 0..<goals.count {
+            if let goal = orientation(goals[index], residuals[index], .Absolute) {
+                total += residuals[index].share
+                let target = held(body.rotation, goal.rotation * goals[index].frame.rotation, by: goal.tolerance)
+                wanted = wanted.nlerp(to: target, by: residuals[index].share / total)
+                isTurned = true
+            }
+        }
+
+        var rotation = total > small ? body.rotation.nlerp(to: wanted, by: saturate(total)) : body.rotation
+        for index in 0..<goals.count {
+            if let goal = orientation(goals[index], residuals[index], .Additive) {
+                rotation = rotation * added(goal.rotation, goals[index].frame, residuals[index].share)
+                isTurned = true
+            }
+        }
+
+        // What aims has what those that turn it leave: all of it where they
+        // matter less.
+        var turned = Transform(translation: body.translation, rotation: rotation, scale: body.scale)
+        var (aimed, target) = (0 as F32, rotation)
+        for index in 0..<goals.count {
+            if let goal = aim(goals[index], residuals[index], .Absolute) {
+                var taken: F32 = 0
+                for other in 0..<goals.count {
+                    if orientation(goals[other], residuals[other], .Absolute) != none && goals[other].goal.terms.priority >= goals[index].goal.terms.priority {
+                        taken += residuals[other].share
+                    }
+                }
+
+                let share = residuals[index].share * (1 - saturate(taken))
+                if share > small {
+                    aimed += share
+                    target = target.nlerp(to: aimedRotation(goal, goals[index].frame, turned), by: share / aimed)
+                    isTurned = true
+                }
+            }
+        }
+
+        if aimed > small {
+            turned.rotation = rotation.slerp(to: target, by: saturate(aimed))
+        }
+
+        for index in 0..<goals.count {
+            if let goal = aim(goals[index], residuals[index], .Additive) {
+                turned.rotation = turned.rotation * added(goal.deviation, goals[index].frame, residuals[index].share)
+                isTurned = true
+            }
+        }
+
+        return isTurned ? turned.rotation.normalized() : none
+    }
+
+    static fn orientation(_ resolved: ResolvedGoal, _ residual: ConstraintResidual, _ mode: GoalMode) -> OrientationGoal? {
+        if residual.share > small && resolved.goal.terms.mode == mode, case .Orientation(let goal) = resolved.goal.demand {
+            return goal
+        }
+
+        return none
+    }
+
+    static fn aim(_ resolved: ResolvedGoal, _ residual: ConstraintResidual, _ mode: GoalMode) -> AimGoal? {
+        if residual.share > small && resolved.goal.terms.mode == mode, case .Aim(let goal) = resolved.goal.demand {
+            return goal
+        }
+
+        return none
+    }
+
+    // So much of a turn, about the axes of a frame. (Vixen's is about the
+    // model's, whatever it was measured in.)
+    static fn added(_ turn: Quaternion, _ frame: Transform, _ share: F32) -> Quaternion {
+        return frame.rotation.conjugate * Quaternion.identity.slerp(to: turn.normalized(), by: share) * frame.rotation
+    }
+
+    // Towards a turn until it is so near.
+    static fn held(_ from: Quaternion, _ to: Quaternion, by tolerance: F32) -> Quaternion {
+        if tolerance <= 0 {
+            return to
+        }
+
+        let angle = apart(from, to)
+        return angle <= tolerance ? from : from.slerp(to: to, by: 1 - tolerance / angle)
+    }
+
+    static fn aimedRotation(_ goal: AimGoal, _ frame: Transform, _ body: Transform) -> Quaternion {
+        var turned = body.rotation
+        // What points from a place off the joint moves as the joint turns.
+        for _ in 0..<(goal.origin.isZero ? 1 : 4) {
+            let from = body.translation + turned.transform(goal.origin * body.scale)
+            let way = goal.target(frame.translation, from: from) - from
+            let facing = turned.transform(goal.axis)
+            if way.lengthSquared <= small || facing.lengthSquared <= small {
+                return turned
+            }
+
+            turned = turned * Quaternion(from: facing.normalized(), to: way.normalized())
+        }
+
+        return held(body.rotation, turned, by: goal.tolerance)
+    }
+
+    // How far off an aim is beyond what will do.
+    static fn miss(_ goal: AimGoal, _ frame: Transform, _ body: Transform) -> F32 {
+        let from = body.transformPosition(goal.origin)
+        let way = goal.target(frame.translation, from: from) - from
+        let facing = body.rotation.transform(goal.axis)
+        if way.lengthSquared <= small || facing.lengthSquared <= small {
+            return 0
+        }
+
+        let (one, other) = (facing.normalized(), way.normalized())
+        return (F32.atan2(one.cross(other).length, one.dot(other)) - goal.tolerance.abs()).maximum(0)
+    }
+
+    static fn apart(_ one: Quaternion, _ other: Quaternion) -> F32 => (one.conjugate * other).angle
+
+    // What a goal of an added place wants, in `way`, before anything moves.
+    static fn note(_ goals: ResolvedGoal[:], _ animated: Transform, _ model: Transform[:], _ residuals: inout ConstraintResidual[:]) {
+        for index in 0..<goals.count {
+            if goals[index].goal.terms.mode != .Additive || residuals[index].share <= 0 {
+                continue
+            }
+
+            if case .Position(let goal) = goals[index].goal.demand {
+                residuals[index].way = animated.transformPosition(goal.effectorOffset) + goals[index].frame.rotation.transform(goal.offset) * residuals[index].share
+            } else if case .Distance(let goal) = goals[index].goal.demand {
+                residuals[index].magnitude = (animated.translation - model[goal.other].translation).length + goal.addition * residuals[index].share
+            }
+        }
+    }
+
+    // How far off each goal is where the body has come to.
+    static fn measure(_ resolved: ResolvedGoal, _ body: Transform, _ model: Transform[:], _ residual: inout ConstraintResidual) {
+        if !residual.hasRun {
+            return
+        }
+
+        let isAdditive = resolved.goal.terms.mode == .Additive
+        match resolved.goal.demand {
+            case .Position(let goal) => {
+                let here = body.transformPosition(goal.effectorOffset)
+                residual.way = (isAdditive ? residual.way : goal.nearest(resolved.frame, from: here)) - here
+                residual.magnitude = residual.way.length
+            }
+            case .Distance(let goal) => {
+                let length = (body.translation - model[goal.other].translation).length
+                residual.magnitude = isAdditive ? length - residual.magnitude : goal.excess(length)
+            }
+            case .Orientation(let goal) => {
+                residual.magnitude = isAdditive ? 0 : (apart(body.rotation, goal.rotation * resolved.frame.rotation) - goal.tolerance.abs()).maximum(0)
+            }
+            case .Aim(let goal) => {
+                residual.magnitude = isAdditive ? 0 : miss(goal, resolved.frame, body)
+            }
+        }
+    }
+}

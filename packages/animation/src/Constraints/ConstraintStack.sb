@@ -1,0 +1,417 @@
+module Animation.Constraints
+
+import Animation
+import Animation.Playback
+import Animation.Shapes
+import Engine
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The goals of one character, those of the game and those of its clips. It
+/// eases each in and out, finds where it is, and has the pose bent for them.
+///
+/// ```sable
+/// import Animation
+/// import Animation.Playback
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let bound = Transform(translation: Vector3(0, -1, 0)).matrix
+/// let skeleton = try! Skeleton(SkeletonData(joints: [
+///     SkeletonJoint(name: "Shoulder"),
+///     SkeletonJoint(name: "Elbow", parent: 0, inverseBindPose: bound),
+///     SkeletonJoint(name: "Wrist", parent: 1, inverseBindPose: bound * bound),
+/// ]))
+/// let animator = Animator(skeleton)
+/// let stack = ConstraintStack(skeleton)
+/// animator.processors.append(stack)
+/// let hand = stack.add(ConstraintGoal(.Position(PositionGoal()), on: 2, from: 0, to: WorldFrame(Vector3(1, 1, 0)), GoalTerms(easeIn: 0)))
+/// animator.update(0.016)
+/// assert(hand.residual.magnitude < 0.001)
+/// ```
+public final class ConstraintStack: PoseProcessor {
+    var tagStates: TagState[] = []
+    var suppressed: (label: Symbol, weight: F32)[] = []
+
+    // Those of a turn: what is solved, of which handle, or as -1 - n of which
+    // tag, and how far off it is.
+    var resolved: ResolvedGoal[] = []
+    var residuals: ConstraintResidual[] = []
+    var sources: Int[] = []
+
+    // The pose as it was animated, and what the last solve did to it.
+    var animated: Transform[] = []
+    var correction: Transform[] = []
+    var hasCorrection: Bool = false
+    var elapsed: F32 = 0
+    var ticks: Int = 0
+
+    // Room for `publish`.
+    var ahead: Transform[] = []
+
+    /// Whose joints they are.
+    public let skeleton: Skeleton
+
+    /// Who decides between goals.
+    public let arbiter: any ConstraintArbiter
+
+    /// What moves the joints.
+    public let solver: any ChainSolver
+
+    /// What the names stand for that goals are measured from.
+    public let bindings: ConstraintBindings = ConstraintBindings()
+
+    /// The places that hold things.
+    public let sockets: AttachmentSockets = AttachmentSockets()
+
+    /// The body's shapes, for goals that are on it.
+    public var shapes: ProxyShapes? = none
+
+    /// The goals of the clips that play: the animator's, once it has updated.
+    public var tags: ConstraintTagBuffer? = none
+
+    /// Where the character is. The game says it before the update.
+    public var world: Transform = .identity
+
+    /// How far away the character is: 0 is near. Goals may have done with it.
+    public var detail: Int = 0
+
+    /// How many updates there are to a solve. In between, what the last one did
+    /// is done to the pose as it is then.
+    public var solveEvery: Int = 1
+
+    /// Which of them it is, so that not all characters are solved in one.
+    public var solveOffset: Int = 0
+
+    /// How much it matters, for a `ConstraintGovernor`.
+    public var importance: F32 = 1
+
+    /// The goals the game gave.
+    public private(set) var handles: ConstraintHandle[] = []
+
+    /// Where the goals labelled `ConstraintLabel.root` want the character, from
+    /// where it is: in its own space. None where it is well there. The pose is
+    /// bent as if it stood there already.
+    public private(set) var suggestion: Transform? = none
+
+    /// Whether the last update did again what the last solve did.
+    public private(set) var isHeld: Bool = false
+
+    /// Whether a `ConstraintScheduler` has it solved, and not its animator.
+    public package(set) var isScheduled: Bool = false
+
+    /// The pose of the last frame, put right for where goals are in this: what
+    /// others of a group may look at while each is animated. Empty unless a
+    /// scheduler asks for it.
+    public private(set) var published: Transform[] = []
+
+    public init(_ skeleton: Skeleton, arbiter: any ConstraintArbiter = ShareArbiter.shared, solver: any ChainSolver = LimbSolver.shared) {
+        self.skeleton = skeleton
+        self.arbiter = arbiter
+        self.solver = solver
+    }
+
+    /// The goals of the last solve, those of a chain together.
+    public var solved: ResolvedGoal[] => resolved
+
+    /// How far off each of `solved` is.
+    public var solvedResiduals: ConstraintResidual[] => residuals
+
+    /// How many goals there may be to solve.
+    public var cost: Int => handles.count + (tags?.live.count ?? 0)
+
+    /// Adds a goal. It eases in, and stays until its handle is released.
+    @discardable
+    public fn add(_ goal: ConstraintGoal) -> ConstraintHandle {
+        let handle = ConstraintHandle(goal)
+        handles.append(handle)
+        return handle
+    }
+
+    /// Has all goals of a label weigh so many times as much, of 0...1, until
+    /// it is released: a gesture takes the arm from what it was doing.
+    public fn suppress(_ label: Symbol, to weight: F32 = 0) {
+        release(label)
+        suppressed.append((label: label, weight: saturate(weight)))
+    }
+
+    /// Gives a label's goals their weight back.
+    public fn release(_ label: Symbol) {
+        suppressed.removeAll { $0.label == label }
+    }
+
+    /// How many times as much a label's goals weigh.
+    public fn suppression(of label: Symbol) -> F32 {
+        for one in suppressed {
+            if one.label == label {
+                return one.weight
+            }
+        }
+
+        return 1
+    }
+
+    /// How far off a clip's goal was after the last solve.
+    public fn residual(_ track: ConstraintTrack, _ index: Int) -> ConstraintResidual {
+        for one in tagStates {
+            if one.index == index && one.track === track {
+                return one.state.residual
+            }
+        }
+
+        return .nothing(track.tags[index].goal.kind)
+    }
+
+    /// Forgets how far each goal has come in: for a character that is somewhere
+    /// else all at once.
+    public fn reset() {
+        for handle in handles {
+            handle.state = GoalState(handle.goal.kind)
+        }
+
+        tagStates.removeAll(keepingCapacity: true)
+        clearSolved()
+        hasCorrection = false
+        published = []
+        suggestion = none
+    }
+
+    public fn process(_ context: PoseContext, _ pose: inout Transform[:], _ model: inout Transform[:]) {
+        tags = context.output.constraints
+        if !isScheduled {
+            solve(&pose, &model, seconds: context.seconds)
+        }
+    }
+
+    /// Bends a pose for the goals. `model` is room for where its joints are.
+    public fn solve(_ pose: inout Transform[:], _ model: inout Transform[:], seconds: F32, group: ConstraintMember[] = []) {
+        collectTags()
+        elapsed += seconds
+        isHeld = false
+        ticks += 1
+        if handles.isEmpty && tagStates.isEmpty && sockets.all.isEmpty {
+            clearSolved()
+            suggestion = none
+            hasCorrection = false
+            elapsed = 0
+        } else if solveEvery > 1 && hasCorrection && (ticks + solveOffset) % solveEvery != 0 {
+            hold(&pose)
+            settle(pose, &model)
+        } else {
+            if solveEvery > 1 {
+                animated.removeAll(keepingCapacity: true)
+                animated.append(contentsOf: pose)
+            }
+
+            run(&pose, &model, seconds: elapsed, group)
+            settle(pose, &model)
+            record(pose)
+            elapsed = 0
+            forget()
+        }
+
+        // What the game says each frame is gone with the frame: a hand is not
+        // held to what a ray found a while ago.
+        bindings.clearProvided()
+    }
+
+    // Has `published` for the others of a group. What is added to a pose is in
+    // the last one already.
+    package fn publish(_ last: Transform[:], group: ConstraintMember[]) {
+        published.removeAll(keepingCapacity: true)
+        published.append(contentsOf: last)
+        if ahead.count != published.count {
+            ahead = published
+        }
+
+        collectTags()
+        run(&published, &ahead, seconds: 0, group, isAhead: true)
+    }
+
+    package fn unpublish() {
+        published.removeAll(keepingCapacity: true)
+        isScheduled = false
+    }
+
+    fn run(_ pose: inout Transform[:], _ model: inout Transform[:], seconds: F32, _ group: ConstraintMember[], isAhead: Bool = false) {
+        shapes?.beginFrame()
+        skeleton.computeModelSpace(pose, into: &model)
+        var context = ConstraintContext(skeleton, bindings, world: world, shapes: shapes, sockets: sockets)
+        // First, as a goal may be on one of them, and again once the pose is
+        // bent.
+        sockets.solve(context, model)
+
+        // Where the character stands comes before the rest, which is elsewhere
+        // from there: what is out of reach may no longer be.
+        suggestion = none
+        if hasRootGoals {
+            gather(&context, model, seconds, isRoot: true, isAhead)
+            if !resolved.isEmpty {
+                let placed = RigidSolver.solve(.identity, resolved[0...], &residuals)
+                report()
+                if placed.translation.length > 0.00001 || placed.rotation.angle > 0.00001 {
+                    suggestion = placed
+                    context = ConstraintContext(skeleton, bindings, world: placed * world, shapes: shapes, sockets: sockets)
+                }
+            }
+        }
+
+        gather(&context, model, seconds, isRoot: false, isAhead)
+        if !resolved.isEmpty {
+            arbiter.solve(resolved[0...], ConstraintSolve(skeleton, solver, group: group, seconds: seconds), &pose, &model, &residuals)
+            report()
+        }
+    }
+
+    var hasRootGoals: Bool {
+        get {
+            for handle in handles {
+                if handle.goal.terms.label == ConstraintLabel.root {
+                    return true
+                }
+            }
+
+            for tag in tagStates {
+                if tag.track.tags[tag.index].goal.terms.label == ConstraintLabel.root {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    // What of the clips' goals is wanted now. One that no clip has any more is
+    // not, and eases out.
+    fn collectTags() {
+        for index in 0..<tagStates.count {
+            tagStates[index].wanted = 0
+        }
+
+        guard let tags else {
+            return
+        }
+
+        for live in tags.live {
+            var found = 0
+            while found < tagStates.count && (tagStates[found].index != live.index || tagStates[found].track !== live.track) {
+                found += 1
+            }
+
+            if found == tagStates.count {
+                tagStates.append(TagState(live.track, live.index))
+            }
+
+            tagStates[found].wanted = live.weight
+            tagStates[found].phase = live.phase
+        }
+    }
+
+    fn gather(_ context: inout ConstraintContext, _ model: Transform[:], _ seconds: F32, isRoot: Bool, _ isAhead: Bool) {
+        clearSolved()
+        for index in 0..<handles.count {
+            let handle = handles[index]
+            if (handle.goal.terms.label == ConstraintLabel.root) == isRoot {
+                context.phase = handle.phase
+                ease(handle.goal, handle.isReleased ? 0 : handle.weight, &handle.state, context, model, seconds)
+                take(handle.goal, handle.state, index, isAhead)
+            }
+        }
+
+        for index in 0..<tagStates.count {
+            let goal = tagStates[index].track.tags[tagStates[index].index].goal
+            if (goal.terms.label == ConstraintLabel.root) == isRoot {
+                context.phase = tagStates[index].phase
+                ease(goal, tagStates[index].wanted, &tagStates[index].state, context, model, seconds)
+                take(goal, tagStates[index].state, -1 - index, isAhead)
+            }
+        }
+    }
+
+    fn ease(_ goal: ConstraintGoal, _ wanted: F32, _ state: inout GoalState, _ context: ConstraintContext, _ model: Transform[:], _ seconds: F32) {
+        state.residual = .nothing(goal.kind)
+        var place: Transform? = none
+        if goal.terms.details.contains(detail) {
+            // One that is in no frame is in the model's own space.
+            place = goal.source == none ? .identity : goal.source!.resolve(context, model)
+        }
+
+        state.ease(goal.terms, to: wanted * suppression(of: goal.terms.label), place, seconds)
+    }
+
+    // Keeps the goals of a chain together, and what hangs lower after.
+    fn take(_ goal: ConstraintGoal, _ state: GoalState, _ source: Int, _ isAhead: Bool) {
+        if !state.isSeen || (isAhead && goal.terms.mode == .Additive) {
+            return
+        }
+
+        var at = resolved.count
+        while at > 0 && goal.chain < resolved[at - 1].goal.chain {
+            at -= 1
+        }
+
+        resolved.insert(ResolvedGoal(goal, state.frame, weight: state.weight), at: at)
+        sources.insert(source, at: at)
+        residuals.append(.nothing(goal.kind))
+    }
+
+    fn clearSolved() {
+        resolved.removeAll(keepingCapacity: true)
+        residuals.removeAll(keepingCapacity: true)
+        sources.removeAll(keepingCapacity: true)
+    }
+
+    fn report() {
+        for index in 0..<sources.count {
+            if sources[index] >= 0 {
+                handles[sources[index]].state.residual = residuals[index]
+            } else {
+                tagStates[-1 - sources[index]].state.residual = residuals[index]
+            }
+        }
+    }
+
+    // Those that have eased out.
+    fn forget() {
+        if handles.contains(where: { !$0.isAlive }) {
+            handles.removeAll { !$0.isAlive }
+        }
+
+        if tagStates.contains(where: { $0.wanted <= 0 && $0.state.weight <= 0 }) {
+            tagStates.removeAll { $0.wanted <= 0 && $0.state.weight <= 0 }
+        }
+    }
+
+    fn settle(_ pose: Transform[:], _ model: inout Transform[:]) {
+        if sockets.all.isEmpty {
+            return
+        }
+
+        skeleton.computeModelSpace(pose, into: &model)
+        shapes?.poseChanged()
+        sockets.solve(ConstraintContext(skeleton, bindings, world: world, shapes: shapes, sockets: sockets), model)
+    }
+
+    // What the solve did, joint by joint.
+    fn record(_ pose: Transform[:]) {
+        hasCorrection = solveEvery > 1
+        if !hasCorrection {
+            return
+        }
+
+        correction.removeAll(keepingCapacity: true)
+        for joint in 0..<pose.count {
+            correction.append(Transform(translation: pose[joint].translation - animated[joint].translation, rotation: pose[joint].rotation * animated[joint].rotation.conjugate))
+        }
+    }
+
+    // Does it to the pose as it is now: the limb goes on moving, and is still
+    // put right.
+    fn hold(_ pose: inout Transform[:]) {
+        isHeld = true
+        for joint in 0..<pose.count {
+            pose[joint].translation += correction[joint].translation
+            pose[joint].rotation = correction[joint].rotation * pose[joint].rotation
+        }
+    }
+}
