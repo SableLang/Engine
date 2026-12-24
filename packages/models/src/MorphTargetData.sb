@@ -1,0 +1,168 @@
+module Models
+
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// A blend shape: what a named expression does to the vertices it moves, and
+/// to no others. A raised brow moves a few hundred of a face's forty
+/// thousand.
+///
+/// A delta is three numbers of 16 bits, of a range that is the shape's own:
+/// an eyelid that moves two millimetres would lose its shape in the range of
+/// a jaw that moves ten centimetres. It is a delta, and never a unit vector:
+/// a shape may cancel a normal.
+///
+/// ```sable
+/// let jaw = try! MorphTargetData.encode("jawOpen", indices: [7], positions: [Vector3(0, -0.5, 0)])
+/// assert(jaw.count == 1 && jaw.positionDelta(0) == Vector3(0, -0.5, 0))
+/// ```
+@derive(Equatable)
+public struct MorphTargetData: Sendable {
+    /// The largest number a component has. Not 32768, so that both ends of
+    /// the range are exact.
+    public static let quantum: Int = 32767
+
+    /// Its name. An animation names a shape, and not its place among the
+    /// others, which the next export may change.
+    public var name: String = ""
+
+    /// The vertices it moves, in ascending order.
+    public var indices: U32[] = []
+
+    /// The largest component of a position's delta, in the mesh's units.
+    public var positionScale: F32 = 0
+
+    /// Three components for each of the vertices.
+    public var positions: I16[] = []
+
+    /// The largest component of a normal's delta.
+    public var normalScale: F32 = 0
+
+    /// Three components for each of the vertices, or none where the shape
+    /// says nothing of normals.
+    public var normals: I16[] = []
+
+    /// How many vertices it moves.
+    public var count: Int => indices.count
+
+    /// Whether it has deltas of normals too.
+    public var hasNormals: Bool => !normals.isEmpty
+
+    /// What it takes in memory, its name aside: 16 bytes for each vertex, or
+    /// 10 without normals.
+    public var sizeInBytes: Int => indices.count * 4 + (positions.count + normals.count) * 2
+
+    /// How a vertex moves: the `entry`th of those it moves.
+    public fn positionDelta(_ entry: Int) -> Vector3 => MorphTargetData.delta(positions, entry, positionScale)
+
+    /// How a vertex's normal changes, which is not at all where the shape
+    /// says nothing of normals.
+    public fn normalDelta(_ entry: Int) -> Vector3 {
+        precondition(entry >= 0 && entry < count, "a blend shape has an entry for each vertex it moves")
+        return hasNormals ? MorphTargetData.delta(normals, entry, normalScale) : .zero
+    }
+
+    /// The shape of some vertices, ascending, and a delta for each. The
+    /// normals may be left out.
+    public static fn encode(_ name: String, indices: U32[], positions: Vector3[], normals: Vector3[] = []) throws(ModelError) -> MorphTargetData {
+        if positions.count != indices.count {
+            throw .DeltaCount(shape: name, vertices: indices.count, what: "position", deltas: positions.count)
+        }
+
+        if !normals.isEmpty && normals.count != indices.count {
+            throw .DeltaCount(shape: name, vertices: indices.count, what: "normal", deltas: normals.count)
+        }
+
+        let positionScale = range(positions)
+        let normalScale = range(normals)
+        return MorphTargetData(
+            name: name, indices: indices, positionScale: positionScale, positions: quantised(positions, positionScale), normalScale: normalScale,
+            normals: quantised(normals, normalScale))
+    }
+
+    /// The shape of a delta for each vertex of the mesh, without those that
+    /// neither move nor change their normal by more than `threshold`.
+    ///
+    /// The threshold is in the mesh's units, and only who imports it knows
+    /// what is small: a millimetre is nothing on a house, and all of an
+    /// eyelid.
+    public static fn sparsify(_ name: String, positions: Vector3[], normals: Vector3[] = [], threshold: F32) throws(ModelError) -> MorphTargetData {
+        if !normals.isEmpty && normals.count != positions.count {
+            throw .DeltaCount(shape: name, vertices: positions.count, what: "normal", deltas: normals.count)
+        }
+
+        let least = threshold * threshold
+        var kept: U32[] = []
+        for i in 0..<positions.count {
+            // One that only shades otherwise is a shape too: a crease.
+            if positions[i].lengthSquared > least || (!normals.isEmpty && normals[i].lengthSquared > least) {
+                kept.append(i as U32)
+            }
+        }
+
+        return try encode(name, indices: kept, positions: kept.map { positions[$0 as Int] }, normals: normals.isEmpty ? [] : kept.map { normals[$0 as Int] })
+    }
+
+    static fn range(_ deltas: Vector3[]) -> F32 {
+        var range: F32 = 0
+        for delta in deltas {
+            range = range.maximum(delta.abs().maxComponent)
+        }
+
+        return range
+    }
+
+    static fn quantised(_ deltas: Vector3[], _ range: F32) -> I16[] {
+        // Nothing moves, and nothing is to be divided by.
+        let scale = range > 0 ? (quantum as F32) / range : 0
+        var packed: I16[] = []
+        packed.reserveCapacity(deltas.count * 3)
+        for delta in deltas {
+            for component in [delta.x, delta.y, delta.z] {
+                packed.append(I16.clamping((component * scale).rounded(.ToNearestOrEven)).clamped(to: -32767...32767))
+            }
+        }
+
+        return packed
+    }
+
+    // MorphScatter.rvn multiplies in this order too: the other one rounds
+    // otherwise.
+    static fn delta(_ packed: I16[], _ entry: Int, _ scale: F32) -> Vector3 {
+        let step = scale / (quantum as F32)
+        return Vector3((packed[entry * 3] as F32) * step, (packed[entry * 3 + 1] as F32) * step, (packed[entry * 3 + 2] as F32) * step)
+    }
+}
+
+extension MorphTargetData: Serializable {
+    public fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.beginStruct("MorphTargetData", count: 6)
+        try encoder.encodeField("name")
+        try encoder.encodeString(name)
+        try PackedArray.encode(indices, "indices", to: encoder)
+        try encoder.encodeField("positionScale")
+        try encoder.encodeFloat(positionScale as F64)
+        try PackedArray.encode(positions, "positions", to: encoder)
+        try encoder.encodeField("normalScale")
+        try encoder.encodeFloat(normalScale as F64)
+        try PackedArray.encode(normals, "normals", to: encoder)
+        try encoder.endStruct()
+    }
+
+    public static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> MorphTargetData {
+        try decoder.beginStruct("MorphTargetData")
+        let shape = MorphTargetData(
+            name: try decoder.field("name").decodeString(),
+            indices: try PackedArray.decode(U32.self, "indices", from: decoder),
+            positionScale: try decoder.field("positionScale").decodeFloat() as F32,
+            positions: try PackedArray.decode(I16.self, "positions", from: decoder),
+            normalScale: try decoder.field("normalScale").decodeFloat() as F32,
+            normals: try PackedArray.decode(I16.self, "normals", from: decoder))
+        // What reads a shape counts on it.
+        if shape.positions.count != shape.count * 3 || (shape.hasNormals && shape.normals.count != shape.count * 3) {
+            throw decoder.invalid("the blend shape '\(shape.name)' has not one delta for each vertex it moves")
+        }
+
+        return shape
+    }
+}
