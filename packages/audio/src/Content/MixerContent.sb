@@ -1,0 +1,187 @@
+module Audio.Content
+
+import Audio
+import Audio.Signal
+import Content
+import Sable.Serialize
+
+/// A game's mixer as content: its buses, how they lead to one another, what is
+/// on them, and its snapshots and parameters.
+///
+/// ```sable
+/// import Audio
+/// import Platform.Audio.Null
+///
+/// let engine = try! AudioEngine.open([NullAudioBackend()])
+/// var content = MixerContent()
+/// content.buses = [MixerContent.Bus("Steps", in: "Effects"), MixerContent.Bus("Effects", decibels: -6)]
+/// let made = content.make(in: engine)
+/// assert(made.problems.isEmpty && engine.mixer.bus("Steps")!.parent!.name == "Effects")
+/// ```
+@derive(Equatable, Serializable)
+public struct MixerContent: Sendable {
+    /// What goes from a bus to another beside where it leads.
+    @derive(Equatable, Serializable)
+    public struct Send: Sendable {
+        public var target: String
+
+        @serialize(defaulted)
+        public var decibels: F32 = 0
+
+        /// Whether it is as loud whatever the bus is.
+        @serialize(defaulted)
+        public var isPreFader: Bool = false
+
+        public init(to target: String, decibels: F32 = 0, isPreFader: Bool = false) {
+            self.target = target
+            self.decibels = decibels
+            self.isPreFader = isPreFader
+        }
+    }
+
+    @derive(Equatable, Serializable)
+    public struct Bus: Sendable {
+        public var name: String
+
+        /// The bus it leads to, or the master.
+        @serialize(defaulted)
+        public var parent: String = ""
+
+        @serialize(defaulted)
+        public var decibels: F32 = 0
+
+        @serialize(defaulted)
+        public var isMuted: Bool = false
+
+        /// The bus its effects listen to, if they do.
+        @serialize(defaulted)
+        public var key: String = ""
+
+        @serialize(defaulted)
+        public var sends: Send[] = []
+
+        @serialize(defaulted)
+        public var effects: AudioEffectContent[] = []
+
+        public init(_ name: String, in parent: String = "", decibels: F32 = 0, effects: AudioEffectContent[] = []) {
+            self.name = name
+            self.parent = parent
+            self.decibels = decibels
+            self.effects = effects
+        }
+    }
+
+    /// What it was written in.
+    public var version: RecordVersion = .current
+
+    @serialize(defaulted)
+    public var buses: Bus[] = []
+
+    @serialize(defaulted)
+    public var snapshots: MixerSnapshot[] = []
+
+    /// The one it begins with, if any.
+    @serialize(defaulted)
+    public var firstSnapshot: String = ""
+
+    @serialize(defaulted)
+    public var parameters: AudioBusParameterDefinition[] = []
+
+    public init() { }
+
+    /// Adds all of it to an engine's mixer, and says what was wrong with it. A
+    /// bus that the mixer has already is left as it is.
+    public fn make(in engine: AudioEngine) -> (snapshots: MixerSnapshots, problems: String[]) {
+        var problems: String[] = []
+        for (bus, content) in add(to: engine.mixer, &problems) {
+            content.set(bus, engine.mixer, &problems)
+        }
+
+        if !parameters.isEmpty {
+            let made = MixerParameters(engine.mixer, parameters)
+            engine.parameters = made
+            problems.append(contentsOf: made.problems)
+        }
+
+        let made = MixerSnapshots(engine, snapshots)
+        if firstSnapshot != "" && !made.go(to: firstSnapshot) {
+            problems.append("The mixer begins with the snapshot '\(firstSnapshot)', which it doesn't have")
+        }
+
+        return (made, problems)
+    }
+
+    // The buses that are new, whose parents are made before them.
+    fn add(to mixer: AudioMixer, _ problems: inout String[]) -> (AudioBus, Bus)[] {
+        var waiting: Bus[] = []
+        for bus in buses {
+            if bus.name == "" {
+                problems.append("A bus has no name")
+            } else if mixer.bus(bus.name) != none || waiting.contains(where: { $0.name == bus.name }) {
+                problems.append("There is a bus '\(bus.name)' already")
+            } else {
+                waiting.append(bus)
+            }
+        }
+
+        var made: (AudioBus, Bus)[] = []
+        while !waiting.isEmpty {
+            // One at a time, so that they are in the order they are written in
+            // as far as may be.
+            var index = waiting.firstIndex { $0.parent == "" || mixer.bus($0.parent) != none }
+            if index == none {
+                index = 0
+                problems.append("Bus '\(waiting[0].name)' leads to '\(waiting[0].parent)', which isn't there or leads back to it: it leads to the master")
+            }
+
+            let content = waiting.remove(at: index!)
+            do {
+                made.append((try mixer.createBus(content.name, in: mixer.bus(content.parent)), content))
+            } catch {
+                problems.append("Bus '\(content.name)' can't be: \(error)")
+            }
+        }
+
+        return made
+    }
+}
+
+extension MixerContent.Bus {
+    fn set(_ bus: AudioBus, _ mixer: AudioMixer, _ problems: inout String[]) {
+        bus.gain.value = Decibels.gain(of: decibels)
+        bus.isMuted = isMuted
+        var found: String[] = []
+        for unit in effects {
+            if let made = unit.make(&found) {
+                bus.addEffect(made)
+            }
+        }
+
+        for send in sends {
+            guard let target = mixer.bus(send.target) else {
+                found.append("sends to '\(send.target)', which isn't there")
+                continue
+            }
+
+            do {
+                try bus.addSend(target, level: Decibels.gain(of: send.decibels), preFader: send.isPreFader)
+            } catch {
+                found.append("can't send to '\(send.target)', which leads back to it")
+            }
+        }
+
+        if key != "" {
+            if let other = mixer.bus(key) {
+                do {
+                    try bus.setKey(other)
+                } catch {
+                    found.append("can't listen to '\(key)', which is mixed after it")
+                }
+            } else {
+                found.append("listens to '\(key)', which isn't there")
+            }
+        }
+
+        problems.append(contentsOf: found.map { "Bus '\(name)' \($0)" })
+    }
+}

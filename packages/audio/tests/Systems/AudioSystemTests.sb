@@ -1,0 +1,340 @@
+module AudioSystemTests
+
+import Audio
+import Audio.Events
+import Audio.Parameters
+import Audio.Signal
+import Audio.Spatial
+import Audio.Systems
+import AudioTestData
+import Content
+import Ecs
+import Engine
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+
+/// A world whose sounds are played on an engine that renders when it is told to.
+struct Scene {
+    let rig: Rig
+    let events: AudioEvents
+    let system: AudioSystem
+    var loop: EngineLoop = EngineLoop()
+
+    init(channels: Int = 2, voices: Int = 8) {
+        rig = try! Rig(channels: channels, voices: voices)
+        events = AudioEvents(rig.engine)
+        system = AudioSystem(events)
+        loop.add(system)
+    }
+
+    var engine: AudioEngine => rig.engine
+
+    mutating fn frame(_ time: Duration = .milliseconds(16), timeScale: F32 = 1) {
+        loop.frame(time, timeScale: timeScale)
+    }
+
+    mutating fn add(_ clip: AudioClip, at position: Vector3? = none, _ change: (inout AudioSource) -> () = { _ in }) -> Entity {
+        var source = AudioSource(clip: ContentReference(ObjectId(high: 0, low: 1), loaded: LoadedContent(clip)), .Playing)
+        change(&source)
+        return add(source, at: position)
+    }
+
+    mutating fn add(_ source: AudioSource, at position: Vector3? = none, _ spatial: AudioSpatial = AudioSpatial()) -> Entity {
+        if let position {
+            return loop.world.create(source, spatial, place(position))
+        }
+
+        return loop.world.create(source)
+    }
+
+    mutating fn listener(at position: Vector3, _ listener: AudioListenerComponent = AudioListenerComponent()) -> Entity => loop.world.create(listener, place(position))
+
+    fn source(_ entity: Entity) -> AudioSource => loop.world.read(AudioSource.self, of: entity)
+
+    mutating fn change(_ entity: Entity, _ body: (inout AudioSource) -> ()) {
+        var source = source(entity)
+        body(&source)
+        loop.world.set(source, on: entity)
+    }
+
+    mutating fn event(_ name: String, _ change: (inout AudioEventDescription) -> () = { _ in }) -> AudioEvent {
+        var description = AudioEventDescription(name, [AudioEventVariant(steady())])
+        change(&description)
+        return events.add(description)
+    }
+}
+
+fn place(_ position: Vector3) -> WorldTransform => WorldTransform(Matrix4x4(translation: position))
+
+@test
+fn oneThatIsToPlayIsBegunOnce() {
+    var scene = Scene()
+    let entity = scene.add(steady())
+    scene.frame()
+    let voice = scene.source(entity).voice
+    expect(scene.engine.isPlaying(voice) && peak(scene.rig.render(16)) > 0)
+    scene.frame()
+    expect(scene.source(entity).voice == voice && scene.engine.statistics.activeVoices == 1)
+}
+
+@test
+fn oneOfNothingIsNoError() {
+    var scene = Scene()
+    let unnamed = scene.add(AudioSource(event: "", .Playing))
+    let unknown = scene.add(AudioSource(event: "Nowhere", .Playing))
+    let stopped = scene.add(steady()) { $0.playback = .Stopped }
+    let paused = scene.add(steady()) { $0.playback = .Paused }
+    scene.frame()
+    for entity in [unnamed, unknown, stopped, paused] {
+        expect(!scene.source(entity).voice.isValid)
+    }
+}
+
+@test
+fn oneThatIsThroughSaysItIsStopped() {
+    var scene = Scene()
+    let entity = scene.add(steady(frames: 16))
+    scene.frame()
+    scene.rig.render(256)
+    scene.frame()
+    scene.frame()
+    expect(scene.source(entity).playback == .Stopped && !scene.source(entity).voice.isValid)
+}
+
+@test
+fn itIsStoppedPausedAndResumedByWhatItSays() {
+    var scene = Scene()
+    let entity = scene.add(steady())
+    scene.frame()
+    let voice = scene.source(entity).voice
+    scene.change(entity) { $0.playback = .Paused }
+    scene.frame()
+    expect(scene.engine.state(of: voice) == .Paused)
+    scene.change(entity) { $0.playback = .Playing }
+    scene.frame()
+    expect(scene.engine.state(of: voice) == .Playing)
+    scene.change(entity) { $0.playback = .Stopped }
+    scene.frame()
+    expect(!scene.source(entity).voice.isValid)
+    scene.rig.render(256)
+    scene.frame()
+    expect(!scene.engine.isPlaying(voice))
+}
+
+@test
+fn itIsAsLoudAndAsHighAsItSays() {
+    var scene = Scene()
+    let bus = try! scene.engine.mixer.createBus("Effects")
+    let entity = scene.add(steady()) {
+        $0.pan = -1
+        $0.bus = "Effects"
+    }
+
+    scene.frame()
+    scene.rig.render(64)
+    expect(bus.peak > 0)
+    scene.change(entity) {
+        $0.gain = 0.25
+        $0.pitch = 2
+        $0.pan = 1
+    }
+
+    scene.frame()
+    scene.rig.render(256)
+    let heard = scene.rig.render(64)
+    expect(near(heard[0], 0) && near(heard[1], 0.25) && scene.engine.pitch(of: scene.source(entity).voice) == 2)
+}
+
+@test
+fn itIsHeardFromWhereItsEntityIs() {
+    var scene = Scene()
+    let ears = scene.listener(at: Vector3(5, 0, 0))
+    let entity = scene.add(steady(), at: Vector3(15, 0, 0))
+    scene.frame()
+    expect(scene.engine.listeners[0].position == Vector3(5, 0, 0) && scene.engine.listeners[0].forward.nearEqual(.forward))
+    var heard = scene.rig.render(64)
+    expect(near(heard[0], 0) && heard[1] > 0.01)
+    scene.loop.world.set(place(Vector3(-5, 0, 0)), on: entity)
+    scene.frame()
+    scene.rig.render(256)
+    heard = scene.rig.render(64)
+    expect(heard[0] > 0.01 && near(heard[1], 0))
+
+    // One in no place is as loud wherever who listens is.
+    scene.loop.world.destroy(entity)
+    scene.loop.world.set(place(Vector3(1000, 0, 0)), on: ears)
+    _ = scene.add(steady(0.5))
+    scene.frame()
+    scene.rig.render(256)
+    expect(near(scene.rig.render(64)[0], 0.5 * middle))
+}
+
+@test
+fn itsSpeedIsHowFarItMoved() {
+    var scene = Scene()
+    _ = scene.listener(at: .zero)
+    let entity = scene.add(steady(), at: .zero)
+    var own = AudioSpatial()
+    own.tracksVelocity = false
+    own.settings.velocity = Vector3(0, 0, 42)
+    let other = scene.add(AudioSource(), at: .zero, own)
+    scene.frame(.milliseconds(500))
+    expect(scene.loop.world.read(AudioSpatial.self, of: entity).settings.velocity == .zero)
+    for moved in [entity, other] {
+        scene.loop.world.set(place(Vector3(0, 0, -5)), on: moved)
+    }
+
+    scene.frame(.milliseconds(500))
+    expect(scene.loop.world.read(AudioSpatial.self, of: entity).settings.velocity.nearEqual(Vector3(0, 0, -10)))
+    expect(scene.loop.world.read(AudioSpatial.self, of: other).settings.velocity == Vector3(0, 0, 42))
+    scene.frame(.milliseconds(500))
+    expect(scene.loop.world.read(AudioSpatial.self, of: entity).settings.velocity == .zero)
+}
+
+@test
+fn upToFourListen() {
+    var scene = Scene()
+    scene.frame()
+    expect(scene.system.listenerCount == 0 && scene.engine.listeners.count == 1)
+    for index in 0..<6 {
+        var listener = AudioListenerComponent()
+        listener.weight = index == 1 ? 0.25 : 1
+        listener.gain = 0.5
+        _ = scene.listener(at: Vector3(F32(index) * 10, 0, 0), listener)
+    }
+
+    scene.frame()
+    let set = scene.engine.listeners
+    expect(scene.system.listenerCount == 6 && set.count == 4 && set[0].gain == 0.5)
+    expect((0..<4).filter { set.weight($0) == 0.25 }.toArray().count == 1)
+}
+
+@test
+fn anEventIsPlayedAsItWasChosen() {
+    var scene = Scene()
+    let event = scene.event("Step") {
+        $0.decibels = -20
+        $0.semitones = 12
+    }
+
+    let entity = scene.add(steady()) {
+        // Its event comes before its clip.
+        $0.event = "Step"
+        $0.gain = 0.5
+        $0.pitch = 0.5
+    }
+
+    for _ in 0..<2 {
+        scene.frame()
+        let voice = scene.source(entity).voice
+        expect(event.instances == 1 && near(scene.engine.gain(of: voice), 0.05) && near(scene.engine.pitch(of: voice), 1))
+    }
+
+    scene.change(entity) { $0.playback = .Stopped }
+    scene.frame()
+    expect(event.instances == 0)
+}
+
+@test
+fn anEventIsHeardFromWhereItsEntityIsInItsOwnWay() {
+    var scene = Scene()
+    _ = scene.listener(at: .zero)
+    _ = scene.event("Hum") {
+        var spatial = SpatialSettings()
+        spatial.maxDistance = 50
+        spatial.attenuation = .Linear
+        $0.spatial = spatial
+    }
+
+    var settings = SpatialSettings()
+    settings.maxDistance = 4
+    let entity = scene.add(AudioSource(event: "Hum", .Playing), at: Vector3(0, 0, 25), AudioSpatial(settings))
+    for _ in 0..<2 {
+        scene.frame()
+        scene.rig.render(64)
+        let heard = scene.engine.audibility(of: scene.source(entity).voice)
+        expect(heard > 0.4 && heard < 0.6)
+    }
+
+    // One that is in no place stays so.
+    _ = scene.event("Voice")
+    let voice = scene.add(AudioSource(event: "Voice", .Playing), at: Vector3(0, 0, 400))
+    scene.frame()
+    scene.frame()
+    expect(near(scene.engine.audibility(of: scene.source(voice).voice), 1, 0.01))
+}
+
+@test
+fn anEventPlaysNoMoreOftenThanItMay() {
+    var scene = Scene()
+    let event = scene.event("Step") {
+        $0.maxInstances = 3
+        $0.steal = .None
+    }
+
+    for _ in 0..<8 {
+        _ = scene.add(AudioSource(event: "Step", .Playing))
+    }
+
+    scene.frame()
+    expect(event.instances == 3)
+}
+
+@test
+fn whatIsGoneIsSilentUnlessItStaysBehind() {
+    var scene = Scene()
+    let engine = scene.add(steady())
+    let explosion = scene.add(steady()) { $0.staysBehind = true }
+    let siren = scene.add(steady()) {
+        $0.staysBehind = true
+        $0.loops = true
+    }
+
+    let quiet = scene.add(steady())
+    scene.frame()
+    let voices = [engine, explosion, siren, quiet].map { scene.source($0).voice }.toArray()
+    for entity in [engine, explosion, siren] {
+        scene.loop.world.destroy(entity)
+    }
+
+    // One that has no source any more is as good as gone.
+    scene.loop.world.remove(AudioSource.self, from: quiet)
+    scene.frame()
+    scene.rig.render(256)
+    scene.frame()
+    expect(voices.map { scene.engine.isPlaying($0) }.toArray() == [false, true, false, false])
+}
+
+@test
+fn aZoneIsWhereAndHowItsEntityIs() {
+    var scene = Scene()
+    let ears = scene.listener(at: Vector3(48, 0, 0))
+    var hall = AudioReverbZone("Hall", .Box, extent: Vector3(1, 5, 10))
+    hall.blend = 0
+    // Turned by a quarter, it is long to the side.
+    let turned = WorldTransform(Matrix4x4(scale: Vector3(2, 2, 2), rotation: Quaternion(axis: .unitY, angle: F32.pi / 2), translation: Vector3(40, 0, 0)))
+    let entity = scene.loop.world.create(AudioReverbZoneComponent(hall), turned)
+    _ = scene.loop.world.create(AudioReverbZoneComponent(hall), place(Vector3(-100, 0, 0)))
+    scene.frame()
+    expect(scene.system.zoneCount == 2 && scene.engine.zones.strength(of: "Hall") == 1)
+    scene.loop.world.set(place(Vector3(40, 0, 8)), on: ears)
+    scene.frame()
+    expect(scene.engine.zones.strength(of: "Hall") == 0)
+
+    scene.loop.world.set(place(Vector3(48, 0, 0)), on: ears)
+    var off = AudioReverbZoneComponent(hall)
+    off.isEnabled = false
+    scene.loop.world.set(off, on: entity)
+    scene.frame()
+    expect(scene.system.zoneCount == 1 && scene.engine.zones.strength(of: "Hall") == 0)
+}
+
+@test
+fn fadesGoOnWhileTheGameStandsStill() {
+    var scene = Scene()
+    let bus = try! scene.engine.mixer.createBus("Music")
+    bus.fade(to: 0, over: 1)
+    scene.frame(.milliseconds(1100), timeScale: 0)
+    expect(bus.gain.value == 0)
+}

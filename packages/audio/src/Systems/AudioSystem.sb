@@ -1,0 +1,281 @@
+module Audio.Systems
+
+import Audio
+import Audio.Events
+import Audio.Spatial
+import Ecs
+import Engine
+import Sable.Math.Geometry
+
+@query
+struct Listening {
+    var listener: AudioListenerComponent
+    let world: WorldTransform
+}
+
+@query
+struct Sounding {
+    var source: AudioSource
+    var spatial: AudioSpatial
+    let world: WorldTransform
+}
+
+@query(none: [AudioSpatial.self])
+struct Ambient {
+    var source: AudioSource
+}
+
+@query
+struct Zoned {
+    let zone: AudioReverbZoneComponent
+    let world: WorldTransform
+}
+
+/// Plays what the entities of a world sound, and moves the engine on, once a
+/// frame and after all else: only it calls `AudioEngine.update`.
+///
+/// ```sable
+/// import Audio
+/// import Audio.Events
+/// import Engine
+/// import Platform.Audio.Null
+///
+/// let engine = try! AudioEngine.open([NullAudioBackend()])
+/// let system = AudioSystem(AudioEvents(engine))
+/// var loop = EngineLoop()
+/// loop.add(system)
+/// _ = loop.world.create(AudioSource(event: "Wind", .Playing))
+/// loop.frame(.milliseconds(16))
+/// assert(system.listenerCount == 0)
+/// ```
+@system(.PostRender)
+public final class AudioSystem {
+    let engine: AudioEngine
+    var turn: Int = 0
+
+    // What each voice plays for an entity, by the voice's number.
+    var held: HeldVoice[]
+
+    /// The events that sources name.
+    public let events: AudioEvents
+
+    /// How many listeners there were. Only the first four are heard for.
+    public private(set) var listenerCount: Int = 0
+
+    /// How many zones there were that are enabled.
+    public private(set) var zoneCount: Int = 0
+
+    /// One for the engine that some events are played on.
+    public init(_ events: AudioEvents) {
+        self.events = events
+        engine = events.engine
+        held = HeldVoice[](repeating: HeldVoice(), count: events.engine.voiceCapacity)
+    }
+
+    fn update(_ listening: Query<Listening>, _ sounding: Query<Sounding>, _ ambient: Query<Ambient>, _ zoned: Query<Zoned>, _ time: GameTime) {
+        turn += 1
+        let seconds = time.deltaSeconds
+        listen(listening, seconds)
+
+        var chunks = sounding.chunks()
+        while let chunk = chunks.next() {
+            for entity in chunk.entities {
+                guard let place = sounding.place(of: entity) else {
+                    continue
+                }
+
+                let matrix = sounding.read(WorldTransform.self, at: place).matrix
+                var spatial = sounding.read(AudioSpatial.self, at: place)
+                if spatial.tracksVelocity && AudioSystem.track(&spatial.settings.velocity, &spatial.last, matrix.translation, seconds) {
+                    sounding.write(spatial, at: place)
+                }
+
+                spatial.settings.position = matrix.translation
+                spatial.settings.coneDirection = matrix.forward.normalized()
+                var source = sounding.read(AudioSource.self, at: place)
+                if follow(&source, spatial.settings) {
+                    sounding.write(source, at: place)
+                }
+            }
+        }
+
+        var others = ambient.chunks()
+        while let chunk = others.next() {
+            for entity in chunk.entities {
+                guard let place = ambient.place(of: entity) else {
+                    continue
+                }
+
+                var source = ambient.read(AudioSource.self, at: place)
+                if follow(&source, none) {
+                    ambient.write(source, at: place)
+                }
+            }
+        }
+
+        letGo()
+        engine.zones.beginSync()
+        zoneCount = 0
+        zoned.forEach { zone, world in
+            if zone.isEnabled {
+                engine.zones.sync(zone.zone, at: world.position, rotation: world.matrix.decomposed()?.rotation ?? .identity)
+                zoneCount += 1
+            }
+        }
+
+        engine.update(time.unscaledDeltaSeconds)
+    }
+
+    fn listen(_ listening: Query<Listening>, _ seconds: F32) {
+        var found = AudioListenerSet()
+        listenerCount = 0
+        var chunks = listening.chunks()
+        while let chunk = chunks.next() {
+            for entity in chunk.entities {
+                guard let place = listening.place(of: entity) else {
+                    continue
+                }
+
+                let matrix = listening.read(WorldTransform.self, at: place).matrix
+                var listener = listening.read(AudioListenerComponent.self, at: place)
+                if listener.tracksVelocity && AudioSystem.track(&listener.velocity, &listener.last, matrix.translation, seconds) {
+                    listening.write(listener, at: place)
+                }
+
+                var ears = AudioListener(position: matrix.translation, forward: matrix.forward.normalized(), up: matrix.up.normalized(), velocity: listener.velocity)
+                ears.gain = listener.gain
+                found.add(ears, weight: listener.weight)
+                listenerCount += 1
+            }
+        }
+
+        // With none in the world, it is up to whoever else sets them.
+        if listenerCount > 0 {
+            engine.listeners = found
+        }
+    }
+
+    // How fast it goes, by where it was. Says whether anything of it is new.
+    static fn track(_ velocity: inout Vector3, _ last: inout Vector3?, _ position: Vector3, _ seconds: F32) -> Bool {
+        let before = last ?? position
+        let now = seconds > 0 ? (position - before) / seconds : .zero
+        if now == velocity && last == position {
+            return false
+        }
+
+        velocity = now
+        last = position
+        return true
+    }
+
+    // Sees to it that a source does what it says. Says whether it has changed.
+    fn follow(_ source: inout AudioSource, _ place: SpatialSettings?) -> Bool {
+        let state = engine.state(of: source.voice)
+        if source.voice.isValid && !state.isAlive {
+            // It is through, or something more important has its voice.
+            source.voice = .nothing
+            if source.playback == .Playing {
+                source.playback = .Stopped
+            }
+
+            return true
+        }
+
+        if !source.voice.isValid {
+            return source.playback == .Playing && begin(&source, place)
+        }
+
+        if source.playback == .Stopped {
+            engine.stop(source.voice)
+            source.voice = .nothing
+            return true
+        }
+
+        if source.playback == .Playing && state == .Paused {
+            engine.resume(source.voice)
+        } else if source.playback == .Paused && state == .Playing {
+            engine.pause(source.voice)
+        }
+
+        let index = source.voice.index
+        held[index].turn = turn
+        held[index].staysBehind = source.staysBehind
+        engine.setGain(source.voice, source.gain * held[index].gain)
+        engine.setPitch(source.voice, source.pitch * held[index].pitch)
+        if let place {
+            let own = held[index].event == none ? place : held[index].event!.description.spatial
+            if let own {
+                engine.setSpatial(source.voice, AudioSystem.playback(source, place).place(own))
+            }
+        } else {
+            engine.setPan(source.voice, source.pan)
+        }
+
+        return false
+    }
+
+    static fn playback(_ source: AudioSource, _ place: SpatialSettings?) -> AudioEventPlayback {
+        var playback = AudioEventPlayback(at: place?.position ?? .zero, gain: source.gain, pitch: source.pitch)
+        playback.velocity = place?.velocity ?? .zero
+        playback.coneDirection = place?.coneDirection
+        return playback
+    }
+
+    fn begin(_ source: inout AudioSource, _ place: SpatialSettings?) -> Bool {
+        var now = HeldVoice()
+        if let event = source.event == "" ? none : events[source.event] {
+            source.voice = event.play(AudioSystem.playback(source, place))
+            now.event = event
+            now.gain = event.lastGain
+            now.pitch = event.lastPitch
+            now.loops = event.description.loops
+        } else if let clip = source.clip?.value, source.event == "" {
+            var settings = PlaybackSettings(gain: source.gain)
+            settings.bus = source.bus == "" ? none : engine.mixer.bus(source.bus)
+            settings.pitch = source.pitch
+            settings.pan = source.pan
+            settings.loops = source.loops
+            settings.priority = source.priority
+            settings.spatial = place
+            source.voice = engine.play(clip, settings)
+            now.loops = source.loops
+        }
+
+        if !source.voice.isValid {
+            return false
+        }
+
+        now.voice = source.voice
+        now.turn = turn
+        now.staysBehind = source.staysBehind
+        held[source.voice.index] = now
+        return true
+    }
+
+    // Ends what was played for entities that are gone, or sound no more.
+    fn letGo() {
+        for index in 0..<held.count where held[index].voice.isValid && held[index].turn != turn {
+            if held[index].loops || !held[index].staysBehind {
+                engine.stop(held[index].voice)
+            }
+
+            held[index] = HeldVoice()
+        }
+    }
+}
+
+struct HeldVoice {
+    var voice: VoiceHandle = .nothing
+    var event: AudioEvent? = none
+
+    // How loud and how high the event made it.
+    var gain: F32 = 1
+    var pitch: F32 = 1
+    var loops: Bool = false
+    var staysBehind: Bool = false
+
+    // When its entity was last seen.
+    var turn: Int = 0
+
+    init() { }
+}
