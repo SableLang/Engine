@@ -1,0 +1,131 @@
+module Audio
+
+import Audio.Codecs
+import Platform.Audio
+import Sable.Concurrency
+
+/// Plays a sound that is decoded as it is played, some way ahead: music, or a
+/// long ambience. `AudioStreams` decodes on a thread of its own, and the
+/// device's only takes what is ready. If there isn't enough it is silent, and
+/// goes on when there is.
+///
+/// ```sable
+/// import Audio.Codecs
+/// import Platform.Audio
+///
+/// let sound = Adpcm(F32[](repeating: 0.5, count: 1000), .mono48k)
+/// let stream = StreamSampleProvider(AdpcmDecoder(sound), buffered: 100)
+/// assert(stream.fill() == 100)
+/// var room: F32[] = [0, 0]
+/// assert(stream.read(&room, frames: 2) == 2 && (room[1] - 0.5).abs() < 0.01)
+/// ```
+public final class StreamSampleProvider: AudioSampleProvider {
+    let decoder: any AudioStreamDecoder
+    let loop: Range<Int>?
+    let ring: AudioRingBuffer
+
+    // Held while it is decoded, by whoever does: never by the device's thread.
+    // What it guards is where samples are decoded to.
+    let room: Mutex<F32[]>
+    let decoded: Atomic<Bool> = Atomic(false)
+    let closed: Atomic<Bool> = Atomic(false)
+    let missed: Atomic<Int> = Atomic(0)
+
+    /// How many frames are decoded at a time.
+    static const atOnce: Int = 2048
+
+    public let format: AudioFormat
+
+    /// Plays from a frame on, so many frames ahead: those of the loop over and
+    /// over. Nothing else may use the decoder.
+    public init(_ decoder: any AudioStreamDecoder, loop: Range<Int>? = none, from position: Int = 0, buffered: Int = 24000) {
+        self.decoder = decoder
+        self.loop = ClipSampleProvider.within(loop, decoder.frames)
+        format = decoder.format
+        ring = AudioRingBuffer(capacity: buffered.max(other: 1) * decoder.format.channels)
+        room = Mutex(F32[](repeating: 0, count: StreamSampleProvider.atOnce.min(other: buffered.max(other: 1)) * decoder.format.channels))
+        if position != decoder.position {
+            decoder.seek(to: position)
+        }
+    }
+
+    /// How many frames are ready.
+    public var ready: Int => ring.count / format.channels
+
+    /// Whether all of it is decoded, though maybe not yet played.
+    public var isDecoded: Bool => decoded.load(ordering: .Acquire)
+
+    /// Whether nothing plays it any more.
+    public var isClosed: Bool => closed.load(ordering: .Acquire)
+
+    /// How many times there weren't enough frames ready.
+    public var underruns: Int => missed.load(ordering: .Relaxed)
+
+    /// Decodes until so many frames were, or there is no more room, and says how
+    /// many. Not to be called where a device waits.
+    @discardable
+    public fn fill(atMost most: Int = .max) -> Int {
+        return room.withLock { room in
+            var made = 0
+            // A sound of nothing would be begun again forever.
+            var isEmpty = false
+            while made < most && !isDecoded && !isClosed {
+                let space = (ring.free / format.channels).min(other: room.count / format.channels).min(other: most - made)
+                if space == 0 {
+                    break
+                }
+
+                var wanted = space
+                let isInLoop = loop.map { decoder.position < $0.upperBound } ?? false
+                if isInLoop {
+                    wanted = wanted.min(other: loop!.upperBound - decoder.position)
+                }
+
+                let given = decoder.decode(into: &room[0...], frames: wanted)
+                ring.write(room[0..<given * format.channels])
+                made += given
+                if given > 0 {
+                    isEmpty = false
+                }
+
+                if isInLoop && (given < wanted || decoder.position >= loop!.upperBound) {
+                    if given == 0 && isEmpty {
+                        decoded.store(true, ordering: .Release)
+                    }
+
+                    isEmpty = given == 0
+                    decoder.seek(to: loop!.lowerBound)
+                } else if given < wanted || (!isInLoop && decoder.position >= decoder.frames) {
+                    decoded.store(true, ordering: .Release)
+                }
+            }
+
+            return made
+        }
+    }
+
+    public fn read(_ destination: inout F32[:], frames: Int) -> Int {
+        // Looked at first, so that nothing decoded before it is missed.
+        let isOver = isDecoded
+        let wanted = frames * format.channels
+        let given = ring.read(&destination[0..<wanted])
+        if given == wanted {
+            return frames
+        }
+
+        if isOver {
+            return given / format.channels
+        }
+
+        missed.add(1, ordering: .Relaxed)
+        for index in given..<wanted {
+            destination[index] = 0
+        }
+
+        return frames
+    }
+
+    public fn close() {
+        closed.store(true, ordering: .Release)
+    }
+}

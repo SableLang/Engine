@@ -1,0 +1,127 @@
+module Audio
+
+import Sable.Concurrency
+
+/// Decodes what streams, ahead of what is played. An `AudioEngine` has one, and
+/// gives it every `StreamSampleProvider` that it plays.
+///
+/// ```sable
+/// import Audio.Codecs
+/// import Platform.Audio
+///
+/// let streams = AudioStreams(inBackground: false)
+/// let stream = StreamSampleProvider(AdpcmDecoder(Adpcm(F32[](repeating: 0.5, count: 30000), .mono48k)))
+/// streams.add(stream)
+/// assert(streams.count == 1 && stream.ready == 4096)
+/// streams.pump()
+/// assert(stream.ready == 24000)
+/// ```
+public final class AudioStreams {
+    /// How many frames of a sound are decoded before it begins, where it is
+    /// begun: enough until the thread gets to it.
+    public static const atOnce: Int = 4096
+
+    let work: StreamWork = StreamWork()
+    let inBackground: Bool
+    var thread: JoinHandle<(), Never>? = none
+
+    /// One that decodes on a thread of its own, or only when it is told to.
+    public init(inBackground: Bool = true) {
+        self.inBackground = inBackground
+    }
+
+    deinit {
+        stop()
+    }
+
+    /// How many sounds it decodes.
+    public var count: Int => work.streams.withLock { streams in
+        streams.count { !$0.isClosed }
+    }
+
+    /// How often one of those had no frames ready.
+    public var underruns: Int => work.streams.withLock { streams in
+        streams.reduce(0) { $0 + $1.underruns }
+    }
+
+    /// Whether it has a thread, which it does from the first sound on.
+    public var isRunning: Bool => thread != none
+
+    /// Decodes one from now on, until it is closed.
+    public fn add(_ stream: StreamSampleProvider) {
+        stream.fill(atMost: AudioStreams.atOnce)
+        work.streams.withLock { streams in
+            streams.removeAll { $0.isClosed || $0 === stream }
+            streams.append(stream)
+        }
+
+        if !inBackground {
+            return
+        }
+
+        if let running = thread {
+            running.thread.unpark()
+            return
+        }
+
+        work.runs.store(true)
+        let work = work
+        // It shares no more than a list behind a lock, and streams, whose
+        // decoders are behind one each.
+        unsafe {
+            thread = Thread.spawn(name: "Audio streams", priority: .High) {
+                work.run()
+            }
+        }
+    }
+
+    /// Decodes until every sound is as far ahead as it can be, and says how
+    /// many frames that was.
+    @discardable
+    public fn pump() -> Int => work.pump()
+
+    /// Ends the thread. Another sound starts one again.
+    public fn stop() {
+        guard let running = thread else {
+            return
+        }
+
+        work.runs.store(false)
+        running.thread.unpark()
+        running.join()
+        thread = none
+    }
+}
+
+final class StreamWork {
+    let streams: Mutex<StreamSampleProvider[]> = Mutex([])
+    let runs: Atomic<Bool> = Atomic(false)
+
+    fn pump() -> Int {
+        let current = streams.withLock { streams in
+            streams.removeAll { $0.isClosed }
+            return streams
+        }
+
+        // A little of each in turn, so that none waits for all of another.
+        var (all, made) = (0, 0)
+        repeat {
+            made = current.reduce(0) { $0 + $1.fill(atMost: StreamSampleProvider.atOnce) }
+            all += made
+        } while made > 0
+
+        return all
+    }
+
+    fn run() {
+        while runs.load() {
+            _ = pump()
+            if streams.withLock({ $0.isEmpty }) {
+                // Until there is one, or it is to end.
+                Thread.park()
+            } else {
+                _ = Thread.park(atMost: .milliseconds(10))
+            }
+        }
+    }
+}

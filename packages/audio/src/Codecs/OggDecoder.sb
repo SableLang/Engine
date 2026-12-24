@@ -1,0 +1,124 @@
+module Audio.Codecs
+
+import Platform.Audio
+import Sable.Audio
+
+/// Decodes a file of Vorbis or Opus as it is played.
+///
+/// ```sable
+/// fn half(_ file: U8[]) throws(AudioCodecError) -> F32[] {
+///     let decoder = OggDecoder(try OggSound(file))
+///     decoder.seek(to: decoder.frames / 2)
+///     var rest = F32[](repeating: 0, count: (decoder.frames - decoder.position) * decoder.format.channels)
+///     _ = decoder.decode(into: &rest, frames: decoder.frames)
+///     return rest
+/// }
+///
+/// assert((try? half([])) == none)
+/// ```
+public final class OggDecoder: AudioStreamDecoder {
+    // How much of Opus is decoded, and not heard, before it is as it would be if
+    // all had been: 80 ms.
+    static const settles: Int = 3840
+
+    let sound: OggSound
+    var packets: OggPackets
+    var vorbis: VorbisDecoder?
+    var opus: OpusDecoder?
+
+    // What the last packet gave, and which of it is next. Its end is at a frame
+    // of the file, counted with those that aren't heard.
+    var held: F32[] = []
+    var taken: Int = 0
+    var end: Int = 0
+
+    public private(set) var position: Int = 0
+
+    public init(_ sound: OggSound) {
+        self.sound = sound
+        packets = sound.packets
+        (vorbis, opus) = (sound.vorbis, sound.opus)
+    }
+
+    public var format: AudioFormat => sound.format
+
+    public var frames: Int => sound.frames
+
+    public fn decode(into destination: inout F32[:], frames asked: Int) -> Int {
+        let channels = format.channels
+        let wanted = asked.min(other: destination.count / channels).min(other: frames - position)
+        var made = 0
+        while made < wanted {
+            let left = held.count / channels - taken
+            if left <= 0 {
+                if !more() {
+                    // Fewer than the last page said.
+                    break
+                }
+
+                continue
+            }
+
+            // Before where it is to go on.
+            let early = sound.first + position - (end - left)
+            if early > 0 {
+                taken += early.min(other: left)
+                continue
+            }
+
+            let count = left.min(other: wanted - made)
+            for index in 0..<count * channels {
+                destination[made * channels + index] = held[taken * channels + index] * sound.gain
+            }
+
+            made += count
+            taken += count
+            position += count
+        }
+
+        return made
+    }
+
+    // Decodes the next packet. One that is damaged is left out.
+    fn more() -> Bool {
+        guard let packet = packets.read() else {
+            return false
+        }
+
+        held.removeAll(keepingCapacity: true)
+        taken = 0
+        if vorbis != none {
+            _ = try? vorbis!.decode(packet[0...], into: &held)
+        } else {
+            _ = try? opus!.decode(packet[0...], into: &held)
+        }
+
+        end += held.count / format.channels
+        return true
+    }
+
+    public fn seek(to frame: Int) {
+        position = frame.clamped(to: 0...frames)
+        (vorbis, opus) = (sound.vorbis, sound.opus)
+        held.removeAll(keepingCapacity: true)
+        (taken, end) = (0, 0)
+        packets = sound.packets
+
+        // A page says where it ends, not where it begins. So it goes on from one
+        // that ends before the frame, and reads one more ahead of it for what a
+        // packet needs of the last.
+        let wanted = sound.first + position - (opus == none ? 0 : OggDecoder.settles)
+        guard wanted > 0, let near = packets.page(before: sound.bytes.count, until: wanted), let before = packets.page(before: near.start, until: near.granule), before.start >= sound.body else {
+            return
+        }
+
+        packets.seek(to: before.start)
+        while more() {
+            if packets.endsPage && packets.granule == near.granule {
+                end = near.granule
+                held.removeAll(keepingCapacity: true)
+                return
+            }
+        }
+    }
+}

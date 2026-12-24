@@ -1,0 +1,150 @@
+module Audio.Codecs
+
+import Platform.Audio
+
+/// Sound of 4 bits a sample (IMA ADPCM), an eighth of what it is mixed in: not
+/// as small as Vorbis nor as good, and next to nothing to decode. Its blocks
+/// can each be decoded alone.
+///
+/// ```sable
+/// import Platform.Audio
+///
+/// let small = Adpcm(F32[](repeating: 0.5, count: 1010), .mono48k)
+/// assert(small.bytes.count == 512 && small.frames == 1010)
+/// ```
+@derive(Equatable)
+public struct Adpcm: Sendable {
+    /// How many frames are in a block, unless something else is asked for: as
+    /// many as make 256 bytes of each channel.
+    public static const usualBlock: Int = 505
+
+    static let steps: I32[] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+        337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+        2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+        10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+    ]
+
+    public let format: AudioFormat
+
+    public let frames: Int
+
+    public let framesPerBlock: Int
+
+    /// The blocks. In each there are 4 bytes for every channel, its first
+    /// sample and its step, and then the rest of each channel, two samples a
+    /// byte.
+    public let bytes: U8[]
+
+    /// Some that were made before.
+    public init(_ bytes: U8[], _ format: AudioFormat, frames: Int, framesPerBlock: Int = Adpcm.usualBlock) throws(AudioCodecError) {
+        if !format.isValid || framesPerBlock < 3 || framesPerBlock % 2 == 0 || frames < 0 {
+            throw .Damaged("there are no ADPCM blocks of \(framesPerBlock) frames of \(format)")
+        }
+
+        let blocks = (frames + framesPerBlock - 1) / framesPerBlock
+        if bytes.count < blocks * Adpcm.blockBytes(framesPerBlock, format.channels) {
+            throw .Damaged("\(bytes.count) bytes of ADPCM are not \(frames) frames")
+        }
+
+        self.format = format
+        self.frames = frames
+        self.framesPerBlock = framesPerBlock
+        self.bytes = bytes
+    }
+
+    /// Makes samples small, a sample of each channel in turn.
+    public init(_ samples: F32[], _ format: AudioFormat, framesPerBlock: Int = Adpcm.usualBlock) {
+        precondition(framesPerBlock >= 3 && framesPerBlock % 2 == 1, "A block has its first sample and then pairs, not \(framesPerBlock)")
+        let channels = format.channels
+        let frames = samples.count / channels
+        let size = Adpcm.blockBytes(framesPerBlock, channels)
+        let half = (framesPerBlock - 1) / 2
+        var bytes = U8[](repeating: 0, count: (frames + framesPerBlock - 1) / framesPerBlock * size)
+        for channel in 0..<channels {
+            var state = AdpcmState()
+            for (block, start) in stride(from: 0, to: frames, by: framesPerBlock).enumerated() {
+                let (head, body) = (block * size + channel * 4, block * size + channels * 4 + channel * half)
+                state.sample = Adpcm.whole(samples[start * channels + channel])
+                bytes[head] = (state.sample & 0xff) as U8
+                bytes[head + 1] = ((state.sample >> 8) & 0xff) as U8
+                bytes[head + 2] = state.step as U8
+                for index in 1..<framesPerBlock {
+                    // Past the end it stays as it is, which nobody hears.
+                    let frame = (start + index).min(other: frames - 1)
+                    let code = state.encode(Adpcm.whole(samples[frame * channels + channel]))
+                    let at = body + (index - 1) / 2
+                    bytes[at] = bytes[at] | (index % 2 == 1 ? code : code << 4)
+                }
+            }
+        }
+
+        self.format = format
+        self.frames = frames
+        self.framesPerBlock = framesPerBlock
+        self.bytes = bytes
+    }
+
+    static fn whole(_ sample: F32) -> Int => sample.isNaN ? 0 : Int((sample * 32768).rounded().clamped(to: -32768...32767))
+
+    static fn blockBytes(_ frames: Int, _ channels: Int) -> Int => channels * (4 + (frames - 1) / 2)
+
+    // Decodes a block, a sample of each channel in turn.
+    fn decode(_ block: Int, into destination: inout F32[]) {
+        let channels = format.channels
+        let half = (framesPerBlock - 1) / 2
+        let at = block * Adpcm.blockBytes(framesPerBlock, channels)
+        for channel in 0..<channels {
+            let (head, body) = (at + channel * 4, at + channels * 4 + channel * half)
+            var state = AdpcmState()
+            state.sample = Int(((U16(bytes[head]) | U16(bytes[head + 1]) << 8) unchecked as I16))
+            state.step = Int(bytes[head + 2]).min(other: Adpcm.steps.count - 1)
+            destination[channel] = F32(state.sample) / 32768
+            for pair in 0..<half {
+                let packed = bytes[body + pair]
+                let frame = 1 + pair * 2
+                state.decode(packed & 15)
+                destination[frame * channels + channel] = F32(state.sample) / 32768
+                state.decode(packed >> 4)
+                destination[(frame + 1) * channels + channel] = F32(state.sample) / 32768
+            }
+        }
+    }
+}
+
+// What a sample is told from: the last one, and how far it goes at a time.
+struct AdpcmState {
+    var sample: Int = 0
+    var step: Int = 0
+
+    init() { }
+
+    mutating fn decode(_ code: U8) {
+        let step = Int(Adpcm.steps[self.step])
+        // The first is the half that it is off by at most: without it, it would
+        // drift to silence.
+        let by = (step >> 3) + ((code & 4) != 0 ? step : 0) + ((code & 2) != 0 ? step >> 1 : 0) + ((code & 1) != 0 ? step >> 2 : 0)
+        sample = ((code & 8) != 0 ? sample - by : sample + by).clamped(to: -32768...32767)
+        let further = (code & 4) != 0 ? 2 * (Int(code & 3) + 1) : -1
+        self.step = (self.step + further).clamped(to: 0...Adpcm.steps.count - 1)
+    }
+
+    mutating fn encode(_ wanted: Int) -> U8 {
+        var step = Int(Adpcm.steps[self.step])
+        var off = (wanted - sample).abs()
+        var code: U8 = wanted < sample ? 8 : 0
+        for bit in [4 as U8, 2, 1] {
+            if off >= step {
+                code = code | bit
+                off -= step
+            }
+
+            step >>= 1
+        }
+
+        // As the decoder will have it, so that the two never part.
+        decode(code)
+        return code
+    }
+}

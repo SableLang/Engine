@@ -1,28 +1,32 @@
 module Audio
 
+import Audio.Codecs
+import Content
 import Platform.Audio
 import Sable.Audio
+import Sable.Serialize
 
-/// A sound that is in memory, whole.
+/// A sound, whole: as samples, or smaller, as ADPCM or as an Ogg file. It plays
+/// in the same way whatever it is kept as, so that choice is the import's:
+/// samples for what must cost nothing, ADPCM for the many short ones, and Ogg
+/// for music and speech.
 ///
 /// ```sable
+/// import Audio.Codecs
 /// import Platform.Audio
 ///
 /// let click = AudioClip([0 as F32, 1, 0, -1], .mono48k)
-/// assert(click.frames == 4 && click[2] == 0)
+/// assert(click.frames == 4 && click.samples() == [0, 1, 0, -1])
+/// let small = AudioClip(Adpcm(click.samples(), .mono48k))
+/// assert(small.frames == 4)
 /// ```
 @immutable
-public final class AudioClip {
-    /// How it is kept: as whole numbers of 16 bits, half as large, or as it is
-    /// mixed.
-    enum Kept {
-        Short
-        Float
-    }
-
-    let kept: Kept
+public final class AudioClip: Serializable {
+    // One of these is what it is kept as.
     let shorts: I16[]
     let floats: F32[]
+    let adpcm: Adpcm?
+    let ogg: OggSound?
 
     /// How many samples a second, and of how many channels.
     public let format: AudioFormat
@@ -33,9 +37,7 @@ public final class AudioClip {
     /// One of numbers from -1 to 1, a sample of each channel in turn.
     public init(_ samples: F32[], _ format: AudioFormat) {
         precondition(format.isValid && samples.count % format.channels == 0, "AudioClip: \(samples.count) samples of \(format)")
-        kept = .Float
-        floats = samples
-        shorts = []
+        (floats, shorts, adpcm, ogg) = (samples, [], none, none)
         self.format = format
         frames = samples.count / format.channels
     }
@@ -43,11 +45,23 @@ public final class AudioClip {
     /// One of whole numbers of 16 bits, as in a file.
     public init(_ samples: I16[], _ format: AudioFormat) {
         precondition(format.isValid && samples.count % format.channels == 0, "AudioClip: \(samples.count) samples of \(format)")
-        kept = .Short
-        floats = []
-        shorts = samples
+        (floats, shorts, adpcm, ogg) = ([], samples, none, none)
         self.format = format
         frames = samples.count / format.channels
+    }
+
+    /// One of ADPCM, which is decoded where it is played.
+    public init(_ adpcm: Adpcm) {
+        (floats, shorts, self.adpcm, ogg) = ([], [], adpcm, none)
+        format = adpcm.format
+        frames = adpcm.frames
+    }
+
+    /// One of an Ogg file, which is decoded ahead of where it is played.
+    public init(_ ogg: OggSound) {
+        (floats, shorts, adpcm, self.ogg) = ([], [], none, ogg)
+        format = ogg.format
+        frames = ogg.frames
     }
 
     /// What Sable.Audio read of a file.
@@ -58,16 +72,31 @@ public final class AudioClip {
     /// How long it is, in seconds.
     public var seconds: F64 => F64(frames) / F64(format.sampleRate)
 
-    /// A sample, by its place among those of all channels.
-    public subscript(index: Int) -> F32 {
-        get {
-            return kept == .Float ? floats[index] : F32(shorts[index]) / 32768
+    /// How many bytes it is kept in.
+    public var bytes: Int => floats.count * 4 + shorts.count * 2 + (adpcm?.bytes.count ?? 0) + (ogg?.bytes.count ?? 0)
+
+    /// All of its samples, one of each channel in turn: decoded, if it isn't kept
+    /// as them.
+    public fn samples() -> F32[] {
+        if !floats.isEmpty {
+            return floats
         }
+
+        var made = F32[](repeating: 0, count: frames * format.channels)
+        if let adpcm {
+            _ = AdpcmDecoder(adpcm).decode(into: &made[0...], frames: frames)
+        } else if let ogg {
+            _ = OggDecoder(ogg).decode(into: &made[0...], frames: frames)
+        } else {
+            copy(from: 0, into: &made[0...], at: 0, count: made.count)
+        }
+
+        return made
     }
 
-    // Copies so many samples out.
+    // Copies so many samples out, of one that is kept as them.
     fn copy(from: Int, into destination: inout F32[:], at: Int, count: Int) {
-        if kept == .Float {
+        if shorts.isEmpty {
             for index in 0..<count {
                 destination[at + index] = floats[from + index]
             }
@@ -76,5 +105,65 @@ public final class AudioClip {
                 destination[at + index] = F32(shorts[from + index]) * (1 / 32768)
             }
         }
+    }
+
+    public fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.beginStruct("AudioClip", count: 7)
+        try encoder.encodeField("version")
+        try RecordVersion.current.encode(to: encoder)
+        try encoder.encodeField("kind")
+        try encoder.encodeString(ogg != none ? "Ogg" : adpcm != none ? "Adpcm" : shorts.isEmpty ? "Float" : "Short")
+        try encoder.encodeField("sampleRate")
+        try encoder.encodeInt(format.sampleRate)
+        try encoder.encodeField("channels")
+        try encoder.encodeInt(format.channels)
+        try encoder.encodeField("frames")
+        try encoder.encodeInt(frames)
+        try encoder.encodeField("framesPerBlock")
+        try encoder.encodeInt(adpcm?.framesPerBlock ?? 0)
+        if let ogg {
+            try PackedArray.encode(ogg.bytes, "samples", to: encoder)
+        } else if let adpcm {
+            try PackedArray.encode(adpcm.bytes, "samples", to: encoder)
+        } else if !shorts.isEmpty {
+            try PackedArray.encode(shorts, "samples", to: encoder)
+        } else {
+            try PackedArray.encode(floats, "samples", to: encoder)
+        }
+
+        try encoder.endStruct()
+    }
+
+    public static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> AudioClip {
+        try decoder.beginStruct("AudioClip")
+        _ = try RecordVersion.decode(from: decoder.field("version"))
+        let format = AudioFormat(sampleRate: try decoder.field("sampleRate").decodeInt(), channels: try decoder.field("channels").decodeInt())
+        let kind = try decoder.field("kind").decodeString()
+        if !format.isValid {
+            throw decoder.field("channels").invalid("there is no sound of \(format)")
+        }
+
+        if kind == "Ogg" || kind == "Adpcm" {
+            let bytes = try PackedArray.decode(U8.self, "samples", from: decoder)
+            let frames = try decoder.field("frames").decodeInt()
+            let block = try decoder.field("framesPerBlock").decodeInt()
+            do {
+                return kind == "Ogg" ? AudioClip(try OggSound(bytes)) : AudioClip(try Adpcm(bytes, format, frames: frames, framesPerBlock: block))
+            } catch {
+                throw decoder.field("samples").invalid(error.description())
+            }
+        }
+
+        if kind != "Short" && kind != "Float" {
+            throw decoder.field("kind").unknownCase(kind)
+        }
+
+        let shorts = kind == "Short" ? try PackedArray.decode(I16.self, "samples", from: decoder) : []
+        let floats = kind == "Float" ? try PackedArray.decode(F32.self, "samples", from: decoder) : []
+        if (shorts.count + floats.count) % format.channels != 0 {
+            throw decoder.field("samples").invalid("\(shorts.count + floats.count) samples are no whole number of frames of \(format)")
+        }
+
+        return kind == "Short" ? AudioClip(shorts, format) : AudioClip(floats, format)
     }
 }
