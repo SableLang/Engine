@@ -1,0 +1,112 @@
+module WorldRendering
+
+import Assets
+import Rendering
+import Sable.Concurrency
+import Textures.Files
+
+// Reads levels of textures on other threads, and has them until they are asked
+// for. The number is whatever the asker knows the texture by.
+@immutable
+final class LevelReader: Sendable {
+    let arrived: Mutex<(texture: Int, result: Outcome<ReadLevels, TextureLoadError>)[]> = Mutex([])
+    let running: Mutex<[Int: Task<Void>]> = Mutex([:])
+
+    var count: Int => running.withLock { $0.count }
+
+    // Finds a texture and reads the levels it is always to have: as many as fit
+    // in so many bytes, or all, where no limit is given or no part of the file
+    // can be read alone.
+    fn open(_ texture: Int, _ assets: AssetManager, _ address: String, floorBytes: Int?) {
+        start(texture) { () async throws(TextureLoadError) in
+            if let floorBytes, let file = try await LevelReader.file(assets, address, whole: false) {
+                let layout = try LevelReader.layout(of: file, address)
+                let floor = layout.level(within: floorBytes)
+                return ReadLevels(layout: layout, file: floor > 0 ? file : none, level: floor, staged: LevelReader.stage(layout, file, floor..<layout.levelCount))
+            }
+
+            let file = try await LevelReader.file(assets, address, whole: true)!
+            let layout = try LevelReader.layout(of: file, address)
+            return ReadLevels(layout: layout, file: none, level: 0, staged: LevelReader.stage(layout, file, 0..<layout.levelCount))
+        }
+    }
+
+    fn read(_ texture: Int, _ layout: Ktx2Layout, _ file: U8[:], _ levels: Range<Int>) {
+        start(texture) { () async throws(TextureLoadError) in
+            ReadLevels(layout: layout, file: file, level: levels.lowerBound, staged: LevelReader.stage(layout, file, levels))
+        }
+    }
+
+    fn take() -> (texture: Int, result: Outcome<ReadLevels, TextureLoadError>)[] {
+        return arrived.withLock { all in
+            let taken = all
+            all = []
+            return taken
+        }
+    }
+
+    // Waits for all that was begun until now.
+    fn finish() async {
+        for (_, task) in running.withLock({ $0 }) {
+            await task.value
+        }
+    }
+
+    fn cancel() {
+        for (_, task) in running.withLock({ $0 }) {
+            task.cancel()
+        }
+    }
+
+    fn start(_ texture: Int, _ body: @escaping @Sendable async () throws(TextureLoadError) -> ReadLevels) {
+        // Under the lock, so that it is among them before it is done.
+        running.withLock { all in
+            all[texture] = Task.detached {
+                var result: Outcome<ReadLevels, TextureLoadError> = .Err(.Cancelled)
+                do {
+                    result = .Ok(try await body())
+                } catch {
+                    result = .Err(error)
+                }
+
+                self.arrived.withLock { $0.append((texture: texture, result: result)) }
+                self.running.withLock { _ = $0.remove(texture) }
+            }
+        }
+    }
+
+    static fn file(_ assets: AssetManager, _ address: String, whole: Bool) async throws(TextureLoadError) -> U8[:]? {
+        do {
+            return try whole ? await assets.bytes(at: address) : await assets.stored(at: address)
+        } catch {
+            throw .Asset(error)
+        }
+    }
+
+    static fn layout(of file: U8[:], _ address: String) throws(TextureLoadError) -> Ktx2Layout {
+        var layout: Ktx2Layout
+        do {
+            layout = try Ktx2.layout(file)
+        } catch {
+            throw .File(address: address, error)
+        }
+
+        if layout.layerCount > 1 || layout.faceCount > 1 {
+            throw .NotOnePicture(address: address, count: layout.layerCount * layout.faceCount)
+        }
+
+        return layout
+    }
+
+    static fn stage(_ layout: Ktx2Layout, _ file: U8[:], _ levels: Range<Int>) -> StagedLevels {
+        var staged = StagedLevels()
+        for level in levels {
+            let range = layout.range(of: level)
+            staged.add(
+                file[file.startIndex + range.lowerBound..<file.startIndex + range.upperBound], layout.format, width: (layout.width >> level).max(other: 1),
+                height: (layout.height >> level).max(other: 1), depth: (layout.depth >> level).max(other: 1), level: level)
+        }
+
+        return staged
+    }
+}

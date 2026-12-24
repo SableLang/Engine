@@ -1,0 +1,310 @@
+module WorldRendering
+
+import Assets
+import Content
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Textures.Files
+
+/// The textures that materials name, loaded from assets as KTX2 files and put
+/// on the device.
+///
+/// With a budget they are streamed (`TextureStreamer`): one begins as its
+/// smallest levels, which are quickly there, and has more while it is wanted.
+/// Its levels are read out of the bundle as they are needed, on other threads,
+/// so it has to be stored there uncompressed; one that is compressed is loaded
+/// whole, as each is without a budget. When a texture is given other levels it
+/// is another texture on the device, to which the levels it had are copied
+/// there: nothing is read or sent twice, and one that is seen is never without
+/// its picture.
+///
+/// ```sable
+/// import Assets
+/// import Content
+/// import Platform.Graphics
+///
+/// // In each frame, before anything is drawn.
+/// fn paint(_ textures: AssetTextureSource, _ bark: AssetReference, _ commands: any CommandList) -> TextureViewHandle? {
+///     textures.want(bark, width: 512)
+///     textures.update(commands)
+///     return textures.view(for: bark)
+/// }
+/// ```
+public final class AssetTextureSource {
+    /// What a streamed texture always has: as many of its levels as fit in
+    /// this.
+    public static const floorBytes = 64 << 10
+
+    let device: any GraphicsDevice
+    let assets: AssetManager
+    let reader: LevelReader = LevelReader()
+    let isStreaming: Bool
+    var numbers: [AssetReference: Int] = [:]
+    var entries: TextureEntry[] = []
+
+    // Which entry each of the streamer's textures is.
+    var streamed: Int[] = []
+
+    // Read, and not yet sent.
+    var waiting: (texture: Int, read: ReadLevels)[] = []
+
+    /// Which levels are here.
+    public let streamer: TextureStreamer
+
+    /// How many bytes are sent in a frame. A level that is more goes alone.
+    public var maximumUpload: Int = 8 << 20
+
+    /// Goes up when a texture is there, or is another than it was.
+    public private(set) var version: Int = 0
+
+    /// How many bytes were sent, in all.
+    public private(set) var uploadedBytes: Int = 0
+
+    public init(_ device: any GraphicsDevice, _ assets: AssetManager, quality: TextureStreamingQuality = TextureStreamingQuality()) {
+        self.device = device
+        self.assets = assets
+        isStreaming = quality.budget != none
+        streamer = TextureStreamer(budget: quality.budget, mipBias: quality.mipBias)
+    }
+
+    deinit {
+        reader.cancel()
+        for entry in entries where entry.view.isValid {
+            device.destroy(entry.view)
+            device.destroy(entry.texture)
+        }
+    }
+
+    /// How many were asked for.
+    public var requestedCount: Int => entries.count
+
+    /// How many are there, with as many levels as may be.
+    public var loadedCount: Int => entries.count { $0.view.isValid }
+
+    /// How many are being read.
+    public var loadingCount: Int => reader.count
+
+    /// Those there will not be, and why.
+    public var failures: [AssetReference: TextureLoadError] {
+        get {
+            var found: [AssetReference: TextureLoadError] = [:]
+            for entry in entries {
+                if let failure = entry.failure {
+                    found[entry.reference] = failure
+                }
+            }
+
+            return found
+        }
+    }
+
+    /// A texture as it is now, once it is there. It is loaded when it is first
+    /// asked for. Ask anew when `version` is another.
+    public fn view(for reference: AssetReference) -> TextureViewHandle? {
+        let number = number(of: reference)
+        let view = entries[number].view
+        return view.isValid ? view : none
+    }
+
+    /// The largest level a texture has, once it is there.
+    public fn residentLevel(of reference: AssetReference) -> Int? {
+        guard let number = numbers[reference], entries[number].streamed >= 0 else {
+            return none
+        }
+
+        return entries[number].level
+    }
+
+    /// Asks for a texture so many texels wide in the next `update`, or all of it.
+    /// To be asked for in each frame it is seen in.
+    public fn want(_ reference: AssetReference, width: Int? = none) {
+        let number = number(of: reference)
+        if isStreaming && entries[number].streamed >= 0 {
+            streamer.want(entries[number].streamed, width: width)
+        }
+    }
+
+    /// Records what was read since, and begins to read what is wanted now. Once
+    /// in a frame, outside of any pass.
+    public fn update(_ commands: any CommandList) {
+        for (texture, result) in reader.take() {
+            do {
+                waiting.append((texture: texture, read: try result.get()))
+            } catch {
+                fail(texture, error)
+            }
+        }
+
+        send(commands)
+        for step in streamer.plan() {
+            let number = streamed[step.texture]
+            if step.isLarger {
+                let entry = entries[number]
+                reader.read(number, entry.layout!, entry.file!, step.to..<step.from)
+            } else {
+                shrink(number, to: step.to, commands)
+            }
+        }
+    }
+
+    /// Waits until all that is being read was read, for a loading screen. The
+    /// next `update` has it.
+    public fn finishReading() async {
+        await reader.finish()
+    }
+
+    fn number(of reference: AssetReference) -> Int {
+        if let known = numbers[reference] {
+            return known
+        }
+
+        let number = entries.count
+        numbers[reference] = number
+        var entry = TextureEntry(reference: reference)
+        do {
+            entry.address = try assets.address(of: reference)
+            reader.open(number, assets, entry.address, floorBytes: isStreaming ? AssetTextureSource.floorBytes : none)
+        } catch {
+            entry.failure = .Asset(error)
+        }
+
+        entries.append(entry)
+        return number
+    }
+
+    fn fail(_ number: Int, _ error: TextureLoadError) {
+        // One that is there stays as it is.
+        if entries[number].streamed >= 0 {
+            streamer.failed(entries[number].streamed)
+        } else {
+            entries[number].failure = error
+        }
+    }
+
+    // ---- To the device ----------------------------------------------------
+
+    // As many of those that wait as a frame may send, in one buffer.
+    fn send(_ commands: any CommandList) {
+        var size = 0
+        var count = 0
+        for (_, read) in waiting {
+            let bytes = read.staged.bytes.count
+            if count > 0 && size + bytes > maximumUpload {
+                break
+            }
+
+            size += bytes
+            count += 1
+        }
+
+        if count == 0 {
+            return
+        }
+
+        let sent = waiting[..<count].toArray()
+        waiting = waiting[count...].toArray()
+        do {
+            let staging = try device.createBuffer(BufferDescription(size: size, usage: .CopySource, access: .HostUpload, name: "Material.Textures.Staging"))
+            // It is kept for as long as the device copies from it.
+            defer {
+                device.destroy(staging)
+            }
+
+            var offset = 0
+            for (number, read) in sent {
+                try device.write(staging, offset: offset, read.staged.bytes[0...])
+                adopt(number, read, staging, offset, commands)
+                offset += read.staged.bytes.count
+            }
+
+            uploadedBytes += size
+        } catch {
+            for (number, _) in sent where entries[number].streamed < 0 || streamer.isLoading(entries[number].streamed) {
+                fail(number, .Device(address: entries[number].address, error))
+            }
+        }
+    }
+
+    fn adopt(_ number: Int, _ read: ReadLevels, _ staging: BufferHandle, _ offset: Int, _ commands: any CommandList) {
+        do {
+            try remake(number, read.layout, from: read.level, commands) { texture in
+                read.staged.record(commands, from: staging, at: offset, to: texture, firstLevel: read.level)
+            }
+        } catch {
+            fail(number, .Device(address: entries[number].address, error))
+            return
+        }
+
+        if entries[number].streamed >= 0 {
+            streamer.loaded(entries[number].streamed)
+            return
+        }
+
+        entries[number].layout = read.layout
+        entries[number].file = read.file
+        entries[number].streamed = streamer.add(read.layout, floor: read.level)
+        streamed.append(number)
+    }
+
+    fn shrink(_ number: Int, to level: Int, _ commands: any CommandList) {
+        // Where there is no room even for less it stays as it is, and is
+        // larger than the streamer has it.
+        try? remake(number, entries[number].layout!, from: level, commands) { _ in }
+    }
+
+    // Puts a texture with the levels from one on in place of the one there is.
+    // Those that has are copied from it, and the others by `fill`.
+    fn remake(_ number: Int, _ layout: Ktx2Layout, from level: Int, _ commands: any CommandList, _ fill: (TextureHandle) -> Void) throws(GraphicsError) {
+        fn size(_ level: Int) -> Int3 => Int3(I32((layout.width >> level).max(other: 1)), I32((layout.height >> level).max(other: 1)), I32((layout.depth >> level).max(other: 1)))
+        let whole = size(level)
+        let texture = try device.createTexture(TextureDescription(
+            format: layout.format, width: Int(whole.x), height: Int(whole.y), usage: TextureUsage.Sampled | .CopyDestination | .CopySource, depth: Int(whole.z),
+            mipLevels: layout.levelCount - level, dimension: layout.depth > 1 ? .Texture3D : .Texture2D, name: entries[number].address))
+        var view = TextureViewHandle.null
+        do {
+            view = try device.createTextureView(texture)
+        } catch {
+            device.destroy(texture)
+            throw error
+        }
+
+        let old = entries[number]
+        var before = [TextureBarrier(texture: texture, before: .Undefined, after: .CopyDestination)]
+        if old.view.isValid {
+            before.append(TextureBarrier(texture: old.texture, before: .ShaderRead, after: .CopySource))
+        }
+
+        commands.barrier(BarrierGroup(textures: before))
+        fill(texture)
+        if old.view.isValid {
+            for kept in old.level.max(other: level)..<layout.levelCount {
+                commands.copyTexture(TextureRegion(texture: old.texture, mipLevel: kept - old.level), to: TextureRegion(texture: texture, mipLevel: kept - level), size: size(kept))
+            }
+
+            // Once no frame reads them any more.
+            device.destroy(old.view)
+            device.destroy(old.texture)
+        }
+
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .ShaderRead)]))
+        entries[number].texture = texture
+        entries[number].view = view
+        entries[number].level = level
+        version += 1
+    }
+}
+
+struct TextureEntry {
+    let reference: AssetReference
+    var address: String = ""
+    var failure: TextureLoadError? = none
+
+    // Once it is there; its number with the streamer, -1 until then.
+    var layout: Ktx2Layout? = none
+    var file: U8[:]? = none
+    var streamed: Int = -1
+    var texture: TextureHandle = .null
+    var view: TextureViewHandle = .null
+    var level: Int = 0
+}

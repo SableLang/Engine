@@ -1,0 +1,189 @@
+module WorldRendering
+
+import Assets
+import Content
+import Models
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Shaders
+
+/// The materials that components name, loaded from assets and compiled, and
+/// given their textures as those arrive: something is drawn while its bark is
+/// still on its way.
+///
+/// ```sable
+/// import Assets
+/// import Platform.Graphics
+///
+/// fn mount(_ assets: AssetManager, _ device: any GraphicsDevice, _ extraction: MeshExtractionSystem) {
+///     extraction.materialSource = AssetMaterialSource(assets, AssetTextureSource(device, assets))
+/// }
+/// ```
+public final class AssetMaterialSource: MaterialSource {
+    let assets: AssetManager
+    var entries: [AssetReference: MaterialState] = [:]
+    var painted: PaintedMap[] = []
+    var sampled: [ObjectIdentity: AssetReference[]] = [:]
+
+    // Of the textures, when the materials were last given them.
+    var version: Int = 0
+    var paintedCount: Int = 0
+
+    /// Where the textures come from. None on a device that cannot index them,
+    /// whose materials are compiled without.
+    public let textures: AssetTextureSource?
+
+    /// The features a material may be made of. A package that has more adds
+    /// them before the first material is asked for.
+    public var kinds: MaterialFeatureKinds = MaterialFeatureKinds()
+
+    /// What fills the slots of the shaders beside the surface.
+    public var slots: NamedValue[] = []
+
+    /// What is drawn in place of a material there will not be. Without one, what
+    /// has such a material is not drawn.
+    public var fallback: Material? = none
+
+    public init(_ assets: AssetManager, _ textures: AssetTextureSource? = none) {
+        self.assets = assets
+        self.textures = textures
+    }
+
+    /// How many were asked for.
+    public var requestedCount: Int => entries.count
+
+    /// How many are being loaded.
+    public var loadingCount: Int {
+        get {
+            var total = 0
+            for (_, state) in entries {
+                if case .Loading(let handle) = state, handle.status == .Loading {
+                    total += 1
+                }
+            }
+
+            return total
+        }
+    }
+
+    /// Those there will not be, and why.
+    public var failures: [AssetReference: MaterialLoadError] {
+        get {
+            var found: [AssetReference: MaterialLoadError] = [:]
+            for (reference, state) in entries {
+                if case .Failed(let error) = state {
+                    found[reference] = error
+                }
+            }
+
+            return found
+        }
+    }
+
+    /// How many maps of materials have no texture yet.
+    public var unpaintedCount: Int => painted.count { $0.material.textures[$0.name] == none }
+
+    public fn material(for reference: AssetReference) -> Material? {
+        var state = entries[reference] ?? begin(reference)
+        if case .Loading(let handle) = state {
+            if let content = handle.current {
+                state = compile(content)
+            } else if let failure = handle.failure {
+                state = .Failed(.Asset(failure))
+            }
+        }
+
+        entries[reference] = state
+        return match state {
+            case .Ready(let material) => material
+            case .Failed(_)           => fallback
+            case .Loading(_)          => none
+        }
+    }
+
+    /// The textures a material of this source reads.
+    public fn textures(of material: Material) -> AssetReference[] => sampled[ObjectIdentity(material)] ?? []
+
+    /// Records what arrived of the textures, and gives it to the materials.
+    /// Once in a frame, outside of any pass.
+    public fn update(_ commands: any CommandList) {
+        guard let textures else {
+            return
+        }
+
+        textures.update(commands)
+        if textures.version == version && painted.count == paintedCount {
+            return
+        }
+
+        version = textures.version
+        paintedCount = painted.count
+        for map in painted {
+            if let view = textures.view(for: map.texture), map.material.textures[map.name] != view {
+                map.material.textures[map.name] = view
+            }
+        }
+    }
+
+    /// Waits until all that is being loaded was, for a loading screen: the
+    /// materials, and not their textures.
+    public fn finishLoading() async {
+        for (_, state) in entries {
+            if case .Loading(let handle) = state {
+                _ = try? await handle.value()
+            }
+        }
+    }
+
+    fn begin(_ reference: AssetReference) -> MaterialState {
+        do {
+            return .Loading(try assets.load(MaterialContent.self, reference))
+        } catch {
+            return .Failed(.Asset(error))
+        }
+    }
+
+    fn compile(_ content: MaterialContent) -> MaterialState {
+        var descriptor = MaterialDescriptor()
+        do {
+            descriptor = try kinds.descriptor(of: content)
+        } catch {
+            return .Failed(.Unknown(error))
+        }
+
+        let compiled = MaterialCompiler.compile(descriptor, indexesTextures: textures != none, slots: slots)
+        guard let material = compiled.material else {
+            return .Failed(.Refused(compiled.errors))
+        }
+
+        if let textures {
+            // One that no feature reads is not loaded.
+            let read = content.textures.filter { map in
+                material.maps.contains(where: { $0.name == map.map })
+            }
+
+            for map in read {
+                painted.append(PaintedMap(material: material, name: map.map, texture: map.texture))
+                // Begins to load it.
+                _ = textures.view(for: map.texture)
+            }
+
+            sampled[ObjectIdentity(material)] = read.map { $0.texture }
+        }
+
+        return .Ready(material)
+    }
+}
+
+union MaterialState {
+    Loading(AssetHandle<MaterialContent>)
+    Ready(Material)
+    Failed(MaterialLoadError)
+}
+
+struct PaintedMap {
+    let material: Material
+    let name: String
+    let texture: AssetReference
+}

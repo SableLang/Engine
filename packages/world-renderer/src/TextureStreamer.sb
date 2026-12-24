@@ -1,0 +1,231 @@
+module WorldRendering
+
+import Sable.Math
+import Textures.Files
+
+/// Decides which levels of which textures are on the device: those that are
+/// seen, within a budget. It reads and draws nothing, and is told of what was
+/// done.
+///
+/// A texture has its smallest levels always, up to its `floor`, so that there is
+/// something to draw. It has more while it is wanted, and keeps them after that
+/// until another needs the room: whoever turns round sees what was there. Where
+/// all that is wanted is too much, every texture is given up a level, and
+/// another, until it is not; so what does not fit is a softer picture, and not
+/// memory that is read over and over.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Textures
+/// import Textures.Files
+///
+/// let file = try! Ktx2.write(TextureData(.R8UNorm, width: 256, height: 256))
+/// let streamer = TextureStreamer(budget: 1 << 20)
+/// let bark = streamer.add(try! Ktx2.layout(file[0...]), floor: 3)
+/// streamer.want(bark, width: 100)
+/// // 128 texels are enough for 100 pixels.
+/// assert(streamer.plan() == [TextureStep(texture: bark, from: 3, to: 1)])
+/// ```
+public final class TextureStreamer {
+    // Beyond any texture's levels.
+    static const mostBias = 32
+
+    var entries: StreamedTexture[] = []
+    var frame: Int = 0
+
+    /// How many bytes they may be, or none for no limit.
+    public var budget: Int?
+
+    /// How many levels smaller than it is wanted a texture may be.
+    public var mipBias: F32
+
+    /// How many are read at a time. More would be ready later, each of them.
+    public var maximumLoads: Int = 8
+
+    /// How many bytes they are, those being read among them.
+    public private(set) var residentBytes: Int = 0
+
+    /// How many are being read.
+    public private(set) var loadCount: Int = 0
+
+    /// How many levels every texture was given up in the last `plan`, for all
+    /// that is wanted to fit; 0 where it does.
+    public private(set) var budgetBias: Int = 0
+
+    public init(budget: Int? = none, mipBias: F32 = 0) {
+        self.budget = budget
+        self.mipBias = mipBias
+    }
+
+    public var textureCount: Int => entries.count
+
+    /// Adds a texture that has its levels from `floor` on, and gives its number.
+    /// They stay, budget or not.
+    public fn add(_ layout: Ktx2Layout, floor: Int) -> Int {
+        entries.append(StreamedTexture(layout, floor))
+        residentBytes += layout.range(from: floor).count
+        return entries.count - 1
+    }
+
+    /// The largest level a texture has.
+    public fn residentLevel(of texture: Int) -> Int => entries[texture].held
+
+    /// Whether more of a texture is being read.
+    public fn isLoading(_ texture: Int) -> Bool => entries[texture].isLoading
+
+    /// Asks for a texture in the next `plan`, so many texels wide or more: the
+    /// most that is asked is what counts. All of it, where no width is given.
+    public fn want(_ texture: Int, width: Int? = none) {
+        let layout = entries[texture].layout
+        let level = width.map { TextureStreamer.level(for: $0, of: layout, mipBias) } ?? 0
+        entries[texture].wanted = entries[texture].wanted.map { $0.min(other: level) } ?? level
+    }
+
+    /// The smallest level that is not smaller than so many texels.
+    static fn level(for width: Int, of layout: Ktx2Layout, _ bias: F32) -> Int {
+        let wanted = bias == 0 ? width as F32 : (width as F32) * F32.pow(2, -bias)
+        var level = 0
+        while level < layout.levelCount - 1 && ((layout.width >> (level + 1)) as F32) >= wanted {
+            level += 1
+        }
+
+        return level
+    }
+
+    /// Ends a frame's asking, and says what is to be done now. What is to be
+    /// smaller comes first, and is taken for done; what is to be larger is
+    /// being read from here on, until `loaded` or `failed`.
+    public fn plan() -> TextureStep[] {
+        frame += 1
+        for i in 0..<entries.count where entries[i].wanted != none {
+            entries[i].wantedAt = frame
+        }
+
+        budgetBias = 0
+        if let budget {
+            while budgetBias < TextureStreamer.mostBias && goalBytes() > budget {
+                budgetBias += 1
+            }
+        }
+
+        // Those that lack the most first.
+        var larger = (0..<entries.count).filter { !entries[$0].isLoading && goal($0) < entries[$0].held }
+        larger.sort { one, other in
+            let (first, second) = (entries[one].held - goal(one), entries[other].held - goal(other))
+            return first > second || (first == second && one < other)
+        }
+
+        var smaller: TextureStep[] = []
+        var steps: TextureStep[] = []
+        for texture in larger {
+            if loadCount >= maximumLoads {
+                break
+            }
+
+            let (from, to) = (entries[texture].held, goal(texture))
+            let need = entries[texture].bytes(from: to) - entries[texture].bytes(from: from)
+            if !makeRoom(for: need, &smaller) {
+                continue
+            }
+
+            entries[texture].loading = to
+            residentBytes += need
+            loadCount += 1
+            steps.append(TextureStep(texture: texture, from: from, to: to))
+        }
+
+        for i in 0..<entries.count {
+            entries[i].wanted = none
+        }
+
+        smaller.append(contentsOf: steps)
+        return smaller
+    }
+
+    /// What was being read of a texture is there.
+    public fn loaded(_ texture: Int) {
+        guard let level = entries[texture].loading else {
+            preconditionFailure("nothing is being read of texture \(texture)")
+        }
+
+        entries[texture].held = level
+        entries[texture].loading = none
+        loadCount -= 1
+    }
+
+    /// What was being read of a texture is not to be had: it is not tried
+    /// again, and stays as it is.
+    public fn failed(_ texture: Int) {
+        guard let level = entries[texture].loading else {
+            preconditionFailure("nothing is being read of texture \(texture)")
+        }
+
+        let entry = entries[texture]
+        residentBytes -= entry.bytes(from: level) - entry.bytes(from: entry.held)
+        entries[texture].largest = entry.held
+        entries[texture].loading = none
+        loadCount -= 1
+    }
+
+    // What it would have were there nothing to stop it.
+    fn goal(_ texture: Int) -> Int {
+        let entry = entries[texture]
+        return entry.wanted.map { ($0 + budgetBias).max(other: entry.largest).min(other: entry.floor) } ?? entry.floor
+    }
+
+    fn goalBytes() -> Int => (0..<entries.count).reduce(0) { $0 + entries[$1].bytes(from: goal($1)) }
+
+    // Takes from those that have more than they are to: from what was longest
+    // not wanted first.
+    fn makeRoom(for need: Int, _ smaller: inout TextureStep[]) -> Bool {
+        guard let budget else {
+            return true
+        }
+
+        while residentBytes + need > budget {
+            var oldest: Int? = none
+            for i in 0..<entries.count where !entries[i].isLoading && entries[i].held < goal(i) {
+                if oldest.map({ entries[i].wantedAt < entries[$0].wantedAt }) ?? true {
+                    oldest = i
+                }
+            }
+
+            guard let victim = oldest else {
+                return false
+            }
+
+            let (from, to) = (entries[victim].held, goal(victim))
+            residentBytes -= entries[victim].bytes(from: from) - entries[victim].bytes(from: to)
+            entries[victim].held = to
+            smaller.append(TextureStep(texture: victim, from: from, to: to))
+        }
+
+        return true
+    }
+}
+
+struct StreamedTexture {
+    let layout: Ktx2Layout
+    let floor: Int
+
+    // What it has, and what it will have once it is read.
+    var held: Int
+    var loading: Int? = none
+
+    // Nothing larger is to be had.
+    var largest: Int = 0
+
+    // In this frame, and when it last was.
+    var wanted: Int? = none
+    var wantedAt: Int = 0
+
+    init(_ layout: Ktx2Layout, _ floor: Int) {
+        self.layout = layout
+        self.floor = floor
+        held = floor
+    }
+
+    var isLoading: Bool => loading != none
+
+    fn bytes(from level: Int) -> Int => layout.range(from: level).count
+}

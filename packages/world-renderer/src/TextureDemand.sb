@@ -1,0 +1,165 @@
+module WorldRendering
+
+import Content
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+
+/// Asks for each texture as large as it is seen: as wide as the largest object
+/// that has it is on the screen of any view.
+///
+/// It goes by what the views saw in the frame before, and asks in powers of two.
+/// One it has asked for is kept to until what is seen is well past it
+/// (`hysteresis`), or an object that sways would have its textures made anew
+/// with each step.
+///
+/// ```sable
+/// import Rendering
+/// import Rendering.Meshes
+/// import Rendering.Materials
+///
+/// // In each frame, before the materials' update.
+/// fn ask(_ system: RenderSystem, _ meshes: MeshRenderFeature, _ materials: MaterialRenderFeature, _ source: AssetMaterialSource) {
+///     let demand = TextureDemand(system, meshes, materials, source)
+///     demand.update()
+/// }
+/// ```
+public final class TextureDemand {
+    // 65536 texels, which is as wide as a texture is.
+    static const highestRung = 16
+
+    let system: RenderSystem
+    let meshes: MeshRenderFeature
+    let materials: MaterialRenderFeature
+    let source: AssetMaterialSource
+
+    // By the number of a material, as wide as it is seen; and those that are.
+    var widths: F32[] = []
+    var seen: Int[] = []
+
+    // Those of this frame by how wide they are seen, and the power of two each
+    // was asked for in the frame before.
+    var wanted: [AssetReference: F32] = [:]
+    var rungs: [AssetReference: Int] = [:]
+
+    /// How far past a power of two what is seen has to be for the next to be
+    /// asked for, as a part of it.
+    public var hysteresis: F32 = 0.125
+
+    /// How often a texture was asked for larger than it was before.
+    public private(set) var promotionCount: Int = 0
+
+    /// How often one was asked for smaller.
+    public private(set) var demotionCount: Int = 0
+
+    public init(_ system: RenderSystem, _ meshes: MeshRenderFeature, _ materials: MaterialRenderFeature, _ source: AssetMaterialSource) {
+        self.system = system
+        self.meshes = meshes
+        self.materials = materials
+        self.source = source
+    }
+
+    /// How many textures are seen.
+    public var count: Int => rungs.count
+
+    /// How wide a texture was asked for last; none where it is not seen.
+    public fn width(of texture: AssetReference) -> Int? => rungs[texture].map { 1 << $0 }
+
+    /// Asks for all that is seen.
+    public fn update() {
+        guard let textures = source.textures else {
+            return
+        }
+
+        survey()
+        wanted.removeAll(keepingCapacity: true)
+        for number in seen {
+            for texture in source.textures(of: materials.material(numbered: number)) {
+                wanted[texture] = (wanted[texture] ?? 0).maximum(widths[number])
+            }
+
+            widths[number] = 0
+        }
+
+        seen.removeAll(keepingCapacity: true)
+        var now: [AssetReference: Int] = [:]
+        for (texture, width) in wanted {
+            let before = rungs[texture]
+            let rung = before.map { settled($0, width) } ?? TextureDemand.rung(for: width)
+            if let before {
+                promotionCount += rung > before ? 1 : 0
+                demotionCount += rung < before ? 1 : 0
+            }
+
+            now[texture] = rung
+            textures.want(texture, width: 1 << rung)
+        }
+
+        rungs = now
+    }
+
+    // How wide each material is seen, at most.
+    fn survey() {
+        while widths.count <= materials.materialCount {
+            widths.append(0)
+        }
+
+        let objects = system.objects.all
+        for view in system.views where view.screenHeightScale > 0 {
+            for (w, word) in system.visibility.words(of: view.index).enumerated() {
+                var rest = word
+                while rest != 0 {
+                    let index = (w << 6) + rest.trailingZeroCount
+                    rest &= rest &- 1
+                    // It may have gone since it was seen.
+                    guard index < objects.count && objects[index].featureIndex == meshes.index else {
+                        continue
+                    }
+
+                    let number = materials.materialNumber(of: RenderObjectId(index))
+                    if number == 0 {
+                        continue
+                    }
+
+                    // From the nearest of it: whoever stands in a hall sees its
+                    // walls from near by.
+                    let bounds = objects[index].bounds
+                    let away = (bounds.center.distance(to: view.position) - bounds.radius).maximum(0.0001)
+                    let width = 2 * bounds.radius * view.screenHeightScale / away
+                    if width > 0 {
+                        if widths[number] == 0 {
+                            seen.append(number)
+                        }
+
+                        widths[number] = widths[number].maximum(width)
+                    }
+                }
+            }
+        }
+    }
+
+    // The lowest power of two that is as wide.
+    static fn rung(for width: F32) -> Int {
+        var rung = 0
+        while rung < highestRung && ((1 << rung) as F32) < width {
+            rung += 1
+        }
+
+        return rung
+    }
+
+    fn settled(_ before: Int, _ width: F32) -> Int {
+        let now = TextureDemand.rung(for: width)
+        let margin = hysteresis.maximum(0)
+        if now > before {
+            return width > ((1 << before) as F32) * (1 + margin) ? now : before
+        }
+
+        if now < before {
+            return width <= ((1 << (before - 1)) as F32) * (1 - margin) ? now : before
+        }
+
+        return before
+    }
+}

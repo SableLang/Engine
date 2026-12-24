@@ -1,0 +1,142 @@
+module AssetTextureSourceTests
+
+import Content
+import Platform.Graphics
+import Platform.Graphics.Null
+import Sable.Testing
+import TestContent
+import TestWorlds
+import Textures
+import Textures.Files
+import WorldRendering
+
+fn device() -> NullDevice => NullDevice(NullDeviceOptions(record: true))
+
+let bark: AssetReference = reference(1)
+
+fn frame(_ device: NullDevice, _ source: AssetTextureSource, _ kind: RecordedCommandKind = .CopyBufferToTexture) -> RecordedCommand[] {
+    return record(device, kind) { source.update($0) }
+}
+
+@test
+fn aTextureIsThereOnceItsCopyIsRecorded() async {
+    let content = TestContent()
+    content.texture(4, bark)
+    let device = device()
+    let source = AssetTextureSource(device, content.open())
+    expect(source.view(for: bark) == none && source.requestedCount == 1 && source.residentLevel(of: bark) == none)
+    await source.finishReading()
+    expect(source.view(for: bark) == none && source.loadingCount == 0 && source.version == 0)
+    expect(frame(device, source).map { $0.d } == [0, 1, 2])
+    expect(source.view(for: bark)!.isValid && source.loadedCount == 1 && source.version == 1 && source.residentLevel(of: bark) == .Some(0))
+    // And once is enough: without a budget there is no more to it.
+    source.want(bark)
+    expect(frame(device, source).isEmpty && source.loadingCount == 0 && source.uploadedBytes == 7 * 256)
+}
+
+@test
+fn whatThereWillNotBeSaysWhy() async {
+    let content = TestContent()
+    content.add(bytes: [1, 2, 3], reference(2))
+    content.add(bytes: try! Ktx2.write(TextureData(.R8UNorm, width: 4, height: 4, faceCount: 6)), reference(3))
+    let device = device()
+    for quality in [TextureStreamingQuality(), TextureStreamingQuality(poolMegabytes: 1)] {
+        let source = AssetTextureSource(device, content.open(), quality: quality)
+        for number in 2..<5 {
+            expect(source.view(for: reference(U64(number))) == none)
+            source.want(reference(U64(number)))
+        }
+
+        await source.finishReading()
+        expect(frame(device, source).isEmpty && source.loadedCount == 0)
+        let said = source.failures
+        expect(said[reference(2)]!.description().contains("is no texture"))
+        expect(said[reference(3)]!.description().contains("6 pictures"))
+        expect(said[reference(4)]!.description().contains("shipped nothing"))
+    }
+}
+
+// 512 by 512 texels: 349528 bytes, of which 21845 from level 2 on.
+@test
+fn aStreamedTextureBeginsSmallAndIsReadOnce() async {
+    let content = TestContent()
+    content.texture(512, bark)
+    let device = device()
+    let source = AssetTextureSource(device, content.open(), quality: TextureStreamingQuality(poolMegabytes: 4))
+    source.want(bark)
+    await source.finishReading()
+    expect(frame(device, source).count == 8 && source.residentLevel(of: bark) == .Some(2))
+    let first = source.view(for: bark)!
+
+    // Nothing more of one that nothing wants.
+    expect(frame(device, source).isEmpty && source.loadingCount == 0)
+    source.want(bark, width: 512)
+    expect(frame(device, source).isEmpty && source.view(for: bark) == .Some(first))
+    await source.finishReading()
+    let copies = record(device, .CopyTexture) { source.update($0) }
+    // The two new levels were sent, and the eight there were stay on the device.
+    expect(copies.map { $0.b } == [0, 1, 2, 3, 4, 5, 6, 7] && copies.map { $0.d } == [2, 3, 4, 5, 6, 7, 8, 9])
+    expect(source.residentLevel(of: bark) == .Some(0) && source.view(for: bark) != first && source.version == 2)
+    expect(source.uploadedBytes == (128 + 64 + 32 + 16 + 8 + 4 + 2 + 1) * 256 + 512 * 512 + 256 * 256)
+    expect(source.streamer.residentBytes == 349528 && source.failures.isEmpty)
+}
+
+@test
+fn oneGivesUpItsLevelsToAnotherOnTheDeviceAlone() async {
+    let content = TestContent()
+    content.texture(1024, bark)
+    content.texture(1024, reference(2))
+    let device = device()
+    // All of one is 1.3 MB.
+    let source = AssetTextureSource(device, content.open(), quality: TextureStreamingQuality(poolMegabytes: 2))
+    source.want(bark)
+    source.want(reference(2))
+    await source.finishReading()
+    expect(frame(device, source).count == 16)
+    source.want(bark)
+    expect(frame(device, source).isEmpty)
+    await source.finishReading()
+    expect(frame(device, source).count == 3 && source.residentLevel(of: bark) == .Some(0))
+    source.want(reference(2))
+    let copies = record(device, .CopyTexture) { source.update($0) }
+    expect(copies.count == 8 && copies[0].b == 3 && copies[0].d == 0 && source.residentLevel(of: bark) == .Some(3))
+    await source.finishReading()
+    expect(frame(device, source).count == 3 && source.residentLevel(of: reference(2)) == .Some(0))
+    expect(source.streamer.residentBytes <= 2 << 20)
+}
+
+@test
+fn oneThatIsCompressedOrSmallIsLoadedWhole() async {
+    let content = TestContent()
+    content.texture(512, bark, compression: .Lz4)
+    content.texture(16, reference(2))
+    let device = device()
+    let source = AssetTextureSource(device, content.open(), quality: TextureStreamingQuality(poolMegabytes: 1))
+    source.want(bark)
+    source.want(reference(2))
+    await source.finishReading()
+    expect(frame(device, source).count == 10 + 5)
+    expect(source.residentLevel(of: bark) == .Some(0) && source.residentLevel(of: reference(2)) == .Some(0))
+}
+
+@test
+fn aFrameSendsNoMoreThanItMayAndAlwaysSomething() async {
+    let content = TestContent()
+    for number in 1...3 {
+        content.texture(16, reference(U64(number)))
+    }
+
+    let device = device()
+    let source = AssetTextureSource(device, content.open())
+    source.maximumUpload = 100
+    for number in 1...3 {
+        _ = source.view(for: reference(U64(number)))
+    }
+
+    await source.finishReading()
+    for sent in 1...3 {
+        expect(frame(device, source).count == 5 && source.loadedCount == sent)
+    }
+
+    expect(frame(device, source).isEmpty)
+}

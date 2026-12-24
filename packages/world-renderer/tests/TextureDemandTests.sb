@@ -1,0 +1,147 @@
+module TextureDemandTests
+
+import Content
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+import TestContent
+import TestWorlds
+import WorldRendering
+
+let bark: AssetReference = reference(9)
+
+// Things of a radius of one before a view, each with a material that has the
+// bark.
+final class Forest {
+    let world: TestWorld = try! TestWorld()
+    let textures: AssetTextureSource
+    let source: AssetMaterialSource
+    let demand: TextureDemand
+    let view: RenderView = RenderView("Main", stages: .of(0))
+
+    init() {
+        let content = TestContent()
+        content.add(barked(bark), reference(1))
+        content.add(barked(bark), reference(2))
+        content.texture(1024, bark)
+        let assets = content.open()
+        textures = AssetTextureSource(world.device, assets, quality: TextureStreamingQuality(poolMegabytes: 4))
+        source = AssetMaterialSource(assets, textures)
+        demand = TextureDemand(world.system, world.meshes, world.materials, source)
+        view.camera = RenderCamera(near: 0.01, far: 100000)
+        view.screenHeightScale = 512
+        world.system.setViews([view])
+    }
+
+    fn add(_ material: U64) async -> RenderObjectId {
+        _ = source.material(for: reference(material))
+        await source.finishLoading()
+        let object = world.system.objects.add(RenderObject(BoundingSphere(.zero, 1), stages: .of(0), featureIndex: world.meshes.index))
+        world.materials.assign(object, source.material(for: reference(material))!)
+        return object
+    }
+
+    // Has something be seen so many pixels wide.
+    fn show(_ object: RenderObjectId, _ width: F32) {
+        world.system.objects[object].bounds.center = Vector3(0, 0, -(1024 / width + 1))
+    }
+
+    fn look() -> Int? {
+        world.system.cull()
+        demand.update()
+        return demand.width(of: bark)
+    }
+}
+
+@test
+fn aTextureIsAskedForAsWideAsWhatHasItIsSeen() async {
+    let forest = Forest()
+    let oak = await forest.add(1)
+    forest.show(oak, 200)
+    expect(forest.look() == .Some(256) && forest.demand.count == 1)
+    forest.show(oak, 50)
+    expect(forest.look() == .Some(64) && forest.demand.demotionCount == 1)
+}
+
+@test
+fn theNearestThatHasItCounts() async {
+    let forest = Forest()
+    let (oak, elm) = (await forest.add(1), await forest.add(2))
+    let same = await forest.add(1)
+    for (first, second, third) in [(200, 50, 20), (50, 200, 20), (20, 50, 200)] as (F32, F32, F32)[] {
+        forest.show(oak, first)
+        forest.show(elm, second)
+        forest.show(same, third)
+        expect(forest.look() == .Some(256))
+    }
+
+    forest.show(same, 50)
+    expect(forest.look() == .Some(64))
+}
+
+@test
+fn whatIsBehindTheCameraIsNotWanted() async {
+    let forest = Forest()
+    let oak = await forest.add(1)
+    forest.show(oak, 200)
+    expect(forest.look() != none)
+    forest.world.system.objects[oak].bounds.center = Vector3(0, 0, 40)
+    expect(forest.look() == none && forest.demand.count == 0)
+    // Nor by a view that chooses no levels, as that of a shadow.
+    forest.show(oak, 200)
+    forest.view.screenHeightScale = 0
+    expect(forest.look() == none)
+}
+
+@test
+fn whoeverIsInsideOfItSeesAllOfIt() async {
+    let forest = Forest()
+    let hall = await forest.add(1)
+    forest.world.system.objects[hall].bounds = BoundingSphere(Vector3(0, 0, -20), 30)
+    expect(forest.look() == .Some(65536))
+}
+
+@test
+fn whatSwaysAboutAPowerOfTwoIsAskedForOnce() async {
+    let forest = Forest()
+    let oak = await forest.add(1)
+    forest.show(oak, 248)
+    expect(forest.look() == .Some(256))
+    for i in 0..<8 {
+        forest.show(oak, i % 2 == 0 ? 268 : 248)
+        expect(forest.look() == .Some(256))
+    }
+
+    expect(forest.demand.promotionCount == 0 && forest.demand.demotionCount == 0)
+    forest.demand.hysteresis = 0
+    for i in 0..<8 {
+        forest.show(oak, i % 2 == 0 ? 268 : 248)
+        _ = forest.look()
+    }
+
+    expect(forest.demand.promotionCount == 4 && forest.demand.demotionCount == 4)
+}
+
+@test
+fn alongAPathTheBudgetIsKeptAndSomethingIsAlwaysThere() async {
+    let forest = Forest()
+    let oak = await forest.add(1)
+    forest.textures.streamer.budget = 400000
+    await forest.textures.finishReading()
+    _ = record(forest.world.device) { forest.source.update($0) }
+    var widths = Set<Int>()
+    for width in [1000, 500, 250, 120, 60, 120, 250, 500, 1000] as F32[] {
+        forest.show(oak, width)
+        widths.insert(forest.look()!)
+        _ = record(forest.world.device) { forest.source.update($0) }
+        await forest.textures.finishReading()
+        _ = record(forest.world.device) { forest.source.update($0) }
+        expect(forest.textures.streamer.residentBytes <= 400000 && forest.textures.view(for: bark) != none)
+    }
+
+    // All of it would be 1.3 MB.
+    expect(widths.count == 5 && forest.textures.residentLevel(of: bark) == .Some(1))
+}
