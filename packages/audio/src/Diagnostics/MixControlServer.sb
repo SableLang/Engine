@@ -1,0 +1,106 @@
+module Audio.Diagnostics
+
+import Audio
+import Sable.Core
+import Sable.IO
+import Sable.Net
+
+/// Lets a tool on this machine turn the mix of a game that runs, over TCP. It
+/// listens to nothing until it is started, and to no other machine ever.
+///
+/// Both sides speak in lines. It begins with `sable-mix 1`, and answers:
+///
+/// - `list`: a line `control <kind> <value> <least> <most> <path>` for each of
+///   `MixControl.items`, then `end`
+/// - `get <path>`: `value <value>`
+/// - `set <path> <value>`: `ok`, and it is turned with the engine's next update
+/// - `bye`: `bye`, and it hangs up
+///
+/// or `error <why>`.
+///
+/// ```sable
+/// import Audio
+///
+/// fn listen(_ engine: AudioEngine) throws {
+///     let server = MixControlServer()
+///     try server.start(engine)
+///     print("The mix is turned on port \(server.port!)")
+/// }
+/// ```
+public final class MixControlServer: AudioController {
+    /// How many times a second a tool is shown the mix as it is.
+    public static const refreshes: F32 = 10
+
+    var listener: TcpListener? = none
+    var serving: Task<Void>? = none
+    var exchange: MixControlExchange = MixControlExchange()
+    var waited: F32 = 0
+
+    /// How many changes were made.
+    public private(set) var applied: Int = 0
+
+    public init() { }
+
+    deinit {
+        stop()
+    }
+
+    /// Where it listens, if it does.
+    public var port: Int? => listener?.port
+
+    public var isRunning: Bool => listener != none
+
+    /// How many tools are connected.
+    public var connections: Int => exchange.connections
+
+    /// Listens on a port, or on one that is free, for tools that turn the mix of
+    /// an engine, which moves this on from now on.
+    public fn start(_ engine: AudioEngine, port: Int = 0) throws(IoError) {
+        precondition(!isRunning, "the server runs already")
+        let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: port))
+        let exchange = MixControlExchange()
+        exchange.show(MixControl(engine).items)
+        self.listener = listener
+        self.exchange = exchange
+        serving = Task.detached {
+            await withTaskGroup(of: Void.self) { group in
+                while let connection = try? await listener.accept() {
+                    group.spawn {
+                        await exchange.serve(connection)
+                        connection.close()
+                    }
+                }
+            }
+        }
+
+        engine.remove(self)
+        engine.add(self)
+    }
+
+    /// Hangs up on everyone, and listens no more.
+    public fn stop() {
+        listener?.close()
+        serving?.cancel()
+        listener = none
+        serving = none
+        exchange = MixControlExchange()
+    }
+
+    public fn update(_ engine: AudioEngine, seconds: F32) {
+        if !isRunning {
+            return
+        }
+
+        let control = MixControl(engine)
+        let wanted = exchange.take()
+        for (path, value) in wanted where control.set(path, value) {
+            applied += 1
+        }
+
+        waited += seconds
+        if !wanted.isEmpty || waited * MixControlServer.refreshes >= 1 {
+            waited = 0
+            exchange.show(control.items)
+        }
+    }
+}

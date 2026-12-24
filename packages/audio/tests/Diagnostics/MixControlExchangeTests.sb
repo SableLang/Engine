@@ -1,0 +1,99 @@
+module MixControlExchangeTests
+
+import Audio.Diagnostics
+import Sable.Concurrency
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+
+/// A connection whose other end said all it says already, a few bytes at once.
+@immutable
+final class Said: AsyncReader, AsyncWriter {
+    let left: Mutex<U8[]>
+    let answered: Mutex<U8[]> = Mutex([])
+    let atOnce: Int
+    let breaks: Bool
+
+    init(_ text: String, atOnce: Int = 5, breaks: Bool = false) {
+        left = Mutex(text.utf8.toArray())
+        self.atOnce = atOnce
+        self.breaks = breaks
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let most = atOnce.min(other: count)
+        let bytes = left.withLock { left in
+            let bytes = left.prefix(most).toArray()
+            left = left[bytes.count...].toArray()
+            return bytes
+        }
+
+        if bytes.isEmpty && breaks {
+            throw .Disconnected
+        }
+
+        return bytes
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        answered.withLock { $0.append(contentsOf: bytes) }
+    }
+
+    var answers: String[] => String.fromUtf8Lossy(answered.withLock { $0 }).lines()
+}
+
+fn exchange() -> MixControlExchange {
+    let exchange = MixControlExchange()
+    exchange.show([MixControlItem("bus/Small Hall/gain", .BusGain, -6, -80...12), MixControlItem("parameter/Rain", .Parameter, 0.5, 0...1)])
+    return exchange
+}
+
+fn answers(_ text: String, _ exchange: MixControlExchange = exchange()) async -> String[] {
+    let said = Said(text)
+    await exchange.serve(said)
+    return said.answers
+}
+
+@test
+fn itGreetsAndListsWhatThereIs() async {
+    expect(await answers("list\n") == [
+        "sable-mix 1",
+        "control BusGain -6.0 -80.0 12.0 bus/Small Hall/gain",
+        "control Parameter 0.5 0.0 1.0 parameter/Rain",
+        "end",
+    ])
+}
+
+@test
+fn itReadsAndTurnsByPath() async {
+    let exchange = exchange()
+    expect(await answers("get bus/Small Hall/gain\r\nset bus/Small Hall/gain -12\nset parameter/Rain 1\n", exchange) == ["sable-mix 1", "value -6.0", "ok", "ok"])
+    // It is for the game to do.
+    let wanted = exchange.take()
+    expect(wanted.count == 2 && wanted[0].path == "bus/Small Hall/gain" && wanted[0].value == -12 && exchange.take().isEmpty)
+}
+
+@test
+fn whatMakesNoSenseIsSaidSo() async {
+    let exchange = exchange()
+    let said = await answers("get nowhere\nset nowhere 1\nset parameter/Rain loud\nset parameter/Rain nan\nset\ndestroy everything\n", exchange)
+    expect(said == ["sable-mix 1", "error unknown path", "error unknown path", "error not a number", "error not a number", "error not a number", "error unknown command"])
+    expect(exchange.take().isEmpty)
+}
+
+@test
+fn anEmptyLineIsNothingAndByeIsTheEnd() async {
+    expect(await answers("\n   \nbye\nlist\n") == ["sable-mix 1", "bye"])
+}
+
+@test
+fn oneWhoNeverEndsALineIsLeft() async {
+    expect(await answers("x".repeated(5000) + "\nlist\n") == ["sable-mix 1"])
+}
+
+@test
+fn oneThatBreaksOffIsCountedNoMore() async {
+    let exchange = exchange()
+    await exchange.serve(Said("list", breaks: true))
+    expect(exchange.connections == 0)
+}

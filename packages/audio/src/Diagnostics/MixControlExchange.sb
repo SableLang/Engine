@@ -1,0 +1,117 @@
+module Audio.Diagnostics
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Text
+
+/// What the connections of a `MixControlServer` share with the game's thread:
+/// the mix as it last was, and what they want turned.
+///
+/// They never touch the mix, which only the game's thread turns.
+@immutable
+package final class MixControlExchange: Sendable {
+    // A line that is longer is of nobody who speaks this.
+    static const longestLine = 4096
+
+    let shared: Mutex<MixControlShared> = Mutex(MixControlShared())
+    let open: Atomic<Int> = Atomic(0)
+
+    package init() { }
+
+    /// How many are connected.
+    package var connections: Int => open.load()
+
+    /// Gives them the mix as it is.
+    package fn show(_ items: MixControlItem[]) {
+        shared.withLock { $0.items = items }
+    }
+
+    /// What they want turned since the last time.
+    package fn take() -> (path: String, value: F32)[] => shared.withLock { shared in
+        let wanted = shared.wanted
+        shared.wanted.removeAll()
+        return wanted
+    }
+
+    /// Answers one line, or none where it ends the connection.
+    package fn answer(_ text: String) -> String? {
+        let line = text.trimmed().toString()
+        let (word, rest) = line.firstIndex(of: ' ').map { (line[..<$0].toString(), line[$0...].trimmed().toString()) } ?? (line, "")
+        match word {
+            case ""    => return ""
+            case "bye" => return none
+            case "list" => return shared.withLock { shared in
+                shared.items.map { "control \($0.kind) \($0.value) \($0.range.lowerBound) \($0.range.upperBound) \($0.path)\n" }.joined() + "end\n"
+            }
+            case "get" => return item(rest).map { "value \($0.value)\n" } ?? "error unknown path\n"
+            case "set" => return set(rest)
+            default    => return "error unknown command\n"
+        }
+    }
+
+    fn item(_ path: String) -> MixControlItem? => shared.withLock { $0.items.first { $0.path == path } }
+
+    fn set(_ text: String) -> String {
+        // The value is the last word, as a bus may have spaces in its name.
+        guard let space = text.lastIndex(of: ' '), let value = try? F32.parse(text[space...].trimmed()), value.isFinite else {
+            return "error not a number\n"
+        }
+
+        let path = text[..<space].trimmed().toString()
+        if item(path) == none {
+            return "error unknown path\n"
+        }
+
+        shared.withLock { $0.wanted.append((path, value)) }
+        return "ok\n"
+    }
+
+    /// Greets who is connected, and answers until they go.
+    package fn serve<Connection: AsyncReader & AsyncWriter & Sendable>(_ connection: Connection) async {
+        open.add(1)
+        do {
+            try await converse(connection)
+        } catch {
+            // They went away in the middle of it.
+        }
+
+        open.subtract(1)
+    }
+
+    fn converse<Connection: AsyncReader & AsyncWriter & Sendable>(_ connection: Connection) async throws(IoError) {
+        try await connection.write("sable-mix 1\n".utf8.toArray())
+        var line: U8[] = []
+        while true {
+            let bytes = try await connection.read(upTo: 1024)
+            if bytes.isEmpty {
+                return
+            }
+
+            for byte in bytes {
+                if byte != 10 {
+                    line.append(byte)
+                    if line.count > MixControlExchange.longestLine {
+                        return
+                    }
+
+                    continue
+                }
+
+                guard let answer = answer(.fromUtf8Lossy(line)) else {
+                    try await connection.write("bye\n".utf8.toArray())
+                    return
+                }
+
+                line.removeAll(keepingCapacity: true)
+                if !answer.isEmpty {
+                    try await connection.write(answer.utf8.toArray())
+                }
+            }
+        }
+    }
+}
+
+struct MixControlShared {
+    var items: MixControlItem[] = []
+    var wanted: (path: String, value: F32)[] = []
+}
