@@ -1,0 +1,148 @@
+module AnimationBench
+
+// Against Vixen's Vixen.Benchmarks.Animation: Vixen at 7d70c4fcb by
+// BenchmarkDotNet's short job, in process, its means, and then this, its
+// medians, on one M1 Max that was very busy with other work.
+//
+//                                  Vixen      here
+//   a clip of 30 keys, onwards     2.05 µs    1.66 µs
+//   of 900 keys, onwards           2.18 µs    1.76 µs
+//   of 30 keys, anywhere           2.09 µs    1.68 µs
+//   of 900 keys, anywhere          2.57 µs    2.24 µs
+//   16 characters                  82.9 µs    55.2 µs
+//   128 characters                 678 µs     454 µs
+//   1,024 characters               5.72 ms    3.69 ms
+//   fewer keys, 1 second           168 µs     142 µs
+//   fewer keys, 10 seconds         1.90 ms    1.53 ms
+//
+// What a sample costs does not grow with the keys, but for what is no longer
+// in the cache. A character is 3.6 µs, blend and all.
+//
+// On all threads 1,024 took 5.34 ms there and from 2.0 to 3.8 ms here, with
+// more than ten programs waiting for each processor, which says little: to be
+// measured again on a machine that is free.
+
+import Animation
+import Animation.Motions
+import Animation.Playback
+import Animation.StateMachines
+import Ecs
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+
+// Sixty-four joints: a spine of eight, and four limbs that branch off it.
+fn humanoid() -> Skeleton {
+    var model: Transform[] = []
+    var joints: SkeletonJoint[] = []
+    for joint in 0..<64 {
+        let parent = joint == 0 ? -1 : joint < 8 ? joint - 1 : (joint - 8) % 4 + 4
+        let local = Transform(translation: Vector3(0.1, 0.2, 0))
+        model.append(parent < 0 ? local : local * model[parent])
+        joints.append(SkeletonJoint(name: "Joint\(joint)", parent: parent, inverseBindPose: model[joint].inverted().matrix))
+    }
+
+    return try! Skeleton(SkeletonData(name: "Humanoid", joints: joints))
+}
+
+// A key for each joint thirty times a second, as tools write them.
+fn clip(_ skeleton: Skeleton, _ duration: F32) -> AnimationClipData {
+    let times = (0...Int(duration * 30)).map { F32($0) / 30 }
+    let axis = Vector3(1, 2, 3).normalized()
+    let channels = (0..<skeleton.jointCount).map { joint in
+        let phases = times.map { $0 + F32(joint) * 0.37 }
+        return AnimationChannel(
+            target: skeleton.names[joint],
+            positionTimes: times,
+            positions: phases.map { Vector3(0.1, 0.2 + F32.sin($0) * 0.01, 0) },
+            rotationTimes: times,
+            rotations: phases.map { Quaternion(axis: axis, angle: F32.sin($0) * 0.4) })
+    }
+
+    return AnimationClipData(name: "Walk", duration: duration, channels: channels)
+}
+
+@bench(arguments: [30, 300, 900])
+fn sampleOnwards(_ b: Bencher, _ keys: Int) {
+    let skeleton = humanoid()
+    let clip = AnimationClip(clip(skeleton, F32(keys) / 30), for: skeleton)
+    var pose = skeleton.bindPose
+    var time: F32 = 0
+    b.iterate {
+        time += 1.0 / 60
+        if time >= clip.duration {
+            time -= clip.duration
+        }
+
+        clip.sample(at: time, into: &pose)
+    }
+}
+
+@bench(arguments: [30, 300, 900])
+fn sampleAnywhere(_ b: Bencher, _ keys: Int) {
+    let skeleton = humanoid()
+    let clip = AnimationClip(clip(skeleton, F32(keys) / 30), for: skeleton)
+    var pose = skeleton.bindPose
+    var state: U32 = 12345
+    let places = (0..<1024).map { _ in
+        state = state &* 1664525 &+ 1013904223
+        return F32(state) / F32(U32.max) * clip.duration
+    }
+
+    var next = 0
+    b.iterate {
+        next = (next + 1) & 1023
+        clip.sample(at: places[next], into: &pose)
+    }
+}
+
+// Characters that walk, run, or do some of both.
+fn crowd(_ b: Bencher, _ count: Int, threads: Int) {
+    let skeleton = humanoid()
+    let parameters = AnimationParameters()
+    let speed = parameters.declare("Speed", .Number)
+    let tree = BlendTree1D(speed, [
+        BlendTree1DChild(ClipMotion(AnimationClip(clip(skeleton, 1.2), for: skeleton)), at: 0),
+        BlendTree1DChild(ClipMotion(AnimationClip(clip(skeleton, 0.8), for: skeleton)), at: 6),
+    ])
+    let machine = try! AnimationStateMachine([AnimationState("Locomotion", tree)])
+    var world = World()
+    for number in 0..<count {
+        let animator = Animator(skeleton, parameters.copy())
+        animator.addLayer("Base", machine)
+        animator.parameters.set(speed, F32(number % 7))
+        _ = world.create(AnimatorComponent(animator))
+    }
+
+    var systems = SystemRunner(threads: 1)
+    systems.add(AnimationSystem(threads: threads))
+    var time = GameTime.zero
+    b.iterate {
+        time = time.advanced(by: .microseconds(16667))
+        systems.run(.Animation, in: &world, at: time)
+    }
+}
+
+@bench(arguments: [16, 128, 1024])
+fn crowdOnOneThread(_ b: Bencher, _ count: Int) {
+    crowd(b, count, threads: 1)
+}
+
+@bench(arguments: [16, 128, 1024])
+fn crowdOnAll(_ b: Bencher, _ count: Int) {
+    crowd(b, count, threads: 0)
+}
+
+@bench(arguments: [1, 10])
+fn reduce(_ b: Bencher, _ seconds: Int) {
+    let data = clip(humanoid(), F32(seconds))
+    b.iterate { _ = CurveReducer.reduce(data) }
+}
+
+@bench(arguments: [1, 10])
+fn reduceCoarsely(_ b: Bencher, _ seconds: Int) {
+    let data = clip(humanoid(), F32(seconds))
+    b.iterate { _ = CurveReducer.reduce(data, within: .coarse) }
+}

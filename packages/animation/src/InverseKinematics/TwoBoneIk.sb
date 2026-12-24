@@ -1,0 +1,126 @@
+module Animation.InverseKinematics
+
+import Animation
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Bends a limb of two bones so that its tip is where it is wanted: a hand on a
+/// rail, a foot on a step. Bones keep their lengths, so a place out of reach is
+/// pointed at.
+///
+/// ```sable
+/// import Animation
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let bound = Transform(translation: Vector3(0, -1, 0)).matrix
+/// let skeleton = try! Skeleton(SkeletonData(joints: [
+///     SkeletonJoint(name: "Shoulder"),
+///     SkeletonJoint(name: "Elbow", parent: 0, inverseBindPose: bound),
+///     SkeletonJoint(name: "Wrist", parent: 1, inverseBindPose: bound * bound),
+/// ]))
+/// var pose = SkeletonPose(skeleton)
+/// var model = pose.joints
+/// let target = TwoBoneTarget(root: 0, middle: 1, tip: 2, position: Vector3(1, 0, 0.5), pole: Vector3(0, 0, 5))
+/// assert(TwoBoneIk.solve(skeleton, &pose.joints, &model, target))
+/// assert(pose.modelSpace()[2].translation.nearEqual(target.position))
+/// ```
+public enum TwoBoneIk {
+    static const small: F32 = 0.00001
+
+    /// Bends the limb. Not done, and the pose left as it was, where the three
+    /// joints are no limb, a bone has no length, or nothing says which way to
+    /// bend a straight one.
+    @discardable
+    public static fn solve(_ skeleton: Skeleton, _ pose: inout Transform[:], _ model: inout Transform[:], _ target: TwoBoneTarget) -> Bool {
+        let weight = saturate(target.weight)
+        let rotationWeight = saturate(target.rotationWeight)
+        if weight <= 0 && rotationWeight <= 0 {
+            return true
+        }
+
+        let (root, middle, tip) = (target.root, target.middle, target.tip)
+        if skeleton.parents[tip] != middle || skeleton.parents[middle] != root {
+            return false
+        }
+
+        skeleton.computeModelSpace(pose, into: &model)
+        let above = skeleton.parents[root] < 0 ? .identity : model[skeleton.parents[root]]
+        if weight > 0 {
+            guard let turn = turns(model[root].translation, model[middle].translation, model[tip].translation, target) else {
+                return false
+            }
+
+            let turnedRoot = model[root].rotation * turn.upper
+            let turnedMiddle = model[middle].rotation * turn.lower
+            pose[root].rotation = pose[root].rotation.nlerp(to: turnedRoot * above.rotation.conjugate, by: weight)
+            pose[middle].rotation = pose[middle].rotation.nlerp(to: turnedMiddle * turnedRoot.conjugate, by: weight)
+        }
+
+        if rotationWeight > 0 {
+            let holder = pose[middle] * (pose[root] * above)
+            pose[tip].rotation = pose[tip].rotation.nlerp(to: target.rotation * holder.rotation.conjugate, by: rotationWeight)
+        }
+
+        return true
+    }
+
+    // How each bone turns, in the model's space: from the triangle the limb is
+    // to the one it is to be, the plane it bends in with it. (Vixen's changes
+    // the triangle's angles about the axis of the new plane, which misses the
+    // place where the limb was bent in another.)
+    static fn turns(_ root: Vector3, _ middle: Vector3, _ tip: Vector3, _ target: TwoBoneTarget) -> (upper: Quaternion, lower: Quaternion)? {
+        let (upper, lower, toTip) = (middle - root, tip - middle, tip - root)
+        let (upperLength, lowerLength) = (upper.length, lower.length)
+        if upperLength <= small || lowerLength <= small {
+            return none
+        }
+
+        let toTarget = target.position - root
+        let distance = toTarget.length
+        let direction = distance > small ? toTarget / distance : (toTip.length > small ? toTip.normalized() : upper / upperLength)
+        // Not quite straight: which way a straight limb bends is not in it, and
+        // the next frame would have to guess.
+        let reach = distance.minimum((upperLength + lowerLength) * 0.99999).maximum((upperLength - lowerLength).abs()).maximum(small)
+
+        // Square to the way there: towards the pole, or as the limb bent
+        // before, taken along.
+        let swing = toTip.length > small ? Quaternion(from: toTip.normalized(), to: direction) : .identity
+        guard let side = across(target.pole - root, direction) ?? across(swing.transform(upper), direction) else {
+            return none
+        }
+
+        let cosine = ((upperLength * upperLength + reach * reach - lowerLength * lowerLength) / (2 * upperLength * reach)).maximum(-1).minimum(1)
+        let sine = (1 - cosine * cosine).maximum(0).squareRoot()
+        let newUpper = direction * cosine + side * sine
+        let newLower = (direction * reach - newUpper * upperLength) / lowerLength
+
+        // The axis of the knee goes with the plane, where the limb was bent
+        // enough to have one.
+        let hinge = upper.cross(lower) / (upperLength * lowerLength)
+        if hinge.length < 0.001 {
+            return (Quaternion(from: upper / upperLength, to: newUpper.normalized()), Quaternion(from: lower / lowerLength, to: newLower.normalized()))
+        }
+
+        // From the knee outwards, the new plane's turn is the other way round
+        // from its side.
+        let newHinge = side.cross(direction).normalized()
+        return (turn(upper / upperLength, hinge.normalized(), newUpper.normalized(), newHinge), turn(lower / lowerLength, hinge.normalized(), newLower.normalized(), newHinge))
+    }
+
+    // What of a vector is square to a direction, of length 1: none for one that
+    // is along it.
+    static fn across(_ vector: Vector3, _ direction: Vector3) -> Vector3? {
+        let square = vector - direction * vector.dot(direction)
+        return square.length <= 0.001 * vector.length.maximum(small) ? none : square.normalized()
+    }
+
+    // From one direction and one square to it to two others.
+    static fn turn(_ from: Vector3, _ hinge: Vector3, _ to: Vector3, _ newHinge: Vector3) -> Quaternion {
+        let swing = Quaternion(from: from, to: to)
+        let carried = swing.transform(hinge)
+        // About `to`, with the sign of it, half turns included.
+        let angle = F32.atan2(carried.cross(newHinge).dot(to), carried.dot(newHinge))
+        return (swing * Quaternion(axis: to, angle: angle)).normalized()
+    }
+}

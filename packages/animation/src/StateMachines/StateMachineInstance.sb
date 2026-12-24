@@ -1,0 +1,206 @@
+module Animation.StateMachines
+
+import Animation
+import Animation.Motions
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Where one character is in a state machine, and how it got there: the state
+/// it is in, over those that still fade out.
+///
+/// ```sable
+/// import Animation
+/// import Animation.Motions
+/// import Models
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips")]))
+/// let clip = ClipMotion(AnimationClip(AnimationClipData(duration: 1), for: skeleton))
+/// let machine = try! AnimationStateMachine([AnimationState("Idle", clip), AnimationState("Wave", clip)])
+/// let playing = StateMachineInstance(machine, AnimationParameters(), PoseScratch(jointCount: 1))
+/// playing.play("Wave", fade: 0.5)
+/// var pose = skeleton.bindPose
+/// _ = playing.evaluate(0.25, into: &pose)
+/// assert(playing.stateName == "Wave" && playing.fade == 0.5)
+/// ```
+public final class StateMachineInstance {
+    /// How many states are mixed at once. A transition cut short by another,
+    /// again and again, drops the one below all.
+    public static const maxActiveStates = 4
+
+    let parameters: AnimationParameters
+    let scratch: PoseScratch
+    var active: ActiveState[] = []
+
+    /// The graph.
+    public let machine: AnimationStateMachine
+
+    public init(_ machine: AnimationStateMachine, _ parameters: AnimationParameters, _ scratch: PoseScratch) {
+        self.machine = machine
+        self.parameters = parameters
+        self.scratch = scratch
+        push(machine.initialState, fade: 0, offset: 0, .Never)
+    }
+
+    /// The number of the state it is in, or goes to.
+    public var state: Int => active[active.count - 1].state
+
+    /// That state's name.
+    public var stateName: String => machine.states[state].name
+
+    /// Where in its motion that is, of 0...1.
+    public var position: F32 => active[active.count - 1].step.position
+
+    /// Whether it still fades in.
+    public var isInTransition: Bool => active.count > 1
+
+    /// How far it has faded in, of 0...1.
+    public var fade: F32 => isInTransition ? active[active.count - 1].fade : 1
+
+    /// How many states are mixed.
+    public var activeStateCount: Int => active.count
+
+    /// Goes to a state, whatever the transitions say: at once, or in so many
+    /// seconds. It begins at a place of 0...1.
+    public fn play(_ state: Int, fade: F32 = 0, offset: F32 = 0) {
+        precondition(state >= 0 && state < machine.states.count, "there is no state \(state)")
+        push(state, fade: fade, offset: offset, .Never)
+    }
+
+    /// Goes to the state of a name. Whether there is one.
+    @discardable
+    public fn play(_ name: String, fade: F32 = 0, offset: F32 = 0) -> Bool {
+        guard let state = machine.state(named: name) else {
+            return false
+        }
+
+        play(state, fade: fade, offset: offset)
+        return true
+    }
+
+    /// Goes on by so many seconds, takes a transition if one holds, and writes
+    /// the pose. How far the root moved, where that is wanted.
+    public fn evaluate(_ seconds: F32, into pose: inout Transform[:], output: MotionOutput? = none, layer: Int = 0, weight: F32 = 1, wantsRootMotion: Bool = false) -> RootMotionDelta {
+        advance(seconds)
+        takeTransition()
+        return blend(&pose, output, layer, weight, wantsRootMotion)
+    }
+
+    fn advance(_ seconds: F32) {
+        for index in 1..<active.count.max(other: 1) {
+            active[index].fade = saturate(active[index].fade + seconds / active[index].duration)
+        }
+
+        // What is below one that is all there is not seen any more.
+        if active.count > 1 && active[active.count - 1].fade >= 1 {
+            let top = active[active.count - 1]
+            active.removeAll(keepingCapacity: true)
+            active.append(top)
+        }
+
+        for index in 0..<active.count {
+            let state = &machine.states[active[index].state]
+            let length = state.motion.length(parameters, scratch)
+            let isFirst = !active[index].isPlayed
+            active[index].step = state.wrap.step(from: active[index].step.phase, by: seconds * state.speed / length, isFirst: isFirst)
+        }
+    }
+
+    // One in an update: a chain of cuts would otherwise go round for ever.
+    fn takeTransition() {
+        let top = active.count - 1
+        if top == 0 {
+            _ = takeFromAny() || take(from: top)
+            return
+        }
+
+        match active[top].interruption {
+            case .Never                   => { }
+            case .BySource                => _ = take(from: top - 1)
+            case .ByDestination           => _ = takeFromAny() || take(from: top)
+            case .BySourceThenDestination => _ = takeFromAny() || take(from: top - 1) || take(from: top)
+        }
+    }
+
+    fn takeFromAny() -> Bool {
+        for index in 0..<machine.anyState.count {
+            if take(machine.anyState[index], to: machine.anyDestinations[index], from: active.count - 1) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn take(from index: Int) -> Bool {
+        let state = active[index].state
+        for way in 0..<machine.states[state].transitions.count {
+            if take(machine.states[state].transitions[way], to: machine.destinations[state][way], from: index) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn take(_ transition: AnimationTransition, to destination: Int, from index: Int) -> Bool {
+        if destination == state && !transition.restarts {
+            return false
+        }
+
+        if let exitTime = transition.exitTime, !active[index].hasReached(exitTime) {
+            return false
+        }
+
+        if !transition.conditions.allSatisfy({ $0.isSatisfied(by: parameters) }) {
+            return false
+        }
+
+        for condition in transition.conditions {
+            condition.consume(parameters)
+        }
+
+        push(destination, fade: transition.duration, offset: transition.offset, transition.interruption)
+        return true
+    }
+
+    fn push(_ state: Int, fade: F32, offset: F32, _ interruption: TransitionInterruption) {
+        if fade <= 0 {
+            active.removeAll(keepingCapacity: true)
+        } else if active.count == StateMachineInstance.maxActiveStates {
+            active.remove(at: 0)
+        }
+
+        active.append(ActiveState(state, machine.states[state].wrap, offset: offset, duration: fade.maximum(0), interruption: interruption))
+    }
+
+    fn blend(_ pose: inout Transform[:], _ output: MotionOutput?, _ layer: Int, _ weight: F32, _ wantsRootMotion: Bool) -> RootMotionDelta {
+        // What each is of the whole: its fade, of what those above leave.
+        var motion = play(0, into: &pose, output, layer, weight * uncovered(0), wantsRootMotion)
+        for index in 1..<active.count.max(other: 1) {
+            var other = scratch.takePose()
+            let fade = active[index].fade
+            let delta = play(index, into: &other, output, layer, weight * fade * uncovered(index), wantsRootMotion)
+            PoseBlend.lerp(&pose, to: other[0...], by: fade)
+            scratch.give(other)
+            motion = motion.lerp(to: delta, by: fade)
+        }
+
+        return motion
+    }
+
+    fn uncovered(_ index: Int) -> F32 {
+        var left: F32 = 1
+        for above in index + 1..<active.count.max(other: index + 1) {
+            left *= 1 - active[above].fade
+        }
+
+        return left
+    }
+
+    fn play(_ index: Int, into pose: inout Transform[:], _ output: MotionOutput?, _ layer: Int, _ weight: F32, _ wantsRootMotion: Bool) -> RootMotionDelta {
+        active[index].isPlayed = true
+        let state = &machine.states[active[index].state]
+        let context = MotionContext(parameters, scratch, active[index].step, wantsRootMotion: wantsRootMotion, output: output, layer: layer, state: state.name, weight: weight)
+        return state.motion.evaluate(context, into: &pose)
+    }
+}

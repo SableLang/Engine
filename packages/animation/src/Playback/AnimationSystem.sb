@@ -1,0 +1,113 @@
+module Animation.Playback
+
+import Animation
+import Ecs
+import Engine
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+@query
+struct Animated {
+    let component: AnimatorComponent
+}
+
+@query
+struct Walking {
+    let component: AnimatorComponent
+    var local: LocalTransform
+}
+
+@query
+struct Followed {
+    let component: AnimatorComponent
+    var result: RootMotionResult
+}
+
+/// Updates the animators of a world, on several threads where there are many,
+/// and moves the entities of those whose root motion is `Apply`.
+///
+/// ```sable
+/// import Animation
+/// import Animation.Motions
+/// import Animation.StateMachines
+/// import Ecs
+/// import Engine
+/// import Models
+/// import Sable.Math.Geometry
+/// import Sable.Time
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Root")]))
+/// let walk = AnimationClipData(name: "Walk", duration: 1, channels: [
+///     AnimationChannel(target: "Root", positionTimes: [0, 1], positions: [.zero, Vector3(0, 0, -4)]),
+/// ])
+/// let animator = Animator(skeleton)
+/// animator.addLayer("Base", try! AnimationStateMachine([AnimationState("Walk", ClipMotion(AnimationClip(walk, for: skeleton)))]))
+/// animator.rootMotion = .Apply
+///
+/// var loop = EngineLoop()
+/// loop.add(AnimationSystem())
+/// let hero = loop.world.create(AnimatorComponent(animator), LocalTransform())
+/// loop.frame(.milliseconds(250))
+/// assert(loop.world.read(LocalTransform.self, of: hero).position.nearEqual(Vector3(0, 0, -1)))
+/// ```
+@system(.Animation)
+public final class AnimationSystem {
+    // Fewer are done sooner than they are handed out.
+    static const leastShared = 32
+
+    let batch: AnimatorBatch = AnimatorBatch()
+    var turn: Int = 0
+
+    /// How many threads it uses at most; 0 for as many as there are workers.
+    public let threads: Int
+
+    /// How many animators the last frame updated.
+    public private(set) var updatedCount: Int = 0
+
+    public init(threads: Int = 0) {
+        self.threads = threads
+    }
+
+    fn update(_ animated: Query<Animated>, _ walking: Query<Walking>, _ followed: Query<Followed>, _ time: GameTime) {
+        turn += 1
+        batch.animators.removeAll(keepingCapacity: true)
+        batch.seconds = time.deltaSeconds
+        var movers = 0
+        animated.forEach { component in
+            // One that two entities have is updated once.
+            let animator = component.animator
+            if animator.turn != turn {
+                animator.turn = turn
+                batch.animators.append(animator)
+                movers += animator.rootMotion == .Apply ? 1 : 0
+            }
+        }
+
+        updatedCount = batch.animators.count
+        batch.run(threads: updatedCount < AnimationSystem.leastShared ? 1 : threads)
+        followed.forEach { component, result in result.delta = component.animator.rootDelta }
+        if movers > 0 {
+            move(walking)
+        }
+    }
+
+    // Only what moves is written, so that what stands is not worked out again.
+    fn move(_ walking: Query<Walking>) {
+        var chunks = walking.chunks()
+        while let chunk = chunks.next() {
+            for entity in chunk.entities {
+                guard let place = walking.place(of: entity) else {
+                    continue
+                }
+
+                let animator = walking.read(AnimatorComponent.self, at: place).animator
+                if animator.rootMotion == .Apply && !animator.rootDelta.isZero {
+                    let local = walking.read(LocalTransform.self, at: place)
+                    var moved = LocalTransform(animator.rootDelta.transform * local.transform)
+                    moved.scale = local.scale
+                    walking.write(moved, at: place)
+                }
+            }
+        }
+    }
+}

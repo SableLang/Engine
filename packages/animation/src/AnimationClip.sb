@@ -1,0 +1,298 @@
+module Animation
+
+import Models
+import Sable.Math.Geometry
+
+/// An animation made ready for one skeleton: its channels found their joints,
+/// its keys lie together, and what a sample costs does not grow with how many
+/// there are. Nothing in it changes, so any number of characters play one.
+///
+/// ```sable
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips")]))
+/// let data = AnimationClipData(name: "Rise", duration: 2, channels: [
+///     AnimationChannel(target: "Hips", positionTimes: [0, 2], positions: [.zero, Vector3(0, 4, 0)]),
+/// ])
+/// let clip = AnimationClip(data, for: skeleton)
+/// var pose = skeleton.bindPose
+/// clip.sample(at: 0.5, into: &pose)
+/// assert(pose[0].translation == .unitY)
+/// ```
+@immutable
+public final class AnimationClip: Sendable {
+    let tracks: JointTrack[]
+    let translationTimes: KeyTimes
+    let translations: Vector3[]
+    let rotationTimes: KeyTimes
+    let rotations: PackedQuaternion[]
+    let scaleTimes: KeyTimes
+    let scales: Vector3[]
+    let shapeTracks: KeyTrack[]
+    let weightTimes: KeyTimes
+    let weights: F32[]
+
+    /// Its name.
+    public let name: String
+
+    /// How long it is, in seconds: never 0.
+    public let duration: F32
+
+    /// The skeleton it moves.
+    public let skeleton: Skeleton
+
+    /// The joint whose movement is the character's, if there is one.
+    public let rootJoint: Int?
+
+    /// Its events, in the order of their times.
+    public let events: AnimationEvent[]
+
+    /// The blend shapes it moves, by name.
+    public let shapes: String[]
+
+    /// How many channels name a joint the skeleton does not have. A few are a
+    /// clip of a richer skeleton, and all of them one of another.
+    public let unresolvedChannels: Int
+
+    /// The clip of a record. One with no duration lasts until its last key.
+    /// The root is the skeleton's unless a joint is named; of a name the
+    /// skeleton does not have there is none.
+    public init(_ data: AnimationClipData, for skeleton: Skeleton, events: AnimationEvent[] = [], rootJoint: String? = none) {
+        var tracks: JointTrack[] = []
+        var (translationTimes, rotationTimes, scaleTimes, weightTimes) = (KeyTimes(), KeyTimes(), KeyTimes(), KeyTimes())
+        var translations: Vector3[] = []
+        var rotations: PackedQuaternion[] = []
+        var scales: Vector3[] = []
+        var shapes: String[] = []
+        var shapeTracks: KeyTrack[] = []
+        var weights: F32[] = []
+        var unresolved = 0
+        var last: F32 = 0
+        for channel in data.channels {
+            for times in [channel.positionTimes, channel.rotationTimes, channel.scaleTimes, channel.weightTimes] {
+                last = last.maximum(times.last ?? 0)
+            }
+
+            // It names the node of a mesh, which is no joint. Of two for one
+            // shape the first counts.
+            if channel.movesShape && !channel.shape.isEmpty {
+                if !shapes.contains(channel.shape) {
+                    shapes.append(channel.shape)
+                    shapeTracks.append(weightTimes.add(channel.weightTimes[0...]))
+                    weights.append(contentsOf: channel.weights[0...])
+                }
+
+                if channel.positions.isEmpty && channel.rotations.isEmpty && channel.scales.isEmpty {
+                    continue
+                }
+            }
+
+            guard let joint = skeleton.joint(named: channel.target) else {
+                unresolved += 1
+                continue
+            }
+
+            if channel.positions.isEmpty && channel.rotations.isEmpty && channel.scales.isEmpty {
+                continue
+            }
+
+            tracks.append(JointTrack(
+                joint: joint,
+                translation: translationTimes.add(channel.positionTimes[0...]),
+                rotation: rotationTimes.add(channel.rotationTimes[0...]),
+                scale: scaleTimes.add(channel.scaleTimes[0...])))
+            translations.append(contentsOf: channel.positions[0...])
+            rotations.append(contentsOf: channel.rotations.map { PackedQuaternion($0) }[0...])
+            scales.append(contentsOf: channel.scales[0...])
+        }
+
+        // No key at all is a frame, and nothing divides by zero.
+        let length = data.duration > 0 ? data.duration : (last > 0 ? last : 1 / 60)
+        for index in 0..<tracks.count {
+            translationTimes.index(&tracks[index].translation, length)
+            rotationTimes.index(&tracks[index].rotation, length)
+            scaleTimes.index(&tracks[index].scale, length)
+        }
+
+        for index in 0..<shapeTracks.count {
+            weightTimes.index(&shapeTracks[index], length)
+        }
+
+        self.tracks = tracks
+        self.translationTimes = translationTimes
+        self.translations = translations
+        self.rotationTimes = rotationTimes
+        self.rotations = rotations
+        self.scaleTimes = scaleTimes
+        self.scales = scales
+        self.shapeTracks = shapeTracks
+        self.weightTimes = weightTimes
+        self.weights = weights
+        self.shapes = shapes
+        self.skeleton = skeleton
+        self.events = events.sorted { $0.time < $1.time }
+        name = data.name
+        duration = length
+        unresolvedChannels = unresolved
+        if let rootJoint {
+            self.rootJoint = skeleton.joint(named: rootJoint)
+        } else {
+            self.rootJoint = skeleton.rootJoint
+        }
+    }
+
+    /// How many channels move a joint.
+    public var trackCount: Int => tracks.count
+
+    /// The pose at a time in seconds, held at the clip's ends. A joint that no
+    /// channel moves is as it was bound.
+    public fn sample(at time: F32, into pose: inout Transform[:]) {
+        let t = time.maximum(0).minimum(duration)
+        pose.copy(from: skeleton.bindPose[0...])
+        for track in tracks {
+            if !track.translation.isEmpty {
+                pose[track.joint].translation = translation(track.translation, t)
+            }
+
+            if !track.rotation.isEmpty {
+                pose[track.joint].rotation = rotation(track.rotation, t)
+            }
+
+            if !track.scale.isEmpty {
+                pose[track.joint].scale = scale(track.scale, t)
+            }
+        }
+    }
+
+    /// Where the root is at a time, with its scale left out.
+    public fn sampleRoot(at time: F32) -> Transform {
+        guard let rootJoint else {
+            return .identity
+        }
+
+        let t = time.maximum(0).minimum(duration)
+        var root = skeleton.bindPose[rootJoint]
+        for track in tracks {
+            if track.joint == rootJoint {
+                if !track.translation.isEmpty {
+                    root.translation = translation(track.translation, t)
+                }
+
+                if !track.rotation.isEmpty {
+                    root.rotation = rotation(track.rotation, t)
+                }
+            }
+        }
+
+        return root
+    }
+
+    /// How much of one of its `shapes` there is at a time in seconds: as
+    /// authored, below 0 and above 1 too.
+    public fn sampleWeight(_ shape: Int, at time: F32) -> F32 {
+        let (key, fraction) = weightTimes.find(shapeTracks[shape], time.maximum(0).minimum(duration), duration)
+        return fraction > 0 ? weights[key] + (weights[key + 1] - weights[key]) * fraction : weights[key]
+    }
+
+    /// The channels of its blend shapes, as a record has them: for one that is
+    /// made of this. Each has its shape's name for its target.
+    public fn shapeChannels() -> AnimationChannel[] {
+        return (0..<shapes.count).map { index in
+            let track = shapeTracks[index]
+            let keys = Int(track.first)..<Int(track.first + track.count)
+            return AnimationChannel(target: shapes[index], shape: shapes[index], weightTimes: weightTimes.times[keys].toArray(), weights: weights[keys].toArray())
+        }
+    }
+
+    /// How far a step takes the root, whichever way it goes and however often
+    /// round.
+    public fn rootMotion(over step: PlaybackStep) -> RootMotionDelta {
+        if rootJoint == none {
+            return .zero
+        }
+
+        if step.wrap != .Loop {
+            let start = PlaybackStep.position(step.start, step.wrap)
+            return RootMotionDelta(from: sampleRoot(at: start * duration), to: sampleRoot(at: step.position * duration))
+        }
+
+        // Back is the same way there, undone.
+        return step.end < step.start ? around(step.end, step.start).inverted() : around(step.start, step.end)
+    }
+
+    // From a phase to a later one: what is left of the pass it is in, whole
+    // passes, and the beginning of the last.
+    fn around(_ start: F32, _ end: F32) -> RootMotionDelta {
+        let (first, last) = (start.rounded(.Down), end.rounded(.Down))
+        let from = sampleRoot(at: (start - first) * duration)
+        let to = sampleRoot(at: (end - last) * duration)
+        if first == last {
+            return RootMotionDelta(from: from, to: to)
+        }
+
+        let (head, tail) = (sampleRoot(at: 0), sampleRoot(at: duration))
+        let pass = RootMotionDelta(from: head, to: tail)
+        var motion = RootMotionDelta(from: from, to: tail)
+        for _ in 1..<Int(last - first).max(other: 1) {
+            motion = motion.followed(by: pass)
+        }
+
+        return motion.followed(by: RootMotionDelta(from: head, to: to))
+    }
+
+    /// Goes through the events a step crosses, in the order it does. One where
+    /// a step ends is of that step, and not of the next.
+    public fn forEachEvent(in step: PlaybackStep, _ body: (AnimationEvent) -> Void) {
+        if events.isEmpty {
+            return
+        }
+
+        let isBack = step.end < step.start
+        // At its end a motion that stays there has no next pass.
+        var pass: F32 = step.wrap == .Clamp ? 0 : PlaybackStep.pass(step.start, isBack)
+        let last: F32 = step.wrap == .Clamp ? 0 : PlaybackStep.pass(step.end, isBack)
+        while true {
+            // There and back, every other pass goes the other way.
+            let isMirrored = step.wrap == .PingPong && (pass / 2) != (pass / 2).rounded(.Down)
+            let (start, end) = (step.start - pass, step.end - pass)
+            for number in 0..<events.count {
+                let event = events[isBack == isMirrored ? number : events.count - 1 - number]
+                let time = (event.time / duration).maximum(0).minimum(1)
+                let place = isMirrored ? 1 - time : time
+                // Where it turns is the end of one pass and the start of the
+                // next, and is played once.
+                let isTurn = step.wrap == .PingPong && place == (isBack ? 1 : 0)
+                let isCrossed = isBack ? place < start && place >= end : place > start && place <= end
+                if (isCrossed && !isTurn) || (step.isFirst && place == start) {
+                    body(event)
+                }
+            }
+
+            if pass == last {
+                return
+            }
+
+            pass += isBack ? -1 : 1
+        }
+    }
+
+    @inline(always)
+    fn translation(_ track: KeyTrack, _ time: F32) -> Vector3 {
+        let (key, fraction) = translationTimes.find(track, time, duration)
+        return fraction > 0 ? translations[key].lerp(to: translations[key + 1], by: fraction) : translations[key]
+    }
+
+    @inline(always)
+    fn rotation(_ track: KeyTrack, _ time: F32) -> Quaternion {
+        let (key, fraction) = rotationTimes.find(track, time, duration)
+        let from = rotations[key].quaternion
+        return fraction > 0 ? from.nlerp(to: rotations[key + 1].quaternion, by: fraction) : from
+    }
+
+    @inline(always)
+    fn scale(_ track: KeyTrack, _ time: F32) -> Vector3 {
+        let (key, fraction) = scaleTimes.find(track, time, duration)
+        return fraction > 0 ? scales[key].lerp(to: scales[key + 1], by: fraction) : scales[key]
+    }
+}

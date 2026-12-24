@@ -40,7 +40,8 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `post-effects`, which has exposure, bloom, the curve to the screen with its grade, antialiasing (TAA, FXAA and SMAA), ambient occlusion, fog and lit air, depth of field, motion blur, flares, streaks, outlines and the lens's own faults, and volumes that change them by place;
 `distance-fields`, which has the distance field about the camera, and probes of light that rays through it fill, or pictures of the scene, with the occlusion and the light a frame has of them;
 `ray-tracing`, which has rays traced by the hardware in place of the distance field, where the device can;
-`global-illumination`, which keeps on surfaces how they light each other, gathers light at probes on the screen and has what is mirrored, on this side and on the device; and
+`global-illumination`, which keeps on surfaces how they light each other, gathers light at probes on the screen and has what is mirrored, on this side and on the device;
+`animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting and inverse kinematics, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).
@@ -122,7 +123,7 @@ which CI fails on a package or a dependency that is not allowed.
 
 | Package | What it is | May depend on | Issues |
 |---|---|---|---|
-| `animation-renderer` | skinning from poses | `ecs`, `engine`, `models`, `animation`, `renderer`, `world-renderer`; Platform | [#21](https://github.com/SableLang/Engine/issues/21), [#31](https://github.com/SableLang/Engine/issues/31) |
+| `animation-renderer` | bones and blend shapes from poses | `ecs`, `engine`, `models`, `animation`, `renderer`, `world-renderer`; Platform | [#21](https://github.com/SableLang/Engine/issues/21), [#31](https://github.com/SableLang/Engine/issues/31) |
 | `audio-physics` | sound blocked by bodies | `ecs`, `engine`, `audio`, `physics` | [#34](https://github.com/SableLang/Engine/issues/34) |
 | `terrain-physics` | terrain to stand on | `ecs`, `engine`, `terrain`, `physics` | [#37](https://github.com/SableLang/Engine/issues/37) |
 | `water-physics` | what floats | `ecs`, `engine`, `water`, `physics` | [#39](https://github.com/SableLang/Engine/issues/39) |

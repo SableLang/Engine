@@ -1,0 +1,145 @@
+module Animation.Playback
+
+import Animation
+import Animation.Motions
+import Animation.StateMachines
+import Sable.Math.Geometry
+
+/// What animates one character: layers of state machines, mixed to a pose.
+///
+/// ```sable
+/// import Animation
+/// import Animation.Motions
+/// import Animation.StateMachines
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips")]))
+/// let rise = AnimationClipData(name: "Rise", duration: 1, channels: [
+///     AnimationChannel(target: "Hips", positionTimes: [0, 1], positions: [.zero, .unitY]),
+/// ])
+/// let machine = try! AnimationStateMachine([AnimationState("Rise", ClipMotion(AnimationClip(rise, for: skeleton)))])
+/// let animator = Animator(skeleton)
+/// animator.addLayer("Base", machine)
+/// animator.update(0.5)
+/// assert(animator.pose[0].translation == Vector3(0, 0.5, 0))
+/// ```
+public final class Animator {
+    let scratch: PoseScratch
+    var model: Transform[]
+
+    // The last turn of an `AnimationSystem` that updated it.
+    var turn: Int = 0
+
+    /// Whose joints it moves.
+    public let skeleton: Skeleton
+
+    /// What the game says to it.
+    public let parameters: AnimationParameters
+
+    /// The events and blend shapes of the last update.
+    public let output: MotionOutput = MotionOutput()
+
+    /// The pose of the last update.
+    public var pose: SkeletonPose
+
+    /// The layers, each onto those before it.
+    public private(set) var layers: AnimationLayer[] = []
+
+    /// What bends the mixed pose, in order.
+    public var processors: (any PoseProcessor)[] = []
+
+    /// How many times as fast it plays.
+    public var speed: F32 = 1
+
+    /// What becomes of the movement of the root.
+    public var rootMotion: RootMotionMode = .Disabled
+
+    /// The joint whose movement that is: the skeleton's root, unless told.
+    public var rootJoint: Int?
+
+    /// How far the root moved in the last update, if that is taken out.
+    public private(set) var rootDelta: RootMotionDelta = .zero
+
+    /// An animator with no layer: the pose the mesh was bound in. Give it a copy
+    /// of the parameters its state machines were built with.
+    public init(_ skeleton: Skeleton, _ parameters: AnimationParameters = AnimationParameters()) {
+        self.skeleton = skeleton
+        self.parameters = parameters
+        pose = SkeletonPose(skeleton)
+        scratch = PoseScratch(jointCount: skeleton.jointCount)
+        model = skeleton.bindPose
+        rootJoint = skeleton.rootJoint
+    }
+
+    /// Adds a layer onto those there are.
+    @discardable
+    public fn addLayer(_ name: String, _ machine: AnimationStateMachine) -> AnimationLayer {
+        let layer = AnimationLayer(name, StateMachineInstance(machine, parameters, scratch), movesRoot: layers.isEmpty)
+        layers.append(layer)
+        return layer
+    }
+
+    /// The layer of a name, if there is one.
+    public fn layer(named name: String) -> AnimationLayer? => layers.first { $0.name == name }
+
+    /// Goes on by so many seconds. Triggers that nothing acted on are set back.
+    public fn update(_ seconds: F32) {
+        output.clear()
+        let step = seconds * speed
+        let wantsRoot = rootMotion != .Disabled && rootJoint != none
+        var motion = RootMotionDelta.zero
+        var isWritten = false
+        for (number, layer) in layers.enumerated() {
+            if !layer.isSeen {
+                continue
+            }
+
+            let wantsLayersRoot = wantsRoot && layer.movesRoot
+            if !isWritten && layer.coversAll {
+                motion = layer.states.evaluate(step, into: &pose.joints, output: output, layer: number, wantsRootMotion: wantsLayersRoot)
+                isWritten = true
+                continue
+            }
+
+            // What the first does not cover is as it was bound, and not as the
+            // last frame left it.
+            if !isWritten {
+                pose.reset()
+                isWritten = true
+            }
+
+            var other = scratch.takePose()
+            let delta = layer.states.evaluate(step, into: &other, output: output, layer: number, weight: layer.weight.minimum(1), wantsRootMotion: wantsLayersRoot)
+            layer.apply(other[0...], onto: &pose.joints)
+            scratch.give(other)
+            if wantsLayersRoot {
+                motion = layer.apply(delta, onto: motion)
+            }
+        }
+
+        if !isWritten {
+            pose.reset()
+        }
+
+        // In both the pose and the entity, it would move the mesh twice.
+        if wantsRoot, let rootJoint {
+            pose[rootJoint] = skeleton.bindPose[rootJoint]
+        }
+
+        rootDelta = motion
+        if !processors.isEmpty {
+            let context = PoseContext(skeleton, parameters, seconds: step)
+            for processor in processors {
+                processor.process(context, &pose.joints, &model)
+            }
+        }
+
+        parameters.clearTriggers()
+    }
+
+    /// What moves each vertex from where it was bound to where the pose has it.
+    public fn computeSkinningMatrices(into matrices: inout Matrix4x4[:]) {
+        skeleton.computeSkinningMatrices(pose.joints[0...], into: &matrices, model: &model)
+    }
+}

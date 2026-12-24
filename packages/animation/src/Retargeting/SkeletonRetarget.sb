@@ -1,0 +1,137 @@
+module Animation.Retargeting
+
+import Animation
+import Models
+import Sable.Math.Geometry
+
+/// Plays the animation of one skeleton on another, by a `RetargetMap`. For one
+/// thread at a time.
+///
+/// ```sable
+/// import Animation
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// fn rig(_ height: F32) -> Skeleton {
+///     let bound = Transform(translation: Vector3(0, -height, 0)).matrix
+///     return try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips", inverseBindPose: bound)]))
+/// }
+///
+/// var map = RetargetMap(from: rig(1), to: rig(0.5))
+/// map.mapByName()
+/// let retarget = SkeletonRetarget(map)
+/// var pose = map.target.bindPose
+/// // A step of the tall one is half that for one half as tall.
+/// retarget.apply([Transform(translation: Vector3(0, 1, -2))], to: &pose)
+/// assert(pose[0].translation.nearEqual(Vector3(0, 0.5, -1)))
+/// ```
+public final class SkeletonRetarget {
+    let modes: RetargetMode[]
+    let sourceBind: Transform[]
+    let targetBind: Transform[]
+    var sourceModel: Transform[]
+    var targetModel: Transform[]
+
+    /// Which joint is which.
+    public let map: RetargetMap
+
+    /// How far the target goes for each unit the source does: at first as the
+    /// heights of their hips are to each other.
+    public var translationScale: F32
+
+    public init(_ map: RetargetMap) {
+        self.map = map
+        sourceBind = SkeletonPose(map.source).modelSpace()
+        targetBind = SkeletonPose(map.target).modelSpace()
+        sourceModel = sourceBind
+        targetModel = targetBind
+        modes = (0..<map.target.jointCount).map { map.mode(of: $0) }
+        translationScale = 1
+        if let joint = map.translationJoint {
+            let height = sourceBind[map.sourceJoints[joint]].translation.y
+            if height.abs() > 0.0001 {
+                translationScale = targetBind[joint].translation.y / height
+            }
+        }
+    }
+
+    /// The pose of the target for one of the source.
+    public fn apply(_ source: Transform[:], to pose: inout Transform[:]) {
+        map.source.computeModelSpace(source, into: &sourceModel)
+        let target = map.target
+        for joint in 0..<target.jointCount {
+            let parent = target.parents[joint] < 0 ? .identity : targetModel[target.parents[joint]]
+            let mode = modes[joint]
+            if mode == .Ignore {
+                pose[joint] = target.bindPose[joint]
+                targetModel[joint] = pose[joint] * parent
+                continue
+            }
+
+            // What the animation does beyond how it was bound, about the
+            // model's axes and not those of a joint only one of them has.
+            let followed = map.sourceJoints[joint]
+            let turn = sourceBind[followed].rotation.conjugate * sourceModel[followed].rotation
+            let rotation = targetBind[joint].rotation * turn
+            if mode == .RotationAndTranslation {
+                let way = (sourceModel[followed].translation - sourceBind[followed].translation) * translationScale
+                targetModel[joint] = Transform(translation: targetBind[joint].translation + way, rotation: rotation, scale: targetBind[joint].scale)
+                pose[joint] = targetModel[joint] * parent.inverted()
+                continue
+            }
+
+            let bound = target.bindPose[joint]
+            pose[joint] = Transform(translation: bound.translation, rotation: rotation * parent.rotation.conjugate, scale: bound.scale)
+            targetModel[joint] = pose[joint] * parent
+        }
+    }
+
+    /// The clip for the target of one for the source, with its events and its
+    /// blend shapes: a character that plays it pays nothing for its having been
+    /// another's. It has so many keys a second, which `CurveReducer` can take
+    /// out again of what `bakeData` gives.
+    public fn bake(_ clip: AnimationClip, keysPerSecond: F32 = 30) -> AnimationClip {
+        let root = map.translationJoint.map { map.target.names[$0] }
+        return AnimationClip(bakeData(clip, keysPerSecond: keysPerSecond), for: map.target, events: clip.events, rootJoint: root)
+    }
+
+    /// As `bake`, as a record.
+    public fn bakeData(_ clip: AnimationClip, keysPerSecond: F32 = 30) -> AnimationClipData {
+        precondition(clip.skeleton === map.source, "'\(clip.name)' is for the skeleton '\(clip.skeleton.name)', and this is from '\(map.source.name)'")
+        precondition(keysPerSecond > 0, "a clip of \(keysPerSecond) keys a second")
+        let count = (Int((clip.duration * keysPerSecond).rounded(.Up)) + 1).max(other: 2)
+        let times = (0..<count).map { key in clip.duration * F32(key) / F32(count - 1) }
+        var channels: AnimationChannel[] = []
+        for joint in 0..<modes.count {
+            if modes[joint] != .Ignore {
+                var channel = AnimationChannel(target: map.target.names[joint])
+                channel.rotationTimes = times
+                if modes[joint] == .RotationAndTranslation {
+                    channel.positionTimes = times
+                }
+
+                channels.append(channel)
+            }
+        }
+
+        var (source, pose) = (map.source.bindPose, map.target.bindPose)
+        for time in times {
+            clip.sample(at: time, into: &source)
+            apply(source[0...], to: &pose)
+            var next = 0
+            for joint in 0..<modes.count {
+                if modes[joint] != .Ignore {
+                    channels[next].rotations.append(pose[joint].rotation)
+                    if modes[joint] == .RotationAndTranslation {
+                        channels[next].positions.append(pose[joint].translation)
+                    }
+
+                    next += 1
+                }
+            }
+        }
+
+        channels.append(contentsOf: clip.shapeChannels()[0...])
+        return AnimationClipData(name: clip.name, duration: clip.duration, channels: channels)
+    }
+}
