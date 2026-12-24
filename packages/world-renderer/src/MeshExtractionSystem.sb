@@ -1,0 +1,403 @@
+module WorldRendering
+
+import Content
+import Ecs
+import Engine
+import Models
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+
+@query(all: [WorldTransform.self], changed: [MeshRenderable.self])
+struct ChangedMeshes {
+    let entity: Entity
+    let mesh: MeshRenderable
+}
+
+// The mesh is drawn and not the shape, whether it is there yet or not.
+@query(all: [WorldTransform.self], none: [MeshRenderable.self], changed: [PrimitiveShape.self])
+struct ChangedShapes {
+    let entity: Entity
+    let shape: PrimitiveShape
+}
+
+@query(any: [MeshRenderable.self, PrimitiveShape.self], changed: [WorldTransform.self])
+struct MovedMeshes {
+    let entity: Entity
+    let place: WorldTransform
+}
+
+/// Gives the renderer an object for each entity with a `MeshRenderable` or a
+/// `PrimitiveShape` and a place in the world, and moves it with the entity.
+///
+/// Only what changed since the last frame is gone through, by chunks: a world
+/// that stands still costs nothing however much there is in it. A component
+/// that is changed is followed, and an entity keeps what it was drawn as until
+/// what it is to be drawn as is there.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Models
+/// import Platform.Graphics
+/// import Rendering
+/// import Rendering.Meshes
+///
+/// fn cube(_ system: RenderSystem, _ meshes: MeshRenderFeature, _ buffer: GeometryBuffer) {
+///     var world = World()
+///     let cube = Hierarchy.createTransform(in: &world)
+///     world.add(PrimitiveShape(.Cube), to: cube)
+///     let extraction = MeshExtractionSystem(system, meshes, GeometryResidency(buffer))
+///     var systems = SystemRunner()
+///     systems.add(TransformSystem())
+///     systems.add(extraction)
+///     systems.run(.PreRender, in: &world)
+///     assert(extraction.drawn.object(of: cube) != none)
+/// }
+/// ```
+@system(.PreRender, after: [TransformSystem.self])
+public final class MeshExtractionSystem {
+    let system: RenderSystem
+    let meshes: MeshRenderFeature
+    let materials: MaterialRenderFeature
+    let transforms: TransformRenderFeature
+    let morphs: MorphRenderFeature?
+
+    /// The meshes that are on the device.
+    public let residency: GeometryResidency
+
+    /// Which object each entity is drawn as.
+    public let drawn: DrawnObjects = DrawnObjects()
+
+    /// Where the meshes come from. Without one, what names a mesh waits.
+    public var meshSource: (any MeshSource)? = none
+
+    /// Where the materials come from. Without one, all has `material`.
+    public var materialSource: (any MaterialSource)? = none
+
+    /// What is drawn with that names no material. Set before there is any.
+    public var material: Material? = none
+
+    /// How many wait for what they name, as of the last frame.
+    public private(set) var waitingCount: Int = 0
+
+    /// How many there was no room for, as of the last frame.
+    public private(set) var droppedCount: Int = 0
+
+    /// Why the last mesh that the device refused was, if one ever was.
+    public private(set) var refusal: GraphicsError? = none
+
+    // Those not drawn as they are to be.
+    var waiting: Entity[] = []
+
+    // The stages for each of the traits a mesh may have, as last asked for.
+    var stages: RenderStageMask[] = []
+
+    // What was loaded and is on the device now.
+    var loaded: AssetReference[] = []
+
+    /// A system that draws with the feature, which has a material and a
+    /// transform feature in it, and a morph feature if meshes with blend shapes
+    /// are to move.
+    public init(_ system: RenderSystem, _ meshes: MeshRenderFeature, _ residency: GeometryResidency) {
+        guard let materials = meshes.part(MaterialRenderFeature.self), let transforms = meshes.part(TransformRenderFeature.self) else {
+            fatalError("the feature '\(meshes.name)' draws a world's meshes with a MaterialRenderFeature and a TransformRenderFeature in it")
+        }
+
+        self.system = system
+        self.meshes = meshes
+        self.materials = materials
+        self.transforms = transforms
+        self.residency = residency
+        morphs = meshes.part(MorphRenderFeature.self)
+    }
+
+    fn update(_ changedMeshes: Query<ChangedMeshes>, _ changedShapes: Query<ChangedShapes>, _ moved: Query<MovedMeshes>) {
+        var chunks = changedMeshes.chunks()
+        while let chunk = chunks.next() {
+            let isStatic = chunk.signature.contains(StaticShadowCaster.self)
+            let values = chunk.values(MeshRenderable.self)
+            for (row, entity) in chunk.entities.enumerated() {
+                let one = values[row]
+                want(entity, MeshLook(geometry: one.mesh.map { GeometryKey.Asset($0) }, material: one.material, castsShadows: one.castsShadows, isStatic: isStatic))
+            }
+        }
+
+        chunks = changedShapes.chunks()
+        while let chunk = chunks.next() {
+            let isStatic = chunk.signature.contains(StaticShadowCaster.self)
+            let values = chunk.values(PrimitiveShape.self)
+            for (row, entity) in chunk.entities.enumerated() {
+                want(entity, MeshLook(geometry: .Primitive(values[row].kind), material: values[row].material, castsShadows: true, isStatic: isStatic))
+            }
+        }
+
+        // All there are were seen when they came, so if there are as many as
+        // are known, they are the same.
+        if drawn.knownCount != moved.entityCount {
+            forgetGone(moved)
+        }
+
+        restage()
+        settle(moved)
+        place(moved)
+    }
+
+    /// Lets go of all that is drawn, and of what is on the device for it: for
+    /// when the world is no longer drawn. A world that is drawn after all is
+    /// not gone through again.
+    public fn clear() {
+        while drawn.knownCount > 0 {
+            forget(at: drawn.knownCount - 1)
+        }
+
+        waiting.removeAll()
+    }
+
+    // ---- What there is -----------------------------------------------------
+
+    fn want(_ entity: Entity, _ look: MeshLook) {
+        let slot = Int(entity.id)
+        if slot < drawn.slots.count && drawn.slots[slot] > 0 && drawn.place(of: entity) == none {
+            // Another had the slot, and is gone.
+            forget(at: Int(drawn.slots[slot]) - 1)
+        }
+
+        guard let place = drawn.place(of: entity) else {
+            let added = drawn.add(entity, look)
+            wait(added)
+            return
+        }
+
+        if drawn.looks[place].wanted != look {
+            drawn.looks[place].wanted = look
+            drawn.looks[place].refusedAt = -1
+            wait(place)
+        }
+    }
+
+    fn wait(_ place: Int) {
+        if !drawn.looks[place].isWaiting {
+            drawn.looks[place].isWaiting = true
+            waiting.append(drawn.placed[place].entity)
+        }
+    }
+
+    // From the last, as the last takes the place of one that goes.
+    fn forgetGone(_ there: Query<MovedMeshes>) {
+        for place in (0..<drawn.knownCount).reversed() where there.place(of: drawn.placed[place].entity) == none {
+            forget(at: place)
+        }
+    }
+
+    fn forget(at place: Int) {
+        undraw(place)
+        drawn.remove(at: place)
+    }
+
+    fn undraw(_ place: Int) {
+        let object = Int(drawn.placed[place].object)
+        if object < 0 {
+            return
+        }
+
+        let id = RenderObjectId(object)
+        morphs?.forget(id)
+        system.objects.remove(id)
+        if let key = drawn.looks[place].shown.geometry {
+            residency.release(key)
+        }
+
+        drawn.placed[place].object = -1
+        drawn.count -= 1
+        drawn.version += 1
+    }
+
+    // ---- What it is drawn as -----------------------------------------------
+
+    fn settle(_ there: Query<MovedMeshes>) {
+        waitingCount = 0
+        droppedCount = 0
+        var kept = 0
+        for index in 0..<waiting.count {
+            // One that went while it waited is forgotten already.
+            guard let place = drawn.place(of: waiting[index]) else {
+                continue
+            }
+
+            if isSettled(place, there) {
+                drawn.looks[place].isWaiting = false
+            } else {
+                waiting[kept] = waiting[index]
+                kept += 1
+            }
+        }
+
+        waiting.removeLast(waiting.count - kept)
+        for reference in loaded {
+            meshSource?.release(reference)
+        }
+
+        loaded.removeAll(keepingCapacity: true)
+    }
+
+    // Whether it is drawn as it is to be, and need not be asked about again.
+    fn isSettled(_ place: Int, _ there: Query<MovedMeshes>) -> Bool {
+        let look = drawn.looks[place].wanted
+        guard let key = look.geometry else {
+            undraw(place)
+            return true
+        }
+
+        let isThere = drawn.placed[place].object >= 0 && drawn.looks[place].shown.geometry == key
+        guard isThere || isAvailable(key, place) else {
+            return false
+        }
+
+        // After the mesh, so that nothing is loaded for what is not drawn yet.
+        var paint = material
+        if let reference = look.material, let materialSource {
+            guard let found = materialSource.material(for: reference) else {
+                waitingCount += 1
+                return false
+            }
+
+            paint = found
+        }
+
+        if isThere, let paint {
+            let id = RenderObjectId(Int(drawn.placed[place].object))
+            materials.assign(id, paint)
+            system.objects[id].stages = mask(look)
+            drawn.looks[place].shown = look
+            return true
+        }
+
+        guard let mesh = claim(key, place) else {
+            return false
+        }
+
+        draw(place, mesh, paint, look, there)
+        return true
+    }
+
+    // Whether the mesh could be claimed, or loaded and put on the device.
+    fn isAvailable(_ key: GeometryKey, _ place: Int) -> Bool {
+        if residency.claimCount(of: key) > 0 {
+            return true
+        }
+
+        if drawn.looks[place].refusedAt == residency.freedCount {
+            droppedCount += 1
+            return false
+        }
+
+        if case .Asset(let reference) = key, meshSource?.mesh(for: reference) == none {
+            waitingCount += 1
+            return false
+        }
+
+        return true
+    }
+
+    fn claim(_ key: GeometryKey, _ place: Int) -> ResidentMesh? {
+        if let there = residency.claim(key) {
+            return there
+        }
+
+        let mesh = match key {
+            case .Asset(let reference) => meshSource!.mesh(for: reference)!
+            case .Primitive(let kind)  => MeshPrimitives.make(kind)
+        }
+
+        do {
+            if let made = try residency.add(key, mesh) {
+                if case .Asset(let reference) = key {
+                    loaded.append(reference)
+                }
+
+                return made
+            }
+        } catch {
+            refusal = error
+        }
+
+        // If it could have been sent now there is no place for it, and will be
+        // none until something goes.
+        droppedCount += 1
+        if residency.canStage(mesh) {
+            drawn.looks[place].refusedAt = residency.freedCount
+        }
+
+        return none
+    }
+
+    fn draw(_ place: Int, _ mesh: ResidentMesh, _ paint: Material?, _ look: MeshLook, _ there: Query<MovedMeshes>) {
+        // What it was drawn as goes only now.
+        undraw(place)
+        let entity = drawn.placed[place].entity
+        let matrix = there.read(WorldTransform.self, at: there.place(of: entity)!).matrix
+        let id = system.objects.add(RenderObject(mesh.bounds.transformed(by: matrix), stages: mask(look), featureIndex: meshes.index))
+        var draw = residency.buffer.draw(mesh.slice)
+        if let shaped = mesh.shaped, let morphs {
+            do {
+                // Before it is given away, as it is of the object's own copy
+                // then. One there is no room for is drawn at rest.
+                _ = try morphs.attach(id, shaped, at: mesh.slice, &draw)
+            } catch {
+                refusal = error
+            }
+        }
+
+        meshes.draws[id.index] = draw
+        transforms.world[id.index] = matrix
+        if let paint {
+            materials.assign(id, paint)
+        }
+
+        drawn.placed[place].object = I32(id.index)
+        drawn.placed[place].local = mesh.bounds
+        drawn.looks[place].shown = look
+        drawn.count += 1
+        drawn.version += 1
+    }
+
+    // ---- Where, and in which stages ----------------------------------------
+
+    fn place(_ moved: Query<MovedMeshes>) {
+        let world = transforms.world
+        moved.forEachChunk { entities, places in
+            for (row, entity) in entities.enumerated() {
+                guard let place = drawn.place(of: entity) else {
+                    continue
+                }
+
+                let one = drawn.placed[place]
+                if one.object >= 0 {
+                    let index = Int(one.object)
+                    world[index] = places[row].matrix
+                    system.objects[RenderObjectId(index)].bounds = one.local.transformed(by: places[row].matrix)
+                }
+            }
+        }
+    }
+
+    // A frame that was loaded anew may have other stages, or the same for
+    // other things.
+    fn restage() {
+        let kinds = [(false, false), (false, true), (true, false), (true, true)] as (Bool, Bool)[]
+        let now = kinds.map { system.stages(for: MeshLook(castsShadows: $0.0, isStatic: $0.1).traits) }
+        if now == stages {
+            return
+        }
+
+        stages = now
+        for place in 0..<drawn.knownCount where drawn.placed[place].object >= 0 {
+            system.objects[RenderObjectId(Int(drawn.placed[place].object))].stages = mask(drawn.looks[place].shown)
+        }
+    }
+
+    fn mask(_ look: MeshLook) -> RenderStageMask => stages[(look.castsShadows ? 2 : 0) + (look.isStatic ? 1 : 0)]
+}

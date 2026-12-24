@@ -1,0 +1,145 @@
+module WorldRendering
+
+import Ecs
+import Engine
+import Rendering
+import Rendering.Meshes
+
+@query
+struct AuthoredGroups {
+    let entity: Entity
+    let group: LodGroupComponent
+}
+
+@query(changed: [LodGroupComponent.self])
+struct ChangedGroups {
+    let group: LodGroupComponent
+}
+
+@query
+struct AuthoredLevels {
+    let entity: Entity
+    let level: LodLevel
+    let parent: Parent
+}
+
+@query(changed: [LodLevel.self, Parent.self])
+struct ChangedLevels {
+    let level: LodLevel
+    let parent: Parent
+}
+
+/// Puts the objects of the entities with a `LodLevel` in the groups of their
+/// parents. In a frame in which no group, no level and nothing drawn changed it
+/// goes through none.
+///
+/// ```sable
+/// import Ecs
+/// import Rendering.Meshes
+///
+/// // Beside the system that knows the objects, and of the same feature.
+/// fn add(_ systems: inout SystemRunner, _ extraction: MeshExtractionSystem, _ lods: LodRenderFeature) {
+///     systems.add(extraction)
+///     systems.add(LodExtractionSystem(lods, extraction.drawn))
+/// }
+/// ```
+@system(.PreRender, after: [MeshExtractionSystem.self])
+public final class LodExtractionSystem {
+    let feature: LodRenderFeature
+    let drawn: DrawnObjects
+
+    // The number of each group, and what it was made with.
+    var groups: [Entity: RegisteredGroup] = [:]
+
+    // The objects that were put in one.
+    var members: RenderObjectId[] = []
+
+    var seenVersion: Int = -1
+    var seenGroups: Int = 0
+    var seenLevels: Int = 0
+    var turn: Int = 0
+
+    /// How many objects are a level of some group.
+    public var assignedCount: Int => members.count
+
+    /// How many groups there are.
+    public var groupCount: Int => groups.count
+
+    /// How many are none, as their thresholds do not descend.
+    public private(set) var malformedCount: Int = 0
+
+    public init(_ feature: LodRenderFeature, _ drawn: DrawnObjects) {
+        self.feature = feature
+        self.drawn = drawn
+    }
+
+    fn update(_ groups: Query<AuthoredGroups>, _ changedGroups: Query<ChangedGroups>, _ levels: Query<AuthoredLevels>, _ changedLevels: Query<ChangedLevels>, _ time: GameTime) {
+        // One gives way to another in real time, however slow the game is.
+        feature.deltaTime = time.unscaledDeltaSeconds
+        var first = changedGroups.chunks()
+        var second = changedLevels.chunks()
+        let isSame = seenVersion == drawn.version && seenGroups == groups.entityCount && seenLevels == levels.entityCount
+        if isSame && first.next() == none && second.next() == none {
+            return
+        }
+
+        seenVersion = drawn.version
+        seenGroups = groups.entityCount
+        seenLevels = levels.entityCount
+        register(groups)
+        assign(levels)
+    }
+
+    fn register(_ authored: Query<AuthoredGroups>) {
+        turn += 1
+        malformedCount = 0
+        authored.forEach { entity, group in
+            if !LodGroup.isDescending(group.thresholds) {
+                malformedCount += 1
+                return
+            }
+
+            if var known = groups[entity] {
+                if known.thresholds != group.thresholds {
+                    feature.release(known.number)
+                    known = RegisteredGroup(number: feature.add(group.thresholds), thresholds: group.thresholds, turn: turn)
+                }
+
+                known.turn = turn
+                groups[entity] = known
+                return
+            }
+
+            groups[entity] = RegisteredGroup(number: feature.add(group.thresholds), thresholds: group.thresholds, turn: turn)
+        }
+
+        // The number of one that is gone is another's next.
+        for (entity, group) in groups where group.turn != turn {
+            feature.release(group.number)
+            groups.remove(entity)
+        }
+    }
+
+    fn assign(_ levels: Query<AuthoredLevels>) {
+        for object in members {
+            feature.unassign(object)
+        }
+
+        members.removeAll(keepingCapacity: true)
+        levels.forEach { entity, level, parent in
+            guard let group = groups[parent.entity], let object = drawn.object(of: entity) else {
+                return
+            }
+
+            // One beyond the last is drawn with the last.
+            feature.assign(object, group: group.number, level: Int(level.level).max(other: 0).min(other: group.thresholds.count))
+            members.append(object)
+        }
+    }
+}
+
+struct RegisteredGroup {
+    let number: Int
+    let thresholds: F32[]
+    var turn: Int
+}
