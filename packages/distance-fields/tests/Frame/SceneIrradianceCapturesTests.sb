@@ -1,0 +1,166 @@
+module SceneIrradianceCapturesTests
+
+import DistanceFields.Frame
+import DistanceFields.Irradiance
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestFrame
+import TestProbes
+import TestRoom
+import Textures.Environment
+
+@test
+fn eachSideOfAProbeIsAFrame() throws {
+    let frame = TestFrame()
+    let room = try TestRoom(frame)
+    try room.addLamp(Vector3(0, 0, -4), half: 1, 2)
+    let captures = try SceneIrradianceCaptures(room.compositor, room.view)
+    captures.bounds = cube(-1, 1)
+    let seen = try captures.capture([.zero, Vector3(5, 0, 0), .one])
+    expect(captures.capturedCount == 2 && seen.map { $0 != none } == [true, false, true])
+    // The recorder knows of the last frame alone, for this does not clear it.
+    expect(frame.count(.CopyTextureToBuffer) == 2 * 6 * 2 && frame.count(.BeginRenderPass) == 2 * 6)
+    expect(room.compositor.degradations.isEmpty && frame.resources.scene.missing.isEmpty, "\(room.compositor.degradations.map { $0.reason }) \(frame.resources.scene.missing)")
+}
+
+@test
+fn moreThanABrickIsReadInParts() throws {
+    let room = try TestRoom(TestFrame())
+    let captures = try SceneIrradianceCaptures(room.compositor, room.view, IrradianceCaptureSettings(size: 4))
+    captures.sky = { _ in Vector3(repeating: 3) }
+    // The device that does nothing leaves 0 for the depth, which is the sky.
+    let seen = try captures.capture(Vector3[](repeating: .zero, count: 70))
+    expect(captures.capturedCount == 70 && seen.allSatisfy { $0!.validity > 0.999 && ($0!.probe.radiance.reflected(.unitY).x - 3).abs() < 0.05 })
+}
+
+@test(arguments: [(0.01 as F32, 1 as F32), (1, 1), (7, 1), (7, 0.6), (99, 0.8)])
+fn aDepthIsADistance(_ away: F32, _ along: F32) {
+    let settings = IrradianceCaptureSettings()
+    let depth = Matrix4x4.perspectiveFieldOfView(1, aspectRatio: 1, near: settings.near, far: settings.range).transformPosition(Vector3(0, 0, -away)).z
+    expectClose(IrradianceCaptureTargets.distance(depth, along: along, settings), away / along, within: away * 0.01)
+    expect(IrradianceCaptureTargets.distance(0, along: along, settings) == .infinity)
+}
+
+// ---- On a device that draws ----------------------------------------------
+
+// No two of its numbers are alike, so that no side of a cube that is turned or
+// in the place of another has the light come from there.
+let towards: Vector3 = Vector3(0.6, 0.3, -0.74).normalized()
+
+fn captured(_ device: any GraphicsDevice, _ settings: IrradianceCaptureSettings, _ fill: (TestRoom) throws -> Void) throws -> IrradianceCapture {
+    let room = try TestRoom(TestFrame(device))
+    try fill(room)
+    let made = try SceneIrradianceCaptures(room.compositor, room.view, settings).capture([.zero])[0]!
+    expect(room.compositor.degradations.isEmpty && room.resources.scene.missing.isEmpty, "\(room.resources.scene.missing)")
+    return made
+}
+
+@test(tags: ["nightly"])
+fn aLampIsSeenWhereItIsAndAsBright() throws {
+    try VulkanTestDevice.run { device in
+        let seen = try captured(device, IrradianceCaptureSettings(size: 32)) { room in try room.addLamp(towards * 4, half: 1.5, 2) }
+        let light = seen.probe.radiance
+        let way = Vector3(light.coefficients[3].x, light.coefficients[1].x, light.coefficients[2].x)
+        expect(way.length > 0.001 && way.normalized().dot(towards) > 0.99, "\(way)")
+        expect(light.reflected(towards).x > 2 * light.reflected(-towards).x && seen.validity > 0.999)
+
+        // A square seen from in front of its middle covers this much. The light
+        // of it is above 1, which not every texture would keep.
+        let edge: F32 = 1.5 / 4
+        let share = 4 * F32.atan(edge * edge / (2 * edge * edge + 1).squareRoot())
+        expectClose(light.coefficients[0].x * 0.282095, 2 * share / (4 * F32.pi), within: 0.01)
+        expect(seen.radiance.texels.map { $0.x }.max()! > 1.9)
+    }
+}
+
+@test(tags: ["nightly"])
+fn wallsAreWhereTheyAreAndHideTheSun() throws {
+    fn walls(_ away: F32) -> (TestRoom) throws -> Void => { room in
+        for way in CubeFace.all {
+            // They go through each other, so that no light comes through a corner.
+            try room.addLamp(way.forward * away, half: away * 3, 0.25)
+        }
+    }
+
+    try VulkanTestDevice.run { device in
+        let settings = IrradianceCaptureSettings(minimumDistance: 0.5)
+        let buried = try captured(device, settings, walls(0.05))
+        expect(buried.validity < 0.001, "\(buried.validity)")
+        let room = try captured(device, settings, walls(3))
+        expect(room.validity > 0.999, "\(room.validity)")
+        for (sun, lit) in [(towards, 0 as F32), (-towards, 1)] {
+            let seen = try captured(device, IrradianceCaptureSettings(sunDirection: sun)) { room in try room.addLamp(towards * 4, half: 1.5, 2) }
+            expect(seen.sunShadow == lit, "\(sun) \(seen.sunShadow)")
+        }
+    }
+}
+
+// The light of a floor that the sun is on, and a wall that it only grazes, so
+// that the wall has none but what the floor sends it.
+@test(tags: ["nightly"])
+fn eachFillHasTheLightBounceOnceMore() throws {
+    let colour = Vector3(0.9, 0.6, 0.3)
+    fn fills(_ device: any GraphicsDevice, isLitByProbes: Bool) throws -> (light: F32[], field: IrradianceField) {
+        let room = try TestRoom(TestFrame(device), isLitByProbes: isLitByProbes)
+        let paint: (any MaterialFeature)[] = [MetalRoughnessFeature(baseColor: colour, roughness: 1)]
+        try room.add(Vector3(0, -1.5, 0), towards: .zero, half: 3.5, paint)
+        try room.add(Vector3(-3, 2, 0), towards: Vector3(0, 2, 0), half: 3.5, paint)
+        room.lighting.lights.lights = [.directional(Vector3(0, -1, 0), intensity: 3)]
+        let field = IrradianceField(bounds: cube(-4, 4), cells: .one)
+        field.allocate()
+        room.scene.irradiance = field
+        let captures = try SceneIrradianceCaptures(room.compositor, room.view, IrradianceCaptureSettings(minimumDistance: 0.25))
+        let filler = CapturedIrradianceFiller(captures)
+        var light: F32[] = []
+        for _ in 0..<3 {
+            expect(try filler.fill(field) == 1 && filler.skippedCount == 0)
+            field.dilate()
+            field.syncBorders()
+            light.append(field.reflected(Vector3(0.5, 0, 0), normal: Vector3(-1, 0, 0)).x)
+        }
+
+        expect(room.compositor.degradations.isEmpty && room.resources.scene.missing.isEmpty, "\(room.resources.scene.missing)")
+        return (light: light, field: field)
+    }
+
+    try VulkanTestDevice.run { device in
+        let (light, _) = try fills(device, isLitByProbes: true)
+        let (direct, field) = try fills(device, isLitByProbes: false)
+        expect(light[0] > 0.05 && (light[0] - direct[0]).abs() < 0.001, "\(light) \(direct)")
+        expect(light[1] > light[0] * 1.1 && light[2] > light[0] * 1.1, "\(light)")
+        // Less each time, or it would have no end. It may go below, as four
+        // numbers have the light only nearly.
+        expect((light[2] - light[1]).abs() < (light[1] - light[0]) * 0.5, "\(light)")
+        expect((direct[2] - direct[0]).abs() < 0.001, "\(direct)")
+
+        // Of the colour of the floor.
+        let below = field.reflected(.zero, normal: Vector3(0, -1, 0))
+        expect((below.y / below.x - colour.y / colour.x).abs() < 0.02 && (below.z / below.x - colour.z / colour.x).abs() < 0.02, "\(below)")
+    }
+}
+
+// Nothing else lights it, so it is the colour times the light and no other
+// number, and black where the shader is not told of the probes.
+@test(tags: ["nightly"])
+fn aSurfaceHasItsColourOfTheLightOfTheProbes() throws {
+    let colour = Vector3(0.8, 0.5, 0.25)
+    let paint: (any MaterialFeature)[] = [MetalRoughnessFeature(baseColor: colour, roughness: 1)]
+    try VulkanTestDevice.run { device in
+        for isLit in [true, false] {
+            let room = try TestRoom(TestFrame(device), isLitByProbes: isLit)
+            try room.add(Vector3(-3, 0, 0), towards: .zero, half: 3.5, paint)
+            let field = IrradianceField(bounds: cube(-4, 4), cells: .one)
+            field.allocate()
+            fill(field) { _ in probe(0.7) }
+            field.syncBorders()
+            room.scene.irradiance = field
+            let seen = try SceneIrradianceCaptures(room.compositor, room.view).capture([.zero])[0]!
+            let found = seen.radiance.sample(Vector3(-1, 0, 0))
+            expect((found - (isLit ? colour * 0.7 : .zero)).length < 0.02, "\(isLit) \(found)")
+        }
+    }
+}

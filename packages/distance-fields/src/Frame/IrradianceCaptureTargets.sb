@@ -1,0 +1,121 @@
+module DistanceFields.Frame
+
+import DistanceFields.Irradiance
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Textures.Environment
+
+// What a side of a cube is drawn into, and where all of them are copied for the
+// program to read.
+package final class IrradianceCaptureTargets {
+    package static const colourFormat: PixelFormat = .Rgba32Float
+    package static const depthFormat: PixelFormat = .Depth32Float
+
+    let device: any GraphicsDevice
+    let size: Int
+    let colour: ImportedTexture
+    let depth: ImportedTexture
+    let colours: CaptureReadback
+    let depths: CaptureReadback
+
+    // `count` is how many probes there is room for.
+    package init(_ device: any GraphicsDevice, size: Int, count: Int) throws(GraphicsError) {
+        self.device = device
+        self.size = size
+        colour = try IrradianceCaptureTargets.target(device, size, IrradianceCaptureTargets.colourFormat, .ColourTarget, "Probes.Light")
+        depth = try IrradianceCaptureTargets.target(device, size, IrradianceCaptureTargets.depthFormat, .DepthStencilTarget, "Probes.Depth")
+        colours = try CaptureReadback(device, colour.description, count * 6)
+        depths = try CaptureReadback(device, depth.description, count * 6)
+    }
+
+    deinit {
+        for one in [colour, depth] {
+            device.destroy(one.view)
+            device.destroy(one.texture)
+        }
+    }
+
+    static fn target(_ device: any GraphicsDevice, _ size: Int, _ format: PixelFormat, _ usage: TextureUsage, _ name: String) throws(GraphicsError) -> ImportedTexture {
+        let description = TextureDescription(format: format, width: size, height: size, usage: usage | .Sampled | .CopySource, name: name)
+        let texture = try device.createTexture(description)
+        return ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+    }
+
+    // Keeps what was drawn, which is ready to be copied, as one side of a probe.
+    package fn copy(_ commands: any CommandList, _ probe: Int, _ face: CubeFace) {
+        let part = probe * 6 + (face as Int)
+        for (from, to) in [(colour, colours), (depth, depths)] {
+            commands.copyTextureToBuffer(TextureRegion(texture: from.texture), size: Int3(I32(size), I32(size), 1), to: to.buffer, destinationOffset: part * to.layout.byteCount)
+        }
+    }
+
+    // What the first probes saw, once the device is done with them. Where there
+    // is nothing is the light of `sky`, if there is one, and not what was drawn.
+    package fn read(_ count: Int, _ settings: IrradianceCaptureSettings, sky: ((Vector3) -> Vector3)?) throws(GraphicsError) -> IrradianceCapture[] {
+        let (light, away) = (try colours.read(count * 6), try depths.read(count * 6))
+        var made: IrradianceCapture[] = []
+        for probe in 0..<count {
+            var cube = CubeImage(size: size)
+            var distances: F32[] = []
+            distances.reserveCapacity(6 * size * size)
+            for face in CubeFace.all {
+                let part = probe * 6 + (face as Int)
+                for y in 0..<size {
+                    // The camera has the last row of a face at its top.
+                    let row = size - 1 - y
+                    for x in 0..<size {
+                        let way = cube.direction(face, x: x, y: y)
+                        let depth = away.readF32(at: depths.place(part, x, row), endian: .Little)
+                        let at = colours.place(part, x, row)
+                        cube[face, x, y] = Vector3(light.readF32(at: at, endian: .Little), light.readF32(at: at + 4, endian: .Little), light.readF32(at: at + 8, endian: .Little))
+                        if depth <= 0, let sky {
+                            cube[face, x, y] = sky(way)
+                        }
+
+                        distances.append(IrradianceCaptureTargets.distance(depth, along: way.dot(face.forward), settings))
+                    }
+                }
+            }
+
+            made.append(IrradianceCapture(cube, distances: distances, settings))
+        }
+
+        return made
+    }
+
+    // How far away something is along the way it is seen, by its depth, which is 1
+    // near and 0 in the sky, and along the middle of the picture.
+    package static fn distance(_ depth: F32, along: F32, _ settings: IrradianceCaptureSettings) -> F32 {
+        if depth <= 0 {
+            return .infinity
+        }
+
+        return settings.near * settings.range / (settings.near + depth * (settings.range - settings.near)) / along
+    }
+}
+
+// Copies of a texture, one after another.
+final class CaptureReadback {
+    let device: any GraphicsDevice
+    let layout: TextureCopyLayout
+    let buffer: BufferHandle
+
+    init(_ device: any GraphicsDevice, _ from: TextureDescription, _ count: Int) throws(GraphicsError) {
+        self.device = device
+        layout = from.format.copyLayout(width: from.width, height: from.height)
+        buffer = try device.createBuffer(BufferDescription(size: count * layout.byteCount, usage: .CopyDestination, access: .HostReadback, name: from.name))
+    }
+
+    deinit {
+        device.destroy(buffer)
+    }
+
+    fn read(_ count: Int) throws(GraphicsError) -> U8[] {
+        var bytes = U8[](repeating: 0, count: count * layout.byteCount)
+        try device.read(buffer, offset: 0, into: &bytes[0...])
+        return bytes
+    }
+
+    fn place(_ part: Int, _ x: Int, _ row: Int) -> Int => part * layout.byteCount + row * layout.rowPitch + x * layout.blockSize
+}

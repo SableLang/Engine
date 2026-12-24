@@ -1,0 +1,128 @@
+module DistanceFields.Frame
+
+import DistanceFields.Irradiance
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Sable.Math.Geometry
+import Textures.Environment
+
+/// Draws the scene as probes see it, for a `CapturedIrradianceFiller`: with its
+/// materials, its lights and its shadows, as they are.
+///
+/// A compositor of its own says how, with nodes that draw `view` into the
+/// textures `lightName` and `depthName`. Whatever is lit by the probes is lit by
+/// the light that bounced once less, so that each fill of a field adds a bounce.
+/// The stages should draw both sides of a surface: a probe sees a room from
+/// within, and one in a wall is only known by that wall.
+///
+/// What a node could not draw is dark in the pictures, and no error: look at the
+/// compositor's `degradations` before a bake is kept.
+///
+/// Each side of a cube is a frame of the device, and it is waited for at the end:
+/// this is for a bake, and not to be used as a frame of the game is made. The
+/// views of the render system are others afterwards, until the next frame.
+///
+/// ```sable
+/// import DistanceFields.Irradiance
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Sable.Math.Geometry
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let view = RenderView("Probe")
+/// let pass = RenderPassRenderer(resources)
+/// pass.colourTargets = [SceneIrradianceCaptures.lightName]
+/// pass.depthTarget = SceneIrradianceCaptures.depthName
+/// let compositor = GraphicsCompositor(RenderSystem(), resources)
+/// compositor.game = pass
+/// let captures = try! SceneIrradianceCaptures(compositor, view)
+/// assert(try! captures.capture([Vector3.zero]).count == 1)
+/// ```
+public final class SceneIrradianceCaptures: IrradianceCaptureSource {
+    /// What the nodes draw into: the light, and what is seen of the scene, which
+    /// has 0 where there is the sky.
+    public static let lightName: String = "ProbeLight"
+    public static let depthName: String = "ProbeDepth"
+
+    // A brick.
+    static const most = 64
+
+    public let compositor: GraphicsCompositor
+
+    /// What the nodes draw. It is placed for each side of each probe.
+    public let view: RenderView
+
+    public let settings: IrradianceCaptureSettings
+
+    /// The sky by the way it is seen; none where the nodes draw it, or where it
+    /// is black.
+    public var sky: ((Vector3) -> Vector3)? = none
+
+    /// Where probes are looked from; none for everywhere.
+    public var bounds: BoundingBox? = none
+
+    /// How many probes were looked from.
+    public private(set) var capturedCount: Int = 0
+
+    let targets: IrradianceCaptureTargets
+    let graph: RenderGraph
+
+    public init(_ compositor: GraphicsCompositor, _ view: RenderView, _ settings: IrradianceCaptureSettings = IrradianceCaptureSettings()) throws(GraphicsError) {
+        precondition(settings.isValid, "no picture can be taken by \(settings)")
+        self.compositor = compositor
+        self.view = view
+        self.settings = settings
+        let device = compositor.resources.device
+        targets = try IrradianceCaptureTargets(device, size: settings.size, count: SceneIrradianceCaptures.most)
+        graph = RenderGraph(device)
+        compositor.imports[SceneIrradianceCaptures.lightName] = targets.colour
+        compositor.imports[SceneIrradianceCaptures.depthName] = targets.depth
+        compositor.frameSize = Int2(repeating: I32(settings.size))
+    }
+
+    public fn capture(_ positions: Vector3[]) throws -> IrradianceCapture?[] {
+        let seen = (0..<positions.count).filter { bounds?.contains(positions[$0]) ?? true }
+        var made = IrradianceCapture?[](repeating: none, count: positions.count)
+        var first = 0
+        while first < seen.count {
+            let part = seen[first..<(first + SceneIrradianceCaptures.most).min(other: seen.count)]
+            for (index, place) in part.enumerated() {
+                for face in CubeFace.all {
+                    try draw(index, positions[place], face)
+                }
+            }
+
+            compositor.resources.device.waitIdle()
+            for (place, one) in zip(part, try targets.read(part.count, settings, sky: sky)) {
+                made[place] = one
+            }
+
+            first += part.count
+            capturedCount += part.count
+        }
+
+        return made
+    }
+
+    fn draw(_ index: Int, _ position: Vector3, _ face: CubeFace) throws {
+        view.camera = RenderCamera(position: position, forward: face.forward, up: face.up, fieldOfView: F32.pi / 2, aspectRatio: 1, near: settings.near, far: settings.range)
+        let resources = compositor.resources
+        let device = resources.device
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        // A frame that was begun is ended, or none could be after it.
+        defer {
+            device.endFrame()
+        }
+
+        graph.reset()
+        try compositor.build(graph).execute(commands)
+        targets.copy(commands, index, face)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+    }
+}

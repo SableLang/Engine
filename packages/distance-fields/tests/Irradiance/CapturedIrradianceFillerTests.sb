@@ -1,0 +1,132 @@
+module CapturedIrradianceFillerTests
+
+import DistanceFields.Irradiance
+import Sable.Math.Geometry
+import Sable.Testing
+import TestProbes
+import Textures.Environment
+
+// A sky that is another on each side.
+fn slope(_ direction: Vector3) -> Vector3 => Vector3(0.5 + 0.4 * direction.y, 0.6 + 0.3 * direction.x, 0.7 + 0.2 * direction.z)
+
+struct Slope: RadianceSource {
+    fn sky(_ direction: Vector3) -> Vector3 => slope(direction)
+    fn surface(_ position: Vector3, normal: Vector3, direction: Vector3) -> Vector3 => .zero
+}
+
+struct Broken: Error { }
+
+// Pictures of a sky, which may refuse some, or fail.
+final class Pictures: IrradianceCaptureSource {
+    var light: (Vector3) -> IrradianceCapture?
+    var asked: Int = 0
+    var failsAt: Int = .max
+
+    init(_ light: @escaping (Vector3) -> IrradianceCapture?) {
+        self.light = light
+    }
+
+    fn capture(_ positions: Vector3[]) throws -> IrradianceCapture?[] {
+        asked += 1
+        if asked == failsAt {
+            throw Broken()
+        }
+
+        return positions.map(light)
+    }
+}
+
+fn even(_ brightness: F32) -> IrradianceCapture => IrradianceCapture(CubeImage(size: 4, Vector3(repeating: brightness)))
+
+fn field(_ cells: I32) -> IrradianceField {
+    let field = IrradianceField(bounds: cube(-2, 2), cells: Int3(cells, cells, cells))
+    field.allocate()
+    return field
+}
+
+fn values(_ field: IrradianceField) -> F32[] => field.bricks.flatMap { brick in
+    (0..<64).map { value(field[brick, $0 % 4, $0 / 4 % 4, $0 / 16]) }
+}
+
+@test(arguments: [Vector3(0, 1, 0), Vector3(0, -1, 0), Vector3(1, 0, 0), Vector3(0, 0, 1), Vector3(0.577, 0.577, 0.577)])
+fn picturesAndRaysAgree(_ normal: Vector3) {
+    let seen = IrradianceCapture(CubeImage(size: 16) { slope($0) }).probe.radiance.reflected(normal)
+    let traced = TracedIrradianceFiller(Shape.air, Slope()).trace(from: .zero).radiance.reflected(normal)
+    expect(seen.distance(to: traced) < 0.02, "\(seen) \(traced)")
+}
+
+@test
+fn aFieldOfPicturesIsReadAsAnyOther() throws {
+    let field = field(2)
+    let filler = CapturedIrradianceFiller(Pictures { _ in
+        IrradianceCapture(CubeImage(size: 16) { slope($0) })
+    })
+
+    expect(try filler.fill(field) == 8 && filler.skippedCount == 0)
+    field.dilate()
+    field.syncBorders()
+    for point in [.zero, Vector3(1, -1, 0.5), Vector3(-1.5, 1.5, 0)] {
+        expectClose(field.reflected(point, normal: .unitY).x, 0.5 + 0.4 * 2 / 3, within: 0.01)
+    }
+}
+
+@test
+fn eachProbeIsSeenFromWhereItIs() throws {
+    let field = field(2)
+    try CapturedIrradianceFiller(Pictures { even(ramp($0)) }).fill(field)
+    for brick in field.bricks {
+        for index in 0..<64 {
+            let (x, y, z) = (index % 4, index / 4 % 4, index / 16)
+            expectClose(value(field[brick, x, y, z]), ramp(field.probePosition(brick, x, y, z)), within: 0.2)
+        }
+    }
+}
+
+@test
+fn oneThatNobodyLookedFromIsAsItWas() throws {
+    let field = field(1)
+    let pictures = Pictures { _ in even(3) }
+    let filler = CapturedIrradianceFiller(pictures)
+    try filler.fill(field)
+    pictures.light = { _ in none }
+    expect(try filler.fill(field) == 1 && filler.skippedCount == 64)
+    expect(values(field).allSatisfy { ($0 - 3).abs() < 0.05 })
+    pictures.light = { $0.x < 0 ? even(1) : none }
+    try filler.fill(field)
+    expect(filler.skippedCount == 32 && values(field).count { $0 < 2 } == 32)
+}
+
+@test
+fn oneKeepsAsMuchAsIsSaidUnlessItIsNew() throws {
+    let field = field(1)
+    let pictures = Pictures { _ in even(1) }
+    let filler = CapturedIrradianceFiller(pictures, hysteresis: 0.75)
+    try filler.fill(field)
+    expectClose(values(field).max()!, 1, within: 0.02)
+    pictures.light = { _ in even(5) }
+    try filler.fill(field)
+    expectClose(values(field).max()!, 2, within: 0.05)
+}
+
+@test
+fn theFieldChangesOnceAllIsSeen() throws {
+    let field = field(2)
+    // What a picture shows is what the field had before.
+    let filler = CapturedIrradianceFiller(Pictures { _ in even(values(field).max()! + 1) })
+    try filler.fill(field)
+    expectClose(values(field).max()!, 1, within: 0.02)
+    try filler.fill(field)
+    expectClose(values(field).max()!, 2, within: 0.04)
+}
+
+@test
+fn afterAnErrorTheSameAreNext() throws {
+    let field = field(2)
+    let pictures = Pictures { _ in even(1) }
+    pictures.failsAt = 3
+    let filler = CapturedIrradianceFiller(pictures)
+    expectThrows(Broken.self) { try filler.fill(field) }
+    expect(values(field).max()! == 0)
+    expect(try filler.fill(field, atMost: 3) == 3 && values(field).count { $0 > 0.9 } == 3 * 64)
+    expect(try filler.fill(field, atMost: 5) == 5 && values(field).allSatisfy { $0 > 0.9 })
+}
