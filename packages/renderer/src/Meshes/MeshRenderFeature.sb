@@ -27,7 +27,7 @@ import Shaders
 /// meshes.add(MaterialRenderFeature(resources))
 /// assert(meshes.drawCount == 0)
 /// ```
-public final class MeshRenderFeature: RootRenderFeature {
+public final class MeshRenderFeature: RootRenderFeature, IndirectRenderFeature {
     let resources: RenderResources
     let pipelines: SchemaPipelines
     var column: RenderDataColumn<MeshDraw>? = none
@@ -93,10 +93,14 @@ public final class MeshRenderFeature: RootRenderFeature {
         var vertices = BufferHandle.null
         var indices = BufferHandle.null
         var indexFormat = IndexFormat.UInt16
-        for node in nodes {
-            let object = node.object
+        var place = 0
+        while place < nodes.count {
+            let object = nodes[place].object
             let draw = draws[object.index]
-            if !draw.isDrawable {
+            let run = context.run(at: place)
+            // All of a run are drawn as its first is.
+            place += run?.count ?? 1
+            if !draw.isDrawable || (context.onlyRevealed && run == none) {
                 continue
             }
 
@@ -135,16 +139,21 @@ public final class MeshRenderFeature: RootRenderFeature {
                 vertices = draw.vertexBuffer
             }
 
-            let batch = instances?.batch(of: object) ?? InstanceBatch()
-            let count = batch.count > 0 ? batch.count : draw.instanceCount.max(other: 1)
-            let first = batch.count > 0 ? batch.first : readsRecords ? object.index : 0
-            if draw.isIndexed {
-                if draw.indexBuffer != indices || draw.indexFormat != indexFormat {
-                    commands.bindIndexBuffer(draw.indexBuffer, format: draw.indexFormat)
-                    indices = draw.indexBuffer
-                    indexFormat = draw.indexFormat
-                }
+            if draw.isIndexed && (draw.indexBuffer != indices || draw.indexFormat != indexFormat) {
+                commands.bindIndexBuffer(draw.indexBuffer, format: draw.indexFormat)
+                indices = draw.indexBuffer
+                indexFormat = draw.indexFormat
+            }
 
+            if let run {
+                context.indirect!.draw(run, commands)
+                drawCount += 1
+                indexCount += run.indexCount
+                continue
+            }
+
+            let (count, first) = MeshRenderFeature.instances(of: object, draw, instances, readsRecords)
+            if draw.isIndexed {
                 commands.drawIndexed(draw.count, instanceCount: count, firstIndex: draw.firstIndex, vertexOffset: draw.vertexOffset, firstInstance: first)
             } else {
                 commands.draw(draw.count, instanceCount: count, firstVertex: draw.firstIndex, firstInstance: first)
@@ -152,6 +161,67 @@ public final class MeshRenderFeature: RootRenderFeature {
 
             drawCount += 1
             indexCount += draw.count
+        }
+    }
+
+    // How many of an object are drawn, and which is the first: of the frame's
+    // instances where it has some, or the object, where the shader finds it so.
+    static fn instances(of object: RenderObjectId, _ draw: MeshDraw, _ source: (any InstanceSource)?, _ readsRecords: Bool) -> (Int, Int) {
+        let batch = source?.batch(of: object) ?? InstanceBatch()
+        return batch.count > 0 ? (batch.count, batch.first) : (draw.instanceCount.max(other: 1), readsRecords ? object.index : 0)
+    }
+
+    /// Those that have a mesh with indices and a material. A run is of one
+    /// material and of meshes in the same buffers; it is of one object where
+    /// the shader is pushed something of each.
+    public fn addCommands(for nodes: RenderNode[:], in stage: RenderStage, to list: DrawCommandList) {
+        guard let materials = part(MaterialRenderFeature.self) else {
+            return
+        }
+
+        let draws = draws.values
+        let transforms = part(TransformRenderFeature.self)
+        let instances = subFeatures.compactMap { $0 as? any InstanceSource }.first
+        let contributors = subFeatures.compactMap { $0 as? any DrawSubFeature }
+        let hasFirstInstance = resources.device.features.hasDrawIndirectFirstInstance
+        var number = -1
+        var isDrawn = false
+        var isPushed = false
+        var readsRecords = false
+        var last = MeshDraw()
+        for node in nodes {
+            let object = node.object
+            let draw = draws[object.index]
+            let own = materials.number(of: object, in: stage)
+            if own != number {
+                number = own
+                list.endRun()
+                let drawing = materials.drawing(own)
+                let variant = drawing?.isDrawable == true ? drawing?.compiled : none
+                isDrawn = variant != none
+                if let variant {
+                    readsRecords = transforms?.readsRecords(variant) ?? false
+                    isPushed = contributors.contains(where: { $0.place(in: variant) != none })
+                }
+            }
+
+            if !isDrawn || !draw.isDrawable || !draw.isIndexed {
+                list.skip()
+                continue
+            }
+
+            let (count, first) = MeshRenderFeature.instances(of: object, draw, instances, readsRecords)
+            if first != 0 && !hasFirstInstance {
+                list.skip()
+                continue
+            }
+
+            if isPushed || draw.vertexBuffer != last.vertexBuffer || draw.indexBuffer != last.indexBuffer || draw.indexFormat != last.indexFormat || draw.vertexLayout != last.vertexLayout {
+                list.endRun()
+                last = draw
+            }
+
+            list.add(DrawCommand(indexCount: U32(draw.count), instanceCount: U32(count), firstIndex: U32(draw.firstIndex), vertexOffset: I32(draw.vertexOffset), firstInstance: U32(first)), for: object)
         }
     }
 

@@ -1,0 +1,253 @@
+module GpuVisibilityGroupTests
+
+import GpuCulling
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+
+fn made(_ name: String) -> EffectData {
+    let bindings = ["objects", "views", "visibility", "requests"].enumerated().map { place, bound in EffectBinding(name: bound, binding: U32(place), kind: .StorageBuffer, stages: .Compute) }
+    var all = bindings.toArray()
+    all.append(EffectBinding(name: "occluders", binding: 4, kind: .SampledTexture, stages: .Compute))
+    return EffectData(shaderName: name, target: "spirv", stages: [EffectStage(stage: .Compute, bytecode: [1, 2, 3, 4])], bindings: all)
+}
+
+// `Culling`, whatever is asked of it, but for a variant that is left out.
+struct Made: EffectSource {
+    var without: String = "-"
+
+    fn data(for key: EffectKey) throws(EffectError) -> EffectData? {
+        if key.description().contains(without) {
+            return none
+        }
+
+        if key.shaderName == "HiZReduce" {
+            return EffectData(shaderName: key.shaderName, target: "spirv", stages: [EffectStage(stage: .Compute, bytecode: [1, 2, 3, 4])], bindings: [
+                EffectBinding(name: "source", binding: 0, kind: .SampledTexture, stages: .Compute), EffectBinding(name: "target", binding: 1, kind: .StorageTexture, stages: .Compute),
+            ])
+        }
+
+        if key.shaderName != "Culling" {
+            return none
+        }
+
+        var data = made("Culling")
+        data.permutations = key.values.map { EffectPermutation(name: $0.name, value: $0.value, kind: .Bool, defaultValue: "false") }
+        return data
+    }
+}
+
+final class Culled {
+    let device: NullDevice
+    let resources: RenderResources
+    let store: RenderObjectStore = RenderObjectStore()
+    let group: GpuVisibilityGroup = GpuVisibilityGroup()
+    let view: RenderView = RenderView("Camera", stages: .of(0))
+    let depth: TextureViewHandle
+
+    init(_ source: Made = Made(), features: GraphicsDeviceFeatures? = none, objects: Int = 100) throws {
+        device = NullDevice(NullDeviceOptions(record: true, features: features))
+        resources = RenderResources(device, EffectSystem(EffectLoader(device), sources: [source]))
+        view.camera = RenderCamera(position: .zero, forward: Vector3(0, 0, 1))
+        depth = try device.createTextureView(try device.createTexture(TextureDescription(format: .Depth32Float, width: 64, height: 64, usage: .Sampled)))
+        group.resources = resources
+        group.view = view
+        for i in 0..<objects {
+            // Every other one is behind the camera.
+            _ = store.add(RenderObject(BoundingSphere(Vector3(0, 0, i % 2 == 0 ? 10 : -10), 1), stages: .of(0)))
+        }
+    }
+
+    // A frame: the host's part, then what is recorded, and a pyramid if asked.
+    fn frame(_ views: RenderView[]? = none, building: Bool = false, late: Bool = false) throws {
+        device.recorder!.clear()
+        device.beginFrame()
+        resources.beginFrame()
+        group.cull(store, views ?? [view], threads: 1)
+        let commands = device.beginCommandList()
+        try group.record(commands)
+        if building {
+            _ = try resources.pyramid(.Furthest).build(commands, depth, Int2(64, 64), resources)
+        }
+
+        if late {
+            try group.recordLate(commands)
+        }
+
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+    }
+
+    var dispatches: Int[][] => device.recorder!.ofKind(.Dispatch).map { [$0.a, $0.b] }
+}
+
+@test
+fn itAnswersAsTheHostDoesAndDispatchesForEveryWordOfEachView() throws {
+    let culled = try Culled(objects: 2100)
+    let host = FrustumVisibilityGroup()
+    let second = RenderView("Second", stages: .of(0))
+    try culled.frame([culled.view, second])
+    host.cull(culled.store, [culled.view, second])
+    for view in 0..<2 {
+        expect(culled.group.words(of: view) == host.words(of: view))
+    }
+
+    expect(culled.group.viewCount == 2 && culled.group.isCulledOnDevice && !culled.group.isPending)
+    // 66 words are two groups, and there are two views.
+    expect(culled.dispatches == [[2, 2]])
+    expect(culled.group.words(of: 2).isEmpty)
+}
+
+@test(arguments: ["compute", "effect", "objects", "resources"])
+fn whereItCannotTheHostAnswers(_ missing: String) throws {
+    var features = NullDevice.everything
+    features.hasCompute = missing != "compute"
+    let culled = try Culled(Made(without: missing == "effect" ? "Culling" : "-"), features: features, objects: missing == "objects" ? 0 : 100)
+    if missing == "resources" {
+        culled.group.resources = none
+    }
+
+    try culled.frame()
+    expect(!culled.group.isCulledOnDevice && culled.dispatches.isEmpty && culled.group.failure == none)
+    expect(culled.group.visibleCount(in: 0) == (missing == "objects" ? 0 : 50))
+}
+
+@test
+fn occlusionBeginsOnceThereIsAPyramidOfTheLastFrame() throws {
+    let culled = try Culled()
+    try culled.frame(building: true)
+    expect(!culled.group.isOcclusionTested)
+    try culled.frame(building: true)
+    expect(culled.group.isOcclusionTested)
+    expect(culled.resources.effects.requests.contains(where: { $0.description().contains("Occlusion=true") }))
+    // One was not built, and what there is may hide what has moved since.
+    try culled.frame()
+    expect(culled.group.isOcclusionTested)
+    try culled.frame(building: true)
+    expect(!culled.group.isOcclusionTested)
+    // The view is another, which the pyramid is not of.
+    culled.group.view = RenderView("Other")
+    try culled.frame(building: true)
+    expect(!culled.group.isOcclusionTested && culled.group.isCulledOnDevice)
+}
+
+@test
+fn aViewInAPartOfTheTargetIsNotTested() throws {
+    let culled = try Culled()
+    culled.view.viewportRect = Viewport(width: 0.5, height: 1)
+    try culled.frame(building: true)
+    try culled.frame(building: true)
+    expect(!culled.group.isOcclusionTested)
+    culled.view.viewportRect = none
+    culled.group.occlusion = .None
+    try culled.frame(building: true)
+    expect(!culled.group.isOcclusionTested && culled.group.isCulledOnDevice)
+}
+
+@test
+fn theLatePhaseComesAfterThePyramid() throws {
+    let culled = try Culled()
+    culled.group.occlusion = .TwoPhase
+    try culled.frame(building: true, late: true)
+    // Nothing was left out, so there is nothing to bring back.
+    expect(!culled.group.isLateCulled)
+    try culled.frame(building: true, late: true)
+    expect(culled.group.isLateCulled && culled.dispatches.first == [1, 1] && culled.dispatches.last == [1, 1])
+    // With no pyramid of its own the frame learns nothing.
+    try culled.frame(late: true)
+    expect(culled.group.isOcclusionTested && !culled.group.isLateCulled)
+}
+
+@test
+fn nothingIsLeftOutThatCannotBeBroughtBack() throws {
+    let culled = try Culled(Made(without: "Late=true"))
+    culled.group.occlusion = .TwoPhase
+    try culled.frame(building: true, late: true)
+    try culled.frame(building: true, late: true)
+    expect(culled.group.isCulledOnDevice && !culled.group.isOcclusionTested && !culled.group.isLateCulled)
+}
+
+@test
+fn withoutAMainPhaseThereIsNoLateOne() throws {
+    let culled = try Culled()
+    let commands = culled.device.beginCommandList()
+    expect(try !culled.group.record(commands))
+    expect(try !culled.group.recordLate(commands))
+    commands.finish()
+    expect(!culled.group.bits.isValid)
+}
+
+@test
+fn onlyWhatChangedIsUploaded() throws {
+    let culled = try Culled(objects: 1000)
+    for _ in 0..<3 {
+        try culled.frame()
+    }
+
+    expect(culled.group.uploadedBytes == 0 && culled.group.uploadedRegions == 0)
+    culled.store[RenderObjectId(500)].bounds.center.x = 1
+    try culled.frame()
+    expect(culled.group.uploadedBytes == MemoryLayout<CullObject>.stride && culled.group.uploadedRegions == 1)
+}
+
+@test
+fn oneThatWaitsHasTheDevicesAnswer() throws {
+    let culled = try Culled()
+    culled.group.readsBack = true
+    try culled.frame()
+    expect(culled.group.isCulledOnDevice && !culled.group.isPending)
+    // The null device writes nothing, and says so.
+    expect(culled.group.visibleCount(in: 0) == 0 && culled.group.words(of: 0).count == 2 && culled.group.words(of: 1).isEmpty)
+    culled.group.hide(RenderObjectId(3), in: 0)
+    culled.group.hide(RenderObjectId(3000), in: 0)
+    expect(!culled.group.isVisible(RenderObjectId(3), in: 0))
+}
+
+@test
+fn whatIsHiddenByTheHostIsHidden() throws {
+    let culled = try Culled()
+    try culled.frame()
+    expect(culled.group.isVisible(RenderObjectId(2), in: 0))
+    culled.group.hide(RenderObjectId(2), in: 0)
+    expect(!culled.group.isVisible(RenderObjectId(2), in: 0) && culled.group.visibleCount(in: 0) == 49)
+}
+
+@test
+fn whatItMadeOfTheDeviceGoesWithIt() throws {
+    let device = NullDevice()
+    let resources = RenderResources(device, EffectSystem(EffectLoader(device), sources: [Made()]))
+    let store = RenderObjectStore()
+    _ = store.add(RenderObject(BoundingSphere(.zero, 1), stages: .of(0)))
+    let view = RenderView("Camera", stages: .of(0))
+    fn once() throws {
+        let group = GpuVisibilityGroup()
+        group.resources = resources
+        device.beginFrame()
+        resources.beginFrame()
+        group.cull(store, [view], threads: 1)
+        let commands = device.beginCommandList()
+        try group.record(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        expect(group.bits.isValid)
+    }
+
+    // Each frame in flight has descriptors of its own, kept for the next.
+    for _ in 0..<4 {
+        try once()
+    }
+
+    device.waitIdle()
+    let left = device.liveResourceCount
+    for _ in 0..<4 {
+        try once()
+    }
+
+    device.waitIdle()
+    expect(device.liveResourceCount == left)
+}

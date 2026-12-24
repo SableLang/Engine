@@ -73,10 +73,22 @@ nothing to run.
   runs every package's.
 - **Every night** (`nightly.yml`): the tests tagged `nightly`, the property
   tests (tagged `property`) with ten times the cases, and the whole suite
-  optimised. Golden images and tests on a GPU will run there and nowhere else
-  ([#45](https://github.com/SableLang/Engine/issues/45)).
+  optimised. A job of its own runs what needs a Vulkan device, on lavapipe
+  (Mesa's, on the CPU). Golden images and tests on a GPU will run there and
+  nowhere else ([#45](https://github.com/SableLang/Engine/issues/45)).
 
 A test too slow for a pull request is `@test(tags: ["nightly"])`.
+
+One that needs a Vulkan device is too, and asks `VulkanTestDevice` for it: it is
+skipped where there is no driver, and fails instead with
+`PLATFORM_REQUIRE_VULKAN=1`. With Homebrew's MoltenVK and validation layer, set
+`VK_LAYER_MESSAGE_ID_FILTER=WARNING-CreateDevice-extension-not-found` as
+Platform's CI does, or the layer's warning of an extension it does not know
+fails every one:
+
+```bash
+sable test -p gpu-culling --filter 'tag:nightly'
+```
 
 Some tests hold what we write to another program, and are skipped where it is
 not there: Khronos's `ktx` and `ffmpeg` read our files, and a device reads our

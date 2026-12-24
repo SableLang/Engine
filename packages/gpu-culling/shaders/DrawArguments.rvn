@@ -5,145 +5,118 @@ package GpuCulling
 
 import Shaders.Core
 
-// The pass that turns `Culling.rvn`'s bits into draw calls, so the answer never has to come back to
-// the host at all.
+// The pass that turns `Culling.rvn`'s bits into draw calls, so that the answer never has to come back
+// to the host.
 //
-// **It zeroes instance counts; it does not compact.** The usual GPU-driven formulation appends the
-// survivors to a list and draws that list. Claiming a slot needs `atomicAdd`, which Raven has — so
-// what stops this is not the shader but the *draw*, and it is two things at once. One command can
-// only cover a compacted run if the count comes from the device, and the RHI's
-// `DrawIndexedIndirect` takes its `drawCount` as a host integer. And one command can only cover
-// several objects if they share their bindings, which they do not: `MeshRenderFeature` binds a
-// vertex buffer, an index buffer and a material set per object. Bindless materials are what change
-// the second, and they are the prerequisite the roadmap records.
+// The host gives an entry for each object of each list it draws, in the list's order: the numbers
+// `drawIndexed` would have taken, and which object and view they are of. It has resolved them already
+// (an instance count, a first instance), so this pass knows nothing of meshes.
 //
-// So the argument buffer keeps *one record per object slot*, at that slot's own index, and a culled
-// object gets `instanceCount = 0`. Every API defines a draw of zero instances as a draw that fetches
-// nothing and rasterises nothing; the command is still submitted, which is the price, and it is a few
-// bytes of front-end work rather than a vertex fetch.
+// Vixen has a record for each object of the scene and each view, filled from a table of batches that
+// covers the whole scene. An entry for each object of a list instead costs what is drawn, not what
+// exists, and any run of objects with the same bindings can be one call: there it had to be every
+// object of the batch.
 //
-// **A record per object per view.** The bits are per view, so the arguments are too — a shadow cascade
-// and the camera disagree about what is visible, and one argument buffer between them would be
-// whichever view was dispatched last.
-//
-// **The template is what the host would have drawn.** Index count, instance count, first index, vertex
-// offset, first instance: exactly the five numbers `DrawIndexed` takes, resolved on the host during
-// `Prepare` — instancing has already decided its batch size and its `firstInstance` by then. This pass
-// copies them and edits one field. Deriving them here instead would mean teaching a shader what a
-// mesh, a skeleton and an instancing feature are.
+// **A run is written in one of two ways.** Compacted, those that are seen are written one after
+// another from the run's base and counted, and the draw reads the count. Padded, each is written at
+// its own place, and what is not seen has no instances. The second is for a device that cannot read a
+// count, and for a run whose order matters, since an atomic hands out places in any order.
 
-/// One indexed draw, in the layout every API's indirect buffer expects.
-///
-/// The field order is the argument order of `vkCmdDrawIndexedIndirect` and of D3D12's
-/// `DrawIndexedInstanced`, and it is not ours to choose: the GPU's command processor reads these bytes
-/// directly. Twenty bytes, which is `ICommandList.DrawIndexedIndirect`'s default stride.
 struct DrawCommand {
     var indexCount: uint
     var instanceCount: uint
     var firstIndex: uint
+    /// The bits of a signed number. This pass only copies it.
     var vertexOffset: uint
     var firstInstance: uint
 }
 
+struct DrawEntry {
+    var command: DrawCommand
+    var object: uint
+    var view: uint
+    /// `NoRun` for one the host draws itself.
+    var run: uint
+}
+
 shader DrawArguments {
-    /// Whether survivors are appended to a list, or left at their own slot with a zero instance count.
-    ///
-    /// **Both, because both are needed.** Appending is what makes one command cover a whole run, and
-    /// it is worth nothing without a draw whose count comes from the device —
-    /// `GraphicsDeviceFeatures.HasDrawIndirectCount`, which Vulkan has and GL, WebGPU and Metal do
-    /// not. On those the padded form is not a fallback anybody is waiting to remove: it is what runs.
-    ///
-    /// ⚠ A permutation and not a uniform, because the two write *different things* to the same
-    /// buffer. A branch inside one variant would be a branch every invocation takes, on a value that
-    /// is the same for the whole dispatch and the whole run of the program.
-    [Permutation] val Compact: bool = false
+    const val NoRun = 0xFFFFFFFFu
 
-    /// What each object would be drawn with if it were visible, indexed by object slot.
-    var templates: Buffer<DrawCommand>
+    /// The bit of a run's base that says it is padded.
+    const val Padded = 0x80000000u
 
-    /// `Culling.rvn`'s output, unchanged: `wordCount` words per view, view-major.
+    var entries: Buffer<DrawEntry>
+
+    /// `Culling.rvn`'s bits: the main pass's, and from `lateWords` on the late one's.
     var visibility: Buffer<uint>
 
-    /// One record per object per view, view-major — what the draw calls read.
-    ///
-    /// Padded, this holds one record per object slot at that slot's own index. Compacted, it holds
-    /// each batch's survivors packed from `bases[batch]`, and `counts` says how many there are.
-    var commands: RWBuffer<DrawCommand>
-
-    /// Which batch each object belongs to — a run of objects that bind everything alike.
-    ///
-    /// The host's, because the host is what knows: a batch is objects sharing a pipeline, a vertex
-    /// buffer, an index buffer and a material set, and every one of those is a fact about the
-    /// renderer rather than about geometry. Teaching a shader to derive it would be teaching it what
-    /// an effect and a sort group are.
-    var batches: Buffer<uint>
-
-    /// Where each batch's run starts within a view's region, in records.
-    ///
-    /// A prefix sum the host computed over the batch sizes. Batches partition the objects, so the
-    /// runs partition the view's region and the buffer is exactly the size the padded form needed —
-    /// compaction costs no memory, only an atomic.
+    /// Where each run's first command is.
     var bases: Buffer<uint>
 
-    /// How many survivors each batch has, one `uint` per batch per view.
-    ///
-    /// ⚠ Zeroed by the host before this runs. An `atomicAdd` onto last frame's count appends past
-    /// the end of the batch's run and into the next batch's, which draws one batch's geometry with
-    /// another's arguments — and does so only in the frames where something became invisible.
+    /// A command for each entry; and after them, in the late pass, again as many, of those alone that
+    /// it brought back.
+    var commands: RWBuffer<DrawCommand>
+
+    /// How many commands each run has, twice as `commands`. Zero before this runs.
     var counts: RWBuffer<uint>
 
-    /// One invocation per object per view: `x` is the object, `y` is the view.
-    ///
-    /// Per object rather than per word, because the output is a record per object and a record is
-    /// twenty bytes — an invocation per word would serialise thirty-two of them behind one thread for
-    /// no sharing it could remove.
-    ///
-    /// **There are no uniforms here, and that is deliberate.** The two numbers this needs — how many
-    /// objects there are, and how many visibility words a view occupies — are the same two the host
-    /// sized the bindings with, so asking the binding is asking the one source rather than a copy of
-    /// it that a frame can forget to update. `Culling.rvn` puts its counts in the view record for the
-    /// same reason.
+    var entryCount: int = 0
+    var runCount: int = 0
+
+    /// How many words of bits a view has.
+    var wordCount: int = 0
+
+    /// Where the late pass's bits begin, or 0 for a pass before it.
+    var lateWords: int = 0
+
     [ComputeShader(64)]
     func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
         val index = int(id.x)
-        val view = int(id.y)
-        val objectCount = templates.Length
 
-        if (index >= objectCount) {
+        if (index >= entryCount) {
             return
         }
 
-        // The same rounding the host packs the bitset with: thirty-two objects to a word, and the
-        // tail object still gets one.
-        val wordCount = (objectCount + 31) / 32
-        val word = visibility[view * wordCount + index / 32]
-        val visible = (word & (1u << (index % 32))) != 0u
+        val entry = entries[index]
 
-        var command = templates[index]
+        if (entry.run == NoRun) {
+            return
+        }
 
-        if (Compact) {
-            // Nothing at all for a culled object — which is the whole difference. The padded form
-            // has to write a record for every object because the draw reads every slot; here the
-            // draw reads `counts[…]` slots and a culled object simply never claims one.
-            if (!visible) {
-                return
+        val word = int(entry.view) * wordCount + int(entry.object) / 32
+        val bit = 1u << (int(entry.object) % 32)
+        val drawn = (visibility[word] & bit) != 0u
+
+        if (lateWords == 0) {
+            Write(entry, index, 0, drawn)
+            return
+        }
+
+        val revealed = (visibility[lateWords + word] & bit) != 0u
+        Write(entry, index, 0, drawn || revealed)
+        Write(entry, index, 1, revealed)
+    }
+
+    /// Writes an entry to one of the two halves, if it is seen or its run is padded.
+    func Write(entry: DrawEntry, index: int, half: int, seen: bool) {
+        val run = int(entry.run)
+        val start = bases[run]
+        var command = entry.command
+
+        if ((start & Padded) != 0u) {
+            // Written though it is not seen: the draw reads it either way, and would find an earlier
+            // frame's.
+            if (!seen) {
+                command.instanceCount = 0u
             }
 
-            val batch = int(batches[index])
-            val slot = atomicAdd(counts[view * bases.Length + batch], 1u)
-
-            // The batch's run, inside this view's region. `bases` partitions the region, so a slot
-            // claimed here cannot collide with another batch's however the invocations interleave.
-            commands[view * objectCount + int(bases[batch]) + int(slot)] = command
+            commands[half * entryCount + index] = command
             return
         }
 
-        // Zeroed rather than skipped: the record is read whether or not this pass touched it, so
-        // leaving last frame's alone would draw what last frame could see.
-        if (!visible) {
-            command.instanceCount = 0u
+        if (seen) {
+            val place = atomicAdd(counts[half * runCount + run], 1u)
+            commands[half * entryCount + int(start + place)] = command
         }
-
-        commands[view * objectCount + index] = command
     }
 }

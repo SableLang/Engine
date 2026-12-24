@@ -1,0 +1,159 @@
+module GpuCulling
+
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+
+/// What the device knows of a view: `CullView` of `Culling.rvn`.
+///
+/// It answers what the shader does, for tests to hold the shader to it.
+///
+/// ```sable
+/// import Rendering
+/// import Sable.Math.Geometry
+///
+/// let view = RenderView("Camera", stages: .of(0))
+/// view.camera = RenderCamera()
+/// let cull = CullView(view, objectCount: 1)
+/// assert(cull.sees(CullObject(RenderObject(BoundingSphere(Vector3(0, 0, -5), 1), stages: .of(0)))))
+/// assert(!cull.sees(CullObject(RenderObject(BoundingSphere(Vector3(0, 0, 5), 1), stages: .of(0)))))
+/// ```
+@derive(Equatable, Debug)
+public struct CullView: PlainData, Sendable {
+    // The shader's constants.
+    static const wordSize = 32
+    static const workgroupSize = 64
+    static const hasOccluders: U32 = 1
+    static const clipEpsilon: F32 = 0.0001
+    static const slack: F32 = 0.000000476837158203125
+
+    let left: Vector4
+    let right: Vector4
+    let bottom: Vector4
+    let top: Vector4
+    let near: Vector4
+    let far: Vector4
+    public let position: Vector3
+    public let maximumDistance: F32
+    let stagesLow: U32
+    let stagesHigh: U32
+    public let objectCount: U32
+    public let wordCount: U32
+    let occluderProjection: Matrix4x4
+    public let occluderLevels: U32
+    let flags: U32
+
+    // For clusters: how large an error is seen, and what is drawn in software.
+    let errorScale: F32
+    let errorThreshold: F32
+    let softwareThreshold: F32
+    let padding: Vector3
+
+    /// `occluders` is a pyramid to test against: what its depth was drawn
+    /// with, and how many levels it has.
+    public init(_ view: RenderView, objectCount: Int, occluders: (projection: Matrix4x4, levels: Int)? = none) {
+        let frustum = view.frustum
+        left = frustum.left.coefficients
+        right = frustum.right.coefficients
+        bottom = frustum.bottom.coefficients
+        top = frustum.top.coefficients
+        near = frustum.near.coefficients
+        far = frustum.far.coefficients
+        position = view.position
+        maximumDistance = view.maximumDistance
+        stagesLow = .truncating(view.stages.bits)
+        stagesHigh = .truncating(view.stages.bits >> 32)
+        self.objectCount = U32(objectCount)
+        wordCount = U32(CullView.words(for: objectCount))
+        occluderProjection = occluders?.projection ?? .identity
+        occluderLevels = U32(occluders?.levels ?? 0)
+        flags = (occluders?.levels ?? 0) > 0 ? CullView.hasOccluders : 0
+        errorScale = 0
+        errorThreshold = 0
+        softwareThreshold = 0
+        padding = .zero
+    }
+
+    /// How many words of 32 bits have one for each object.
+    public static fn words(for objects: Int) -> Int => (objects + wordSize - 1) / wordSize
+
+    // How many workgroups have an invocation for each of so many.
+    static fn groups(for count: Int) -> Int => (count + workgroupSize - 1) / workgroupSize
+
+    /// Whether an object is in the view: alive, in one of its stages, near
+    /// enough and inside its frustum.
+    public fn sees(_ object: CullObject) -> Bool {
+        if !object.isAlive || ((object.stagesLow & stagesLow) == 0 && (object.stagesHigh & stagesHigh) == 0) {
+            return false
+        }
+
+        if maximumDistance > 0 {
+            let reach = maximumDistance + object.radius
+            if object.center.distanceSquared(to: position) > reach * reach {
+                return false
+            }
+        }
+
+        for plane in [left, right, bottom, top, near, far] {
+            if CullView.isBehind(plane, object.center, object.radius) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Whether all of a sphere is behind a plane, by more than rounding.
+    static fn isBehind(_ plane: Vector4, _ center: Vector3, _ radius: F32) -> Bool {
+        let normal = Vector3(plane.x, plane.y, plane.z)
+        let slack = slack * (radius + center.abs().dot(normal.abs()) + plane.w.abs())
+        return normal.dot(center) + plane.w < -radius - slack
+    }
+
+    /// The part of the pyramid's picture an object is in, from its top left
+    /// corner, and its depths; none for one that reaches behind the camera,
+    /// which is in no such part.
+    public fn screenBounds(of object: CullObject) -> (minimum: Vector3, maximum: Vector3)? {
+        var minimum = Vector3(repeating: .infinity)
+        var maximum = Vector3(repeating: -F32.infinity)
+        for corner in 0..<8 {
+            let offset = Vector3((corner & 1) == 0 ? -1 : 1, (corner & 2) == 0 ? -1 : 1, (corner & 4) == 0 ? -1 : 1) * object.radius
+            let clip = Vector4(object.center + offset, 1) * occluderProjection
+            if clip.w <= CullView.clipEpsilon {
+                return none
+            }
+
+            let point = Vector3(clip.x / clip.w * 0.5 + 0.5, -clip.y / clip.w * 0.5 + 0.5, clip.z / clip.w)
+            minimum = minimum.min(point)
+            maximum = maximum.max(point)
+        }
+
+        return (minimum: minimum, maximum: maximum)
+    }
+
+    /// Whether all of an object is behind what a pyramid has. `size` is of its
+    /// first level, and `depth` gives a texel of it: column, row and level.
+    public fn hides(_ object: CullObject, size: Int2, _ depth: (Int, Int, Int) -> F32) -> Bool {
+        guard (flags & CullView.hasOccluders) != 0, let (minimum, maximum) = screenBounds(of: object) else {
+            return false
+        }
+
+        let (left, top) = (minimum.x.clamped(to: 0...1), minimum.y.clamped(to: 0...1))
+        let (right, bottom) = (maximum.x.clamped(to: 0...1), maximum.y.clamped(to: 0...1))
+        // The level where it is no more than a texel wide, and so in four.
+        let span = ((right - left) * (size.x as F32)).maximum((bottom - top) * (size.y as F32)).maximum(1)
+        let level = Int(ceiling(F32.log2(span))).min(other: Int(occluderLevels) - 1)
+        let columns = Int(size.x >> I32(level)).max(other: 1)
+        let rows = Int(size.y >> I32(level)).max(other: 1)
+        let place = { (at: F32, count: Int) in Int(at * (count as F32)).min(other: count - 1) }
+        var furthest = F32.infinity
+        for y in [place(top, rows), place(bottom, rows)] {
+            for x in [place(left, columns), place(right, columns)] {
+                furthest = furthest.minimum(depth(x, y, level))
+            }
+        }
+
+        // The nearest has the greatest depth.
+        return maximum.z < furthest
+    }
+}

@@ -1,0 +1,265 @@
+module TestDevices
+
+// What the tests draw with: a device, frames of it that are waited for, what a
+// buffer has after them, and a whole frame of the renderer.
+
+import GpuCulling
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Platform.Graphics.Vulkan
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Shaders
+import TestShaders
+
+/// Boxes, each a command of its own numbers, all drawn alike.
+public final class Boxes: RootRenderFeature, IndirectRenderFeature {
+    public init() {
+        super.init("Boxes")
+    }
+
+    /// So many objects are one run.
+    public var runLength: Int = 1 << 20
+
+    public fn addCommands(for nodes: RenderNode[:], in _stage: RenderStage, to list: DrawCommandList) {
+        for (place, node) in nodes.enumerated() {
+            if place % runLength == 0 {
+                list.endRun()
+            }
+
+            list.add(DrawCommand(indexCount: 36, instanceCount: 1, firstIndex: U32(node.object.index) * 3, vertexOffset: -1, firstInstance: U32(node.object.index)), for: node.object)
+        }
+    }
+}
+
+/// A device with the shaders as they are.
+public final class TestDevice {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+
+    public init(_ device: any GraphicsDevice) {
+        self.device = device
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        resources.effects.add(ShaderSources())
+    }
+
+    /// Runs a body with one, or skips the test where there is no Vulkan. What
+    /// the validation layer has to say fails it.
+    public static fn run(_ body: (TestDevice) throws -> Void) throws {
+        try VulkanTestDevice.run { device in
+            try body(TestDevice(device))
+            device.waitIdle()
+        }
+    }
+
+    /// One frame, and the device done with it.
+    public fn frame(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    /// The words of a buffer, which a shader or a draw read last.
+    public fn words(_ buffer: BufferHandle, _ count: Int, _ state: ResourceState) throws -> U32[] {
+        let target = try device.createBuffer(BufferDescription(size: count * 4, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try frame { commands in
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: state, after: .CopySource)]))
+            commands.copyBuffer(buffer, sourceOffset: 0, to: target, destinationOffset: 0, size: count * 4)
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: .CopySource, after: state)]))
+        }
+
+        let bytes = U8[](repeating: 0, count: count * 4)
+        var all = bytes[0...]
+        try device.read(target, offset: 0, into: &all)
+        device.destroy(target)
+        return (0..<count).map { U32.read(from: all, at: $0 * 4) }
+    }
+
+    /// The texels of a level of a pyramid, row by row.
+    public fn texels(_ pyramid: HiZPyramid, level: Int) throws -> F32[] {
+        let size = pyramid.size(of: level)
+        let (width, height) = (Int(size.x), Int(size.y))
+        let pitch = (width * 4 + 255) / 256 * 256
+        let target = try device.createBuffer(BufferDescription(size: pitch * height, usage: .CopyDestination, access: .HostReadback, name: "Level"))
+        try frame { commands in
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: pyramid.texture, before: .ShaderRead, after: .CopySource, baseMipLevel: level, mipLevelCount: 1)]))
+            commands.copyTextureToBuffer(TextureRegion(texture: pyramid.texture, mipLevel: level), size: Int3(size.x, size.y, 1), to: target, destinationOffset: 0)
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: pyramid.texture, before: .CopySource, after: .ShaderRead, baseMipLevel: level, mipLevelCount: 1)]))
+        }
+
+        let bytes = U8[](repeating: 0, count: pitch * height)
+        var all = bytes[0...]
+        try device.read(target, offset: 0, into: &all)
+        device.destroy(target)
+        var found: F32[] = []
+        for y in 0..<height {
+            for x in 0..<width {
+                found.append(.read(from: all, at: y * pitch + x * 4))
+            }
+        }
+
+        return found
+    }
+
+    /// A depth texture's stand-in with these texels, row by row.
+    public fn picture(_ texels: F32[], _ size: Int2) throws -> TextureViewHandle {
+        let texture = try device.createTexture(TextureDescription(format: .R32Float, width: Int(size.x), height: Int(size.y), usage: TextureUsage.Sampled | .CopyDestination, name: "Depth"))
+        // A row begins where every device lets one.
+        let (width, height) = (Int(size.x), Int(size.y))
+        let pitch = (width * 4 + 255) / 256 * 256
+        let staging = try device.createBuffer(BufferDescription(size: pitch * height, usage: .CopySource, access: .HostUpload, name: "Staging"))
+        for row in 0..<height {
+            try device.write(staging, offset: row * pitch, texels[row * width..<(row + 1) * width].bytes)
+        }
+
+        try frame { commands in
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .CopyDestination)]))
+            commands.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(size.x, size.y, 1))
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .ShaderRead)]))
+        }
+
+        device.destroy(staging)
+        return try device.createTextureView(texture)
+    }
+
+    /// Builds the pyramid of a picture.
+    public fn build(_ commands: any CommandList, _ picture: TextureViewHandle, _ size: Int2) throws {
+        let built = try resources.pyramid(.Furthest).build(commands, picture, size, resources)
+        precondition(built, "the pyramid was not built")
+    }
+}
+
+/// The pyramid `HiZReduce.rvn` makes, level by level: the furthest of what is
+/// under a texel, with one row and column more for a side that is odd.
+public struct Pyramid {
+    public let size: Int2
+    public var levels: F32[][] = []
+
+    public init(_ texels: F32[], _ whole: Int2) {
+        size = Int2((whole.x / 2).max(other: 1), (whole.y / 2).max(other: 1))
+        var parent = texels
+        var (parentWidth, parentHeight) = (Int(whole.x), Int(whole.y))
+        var (width, height) = (Int(size.x), Int(size.y))
+        while true {
+            var level: F32[] = []
+            for y in 0..<height {
+                for x in 0..<width {
+                    var furthest: F32 = 1
+                    for dy in 0...2 {
+                        for dx in 0...2 {
+                            furthest = furthest.minimum(parent[(y * 2 + dy).min(other: parentHeight - 1) * parentWidth + (x * 2 + dx).min(other: parentWidth - 1)])
+                        }
+                    }
+
+                    level.append(furthest)
+                }
+            }
+
+            levels.append(level)
+            if width == 1 && height == 1 {
+                break
+            }
+
+            parent = level
+            (parentWidth, parentHeight) = (width, height)
+            (width, height) = ((width / 2).max(other: 1), (height / 2).max(other: 1))
+        }
+    }
+
+    public fn depth(_ x: Int, _ y: Int, _ level: Int) -> F32 => levels[level][y * (Int(size.x) >> level).max(other: 1) + x]
+}
+
+/// The standard frame with this package, its shaders as they are: a camera that
+/// looks down +z, and crates.
+public final class WholeFrame {
+    public let test: TestDevice
+    public let setup: RenderSetup
+    public let visibility: GpuVisibilityGroup = GpuVisibilityGroup()
+    public let builder: CompositorBuilder
+    public let compositor: GraphicsCompositor
+    public let meshes: MeshRenderFeature
+    public let target: ImportedTexture
+
+    public static const side = 128
+
+    let graph: RenderGraph
+    let materials: MaterialRenderFeature
+    let transforms: TransformRenderFeature
+    let paint: Material
+    let vertices: BufferHandle
+    let indices: BufferHandle
+
+    public init(_ device: any GraphicsDevice, _ quality: QualityTier) throws {
+        let test = TestDevice(device)
+        self.test = test
+        let lighting = SceneLighting()
+        lighting.lights.lights = [.directional(Vector3(0, -0.5, 1), intensity: 2)]
+        setup = try RenderSetup(device, [LightsPackage(lighting), GpuCullingPackage(visibility)], threads: 1)
+        builder = CompositorBuilder(setup, test.resources)
+        graph = RenderGraph(device)
+        let view = RenderView("Camera")
+        view.camera = RenderCamera(position: .zero, forward: Vector3(0, 0, 1), aspectRatio: 1)
+        builder.views["Camera"] = view
+        meshes = setup.system.add(MeshRenderFeature(test.resources))
+        materials = MaterialRenderFeature(test.resources)
+        transforms = TransformRenderFeature(test.resources)
+        meshes.add(materials)
+        meshes.add(transforms)
+        transforms.enableRecords(PermutationKey("ForwardPlus.UseTransformRecords", default: false), materials)
+        paint = MaterialCompiler.compile(MaterialDescriptor(), indexesTextures: false).material!
+
+        // A cube, whose sides are two across.
+        var corners: SurfaceVertex[] = []
+        for i in 0..<8 {
+            let corner = Vector3((i & 1) == 0 ? -1 : 1, (i & 2) == 0 ? -1 : 1, (i & 4) == 0 ? -1 : 1)
+            corners.append(SurfaceVertex(position: corner, normal: corner.normalized(), tangent: Vector4(1, 0, 0, 1), texCoord: .zero))
+        }
+
+        let faces: U16[] = [0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5]
+        vertices = try device.createBuffer(BufferDescription(size: corners[0...].bytes.count, usage: .Vertex, access: .HostUpload, name: "Vertices"))
+        indices = try device.createBuffer(BufferDescription(size: faces[0...].bytes.count, usage: .Index, access: .HostUpload, name: "Indices"))
+        try device.write(vertices, offset: 0, corners[0...].bytes)
+        try device.write(indices, offset: 0, faces[0...].bytes)
+
+        compositor = try builder.build(GraphicsCompositorAsset(game: try SceneRendererAsset("Frame", "StandardFrame", StandardFrameAsset(quality: quality))))
+        compositor.frameSize = Int2(I32(WholeFrame.side), I32(WholeFrame.side))
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: WholeFrame.side, height: WholeFrame.side, usage: TextureUsage.ColourTarget | .Sampled | .CopySource, name: "SceneColour")
+        let texture = try device.createTexture(description)
+        target = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+        compositor.imports["SceneColour"] = target
+    }
+
+    public var system: RenderSystem => setup.system
+
+    /// Puts a crate somewhere, of half this many metres.
+    @discardable
+    public fn add(_ position: Vector3, size: Vector3 = .one) -> RenderObjectId {
+        let id = system.objects.add(RenderObject(BoundingSphere(position, size.length), stages: system.stages(for: .Opaque), featureIndex: meshes.index))
+        meshes.draws[id.index] = MeshDraw(vertexBuffer: vertices, indexBuffer: indices, indexFormat: .UInt16, count: 36)
+        transforms.world[id.index] = Matrix4x4(scale: size) * Matrix4x4(translation: position)
+        materials.assign(id, paint)
+        return id
+    }
+
+    public fn move(_ id: RenderObjectId, to position: Vector3, size: Vector3 = .one) {
+        system.objects[id].bounds = BoundingSphere(position, size.length)
+        transforms.world[id.index] = Matrix4x4(scale: size) * Matrix4x4(translation: position)
+    }
+
+    public fn draw() throws {
+        try test.frame { commands in
+            graph.reset()
+            let frame = try compositor.build(graph)
+            try frame.execute(commands)
+        }
+    }
+}

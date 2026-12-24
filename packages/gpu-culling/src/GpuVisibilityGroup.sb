@@ -1,0 +1,325 @@
+module GpuCulling
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+
+/// Finds on the device which objects each view sees, and which of them are
+/// behind something in the view that has a depth pyramid.
+///
+/// The host's answer is what is in the view, found here, so that the frame
+/// does not wait. `record` has the device find it too, and `arguments` has the
+/// commands of what is left. A `GpuCullingRenderer` does both.
+///
+/// Where the device runs no compute, its shader has not compiled, or something
+/// could not be made, the host's answer is all there is.
+///
+/// ```sable
+/// import Rendering
+/// import Sable.Math.Geometry
+///
+/// let system = RenderSystem()
+/// let visibility = GpuVisibilityGroup()
+/// system.visibility = visibility
+/// system.arguments = visibility.arguments
+/// system.cull()
+/// assert(!visibility.isPending)
+/// ```
+public final class GpuVisibilityGroup: VisibilityGroup {
+    static const shaderName = "Culling"
+
+    let host: FrustumVisibilityGroup = FrustumVisibilityGroup()
+
+    /// The commands of `view`'s lists.
+    public let arguments: GpuDrawArguments = GpuDrawArguments()
+
+    /// What it dispatches with. None until a node of the frame has given it.
+    public var resources: RenderResources? = none {
+        didSet {
+            if resources !== oldValue {
+                buffers = none
+                remembered = none
+            }
+        }
+    }
+
+    /// The view that `resources.pyramid(.Furthest)` has the depth of: the one
+    /// whose objects are tested against it, and whose lists get commands.
+    public var view: RenderView? = none
+
+    public var occlusion: OcclusionMode = .LastFrame
+
+    /// Whether `cull` waits for the device and gives its answer as the host's.
+    /// For a tool or a test: a frame that waits is a slow one. There is no
+    /// late phase then, and no commands.
+    public var readsBack: Bool = false
+
+    /// Why the device could not cull the last frame, or none.
+    public private(set) var failure: String? = none
+
+    /// Whether the last frame's `cull` left something for the device to do
+    /// that `record` has not recorded.
+    public var isPending: Bool => pending != none
+
+    /// Whether the device culled the last frame, once that is recorded.
+    public private(set) var isCulledOnDevice: Bool = false
+
+    /// Whether it tested `view` against the pyramid.
+    public private(set) var isOcclusionTested: Bool = false
+
+    /// Whether the last frame has had its late phase.
+    public private(set) var isLateCulled: Bool = false
+
+    var buffers: CullingBuffers? = none
+    var pending: PendingCull? = none
+    var last: PendingCull? = none
+
+    // The device's answer, where it was waited for.
+    var answer: U64[] = []
+    var hasAnswer: Bool = false
+
+    // What `view` was drawn with in the last frame, and which pyramid that
+    // frame began with: another one now is the last frame's own.
+    var remembered: (view: RenderView, projection: Matrix4x4, builds: Int)? = none
+
+    public init() { }
+
+    /// The bits, for each view a word for every 32 objects, and after them
+    /// again as many for the late phase. Null until there was a frame.
+    public var bits: BufferHandle => buffers?.bits.handle ?? .null
+
+    /// How many bytes of objects the last frame uploaded, and in how many
+    /// writes: only of those that changed.
+    public var uploadedBytes: Int => buffers?.objects.lastUploadBytes ?? 0
+    public var uploadedRegions: Int => buffers?.objects.lastUploadRegions ?? 0
+
+    public var viewCount: Int => host.viewCount
+
+    public fn words(of view: Int) -> U64[:] {
+        if !hasAnswer {
+            return host.words(of: view)
+        }
+
+        let stride = host.viewCount == 0 ? 0 : answer.count / host.viewCount
+        return view >= 0 && view < host.viewCount ? answer[view * stride..<(view + 1) * stride] : []
+    }
+
+    public fn hide(_ object: RenderObjectId, in view: Int) {
+        let isKnown = object.isValid && object.index >> 6 < words(of: view).count
+        host.hide(object, in: view)
+        if hasAnswer && isKnown {
+            answer[view * (answer.count / host.viewCount) + object.index >> 6] &= ~(1 << U64(object.index & 63))
+        }
+    }
+
+    public fn cull(_ store: RenderObjectStore, _ views: RenderView[], threads: Int) {
+        host.cull(store, views, threads: threads)
+        arguments.begin()
+        failure = none
+        pending = none
+        last = none
+        hasAnswer = false
+        isCulledOnDevice = false
+        isOcclusionTested = false
+        isLateCulled = false
+        do {
+            try prepare(store, views)
+            if readsBack {
+                try readBack(views.count, words: (store.count + 63) >> 6)
+            }
+        } catch {
+            // The host has its answer.
+            pending = none
+            failure = "\(error)"
+        }
+
+        remember(views)
+    }
+
+    // ---- What the device is told -----------------------------------------
+
+    // The effect and the pipeline of a cull, once they are there.
+    static fn pipeline(_ resources: RenderResources, occlusion: Bool, late: Bool) throws(GraphicsError) -> (Effect, PipelineHandle)? {
+        let key = EffectKey(shaderName, [NamedValue("Late", late ? "true" : "false"), NamedValue("Occlusion", occlusion ? "true" : "false")])
+        guard let variant = resources.effects.resolve(key), !variant.isPlaceholder, let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+            return none
+        }
+
+        return (variant, pipeline)
+    }
+
+    fn prepare(_ store: RenderObjectStore, _ views: RenderView[]) throws {
+        guard let resources, store.count > 0, !views.isEmpty, resources.device.features.hasCompute else {
+            return
+        }
+
+        let occluders = try occluders(resources, views)
+        guard let (variant, pipeline) = try GpuVisibilityGroup.pipeline(resources, occlusion: occluders != none, late: false) else {
+            return
+        }
+
+        let buffers = buffers ?? CullingBuffers(resources.device)
+        self.buffers = buffers
+        try buffers.upload(store)
+        buffers.views.begin()
+        for one in views {
+            _ = buffers.views.add(CullView(one, objectCount: store.count, occluders: one === view ? occluders : none))
+        }
+
+        try buffers.views.upload()
+        let words = CullView.words(for: store.count)
+        try buffers.reserve(words: views.count * words)
+        isOcclusionTested = occluders != none
+        pending = PendingCull(variant: variant, pipeline: pipeline, objectCount: store.count, wordCount: words, views: views, builds: resources.pyramid(.Furthest).buildCount)
+    }
+
+    // What the view is tested against: the pyramid the last frame built, and
+    // what that was drawn with.
+    fn occluders(_ resources: RenderResources, _ views: RenderView[]) throws -> (projection: Matrix4x4, levels: Int)? {
+        let pyramid = resources.pyramid(.Furthest)
+        guard occlusion.isTested, let view, let remembered, remembered.view === view, views.contains(where: { $0 === view }) else {
+            return none
+        }
+
+        // A part of the target is not where the pyramid has it, and an older
+        // pyramid hides what has moved since.
+        if view.viewportRect != none || !pyramid.isBuilt || pyramid.buildCount == remembered.builds {
+            return none
+        }
+
+        // The variant that brings back what this one leaves out has to be
+        // there as well.
+        if occlusion == .TwoPhase && !readsBack, try GpuVisibilityGroup.pipeline(resources, occlusion: true, late: true) == none {
+            return none
+        }
+
+        return (projection: remembered.projection, levels: pyramid.levels)
+    }
+
+    fn remember(_ views: RenderView[]) {
+        guard let view, let resources, views.contains(where: { $0 === view }) else {
+            remembered = none
+            return
+        }
+
+        remembered = (view: view, projection: view.viewProjection, builds: resources.pyramid(.Furthest).buildCount)
+    }
+
+    // ---- What it is told to do -------------------------------------------
+
+    /// Records the dispatch the last `cull` prepared, and those that write the
+    /// commands `arguments` planned. Says whether there was one.
+    @discardable
+    public fn record(_ commands: any CommandList) throws -> Bool {
+        guard let pending, let resources, let buffers else {
+            return false
+        }
+
+        self.pending = none
+        try dispatch(commands, resources, buffers, pending, pending.variant, pending.pipeline, buffers.views)
+        commands.barrier(BarrierGroup(buffers: [buffers.bits.barrier(.ShaderRead)]))
+        last = pending
+        isCulledOnDevice = true
+        try arguments.record(commands, resources, buffers.bits.handle, wordCount: pending.wordCount)
+        return true
+    }
+
+    /// Asks again about what `record` left out of `view`, by the pyramid this
+    /// frame has built since, and writes the commands of what is seen after
+    /// all. Says whether there was anything to ask.
+    @discardable
+    public fn recordLate(_ commands: any CommandList) throws -> Bool {
+        guard let last, let resources, let buffers, isOcclusionTested, occlusion == .TwoPhase else {
+            return false
+        }
+
+        self.last = none
+        let pyramid = resources.pyramid(.Furthest)
+        guard pyramid.buildCount != last.builds, let (variant, pipeline) = try GpuVisibilityGroup.pipeline(resources, occlusion: true, late: true) else {
+            return false
+        }
+
+        buffers.lateViews.begin()
+        for one in last.views {
+            // The pyramid is of the matrix the frame is drawn with, now.
+            _ = buffers.lateViews.add(CullView(one, objectCount: last.objectCount, occluders: one === view ? (projection: one.viewProjection, levels: pyramid.levels) : none))
+        }
+
+        try buffers.lateViews.upload()
+        try dispatch(commands, resources, buffers, last, variant, pipeline, buffers.lateViews)
+        commands.barrier(BarrierGroup(buffers: [buffers.bits.barrier(.ShaderRead)]))
+        isLateCulled = true
+        try arguments.record(commands, resources, buffers.bits.handle, wordCount: last.wordCount, lateWords: last.wordCount * last.views.count)
+        return true
+    }
+
+    fn dispatch(_ commands: any CommandList, _ resources: RenderResources, _ buffers: CullingBuffers, _ work: PendingCull, _ variant: Effect, _ pipeline: PipelineHandle, _ views: UploadBuffer<CullView>) throws {
+        let pyramid = resources.pyramid(.Furthest)
+        let picture = pyramid.isBuilt ? pyramid.view : try buffers.nothingHidden(commands)
+        let bindings = try DispatchBindings(variant, resources, [
+            "objects": .storage(0, buffers.objects.buffer, offset: buffers.objects.offset, size: work.objectCount * MemoryLayout<CullObject>.stride),
+            "views": .storage(0, views.buffer, offset: views.offset, size: work.views.count * MemoryLayout<CullView>.stride),
+            "visibility": .storage(0, buffers.bits.handle),
+            "occluders": .texture(0, picture),
+        ], constants: none, spare: buffers.spare.handle)
+        commands.barrier(BarrierGroup(buffers: [buffers.bits.barrier(.ShaderWrite)]))
+        commands.bindPipeline(pipeline)
+        bindings.bind(commands)
+        commands.dispatch(CullView.groups(for: work.wordCount), work.views.count)
+    }
+
+    // ---- Waiting for it --------------------------------------------------
+
+    // Has the device cull now, and takes its bits for the answer.
+    fn readBack(_ views: Int, words: Int) throws {
+        guard let pending, let resources, let buffers else {
+            return
+        }
+
+        self.pending = none
+        let count = views * pending.wordCount
+        try buffers.readback.reserve(count * 4)
+        // On the queue the pyramid was built on, after it.
+        let commands = resources.device.beginCommandList(.Graphics, name: "Culling")
+        try dispatch(commands, resources, buffers, pending, pending.variant, pending.pipeline, buffers.views)
+        commands.barrier(BarrierGroup(buffers: [buffers.bits.barrier(.CopySource)]))
+        commands.copyBuffer(buffers.bits.handle, sourceOffset: 0, to: buffers.readback.handle, destinationOffset: 0, size: count * 4)
+        commands.finish()
+        resources.device.graphicsQueue.submit([commands])
+        resources.device.graphicsQueue.waitIdle()
+
+        var bytes = U8[](repeating: 0, count: count * 4)
+        var all = bytes[0...]
+        try resources.device.read(buffers.readback.handle, offset: 0, into: &all)
+        bytes = all.toArray()
+        answer = GpuVisibilityGroup.join(bytes[0...], views: views, wordCount: pending.wordCount, into: words)
+        hasAnswer = true
+        isCulledOnDevice = true
+    }
+
+    // The device's words, two to each of the host's.
+    static fn join(_ bytes: U8[:], views: Int, wordCount: Int, into words: Int) -> U64[] {
+        var joined = U64[](repeating: 0, count: views * words)
+        for view in 0..<views {
+            for word in 0..<wordCount {
+                let bits = U64(U32.read(from: bytes, at: (view * wordCount + word) * 4))
+                joined[view * words + word / 2] |= bits << U64(word % 2 * 32)
+            }
+        }
+
+        return joined
+    }
+}
+
+// A cull that is uploaded and not yet recorded.
+struct PendingCull {
+    let variant: Effect
+    let pipeline: PipelineHandle
+    let objectCount: Int
+    let wordCount: Int
+    let views: RenderView[]
+
+    // Which pyramid there was before the frame drew anything.
+    let builds: Int
+}

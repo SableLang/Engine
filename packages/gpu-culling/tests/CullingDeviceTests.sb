@@ -1,0 +1,221 @@
+module CullingDeviceTests
+
+// The shaders on a Vulkan device, held to what the host answers. Lavapipe is
+// one. Without any they are skipped, or fail where PLATFORM_REQUIRE_VULKAN is
+// set.
+
+import GpuCulling
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+
+// Down +z, a square of 90 degrees.
+fn view(_ stages: RenderStageMask, _ name: String = "Camera", maximumDistance: F32 = 0) -> RenderView {
+    let view = RenderView(name, stages: stages)
+    view.camera = RenderCamera(position: .zero, forward: Vector3(0, 0, 1))
+    view.maximumDistance = maximumDistance
+    return view
+}
+
+fn scatter(_ store: RenderObjectStore, _ count: Int, _ stages: (Int) -> RenderStageMask, feature: Int = 0) {
+    var random = SeededRandomNumberGenerator(seed: 7)
+    for i in 0..<count {
+        let center = Vector3(.random(in: -100...100, using: &random), .random(in: -100...100, using: &random), .random(in: -100...100, using: &random))
+        _ = store.add(RenderObject(BoundingSphere(center, .random(in: 0...5, using: &random)), stages: stages(i), featureIndex: feature))
+    }
+}
+
+// Half a screen of wall right before the camera, and nothing in the other.
+fn wall(_ size: Int2) -> F32[] => (0..<Int(size.x * size.y)).map { $0 % Int(size.x) < Int(size.x) / 2 ? 1 : 0 }
+
+@test(tags: ["nightly"])
+fn everyObjectIsAnsweredForAsTheHostDoes() throws {
+    try TestDevice.run { test in
+        let store = RenderObjectStore()
+        scatter(store, 500) { $0 % 4 == 0 ? .of(40) : .of(0) }
+        for i in 0..<500 where i % 17 == 0 {
+            store.remove(RenderObjectId(i))
+        }
+
+        let views = [view(RenderStageMask.of(0) | .of(40)), view(.of(0), "Cascade", maximumDistance: 60)]
+        let host = FrustumVisibilityGroup()
+        host.cull(store, views)
+        let group = GpuVisibilityGroup()
+        group.resources = test.resources
+        group.readsBack = true
+        try test.frame { _ in group.cull(store, views, threads: 1) }
+        require(group.isCulledOnDevice, "\(group.failure ?? "")")
+        for index in 0..<2 {
+            let wrong = (0..<500).filter { host.isVisible(RenderObjectId($0), in: index) != group.isVisible(RenderObjectId($0), in: index) }
+            expect(wrong.toArray() == [])
+            expect(group.visibleCount(in: index) > 0 && group.visibleCount(in: index) < 250)
+        }
+    }
+}
+
+@test(tags: ["nightly"], arguments: [Int2(64, 64), Int2(67, 45)])
+fn thePyramidIsWhatTheHostReduces(_ size: Int2) throws {
+    try TestDevice.run { test in
+        var random = SeededRandomNumberGenerator(seed: 3)
+        let texels: F32[] = (0..<Int(size.x * size.y)).map { _ in .random(in: 0...1, using: &random) }
+        let picture = try test.picture(texels, size)
+        try test.frame { commands in try test.build(commands, picture, size) }
+        let made = test.resources.pyramid(.Furthest)
+        let expected = Pyramid(texels, size)
+        require(made.levels == expected.levels.count)
+        for level in 0..<made.levels {
+            expect(try test.texels(made, level: level) == expected.levels[level], "level \(level)")
+        }
+    }
+}
+
+@test(tags: ["nightly"], arguments: [Int2(64, 64), Int2(67, 45)])
+fn whatIsHiddenIsWhatTheHostFinds(_ size: Int2) throws {
+    try TestDevice.run { test in
+        let store = RenderObjectStore()
+        scatter(store, 500) { _ in .of(0) }
+        let camera = view(.of(0))
+        // Another view is not tested, though it looks the same way.
+        let views = [camera, view(.of(0), "Cascade")]
+        let texels = wall(size)
+        let picture = try test.picture(texels, size)
+        let group = GpuVisibilityGroup()
+        group.resources = test.resources
+        group.view = camera
+        group.readsBack = true
+        try test.frame { commands in
+            group.cull(store, views, threads: 1)
+            try test.build(commands, picture, size)
+        }
+
+        expect(group.isCulledOnDevice && !group.isOcclusionTested)
+        let inFrustum = group.visibleCount(in: 0)
+        try test.frame { _ in group.cull(store, views, threads: 1) }
+        require(group.isOcclusionTested, "\(group.failure ?? "")")
+        let pyramid = Pyramid(texels, size)
+        let tested = CullView(camera, objectCount: 500, occluders: (projection: camera.viewProjection, levels: pyramid.levels.count))
+        let wrong = (0..<500).filter { index in
+            let object = CullObject(store[RenderObjectId(index)])
+            let isSeen = tested.sees(object) && !tested.hides(object, size: pyramid.size, { pyramid.depth($0, $1, $2) })
+            return isSeen != group.isVisible(RenderObjectId(index), in: 0)
+        }
+
+        expect(wrong.toArray() == [])
+        expect(group.visibleCount(in: 0) > 0 && group.visibleCount(in: 0) < inFrustum)
+        expect(group.visibleCount(in: 1) == inFrustum)
+    }
+}
+
+// A renderer of boxes, whose camera's lists the device writes.
+final class Scene {
+    let test: TestDevice
+    let system: RenderSystem = RenderSystem(threads: 1)
+    let boxes: Boxes
+    let opaque: RenderStage
+    let blended: RenderStage
+    let camera: RenderView
+    let group: GpuVisibilityGroup = GpuVisibilityGroup()
+
+    init(_ test: TestDevice, runLength: Int) {
+        self.test = test
+        opaque = system.add(RenderStage("Opaque"))
+        blended = system.add(RenderStage("Transparent", .BackToFront))
+        boxes = system.add(Boxes())
+        boxes.runLength = runLength
+        camera = view(opaque.mask | blended.mask)
+        system.visibility = group
+        system.arguments = group.arguments
+        group.resources = test.resources
+        group.view = camera
+        group.occlusion = .TwoPhase
+        let (first, second) = (opaque.mask, blended.mask)
+        scatter(system.objects, 300, { $0 % 3 == 0 ? second : first }, feature: boxes.index)
+        system.setViews([camera])
+    }
+
+    fn draw(_ commands: any CommandList) throws {
+        try system.draw()
+        group.arguments.plan(system, camera)
+        try group.record(commands)
+    }
+
+    // The objects a list's commands draw, by its runs.
+    fn drawn(_ stage: RenderStage, onlyRevealed: Bool = false) throws -> Int[] {
+        guard let draws = group.arguments.draws(camera, stage, onlyRevealed: onlyRevealed) else {
+            return []
+        }
+
+        let commands = try test.words(draws.arguments, group.arguments.commandCount * 2 * 5, .IndirectArgument)
+        let counts = draws.counts.isValid ? try test.words(draws.counts, group.arguments.runCount * 2, .IndirectArgument) : []
+        var found: Int[] = []
+        for (index, run) in draws.runs.enumerated() {
+            let count = counts.isEmpty ? run.count : Int(counts[draws.countOffset / 4 + index])
+            for i in 0..<count {
+                let at = draws.offset / 4 + (run.first + i) * 5
+                if commands[at + 1] == 0 {
+                    continue
+                }
+
+                let object = commands[at + 4]
+                expect(commands[at..<at + 5].toArray() == [36, 1, object * 3, U32.max, object])
+                found.append(Int(object))
+            }
+        }
+
+        return found
+    }
+
+    fn seen(_ stage: RenderStage) -> Int[] => system.nodes(camera, stage).map { $0.object.index }.toArray()
+}
+
+@test(tags: ["nightly"], arguments: [1 << 20, 7])
+fn theCommandsAreOfWhatIsSeen(_ runLength: Int) throws {
+    try TestDevice.run { test in
+        let scene = Scene(test, runLength: runLength)
+        try test.frame { commands in try scene.draw(commands) }
+        require(scene.group.arguments.isWritten, "\(scene.group.failure ?? "")")
+        expect(try scene.drawn(scene.opaque).sorted() == scene.seen(scene.opaque).sorted())
+        // What is blended keeps its order.
+        expect(try scene.drawn(scene.blended) == scene.seen(scene.blended))
+        expect(try scene.drawn(scene.opaque, onlyRevealed: true) == [])
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatComesOutFromBehindAWallIsDrawnInTheSameFrame() throws {
+    try TestDevice.run { test in
+        let scene = Scene(test, runLength: 16)
+        let size = Int2(64, 64)
+        let walled = try test.picture(wall(size), size)
+        let empty = try test.picture(F32[](repeating: 0, count: 64 * 64), size)
+        try test.frame { commands in
+            try scene.draw(commands)
+            try test.build(commands, walled, size)
+        }
+
+        // The wall is gone, and only the frame itself finds it out.
+        var first: U32[] = []
+        try test.frame { commands in try scene.draw(commands) }
+        require(scene.group.isOcclusionTested, "\(scene.group.failure ?? "")")
+        let all = scene.seen(scene.opaque)
+        let main = try scene.drawn(scene.opaque)
+        first = try test.words(scene.group.bits, 10, .ShaderRead)
+        try test.frame { commands in
+            try test.build(commands, empty, size)
+            expect(try scene.group.recordLate(commands))
+        }
+
+        let revealed = try scene.drawn(scene.opaque, onlyRevealed: true)
+        expect(!main.isEmpty && !revealed.isEmpty)
+        expect(!main.contains(where: { revealed.contains($0) }))
+        var both = main
+        both.append(contentsOf: revealed)
+        expect(both.sorted() == all.sorted())
+        // And what is drawn after it has both.
+        expect(try scene.drawn(scene.opaque).sorted() == all.sorted())
+        expect(try scene.drawn(scene.blended) == scene.seen(scene.blended))
+        expect(try test.words(scene.group.bits, 10, .ShaderRead) == first)
+    }
+}

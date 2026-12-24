@@ -1,0 +1,151 @@
+module GpuCulling
+
+import Platform.Graphics
+import Rendering
+import Shaders
+
+/// The commands of the lists a view draws, written by the device from the bits
+/// of a `GpuVisibilityGroup`.
+///
+/// `plan` says what the host would draw, once the lists are sorted, and
+/// `record` has the device write it. From then on, until the next frame's
+/// `begin`, the view is drawn with them.
+///
+/// ```sable
+/// let arguments = GpuDrawArguments()
+/// assert(!arguments.isWritten && arguments.commandCount == 0)
+/// ```
+public final class GpuDrawArguments: DrawArgumentSource {
+    static const shaderName = "DrawArguments"
+
+    // The bit of a run's base that says each has its own place.
+    static const padded: U32 = 0x8000_0000
+
+    let list: DrawCommandList = DrawCommandList()
+    var planned: PlannedList[] = []
+    var view: RenderView? = none
+
+    var made: ArgumentBuffers? = none
+
+    /// Whether the lists that were planned have their commands.
+    public private(set) var isWritten: Bool = false
+
+    /// Whether there are those too of what the late cull brought back.
+    public private(set) var isRevealed: Bool = false
+
+    public init() { }
+
+    /// How many commands a frame has at most, over all the view's lists.
+    public var commandCount: Int => list.entries.count
+
+    /// How many calls draw them.
+    public var runCount: Int => list.runs.count
+
+    /// Where they are, once there was a frame that had any.
+    public var buffer: BufferHandle => made?.commands.handle ?? .null
+
+    /// Begins a frame, in which the host draws until `record`.
+    public fn begin() {
+        list.clear()
+        planned.removeAll(keepingCapacity: true)
+        view = none
+        isWritten = false
+        isRevealed = false
+    }
+
+    /// Takes down how the host draws all a view sees, stage by stage.
+    public fn plan(_ system: RenderSystem, _ view: RenderView) {
+        begin()
+        self.view = view
+        for stage in system.stages where view.stages.contains(stage.index) && !system.nodes(view, stage).isEmpty {
+            let run = list.runs.count
+            list.begin(view: view.index)
+            system.addCommands(view, stage, to: list)
+            // A counted run is in no order, and what is blended has one.
+            planned.append(PlannedList(
+                stage: stage.index, firstEntry: list.firstEntry, firstRun: run, isOrdered: stage.sortMode == .BackToFront, runs: list.runs[run...].toArray()))
+        }
+    }
+
+    /// Has the device write the commands of what `bits` says is seen, and says
+    /// whether it does: not before its shader has compiled. `lateWords` is
+    /// where the bits of what was brought back begin, for the late phase.
+    @discardable
+    public fn record(_ commands: any CommandList, _ resources: RenderResources, _ bits: BufferHandle, wordCount: Int, lateWords: Int? = none) throws -> Bool {
+        if list.runs.isEmpty {
+            return false
+        }
+
+        guard let variant = resources.effects.resolve(EffectKey(GpuDrawArguments.shaderName)), !variant.isPlaceholder, let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+            return false
+        }
+
+        let features = resources.device.features
+        let made = made ?? ArgumentBuffers(resources.device)
+        self.made = made
+        let isLate = lateWords != none
+        if !isLate {
+            try made.upload(list, padded: planned.flatMap { one in
+                let isPadded = one.isOrdered || !features.hasDrawIndirectCount
+                return one.runs.map { _ in isPadded }
+            })
+        }
+
+        try made.reserve(commands: list.entries.count, runs: list.runs.count)
+        made.clearCounts(commands, runs: list.runs.count)
+        let constants = isLate ? made.lateConstants : made.mainConstants
+        let parameters = isLate ? made.lateParameters : made.mainParameters
+        parameters.set(DrawArgumentsKeys.entryCount, I32(list.entries.count))
+        parameters.set(DrawArgumentsKeys.runCount, I32(list.runs.count))
+        parameters.set(DrawArgumentsKeys.wordCount, I32(wordCount))
+        parameters.set(DrawArgumentsKeys.lateWords, I32(lateWords ?? 0))
+        let slot = variant.data.bindings.first?.slot ?? .PerMaterial
+        let bindings = try DispatchBindings(variant, resources, [
+            "entries": .storage(0, made.entries.buffer, offset: made.entries.offset, size: list.entries.count * MemoryLayout<DrawEntry>.stride),
+            "bases": .storage(0, made.bases.buffer, offset: made.bases.offset, size: list.runs.count * 4),
+            "visibility": .storage(0, bits),
+            "commands": .storage(0, made.commands.handle),
+            "counts": .storage(0, made.counts.handle),
+        ], constants: try constants.update(variant, in: slot, parameters), spare: bits)
+        commands.barrier(BarrierGroup(buffers: [made.commands.barrier(.ShaderWrite), made.counts.barrier(.ShaderWrite)]))
+        commands.bindPipeline(pipeline)
+        bindings.bind(commands)
+        commands.dispatch(CullView.groups(for: list.entries.count))
+        commands.barrier(BarrierGroup(buffers: [made.commands.barrier(.IndirectArgument), made.counts.barrier(.IndirectArgument)]))
+        isWritten = true
+        isRevealed = isLate
+        return true
+    }
+
+    public fn draws(_ view: RenderView, _ stage: RenderStage, onlyRevealed: Bool) -> IndirectDraws? {
+        guard isWritten, isRevealed || !onlyRevealed, view === self.view, let made, let one = planned.first(where: { $0.stage == stage.index }) else {
+            return none
+        }
+
+        let features = made.device.features
+        let isCounted = features.hasDrawIndirectCount && !one.isOrdered
+        // Those brought back are after all the others.
+        let entry = one.firstEntry + (onlyRevealed ? list.entries.count : 0)
+        let run = one.firstRun + (onlyRevealed ? list.runs.count : 0)
+        return IndirectDraws(
+            arguments: made.commands.handle, counts: isCounted ? made.counts.handle : .null, offset: entry * MemoryLayout<DrawCommand>.stride, countOffset: run * 4,
+            isMerged: features.hasMultiDrawIndirect, runs: one.runs)
+    }
+}
+
+// A stage's list among the frame's entries and runs.
+struct PlannedList {
+    let stage: Int
+    let firstEntry: Int
+    let firstRun: Int
+    let isOrdered: Bool
+    let runs: IndirectRun[]
+}
+
+// The numbers of DrawArguments.rvn.
+enum DrawArgumentsKeys {
+    static let entryCount: ParameterKey<I32> = ParameterKey("DrawArguments.entryCount")
+    static let runCount: ParameterKey<I32> = ParameterKey("DrawArguments.runCount")
+    static let wordCount: ParameterKey<I32> = ParameterKey("DrawArguments.wordCount")
+    static let lateWords: ParameterKey<I32> = ParameterKey("DrawArguments.lateWords")
+}

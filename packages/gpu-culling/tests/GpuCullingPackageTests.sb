@@ -1,0 +1,138 @@
+module GpuCullingPackageTests
+
+import GpuCulling
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestDevices
+
+fn names(_ quality: QualityTier, _ features: GraphicsDeviceFeatures? = none) throws -> String[] {
+    let device = NullDevice(NullDeviceOptions(features: features))
+    let frame = try WholeFrame(device, quality)
+    return frame.compositor.game!.nested().map { $0.name }
+}
+
+// What was drawn in each pass, a call at a time.
+fn draws(_ device: NullDevice, _ kinds: RecordedCommandKind[]) -> [String: Int] {
+    var pass = ""
+    var found: [String: Int] = [:]
+    for command in device.recorder!.all {
+        if command.kind == .BeginRenderPass {
+            pass = command.text ?? ""
+        } else if kinds.contains(command.kind) {
+            found[pass] = found[pass, default: 0] + 1
+        }
+    }
+
+    return found
+}
+
+@test
+fn aTierSaysWhatIsCulledOnTheDevice() throws {
+    expect(try !names(.Low).contains("Cull"))
+    let medium = try names(.Medium)
+    expect(medium.first == "Cull" && medium.contains("Pyramid.Furthest") && !medium.contains("CullLate"))
+    let epic = try names(.Epic)
+    let main = require(epic.firstIndex(of: "Main"))
+    expect(epic[main..<main + 4].toArray() == ["Main", "Occluders", "CullLate", "Revealed"])
+}
+
+@test
+fn aDeviceWithoutComputeHasNoneOfIt() throws {
+    var features = NullDevice.everything
+    features.hasCompute = false
+    expect(try !names(.Epic, features).contains("Cull"))
+}
+
+@test
+fn aFrameSaysWhatItWantsInItsSettings() throws {
+    let device = NullDevice()
+    let setup = try RenderSetup(device, [GpuCullingPackage()])
+    let builder = CompositorBuilder(setup, TestDevice(device).resources)
+    builder.views["Camera"] = RenderView("Camera")
+    let asset = try GraphicsCompositorAsset.parse("game: {kind: StandardFrame, name: Frame, settings: {gpu-culling: {isEnabled: true, occlusion: None}}}")
+    let children = try builder.expand(asset).game!.children.map { $0.name }
+    expect(children.first == "Cull" && !children.contains("Pyramid.Furthest"))
+}
+
+@test
+fn aSceneIsDrawnWithTheDevicesCommands() throws {
+    let device = NullDevice(NullDeviceOptions(record: true))
+    let frame = try WholeFrame(device, .Epic)
+    for i in 0..<4 {
+        frame.add(Vector3(0, 0, 10 + F32(i) * 4))
+    }
+
+    try frame.draw()
+    // There was no pyramid to test against, and so nothing to bring back.
+    expect(frame.compositor.degradations.isEmpty, "\(frame.compositor.degradations.map { "\($0.node): \($0.reason)" })")
+    expect(frame.visibility.isCulledOnDevice && !frame.visibility.isOcclusionTested && !frame.visibility.isLateCulled)
+    let indirect: RecordedCommandKind[] = [.DrawIndexedIndirectCount, .DrawIndexedIndirect]
+    expect(draws(device, indirect) == ["Main": 1])
+    device.recorder!.clear()
+    try frame.draw()
+    expect(frame.visibility.isOcclusionTested && frame.visibility.isLateCulled)
+    expect(draws(device, indirect) == ["Main": 1, "Revealed": 1])
+    expect(draws(device, [.DrawIndexed]).isEmpty)
+}
+
+// ---- On a device ---------------------------------------------------------
+
+fn pixels(_ frame: WholeFrame) throws -> U32[] {
+    let device = frame.test.device
+    let side = WholeFrame.side
+    let target = try device.createBuffer(BufferDescription(size: side * side * 4, usage: .CopyDestination, access: .HostReadback, name: "Pixels"))
+    let texture = frame.target.texture
+    try frame.test.frame { commands in
+        commands.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(I32(side), I32(side), 1), to: target, destinationOffset: 0)
+    }
+
+    let bytes = U8[](repeating: 0, count: side * side * 4)
+    var all = bytes[0...]
+    try device.read(target, offset: 0, into: &all)
+    device.destroy(target)
+    return (0..<side * side).map { U32.read(from: all, at: $0 * 4) }
+}
+
+// A wall of crates before the camera, and some behind it.
+fn fill(_ frame: WholeFrame) -> RenderObjectId {
+    let wall = frame.add(Vector3(0, 0, 5), size: Vector3(3, 3, 0.2))
+    for i in 0..<12 {
+        frame.add(Vector3(F32(i % 4) * 4 - 6, F32(i / 4) * 4 - 4, 30))
+    }
+
+    return wall
+}
+
+@test(tags: ["nightly"])
+fn thePictureIsWhatTheHostDraws() throws {
+    try VulkanTestDevice.run { device in
+        // The lowest tier has the host cull.
+        let host = try WholeFrame(device, .Low)
+        let culled = try WholeFrame(device, .Epic)
+        let walls = (fill(host), fill(culled))
+        for step in 0..<5 {
+            if step == 3 {
+                // What it hid is there at once.
+                host.move(walls.0, to: Vector3(-7, 0, 5), size: Vector3(3, 3, 0.2))
+                culled.move(walls.1, to: Vector3(-7, 0, 5), size: Vector3(3, 3, 0.2))
+            }
+
+            try host.draw()
+            try culled.draw()
+            let expected = try pixels(host)
+            let found = try pixels(culled)
+            expect(Set(expected).count > 4, "there is nothing in the picture")
+            let differing = (0..<expected.count).filter { expected[$0] != found[$0] }.count
+            expect(differing == 0, "step \(step): \(differing) pixels differ")
+        }
+
+        expect(culled.visibility.isLateCulled && culled.visibility.isOcclusionTested, "\(culled.visibility.failure ?? "")")
+        device.waitIdle()
+    }
+}
