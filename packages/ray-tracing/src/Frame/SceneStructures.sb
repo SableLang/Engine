@@ -1,0 +1,353 @@
+module RayTracing.Frame
+
+import Platform.Graphics
+import RayTracing
+import Rendering
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// The acceleration structures of a `RayTracingScene` on a device that traces
+/// rays: one for each mesh, one of where they all stand, and the normal of each
+/// triangle, 4 bytes, since a query answers only which it met.
+///
+/// `prepare` finds what changed and makes what it needs, and `record` has the
+/// device build it, in the same frame.
+public final class SceneStructures {
+    let device: any GraphicsDevice
+
+    public let scene: RayTracingScene
+
+    /// How many triangles a frame builds at most, but for a mesh of more; 0 for
+    /// all.
+    public var trianglesPerFrame: Int = 0
+
+    /// Where everything stands: what a shader traces through. Null until
+    /// `prepare`.
+    public private(set) var top: AccelerationStructureHandle = .null
+
+    /// The normals of all meshes' triangles.
+    public private(set) var normals: BufferHandle = .null
+
+    /// How many meshes wait to be built, for the first time or as they bent.
+    public private(set) var waitingCount: Int = 0
+
+    /// How many structures of meshes were built so far.
+    public private(set) var builtCount: Int = 0
+
+    // An instance in each, in one order.
+    let placed: UploadBuffer<AccelerationStructureInstance>
+    package let table: UploadBuffer<RayInstance>
+
+    var bottoms: [ObjectIdentity: Bottom] = [:]
+    var ranges: RangeAllocator
+    var topCapacity: Int = 0
+
+    // The working memory of all builds, which go one after another.
+    var scratch: BufferHandle = .null
+    var scratchSize: Int = 0
+
+    // Of the scene, which `meshes` is from: each mesh in it once.
+    var version: Int = -1
+    var meshes: RayTracingMesh[] = []
+
+    // What is to be recorded, in this order, and what is of no use after it.
+    var steps: Step[] = []
+    var spent: BufferHandle[] = []
+    var isTopOutdated: Bool = true
+
+    static const inputs: BufferUsage = [.AccelerationStructureInput, .ShaderDeviceAddress]
+
+    public init(_ device: any GraphicsDevice, _ scene: RayTracingScene) {
+        precondition(device.features.hasRayTracing, "the device traces no rays")
+        self.device = device
+        self.scene = scene
+        placed = UploadBuffer(device, "RayTracing.Placed", usage: SceneStructures.inputs)
+        table = UploadBuffer(device, "RayTracing.Instances")
+        ranges = RangeAllocator(capacity: 1, checksLeaks: false)
+    }
+
+    deinit {
+        for (_, bottom) in bottoms {
+            device.destroy(bottom.structure)
+        }
+
+        for buffer in spent {
+            device.destroy(buffer)
+        }
+
+        if top.isValid {
+            device.destroy(top)
+        }
+
+        if normals.isValid {
+            device.destroy(normals)
+        }
+
+        if scratch.isValid {
+            device.destroy(scratch)
+        }
+    }
+
+    /// How many meshes have a structure.
+    public var meshCount: Int => bottoms.count
+
+    /// How many instances rays can meet.
+    public private(set) var instanceCount: Int = 0
+
+    /// Whether something is to be recorded.
+    public var isOutdated: Bool => isTopOutdated || !steps.isEmpty
+
+    /// Makes what changed ready to be built, and what is needed for it.
+    public fn prepare() throws(GraphicsError) {
+        if version != scene.version {
+            follow()
+            version = scene.version
+            isTopOutdated = true
+        }
+
+        if !normals.isValid {
+            try grow(to: 1024)
+        }
+
+        try stage()
+        if isTopOutdated {
+            try place()
+        }
+    }
+
+    /// Has the device build what `prepare` made ready.
+    public fn record(_ commands: any CommandList) {
+        // All that is copied first, and then what is built.
+        for step in steps {
+            if case .Copy(let from, let to, let state, let copies) = step {
+                if state == .Undefined && !copies.isEmpty {
+                    // The normals that move to a larger buffer.
+                    commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: from, before: .ShaderRead, after: .CopySource)]))
+                }
+
+                commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: to, before: state, after: .CopyDestination)]))
+                for copy in copies {
+                    commands.copyBuffer(from, sourceOffset: copy.source, to: to, destinationOffset: copy.destination, size: copy.size)
+                }
+
+                commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: to, before: .CopyDestination, after: .ShaderRead)]))
+            }
+        }
+
+        for step in steps {
+            if case .Build(let structure, let input) = step {
+                commands.buildAccelerationStructure(structure, input, scratch: scratch)
+            }
+        }
+
+        if isTopOutdated {
+            commands.buildAccelerationStructure(top, topInput(placed.count), scratch: scratch)
+        }
+
+        for buffer in spent {
+            device.destroy(buffer)
+        }
+
+        steps = []
+        spent = []
+        isTopOutdated = false
+    }
+
+    // Finds which meshes there are, and lets those go that are no more.
+    fn follow() {
+        var seen = Set<ObjectIdentity>()
+        meshes = []
+        for instance in scene.instances where instance.mesh.triangleCount > 0 {
+            if seen.insert(ObjectIdentity(instance.mesh)) {
+                meshes.append(instance.mesh)
+            }
+        }
+
+        for (id, bottom) in bottoms where !seen.contains(id) {
+            // It may be built yet, where the frame it was for came to nothing.
+            steps.removeAll { step in
+                if case .Build(let structure, _) = step {
+                    return structure == bottom.structure
+                }
+
+                return false
+            }
+
+            device.destroy(bottom.structure)
+            ranges.free(at: bottom.first)
+        }
+
+        bottoms = bottoms.filter { seen.contains($0) }
+    }
+
+    // Makes ready the meshes that are new or bent, as many as a frame may have.
+    fn stage() throws(GraphicsError) {
+        var triangles = 0
+        waitingCount = 0
+        for mesh in meshes where bottoms[ObjectIdentity(mesh)]?.version != mesh.version {
+            if triangles > 0 && trianglesPerFrame > 0 && triangles + mesh.triangleCount > trianglesPerFrame {
+                waitingCount += 1
+                continue
+            }
+
+            triangles += mesh.triangleCount
+            try stage(mesh)
+            isTopOutdated = true
+        }
+    }
+
+    fn stage(_ mesh: RayTracingMesh) throws(GraphicsError) {
+        let id = ObjectIdentity(mesh)
+        let first = try bottoms[id]?.first ?? room(for: mesh.triangleCount)
+        // Corners, indices and normals, one after another. The structure keeps
+        // what it needs of them, and the normals are copied.
+        let positions = mesh.positions[0...].bytes
+        let indices = mesh.indices[0...].bytes
+        let facing = SceneStructures.normals(of: mesh)
+        let source = try device.createBuffer(BufferDescription(
+            size: positions.count + indices.count + facing.count * 4, usage: SceneStructures.inputs | .CopySource, access: .HostUpload, name: "RayTracing.\(mesh.name)"))
+        spent.append(source)
+        try device.write(source, offset: 0, positions)
+        try device.write(source, offset: positions.count, indices)
+        try device.write(source, offset: positions.count + indices.count, facing[0...].bytes)
+        let input = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: AccelerationStructureTriangles(
+            vertexBuffer: source, vertexCount: mesh.positions.count, vertexStride: MemoryLayout<Vector3>.stride, indexBuffer: source, indexOffset: positions.count, indexCount: mesh.indices.count))
+        let sizes = try device.accelerationStructureSizes(input)
+        try needScratch(sizes.scratch)
+        // One that bent has as many triangles as before, and so the same size.
+        // It is built whole, until Platform has a refit (Engine#84).
+        let structure = try bottoms[id]?.structure ?? device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: sizes.structure, name: "RayTracing.\(mesh.name)"))
+        bottoms[id] = Bottom(mesh: mesh, structure: structure, address: try device.accelerationStructureAddress(structure), first: first, version: mesh.version)
+        steps.append(.Copy(from: source, to: normals, before: .ShaderRead, places: [BufferCopy(source: positions.count + indices.count, destination: first * 4, size: facing.count * 4)]))
+        steps.append(.Build(structure: structure, input: input))
+        builtCount += 1
+    }
+
+    static fn normals(of mesh: RayTracingMesh) -> U32[] {
+        let (positions, indices) = (mesh.positions, mesh.indices)
+        return (0..<mesh.triangleCount).map { index in
+            PackedNormal.of(positions[Int(indices[index * 3])], positions[Int(indices[index * 3 + 1])], positions[Int(indices[index * 3 + 2])])
+        }
+    }
+
+    // Where the normals of so many triangles go.
+    fn room(for count: Int) throws(GraphicsError) -> Int {
+        if let range = ranges.allocate(count) {
+            return range.lowerBound
+        }
+
+        try grow(to: (ranges.capacity * 2).max(other: ranges.allocatedBytes + count))
+        return ranges.allocate(count)!.lowerBound
+    }
+
+    // Another buffer of normals, with those there are one after another.
+    fn grow(to capacity: Int) throws(GraphicsError) {
+        let made = try device.createBuffer(BufferDescription(size: capacity * 4, usage: BufferUsage.Storage | .CopyDestination | .CopySource, name: "RayTracing.Normals"))
+        let grown = RangeAllocator(capacity: capacity, checksLeaks: false)
+        var copies: BufferCopy[] = []
+        for (id, bottom) in bottoms {
+            var moved = bottom
+            moved.first = grown.allocate(bottom.mesh.triangleCount)!.lowerBound
+            bottoms[id] = moved
+            copies.append(BufferCopy(source: bottom.first * 4, destination: moved.first * 4, size: bottom.mesh.triangleCount * 4))
+        }
+
+        if normals.isValid {
+            spent.append(normals)
+        }
+
+        steps.append(.Copy(from: normals, to: made, before: .Undefined, places: copies))
+        normals = made
+        ranges = grown
+        // Where the normals are is in the table.
+        isTopOutdated = true
+    }
+
+    // Says where each instance stands whose mesh has a structure.
+    fn place() throws(GraphicsError) {
+        placed.begin()
+        table.begin()
+        for instance in scene.instances {
+            // One that is flat has no volume to look into, and no inverse, which
+            // the device asks for.
+            guard let bottom = bottoms[ObjectIdentity(instance.mesh)], instance.transform.inverted() != none else {
+                continue
+            }
+
+            _ = table.add(RayInstance(instance.transform, firstTriangle: bottom.first, isTwoSided: instance.mesh.isTwoSided))
+            _ = placed.add(SceneStructures.instance(bottom.address, instance.transform))
+        }
+
+        instanceCount = placed.count
+        if placed.count == 0 {
+            // A shader is bound a scene also where it is empty: of one instance
+            // of nothing, which no ray meets.
+            _ = table.add(RayInstance(.identity, firstTriangle: 0, isTwoSided: false))
+            var nothing = AccelerationStructureInstance.identity(0)
+            nothing.indexAndMask = 0
+            _ = placed.add(nothing)
+        }
+
+        try placed.upload()
+        try table.upload()
+        if placed.count > topCapacity {
+            let capacity = placed.count.max(other: topCapacity * 2)
+            let made = try device.createAccelerationStructure(AccelerationStructureDescription(
+                kind: .TopLevel, size: try device.accelerationStructureSizes(topInput(capacity)).structure, name: "RayTracing.Scene"))
+            if top.isValid {
+                device.destroy(top)
+            }
+
+            top = made
+            topCapacity = capacity
+        }
+
+        try needScratch(try device.accelerationStructureSizes(topInput(placed.count)).scratch)
+    }
+
+    static fn instance(_ address: U64, _ transform: Matrix4x4) -> AccelerationStructureInstance {
+        let (x, y, z) = (transform.column1, transform.column2, transform.column3)
+        return AccelerationStructureInstance(
+            r0x: x.x, r0y: x.y, r0z: x.z, r0w: x.w, r1x: y.x, r1y: y.y, r1z: y.z, r1w: y.w, r2x: z.x, r2y: z.y, r2z: z.z, r2w: z.w, indexAndMask: 0xFF000000, bottomLevel: address)
+    }
+
+    fn topInput(_ count: Int) -> AccelerationStructureBuildInput {
+        return AccelerationStructureBuildInput(kind: .TopLevel, instances: AccelerationStructureInstances(buffer: placed.buffer, offset: placed.offset, count: count))
+    }
+
+    fn needScratch(_ size: Int) throws(GraphicsError) {
+        if size <= scratchSize {
+            return
+        }
+
+        let length = size.max(other: scratchSize * 2)
+        let made = try device.createBuffer(BufferDescription(size: length, usage: [.Storage, .ShaderDeviceAddress], name: "RayTracing.Scratch"))
+        if scratch.isValid {
+            device.destroy(scratch)
+        }
+
+        scratch = made
+        scratchSize = length
+    }
+
+    // The structure of a mesh, and where the normals of its triangles are.
+    struct Bottom {
+        // Held, so that no other is ever taken for it.
+        let mesh: RayTracingMesh
+        let structure: AccelerationStructureHandle
+        let address: U64
+        var first: Int
+        let version: Int
+    }
+
+    struct BufferCopy {
+        let source: Int
+        let destination: Int
+        let size: Int
+    }
+
+    union Step {
+        Copy(from: BufferHandle, to: BufferHandle, before: ResourceState, places: BufferCopy[])
+        Build(structure: AccelerationStructureHandle, input: AccelerationStructureBuildInput)
+    }
+}

@@ -87,8 +87,12 @@ Platform's CI does, or the layer's warning of an extension it does not know
 fails every one:
 
 ```bash
-sable test -p gpu-culling -p virtual-shadows -p post-effects -p distance-fields -p global-illumination --filter 'tag:nightly'
+sable test -p gpu-culling -p virtual-shadows -p post-effects -p distance-fields -p global-illumination -p ray-tracing --filter 'tag:nightly'
 ```
+
+MoltenVK traces no rays, so there `ray-tracing`'s are skipped; lavapipe does. On
+ARM it needs `LP_NATIVE_VECTOR_WIDTH=256`: with 4 lanes, as it has by itself
+there, Mesa 26.2.4 crashes while it builds an acceleration structure.
 
 Some tests hold what we write to another program, and are skipped where it is
 not there: Khronos's `ktx` and `ffmpeg` read our files, and a device reads our

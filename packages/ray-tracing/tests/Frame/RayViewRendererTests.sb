@@ -1,0 +1,127 @@
+module RayViewRendererTests
+
+import Platform.Graphics.Vulkan.Testing
+import RayTracing
+import RayTracing.Frame
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Sable.Testing
+import TestRays
+
+@test
+fn itNeedsACamera() throws {
+    let rays = try TestRays()
+    try rays.picture("Rays")
+    rays.view.camera = none
+    expectThrows(FrameError.self) { try rays.draw() }
+}
+
+fn onADevice(_ body: (TestRays) throws -> Void) throws {
+    try VulkanTestDevice.run { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        let rays = try TestRays(device)
+        rays.furnish()
+        try rays.picture("Rays")
+        try body(rays)
+        device.waitIdle()
+    }
+}
+
+// Holds each pixel to the tree of this side. At an edge one may meet what the
+// other goes past.
+fn expectAlike(_ rays: TestRays, _ name: String) throws {
+    let pixels = try rays.pixels("Rays")
+    let (field, instances) = rays.field()
+    var (hits, others) = (0, 0)
+    for index in 0..<pixels.count {
+        let (origin, direction) = rays.ray(index)
+        let hit = field.trace(origin, direction, maxDistance: 50)
+        let pixel = pixels[index]
+        var normal = hit.isHit ? hit.normal : .zero
+        if let triangle = hit.triangle, instances[triangle].mesh.isTwoSided, normal.dot(direction) > 0 {
+            normal = normal * -1
+        }
+
+        hits += hit.isHit ? 1 : 0
+        if (pixel.w - (hit.isHit ? hit.distance : 0)).abs() > 0.005 || pixel.xyz.distance(to: normal) > 0.005 {
+            others += 1
+        }
+    }
+
+    expect(hits > 300 && hits < pixels.count && others <= 4, "\(name): \(others) of \(hits) are others")
+}
+
+@test(tags: ["nightly"])
+fn eachPixelMeetsWhatItDoesOnThisSide() throws {
+    try onADevice { rays in
+        try rays.draw()
+        expect(rays.degradations.isEmpty, "\(rays.degradations)")
+        try expectAlike(rays, "at first")
+        // Moved, bent, gone and new, with the normals in another buffer.
+        rays.scene.move(1, to: Matrix4x4(rotation: Quaternion(axis: .unitZ, angle: 0.4)) * Matrix4x4(translation: Vector3(-1, 1.5, 1)))
+        let sheet = rays.scene.instances[3].mesh
+        sheet.bend(to: sheet.positions.map { $0 + Vector3(0, 0, $0.y * 0.5) })
+        rays.scene.remove(2)
+        try rays.draw()
+        try expectAlike(rays, "after it changed")
+        for index in 0..<100 {
+            _ = rays.scene.add(RayTracingInstance(TestRays.box(Vector3(0.1, 0.1, 0.1)), Matrix4x4(translation: Vector3(F32(index % 10) * 0.6 - 3, 0.1, F32(index / 10) * 0.6 - 3))))
+        }
+
+        let before = rays.structures.normals
+        try rays.draw()
+        expect(rays.structures.normals != before)
+        try expectAlike(rays, "with more")
+    }
+}
+
+@test(tags: ["nightly"])
+fn anEmptySceneIsMetByNoRay() throws {
+    try onADevice { rays in
+        for id in 0..<4 {
+            rays.scene.remove(id)
+        }
+
+        try rays.draw()
+        expect(try rays.pixels("Rays").allSatisfy { $0 == .zero })
+    }
+}
+
+@test(tags: ["nightly"])
+fn theSunIsHiddenByWhatStandsBeforeIt() throws {
+    try VulkanTestDevice.run { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        let shadow = "{kind: distance-fields/Occlusion, name: Sun, depth: Depth, normals: Normals, output: Rays, view: Camera, hasSunShadow: true}"
+        let rays = try TestRays(device, game: "{kind: Sequence, children: [{kind: ray-tracing/Structures, name: Structures}, {kind: distance-fields/Field, name: Field, view: Camera, resolution: 8}, \(shadow)]}")
+        rays.furnish()
+        try rays.picture("Rays")
+        var sun = RenderLight(.Directional)
+        sun.direction = Vector3(-0.5, -1, -0.25).normalized()
+        rays.lighting.lights.lights = [sun]
+        // What the camera sees, by the tree.
+        let field = rays.field().field
+        let hits = (0..<TestRays.side * TestRays.side).map { index in
+            let (origin, direction) = rays.ray(index)
+            return field.trace(origin, direction, maxDistance: 50)
+        }
+
+        let camera = rays.view.camera!
+        try rays.picture("Depth", hits.map { hit in Vector4(hit.isHit ? camera.viewProjection.transformPosition(hit.position).z : 0, 0, 0, 0) })
+        try rays.picture("Normals", hits.map { hit in Vector4(hit.normal.x, hit.normal.y, hit.normal.z, 0) })
+        try rays.draw()
+        expect(rays.degradations.isEmpty, "\(rays.degradations)")
+        let pixels = try rays.pixels("Rays")
+        var (hidden, others) = (0, 0)
+        for (hit, pixel) in zip(hits, pixels) where hit.isHit {
+            let light = field.shadow(hit.position, towards: sun.direction * -1, lightDistance: 200, bias: 0.2)
+            hidden += light == 0 ? 1 : 0
+            others += pixel.y == light ? 0 : 1
+            // Nothing is in the distance field, so that all is open.
+            expect(pixel.x == 1)
+        }
+
+        expect(hidden > 50 && others <= 4, "\(others), of which \(hidden) are hidden")
+        device.waitIdle()
+    }
+}

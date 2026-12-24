@@ -1,0 +1,188 @@
+module TestRays
+
+import DistanceFields.Frame
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import RayTracing
+import RayTracing.Frame
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Shaders
+import TestShaders
+
+// A device, things for rays to meet, and frames of a document.
+public final class TestRays {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+    public let lighting: SceneLighting = SceneLighting()
+    public let scene: RayTracingScene = RayTracingScene()
+    public let view: RenderView = RenderView("Camera")
+    public let setup: RenderSetup
+    public let builder: CompositorBuilder
+    public let compositor: GraphicsCompositor
+
+    let graph: RenderGraph
+
+    public static const side = 32
+
+    public static const shown = "{kind: ray-tracing/Structures, name: Structures}, {kind: distance-fields/Field, name: Field, view: Camera, resolution: 8}, {kind: ray-tracing/View, name: View, view: Camera, output: Rays, maxDistance: 50}"
+
+    public static fn nullDevice(hasRayTracing: Bool = true) -> NullDevice {
+        var features = NullDevice().features
+        features.hasRayTracing = hasRayTracing
+        return NullDevice(NullDeviceOptions(record: true, features: features))
+    }
+
+    public init(_ device: any GraphicsDevice = TestRays.nullDevice(), game: String = "{kind: Sequence, children: [\(TestRays.shown)]}", isFirst: Bool = false) throws {
+        self.device = device
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        resources.effects.add(ShaderSources())
+        var packages: (any RenderPackage)[] = [LightsPackage(lighting), DistanceFieldsPackage(DistanceFieldScene(), lighting)]
+        packages.insert(RayTracingPackage(scene), at: isFirst ? 0 : 2)
+        setup = try RenderSetup(device, packages, threads: 1)
+        builder = CompositorBuilder(setup, resources)
+        builder.views["Camera"] = view
+        view.camera = RenderCamera(position: Vector3(0, 3, 6), forward: Vector3(0, -0.4, -1).normalized(), aspectRatio: 1)
+        compositor = try builder.build(try GraphicsCompositorAsset.parse("game: \(game)"))
+        compositor.frameSize = Int2(repeating: I32(TestRays.side))
+        graph = RenderGraph(device)
+    }
+
+    /// The recorder then knows of this frame alone.
+    public fn submit(_ body: (any CommandList) throws -> Void) throws {
+        (device as? NullDevice)?.recorder?.clear()
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    public fn draw() throws {
+        try submit { commands in
+            graph.reset()
+            compositor.collect()
+            let frame = try compositor.build(graph)
+            try frame.execute(commands)
+        }
+    }
+
+    public fn count(_ kind: RecordedCommandKind) -> Int => (device as! NullDevice).recorder!.ofKind(kind).count
+
+    public var degradations: String => compositor.degradations.map { "\($0.node): \($0.reason)" }.joined(separator: "; ")
+
+    public var structures: SceneStructures => builder.node("Structures", SceneStructuresRenderer.self)!.structures!
+
+    // ---- Pictures --------------------------------------------------------
+
+    /// A picture that is drawn into, or that has these pixels.
+    public fn picture(_ name: String, _ pixels: Vector4[] = []) throws {
+        let side = TestRays.side
+        let description = TextureDescription(format: .Rgba32Float, width: side, height: side, usage: [.ColourTarget, .Sampled, .CopySource, .CopyDestination], name: name)
+        let texture = try device.createTexture(description)
+        var made = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+        if !pixels.isEmpty {
+            let upload = try device.createBuffer(BufferDescription(size: pixels.count * 16, usage: .CopySource, access: .HostUpload, name: "Pixels"))
+            try device.write(upload, offset: 0, pixels[0...].bytes)
+            try submit { commands in
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .CopyDestination)]))
+                commands.copyBufferToTexture(upload, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(I32(side), I32(side), 1))
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .ShaderRead)]))
+            }
+
+            device.destroy(upload)
+            made.entry = .ShaderRead
+            made.exit = .ShaderRead
+        }
+
+        compositor.imports[name] = made
+    }
+
+    public fn pixels(_ name: String) throws -> Vector4[] {
+        let side = TestRays.side
+        let layout = PixelFormat.Rgba32Float.copyLayout(width: side, height: side, depth: 1)
+        let buffer = try device.createBuffer(BufferDescription(size: layout.rowPitch * side, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try submit { commands in
+            commands.copyTextureToBuffer(TextureRegion(texture: compositor.imports[name]!.texture), size: Int3(I32(side), I32(side), 1), to: buffer, destinationOffset: 0)
+        }
+
+        var bytes = U8[](repeating: 0, count: layout.rowPitch * side)
+        try device.read(buffer, offset: 0, into: &bytes[0...])
+        device.destroy(buffer)
+        return (0..<side * side).map { index in
+            let at = index / side * layout.rowPitch + index % side * 16
+            fn number(_ channel: Int) -> F32 => bytes[0...].readF32(at: at + channel * 4, endian: .Little)
+            return Vector4(number(0), number(1), number(2), number(3))
+        }
+    }
+
+    // ---- As the host has it ----------------------------------------------
+
+    /// Where the ray of a pixel starts on the near plane, and its way.
+    public fn ray(_ index: Int) -> (origin: Vector3, direction: Vector3) {
+        let inverse = view.camera!.viewProjection.inverted()!
+        let side = TestRays.side
+        let (u, v) = ((F32(index % side) + 0.5) / F32(side) * 2 - 1, 1 - (F32(index / side) + 0.5) / F32(side) * 2)
+        let near = inverse.transformPosition(Vector3(u, v, 1))
+        return (origin: near, direction: (inverse.transformPosition(Vector3(u, v, 0.01)) - near).normalized())
+    }
+
+    /// All instances as one mesh, and of which each triangle is.
+    public fn field() -> (field: QueriedField, instances: RayTracingInstance[]) {
+        var (vertices, indices, instances): (Vector3[], Int[], RayTracingInstance[]) = ([], [], [])
+        for instance in scene.instances {
+            let first = vertices.count
+            vertices.append(contentsOf: instance.mesh.positions.map { instance.transform.transformPosition($0) })
+            // What is mirrored goes around the other way.
+            let isMirrored = instance.transform.linear.determinant < 0
+            for triangle in 0..<instance.mesh.triangleCount {
+                for corner in isMirrored ? [0, 2, 1] : [0, 1, 2] {
+                    indices.append(first + Int(instance.mesh.indices[triangle * 3 + corner]))
+                }
+
+                instances.append(instance)
+            }
+        }
+
+        return (field: QueriedField(TriangleTree(vertices: vertices, indices: indices), isTwoSided: false), instances: instances)
+    }
+
+    /// A box about the origin, whose sides look out.
+    public static fn box(_ half: Vector3, isTwoSided: Bool = false) -> RayTracingMesh {
+        var (positions, indices): (Vector3[], U32[]) = ([], [])
+        for axis in 0..<3 {
+            for sign in [-1, 1] as F32[] {
+                var (normal, across, along) = (Vector3.zero, Vector3.zero, Vector3.zero)
+                normal[axis] = sign
+                across[(axis + 1) % 3] = sign
+                along[(axis + 2) % 3] = 1
+                let first = U32(positions.count)
+                for (x, y) in [(-1, -1), (1, -1), (1, 1), (-1, 1)] as (F32, F32)[] {
+                    positions.append((normal + across * x + along * y) * half)
+                }
+
+                for corner in [0, 1, 2, 0, 2, 3] as U32[] {
+                    indices.append(first + corner)
+                }
+            }
+        }
+
+        return RayTracingMesh(positions, indices, isTwoSided: isTwoSided, name: "Box")
+    }
+
+    /// A floor, boxes that are turned, stretched and mirrored, and a sheet.
+    public fn furnish() {
+        let box = TestRays.box(Vector3(0.5, 0.5, 0.5))
+        _ = scene.add(RayTracingInstance(TestRays.box(Vector3(4, 0.25, 4)), Matrix4x4(translation: Vector3(0, -0.25, 0))))
+        _ = scene.add(RayTracingInstance(box, Matrix4x4(scale: Vector3(1, 2, 0.5), rotation: Quaternion(axis: Vector3(1, 1, 0).normalized(), angle: 0.7), translation: Vector3(-1.5, 1, 0))))
+        _ = scene.add(RayTracingInstance(box, Matrix4x4(scale: Vector3(-1, 1, 1.5), rotation: Quaternion(axis: .unitY, angle: 0.5), translation: Vector3(1.25, 0.5, 1))))
+        // Its front looks away.
+        let sheet = RayTracingMesh([Vector3(-1, 0, 0), Vector3(-1, 2, 0), Vector3(1, 2, 0), Vector3(1, 0, 0)], [0, 1, 2, 0, 2, 3], isTwoSided: true, name: "Sheet")
+        _ = scene.add(RayTracingInstance(sheet, Matrix4x4(translation: Vector3(0.5, 0, -2))))
+    }
+}
