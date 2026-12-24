@@ -22,7 +22,10 @@ public final class LimiterEffect: AudioEffect {
 
     let lookAhead: F32
     let meter: AudioKnob = AudioKnob("Reduction", 0)
-    var lines: DelayLine[] = []
+
+    // Of each channel, what is still to be played, all of them in a row.
+    var waiting: F32[] = []
+    var place: Int = 0
     var sampleRate: Int = 48000
 
     // The least gain any of the last samples needs: those that may still be
@@ -39,6 +42,10 @@ public final class LimiterEffect: AudioEffect {
     var gains: F32[] = []
     var sum: F64 = 0
 
+    // Those of a block, and for how many samples nothing was turned down.
+    var turns: F32[] = []
+    var settled: Int = 0
+
     /// How many samples late what it plays is.
     public private(set) var latency: Int = 0
 
@@ -53,70 +60,163 @@ public final class LimiterEffect: AudioEffect {
 
     public override var knobs: AudioKnob[] => [ceiling, release]
 
-    public override fn prepare(_ format: AudioFormat, maxFrames _maxFrames: Int) {
+    public override fn prepare(_ format: AudioFormat, maxFrames: Int) {
         sampleRate = format.sampleRate
         let window = Int(lookAhead.maximum(0) * F32(sampleRate)).max(other: 1)
         latency = window - 1
-        lines = (0..<format.channels).map { _ in DelayLine(window) }
-        needs = F32[](repeating: 1, count: window + 1)
-        times = Int[](repeating: 0, count: window + 1)
+        waiting = F32[](repeating: 0, count: latency * format.channels)
+        turns = F32[](repeating: 1, count: maxFrames)
+        var room = 2
+        while room < window + 1 {
+            room *= 2
+        }
+
+        needs = F32[](repeating: 1, count: room)
+        times = Int[](repeating: 0, count: room)
         gains = F32[](repeating: 1, count: window)
         reset()
     }
 
     public override fn process(_ block: inout AudioBlock, key _key: AudioBlock?) {
         let most = Decibels.gain(of: ceiling.value)
-        let rise = Smoothing.keeping(release.value, sampleRate)
-        let window = gains.count
-        var least: F32 = 1
-        for frame in 0..<block.frames {
-            let loudest = block.loudest(frame)
-            let held = lowest(loudest > most ? most / loudest : 1, window)
-            gain = held < gain ? held : held + (gain - held) * rise
-            let place = time % window
-            sum += F64(gain) - F64(gains[place])
-            gains[place] = gain
-            // No more than there is, whatever the sums rounded to.
-            let now = F32(sum / F64(window)).minimum(1)
-            least = least.minimum(now)
-            for channel in 0..<block.channels {
-                lines[channel].push(block[channel, frame])
-                block[channel, frame] = (lines[channel].read(window - 1) * now).clamped(to: -most...most)
+        if settled >= gains.count && block.peak <= most {
+            // Nothing is too loud, nor was: it is only late.
+            (first, last) = (0, 0)
+            time += block.frames
+            delay(&block)
+            meter.value = 0
+            return
+        }
+
+        let least = decide(block, most)
+        delay(&block)
+        let (low, high) = (SIMD<F32, 8>(repeating: -most), SIMD<F32, 8>(repeating: most))
+        for channel in 0..<block.channels {
+            let start = block.start(channel)
+            var frame = 0
+            while frame + 8 <= block.frames {
+                let turned = SIMD<F32, 8>.load(from: block.samples, at: start + frame) * SIMD.load(from: turns, at: frame)
+                block.samples.store(turned.clamped(lower: low, upper: high), at: start + frame)
+                frame += 8
             }
 
-            time += 1
+            while frame < block.frames {
+                block[channel, frame] = (block[channel, frame] * turns[frame]).clamped(to: -most...most)
+                frame += 1
+            }
         }
 
         meter.value = Decibels.of(gain: least)
     }
 
+    // How much each frame of a block is to be turned down, and the most of it.
+    fn decide(_ block: AudioBlock, _ most: F32) -> F32 {
+        let rise = Smoothing.keeping(release.value, sampleRate)
+        let window = gains.count
+        let share = 1 / F64(window)
+        var place = time % window
+        var least: F32 = 1
+        loudest(block)
+        for frame in 0..<block.frames {
+            let loud = turns[frame]
+            var held = lowest(of: loud > most ? most / loud : 1, window)
+            // It would never quite get there.
+            held = held < gain ? held : held + (gain - held) * rise
+            gain = held > 0.99999 ? 1 : held
+            settled = gain == 1 ? settled + 1 : 0
+            sum += F64(gain) - F64(gains[place])
+            gains[place] = gain
+            // No more than there is, whatever the sums rounded to.
+            let now = F32(sum * share).minimum(1)
+            turns[frame] = now
+            least = least.minimum(now)
+            place = place + 1 == window ? 0 : place + 1
+            time += 1
+        }
+
+        if settled >= window {
+            sum = F64(window)
+        }
+
+        return least
+    }
+
+    // How loud each frame is, by its loudest channel.
+    fn loudest(_ block: AudioBlock) {
+        Samples.clear(&turns)
+        for channel in 0..<block.channels {
+            let start = block.start(channel)
+            var frame = 0
+            while frame + 8 <= block.frames {
+                let loud = SIMD<F32, 8>.load(from: block.samples, at: start + frame).abs()
+                turns.store(loud.max(.load(from: turns, at: frame)), at: frame)
+                frame += 8
+            }
+
+            while frame < block.frames {
+                turns[frame] = turns[frame].maximum(block[channel, frame].abs())
+                frame += 1
+            }
+        }
+    }
+
+    // Plays what came a while ago, and keeps this for later.
+    fn delay(_ block: inout AudioBlock) {
+        if latency == 0 {
+            return
+        }
+
+        for channel in 0..<block.channels {
+            LimiterEffect.exchange(
+                &waiting[channel * latency..<(channel + 1) * latency], place, &block.samples[block.start(channel)..<block.start(channel) + block.frames])
+        }
+
+        place = (place + block.frames) % latency
+    }
+
+    static fn exchange(_ waiting: inout F32[:], _ start: Int, _ samples: inout F32[:]) {
+        var (place, frame) = (start, 0)
+        while frame < samples.count {
+            let run = (waiting.count - place).min(other: samples.count - frame)
+            for index in 0..<run {
+                let sample = samples[frame + index]
+                samples[frame + index] = waiting[place + index]
+                waiting[place + index] = sample
+            }
+
+            frame += run
+            place = 0
+        }
+    }
+
     // The least of the last samples' needs, this one's too. Each is put in and
     // taken out once.
-    fn lowest(_ need: F32, _ window: Int) -> F32 {
-        while last > first && needs[(last - 1) % needs.count] >= need {
+    @inline(always)
+    fn lowest(of need: F32, _ window: Int) -> F32 {
+        let mask = needs.count - 1
+        while last > first && needs[(last - 1) & mask] >= need {
             last -= 1
         }
 
-        needs[last % needs.count] = need
-        times[last % needs.count] = time
+        needs[last & mask] = need
+        times[last & mask] = time
         last += 1
-        while times[first % needs.count] <= time - window {
+        while times[first & mask] <= time - window {
             first += 1
         }
 
-        return needs[first % needs.count]
+        return needs[first & mask]
     }
 
     public override fn reset() {
-        for channel in 0..<lines.count {
-            lines[channel].clear()
-        }
+        Samples.clear(&waiting)
 
         for index in 0..<gains.count {
             gains[index] = 1
         }
 
         (first, last, time, gain, sum) = (0, 0, 0, 1, F64(gains.count))
+        (place, settled) = (0, gains.count)
         meter.value = 0
     }
 }

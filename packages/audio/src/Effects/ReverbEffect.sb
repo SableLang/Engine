@@ -2,6 +2,7 @@ module Audio.Effects
 
 import Audio.Signal
 import Platform.Audio
+import Sable.Math
 
 /// A room: many echoes, close together, that die away. Best on a bus of its
 /// own that others send to.
@@ -87,9 +88,7 @@ public final class ReverbEffect: AudioEffect {
         tails.clear()
         let each = ReverbEffect.combs.count + ReverbEffect.passes.count
         for channel in 0..<block.channels where channel != low {
-            for index in 0..<ReverbEffect.combs.count {
-                comb(channel * each + index, channel, frames, again, kept)
-            }
+            echo(channel * each, channel, frames, again, kept)
 
             for index in ReverbEffect.combs.count..<each {
                 pass(channel * each + index, channel, frames)
@@ -108,39 +107,85 @@ public final class ReverbEffect: AudioEffect {
         }
     }
 
-    // Echoes at one distance, over and over, each duller.
-    fn comb(_ line: Int, _ channel: Int, _ frames: Int, _ again: F32, _ kept: F32) {
-        let (first, end) = (starts[line], starts[line + 1])
-        var (place, dull) = (first + places[line], dulled[line])
-        for frame in 0..<frames {
-            let echo = lines[place]
-            dull = echo + (dull - echo) * kept
-            // Too little to hear would only slow the arithmetic down.
-            if dull.abs() < 1e-20 {
-                dull = 0
+    // Echoes at eight distances, over and over, each duller.
+    fn echo(_ first: Int, _ channel: Int, _ frames: Int, _ again: F32, _ kept: F32) {
+        let start = tails.start(channel)
+        var dull = SIMD<F32, 8>.load(from: dulled, at: first)
+        var frame = 0
+        while frame < frames {
+            // As far as none of them is at its end.
+            var run = frames - frame
+            var at = SIMD<Int, 8>.zero
+            for index in 0..<8 {
+                at[index] = starts[first + index] + places[first + index]
+                run = run.min(other: starts[first + index + 1] - at[index])
             }
 
-            lines[place] = input[frame] + dull * again
-            tails[channel, frame] += echo
-            place = place + 1 == end ? first : place + 1
+            dull = ReverbEffect.echo(&lines, at, input[frame..<frame + run], &tails.samples[start + frame..<start + frame + run], dull, again, kept)
+            for index in 0..<8 {
+                let place = at[index] + run
+                places[first + index] = place == starts[first + index + 1] ? 0 : place - starts[first + index]
+            }
+
+            frame += run
         }
 
-        (places[line], dulled[line]) = (place - first, dull)
+        // Too little to hear would only slow the arithmetic down.
+        dulled.store(SIMD.select(dull.abs().lanesLess(than: SIMD(repeating: 1e-20)), .zero, dull), at: first)
+    }
+
+    // All eight at once, as each sample of one needs its last. It is on slices,
+    // which a loop over the effect's fields would ask for with every sample.
+    static fn echo(
+        _ lines: inout F32[:], _ at: SIMD<Int, 8>, _ input: F32[:], _ tail: inout F32[:], _ dulled: SIMD<F32, 8>, _ again: F32, _ kept: F32
+    ) -> SIMD<F32, 8> {
+        var dull = dulled
+        for frame in 0..<input.count {
+            let places = at &+ SIMD(repeating: frame)
+            let echo = SIMD.gather(from: lines, at: places)
+            dull = echo + (dull - echo) * kept
+            let next = dull * again + input[frame]
+            for index in 0..<8 {
+                lines[places[index]] = next[index]
+            }
+
+            tail[frame] += echo.reduceAdd()
+        }
+
+        return dull
     }
 
     // Smears what it is given over time, as loud at every frequency.
     fn pass(_ line: Int, _ channel: Int, _ frames: Int) {
-        let (first, end) = (starts[line], starts[line + 1])
-        var place = first + places[line]
-        for frame in 0..<frames {
-            let echo = lines[place]
-            let sample = tails[channel, frame]
-            tails[channel, frame] = echo - sample
-            lines[place] = sample + echo * 0.5
-            place = place + 1 == end ? first : place + 1
-        }
+        let start = tails.start(channel)
+        ReverbEffect.pass(&lines[starts[line]..<starts[line + 1]], places[line], &tails.samples[start..<start + frames])
+        places[line] = (places[line] + frames) % (starts[line + 1] - starts[line])
+    }
 
-        places[line] = place - first
+    static fn pass(_ line: inout F32[:], _ start: Int, _ tail: inout F32[:]) {
+        var (place, frame) = (start, 0)
+        while frame < tail.count {
+            // None of a run is read again within it, so eight go at once.
+            let run = (line.count - place).min(other: tail.count - frame)
+            var index = 0
+            while index + 8 <= run {
+                let echo = SIMD<F32, 8>.load(from: line, at: place + index)
+                let sample = SIMD<F32, 8>.load(from: tail, at: frame + index)
+                tail.store(echo - sample, at: frame + index)
+                line.store(sample + echo * SIMD(repeating: 0.5), at: place + index)
+                index += 8
+            }
+
+            while index < run {
+                let (echo, sample) = (line[place + index], tail[frame + index])
+                tail[frame + index] = echo - sample
+                line[place + index] = sample + echo * 0.5
+                index += 1
+            }
+
+            frame += run
+            place = 0
+        }
     }
 
     public override fn reset() {

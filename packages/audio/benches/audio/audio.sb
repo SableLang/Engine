@@ -1,0 +1,140 @@
+module AudioBench
+
+// Against Vixen, which has no benchmark of its audio: the same was written for
+// it, at 7d70c4fcb, and run by BenchmarkDotNet's short job, in process. Its
+// means, and then this, its medians, on one M1 Max that was very busy with
+// other work. A block is 512 frames of stereo, and lasts 10.7 ms.
+//
+//                              Vixen      here
+//   64 voices                  388 µs     202 µs
+//   at another pitch           1.77 ms    494 µs
+//   placed in the world        376 µs     208 µs
+//   for headphones             3.19 ms    490 µs
+//   an update of those         268 ns     494 to 556 ns
+//   reverb                     29.3 µs    17.4 µs
+//   convolution, 2 seconds     969 µs     193 µs
+//   equalizer of 4 bands       18.0 µs    18.8 µs
+//   compressor                 10.3 µs    7.7 µs
+//   limiter, nothing too loud  4.1 µs     1.8 µs
+//   limiter, at work           4.2 µs     6.5 µs
+//   pitch vocoder              154 µs     132 to 154 µs
+//   chorus                     -          11.0 µs
+//   transform of 1,024         7.6 µs     9.1 µs
+//
+// Vixen's chorus reads past its line and throws (Rikarin/Vixen#1656).
+//
+// The limiter at work averages its gain over what it hears ahead, so that it
+// is turned down without a step; Vixen's isn't. An update does more here:
+// parameters, zones and streams. Both are far below a thousandth of a block.
+
+import Audio
+import Audio.Effects
+import Audio.Signal
+import Audio.Spatial
+import Platform.Audio
+import Platform.Audio.Null
+import Sable.Audio
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn noise(_ count: Int, _ gain: F32 = 1) -> F32[] {
+    var random: U32 = 1
+    var samples: F32[] = []
+    for _ in 0..<count {
+        random = random &* 1664525 &+ 1013904223
+        samples.append((F32(random >> 8) / 8388608 - 1) * gain)
+    }
+
+    return samples
+}
+
+@bench(arguments: ["flat", "pitched", "placed", "headphones"])
+fn mix64(_ b: Bencher, _ kind: String) {
+    let (engine, device) = playing(kind)
+    var room = F32[](repeating: 0, count: 1024)
+    b.iterate {
+        device.render(&room)
+    }
+
+    engine.close()
+}
+
+@bench(arguments: ["flat", "pitched", "placed", "headphones"])
+fn update64(_ b: Bencher, _ kind: String) {
+    let (engine, _) = playing(kind)
+    b.iterate {
+        engine.update(0.016)
+    }
+
+    engine.close()
+}
+
+fn playing(_ kind: String) -> (AudioEngine, NullAudioDevice) {
+    let device = try! NullAudioBackend().openDevice(AudioDeviceOptions(format: .stereo48k, bufferFrames: 512)) as! NullAudioDevice
+    var options = AudioEngineOptions()
+    options.limits = false
+    options.streamsInBackground = false
+    let engine = try! AudioEngine(device, options)
+    engine.usesHeadphones = kind == "headphones"
+    let clip = AudioClip(noise(48000), .mono48k)
+    for index in 0..<64 {
+        var settings = PlaybackSettings()
+        settings.loops = true
+        settings.gain = 0.01
+        settings.pitch = kind == "pitched" ? 1.1 : 1
+        if kind == "placed" || kind == "headphones" {
+            var spatial = SpatialSettings()
+            spatial.position = Vector3(F32.cos(F32(index)) * 10, 1, F32.sin(F32(index)) * 10)
+            settings.spatial = spatial
+        }
+
+        engine.play(clip, settings)
+    }
+
+    engine.update(0)
+    return (engine, device)
+}
+
+@bench(arguments: ["reverb", "convolution", "equalizer", "compressor", "limiter", "limiting", "vocoder", "chorus"])
+fn through(_ b: Bencher, _ kind: String) {
+    let unit: AudioEffect = match kind {
+        case "reverb"      => ReverbEffect()
+        case "convolution" => ConvolutionReverbEffect(AudioBuffer(samples: noise(192000), channels: 2, sampleRate: 48000))
+        case "equalizer" => EqualizerEffect([
+            EqualizerBand(.Peaking, at: 200, q: 1, gain: 3),
+            EqualizerBand(.Peaking, at: 1000, q: 1, gain: -3),
+            EqualizerBand(.Peaking, at: 4000, q: 1, gain: 2),
+            EqualizerBand(.Peaking, at: 9000, q: 1, gain: -2),
+        ])
+        case "compressor"          => CompressorEffect()
+        case "limiter", "limiting" => LimiterEffect()
+        case "vocoder"             => PitchVocoderEffect(semitones: 5)
+        default                    => ModulatedDelayEffect.chorus()
+    }
+
+    if kind == "limiting" {
+        unit.knob("CeilingDb")!.value = -12
+    }
+
+    unit.prepare(.stereo48k, maxFrames: 512)
+    let samples = noise(1024, 0.5)
+    var block = AudioBlock(channels: 2, capacity: 512)
+    b.iterate {
+        for index in 0..<1024 {
+            block.samples[index] = samples[index]
+        }
+
+        unit.process(&block, key: none)
+    }
+}
+
+@bench
+fn fourier1024(_ b: Bencher) {
+    var transform = RealFourierTransform(count: 1024)
+    let samples = noise(1024)
+    var spectrum = Complex<F32>[](repeating: .zero, count: 513)
+    b.iterate {
+        transform.forward(samples, into: &spectrum)
+    }
+}
