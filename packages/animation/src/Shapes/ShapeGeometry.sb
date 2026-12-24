@@ -1,0 +1,193 @@
+module Animation.Shapes
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// From a point to a place on a solid's surface, and from the place to where
+/// it is.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let size = ShapeDimensions.sphere(0.5)
+/// let (place, offset) = ShapeGeometry.project(.Sphere, size, Vector3(0, 0, 0.75))
+/// assert(ShapeGeometry.sample(.Sphere, size, place).position.nearEqual(Vector3(0, 0, 0.5)))
+/// // A quarter above the surface; `y` is the way out.
+/// assert(offset.nearEqual(Vector3(0, 0.25, 0), tolerance: 0.0001))
+/// ```
+public enum ShapeGeometry {
+    static const small: F32 = 0.000001
+
+    /// What a place on the surface is like.
+    public static fn sample(_ kind: ShapeKind, _ size: ShapeDimensions, _ point: SurfacePoint) -> SurfaceSample => match kind {
+        case .Box, .TaperedBox         => sampleBox(kind, size, point)
+        case .Sphere                   => sampleSphere(size, point)
+        case .Capsule, .TaperedCapsule => point.face < 0 ? sampleSide(kind, size, point) : sampleCap(size, point)
+        case .Cylinder, .Cone          => point.face < 0 ? sampleSide(kind, size, point) : sampleDisc(kind, size, point)
+    }
+
+    /// The place on the surface near a point, inside or outside, and how far
+    /// the point is from it as the surface is turned there: `y` outwards, less
+    /// than 0 for a point inside. Both together are the point exactly; that the
+    /// place is the nearest there is, holds for a box, a ball and what is
+    /// straight.
+    public static fn project(_ kind: ShapeKind, _ size: ShapeDimensions, _ local: Vector3) -> (point: SurfacePoint, offset: Vector3) {
+        let point = match kind {
+            case .Box, .TaperedBox         => projectBox(kind, size, local)
+            case .Sphere                   => around(divided(local, size.extents), -1)
+            case .Capsule, .TaperedCapsule => projectCapsule(size, local)
+            case .Cylinder, .Cone          => projectCylinder(kind, size, local)
+        }
+
+        let sample = sample(kind, size, point)
+        return (point, sample.rotation.conjugate.transform(local - sample.position))
+    }
+
+    // Of a box: the two axes of a face that are not its own, the same way
+    // round for every box.
+    @inline(always)
+    static fn axes(_ axis: Int) -> (across: Int, along: Int) => axis == 0 ? (2, 1) : axis == 1 ? (0, 2) : (0, 1)
+
+    static fn sampleBox(_ kind: ShapeKind, _ size: ShapeDimensions, _ point: SurfacePoint) -> SurfaceSample {
+        let face = point.face.max(other: 0).min(other: 5)
+        let axis = face / 2
+        let sign: F32 = face % 2 == 0 ? 1 : -1
+        let height = size.extents.y
+        let (across, along) = axes(axis)
+        let (u, v) = (point.u * 2 - 1, point.v * 2 - 1)
+        let y = axis == 1 ? sign * height : v * height
+        let extents = size.extents(kind, at: y)
+        var position = Vector3.zero
+        position[axis] = sign * extents[axis]
+        position[across] = u * extents[across]
+        position[along] = axis == 1 ? v * extents[along] : y
+
+        var normal = Vector3.zero
+        normal[axis] = sign
+        if kind == .TaperedBox && axis != 1 && height > small {
+            // The side leans, and what is out of it leans up or down.
+            normal.y = (size.extents[axis] - size.topExtents[axis]) / (2 * height)
+            normal = normal.normalized()
+        }
+
+        var tangent = Vector3.zero
+        tangent[across] = 1
+        return SurfaceSample(position: position, normal: normal, tangent: tangent)
+    }
+
+    static fn projectBox(_ kind: ShapeKind, _ size: ShapeDimensions, _ local: Vector3) -> SurfacePoint {
+        let height = size.extents.y
+        let y = local.y.maximum(-height).minimum(height)
+        let here = size.extents(kind, at: y)
+        // The face that it is furthest beyond, or nearest to from inside.
+        var axis = 0
+        var furthest = -F32.infinity
+        for one in 0..<3 {
+            let beyond = local[one].abs() - (one == 1 ? height : here[one])
+            if beyond > furthest {
+                (furthest, axis) = (beyond, one)
+            }
+        }
+
+        let isPositive = local[axis] >= 0
+        let (across, along) = axes(axis)
+        let extents = axis == 1 ? size.extents(kind, at: isPositive ? height : -height) : here
+        return SurfacePoint(face: axis * 2 + (isPositive ? 0 : 1), u: share(local[across], extents[across]), v: axis == 1 ? share(local[along], extents[along]) : share(y, height))
+    }
+
+    static fn sampleSphere(_ size: ShapeDimensions, _ point: SurfacePoint) -> SurfaceSample {
+        let direction = direction(point.u, point.v)
+        let normal = divided(direction, size.extents)
+        return SurfaceSample(position: direction * size.extents, normal: normal.lengthSquared > small ? normal.normalized() : direction, tangent: tangent(point.u) * size.extents)
+    }
+
+    // Half a ball at an end of a capsule, `v` from the lowest of it upwards.
+    static fn sampleCap(_ size: ShapeDimensions, _ point: SurfacePoint) -> SurfaceSample {
+        let isTop = point.face == 0
+        let direction = direction(point.u, isTop ? 0.5 + point.v * 0.5 : point.v * 0.5)
+        let centre = Vector3(0, isTop ? size.halfHeight : -size.halfHeight, 0)
+        return SurfaceSample(position: centre + direction * (isTop ? size.topRadius : size.radius), normal: direction, tangent: tangent(point.u))
+    }
+
+    // The flat end of a cylinder, `v` from its middle outwards.
+    static fn sampleDisc(_ kind: ShapeKind, _ size: ShapeDimensions, _ point: SurfacePoint) -> SurfaceSample {
+        let y = point.face == 0 ? size.halfHeight : -size.halfHeight
+        let outwards = radial(point.u) * (size.extents(kind, at: y).x * point.v)
+        return SurfaceSample(position: outwards + Vector3(0, y, 0), normal: Vector3(0, point.face == 0 ? 1 : -1, 0), tangent: tangent(point.u))
+    }
+
+    static fn sampleSide(_ kind: ShapeKind, _ size: ShapeDimensions, _ point: SurfacePoint) -> SurfaceSample {
+        let height = size.halfHeight
+        let y = -height + 2 * height * point.v
+        let outwards = radial(point.u)
+        let lean = height <= small ? 0 : (size.radius - size.extents(kind, at: height).x) / (2 * height)
+        return SurfaceSample(position: outwards * size.extents(kind, at: y).x + Vector3(0, y, 0), normal: Vector3(outwards.x, lean, outwards.z).normalized(), tangent: tangent(point.u))
+    }
+
+    static fn projectCapsule(_ size: ShapeDimensions, _ local: Vector3) -> SurfacePoint {
+        let height = size.halfHeight
+        if local.y > height {
+            var point = around(local - Vector3(0, height, 0), 0)
+            point.v = saturate((point.v - 0.5) * 2)
+            return point
+        }
+
+        if local.y < -height {
+            var point = around(local + Vector3(0, height, 0), 1)
+            point.v = saturate(point.v * 2)
+            return point
+        }
+
+        return SurfacePoint(u: azimuth(local), v: share(local.y, height))
+    }
+
+    static fn projectCylinder(_ kind: ShapeKind, _ size: ShapeDimensions, _ local: Vector3) -> SurfacePoint {
+        let height = size.halfHeight
+        let distance = Vector2(local.x, local.z).length
+        let y = local.y.maximum(-height).minimum(height)
+        // On or beyond an end, or inside and nearer to it than to the side.
+        let endRadius = size.extents(kind, at: local.y < 0 ? -height : height).x
+        let toEnd = height - local.y.abs()
+        if distance <= endRadius && toEnd <= (size.extents(kind, at: y).x - distance).maximum(0) {
+            return SurfacePoint(face: local.y < 0 ? 1 : 0, u: azimuth(local), v: saturate(distance / endRadius.maximum(small)))
+        }
+
+        return SurfacePoint(u: azimuth(local), v: share(y, height))
+    }
+
+    // The way out at so much of the way around.
+    static fn radial(_ u: F32) -> Vector3 => Vector3(.sin(u * 2 * .pi), 0, .cos(u * 2 * .pi))
+
+    static fn tangent(_ u: F32) -> Vector3 => Vector3(.cos(u * 2 * .pi), 0, -F32.sin(u * 2 * .pi))
+
+    // On a ball: `v` from the lowest point to the highest.
+    static fn direction(_ u: F32, _ v: F32) -> Vector3 {
+        let polar = (1 - saturate(v)) * .pi
+        return radial(u) * F32.sin(polar) + Vector3(0, .cos(polar), 0)
+    }
+
+    static fn around(_ local: Vector3, _ face: Int) -> SurfacePoint {
+        let length = local.length
+        if length <= small {
+            return SurfacePoint(face: face, u: 0, v: 1)
+        }
+
+        return SurfacePoint(face: face, u: azimuth(local), v: 1 - F32.acos((local.y / length).maximum(-1).minimum(1)) / .pi)
+    }
+
+    static fn azimuth(_ local: Vector3) -> F32 {
+        if local.x.abs() <= small && local.z.abs() <= small {
+            return 0
+        }
+
+        let turn = F32.atan2(local.x, local.z) / (2 * .pi)
+        return turn < 0 ? turn + 1 : turn
+    }
+
+    static fn share(_ value: F32, _ extent: F32) -> F32 => extent <= small ? 0.5 : saturate((value / extent + 1) * 0.5)
+
+    // Flat is 0, and not infinite.
+    static fn divided(_ value: Vector3, _ by: Vector3) -> Vector3 {
+        return Vector3(by.x.abs() <= small ? 0 : value.x / by.x, by.y.abs() <= small ? 0 : value.y / by.y, by.z.abs() <= small ? 0 : value.z / by.z)
+    }
+}
