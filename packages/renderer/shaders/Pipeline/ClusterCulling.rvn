@@ -6,268 +6,136 @@ package Renderer.Pipeline
 import Shaders.Core
 import Shaders.Geometry
 import Shaders.Shading
+import Renderer.FrameLighting
 
 // Light culling: the compute pass that makes "forward *plus*" plus.
 //
-// `ForwardPlus.rvn` has always had the light *loop*; what it did not have was anything culling the
-// list it loops over, so every fragment paid for every light in the scene. This is the pass that fixes
-// that: one invocation per cluster, testing every light's bounding volume against the cluster's
-// view-space box and writing the survivors' indices where the fragment can find them.
+// One invocation per cluster of the view, testing every light's reach against the cluster's box and
+// writing a bit for each that touches it, so that a fragment looks only at the lights that reach it.
 //
-// **A cluster grid rather than screen tiles**, which is one extra dimension for one specific problem.
-// A tiled culler bins in 2D, so a tile containing both a nearby wall and distant sky gets a list long
-// enough for both and every fragment in it pays — the classic depth-discontinuity worst case. Slicing
-// depth as well bounds that: a fragment only reads lights that reach *its* slab.
+// **A cluster grid rather than screen tiles.** A tile holding both a nearby wall and distant sky gets
+// the lights of both, and every fragment in it pays. Slicing depth as well bounds that.
 //
-// **The slices are exponential, not linear.** A linear split spends most of its slices on distance
-// nobody has geometry in; `near * (far/near)^(k/n)` gives every slice the same ratio of depths, which
-// matches how perspective actually distributes what a camera sees. It is also invertible in closed
-// form, which is what lets a fragment find its own slice with a `log` instead of a search.
+// **The slices are exponential.** A linear split spends most of them on distance nobody has geometry
+// in; `near * (far/near)^(k/n)` gives every slice the same ratio of depths, which is how perspective
+// distributes what a camera sees, and a fragment finds its own with a `log` instead of a search.
 //
-// **No atomics, and none needed** — which is the whole reason the pass is shaped this way. The usual
-// formulation has every thread append to one shared list and compact it, which needs an atomic
-// counter Raven does not have. Giving each cluster a fixed slice of the output buffer that only one
-// invocation ever writes removes the sharing instead of synchronising it. The price is a capacity per
-// cluster rather than a global budget, and overflow is dropped silently — see `Capacity`.
+// **No atomics.** Each cluster's words are written by the one invocation that has the cluster.
 
-/// The cluster grid's shape, and the arithmetic for finding a cluster in it.
-///
-/// Constants rather than `[Permutation]` keys, and the reason is a language one worth knowing: these
-/// size the `indices` array *inside a struct*, and a struct's shape cannot depend on a shader's
-/// permutation — the type would differ per variant while the host binds one buffer. `MaxLights` in
-/// `ForwardPlus` is a permutation because it sizes a *binding*, which is a per-variant thing.
-/// Anything both a shader and a host must agree on the byte layout of belongs here instead.
-struct ClusterGrid {
-    const val TilesX = 16
-    const val TilesY = 9
-    const val Slices = 24
-
-    /// How many lights one cluster can hold.
-    ///
-    /// The cost of having no atomic: 32 is a budget, not a bound on the scene. A cluster that would
-    /// have held more drops the rest, which shows as lights winking out in the densest part of a
-    /// scene rather than as a crash — the same failure a global budget has, localised. Raising it
-    /// costs 4 bytes per cluster per entry, which at this grid size is 13 KB.
-    const val Capacity = 32
-
-    const val Count = TilesX * TilesY * Slices
-
-    /// The flat index of a cluster, which is also its slot in the output buffer.
-    ///
-    /// x fastest, then y, then z: two fragments in neighbouring tiles at the same depth land in
-    /// adjacent slots, which is the access pattern a fragment wave actually has.
-    static func Index(x: int, y: int, slice: int): int => x + y * TilesX + slice * TilesX * TilesY
-
-    /// The view-space depth at which slice `k` begins.
-    static func SliceDepth(slice: int, near: float, far: float): float {
-        return near * pow(far / near, float(slice) / float(Slices))
-    }
-
-    /// Which slice a view-space depth falls in — the inverse of `SliceDepth`, clamped to the grid.
-    ///
-    /// Clamped rather than left to run off the end because a fragment *can* be outside: geometry in
-    /// front of the near plane is clipped, but a fragment exactly on the far plane rounds to `Slices`
-    /// and would read the cluster after the last one.
-    static func SliceOf(viewDepth: float, near: float, far: float): int {
-        val ratio = log(max(viewDepth, near) / near) / max(log(far / near), Const.Epsilon)
-        return clamp(int(ratio * float(Slices)), 0, Slices - 1)
-    }
-
-    /// How far in front of the camera a view-space position is.
-    ///
-    /// **Negated, and stated once so it can only be wrong once.** The engine's view space is
-    /// right-handed — `Matrix4x4.LookAt` puts the camera looking down −Z — so a visible fragment's
-    /// `z` is negative, while every depth in this grid is a positive distance. `SliceDepth` and
-    /// `SliceOf` speak in distances and the boxes are built from them; this is the one place the two
-    /// conventions meet.
-    static func DepthOf(positionVS: float3): float => -positionVS.z
-
-    /// The grid UV a view-space position projects to, inverting `ClusterGrid.Ray`.
-    ///
-    /// Deliberately the inverse of the helper the culling pass builds its corners with, rather than a
-    /// projection-matrix multiply that would compute the same number a second way. Two derivations of
-    /// one quantity is how a fragment ends up reading a cluster the culler filled for somewhere else.
-    /// ⚠ Written out rather than taken from `Transform.NdcToUv`, and `Ray` below is written out for
-    /// the same reason. This grid's "uv" is not a texture coordinate — nothing samples an image with
-    /// it — so it needs no y flip; what it needs is to be the exact inverse of the ray `Bounds` builds
-    /// its corners from. Routing one of the pair through the screen-space helper and not the other
-    /// puts a fragment in the tile whose bounds were culled for the opposite side of the frustum,
-    /// which reads as lights that work in one half of the screen and vanish in the other.
-    static func UvOf(positionVS: float3, tanHalfFov: float2): float2 {
-        val depth = max(DepthOf(positionVS), Const.Epsilon)
-        val ndc = float2(positionVS.x / (depth * tanHalfFov.x), positionVS.y / (depth * tanHalfFov.y))
-        return ndc * 0.5f + 0.5f
-    }
-
-    /// The view-space ray through a point on the grid — `UvOf`'s inverse, in this grid's own terms.
-    static func Ray(uv: float2, tanHalfFov: float2): float3 {
-        val ndc = uv * 2f - 1f
-        return float3(ndc.x * tanHalfFov.x, ndc.y * tanHalfFov.y, -1f)
-    }
-
-    /// The cluster a shaded fragment belongs to, from its view-space position.
-    static func Of(positionVS: float3, tanHalfFov: float2, near: float, far: float): int {
-        val uv = saturate(UvOf(positionVS, tanHalfFov))
-        val x = clamp(int(uv.x * float(TilesX)), 0, TilesX - 1)
-        val y = clamp(int(uv.y * float(TilesY)), 0, TilesY - 1)
-        return Index(x, y, SliceOf(DepthOf(positionVS), near, far))
-    }
-}
-
-/// One cluster's light list, as the culling pass writes it and a shading pass reads it.
-///
-/// A count beside the indices rather than a sentinel value, because a shading pass wants to leave the
-/// loop rather than test every entry — and `0` is a perfectly good light index, so there is no value
-/// free to mean "no more".
-struct ClusterLights {
-    var count: uint
-    var indices: uint[ClusterGrid.Capacity]
-}
-
-/// A cluster's bounds in view space, which is the space the test is cheapest in.
-///
-/// View space rather than world: the frustum is axis-aligned there, so a cluster is an axis-aligned
-/// box and the sphere test is three `clamp`s. In world space every cluster would be an oriented box
-/// and the same test would need the camera's basis per light per cluster.
+/// Bounds of one cluster in view space.
 struct ClusterBounds {
     var minimum: float3
     var maximum: float3
 }
 
 shader ClusterCulling {
-    /// Every light in the scene, before culling. The host's element count is the scene's light budget.
+    /// The frame's lights, the sun not among them.
     var lights: Buffer<PunctualLight>
 
-    /// One list per cluster, indexed by `ClusterGrid.Index`. Written here, read by `ForwardPlus`.
-    var clusters: RWBuffer<ClusterLights>
+    /// `lightWords` words for each cluster, x fastest, then y, then the slice.
+    var clusters: RWBuffer<uint>
 
-    /// Half-angle tangents of the camera's field of view — the same pair `ForwardPlus` is given, so
-    /// the grid the culler fills is the grid the fragment looks itself up in.
+    /// Half the view's extent at a distance of one.
     var tanHalfFov: float2 = float2(1f, 0.5625f)
 
     var nearPlane: float = 0.1f
     var farPlane: float = 1000f
 
-    /// The camera's view matrix, for putting a world-space light into the space the boxes are in.
     var view: mat4
 
-    /// How many entries of `lights` are live this frame. The rest of the buffer is stale.
     var lightCount: int = 0
+    var lightWords: int = 1
 
-    /// Which entry of `lights` this frame's own are at, which is added to every index this pass reads
-    /// and every index it writes.
-    ///
-    /// `lights` is a ring: one region per frame in flight, because a region the device is still
-    /// reading cannot be rewritten. The whole buffer is bound — a storage binding carries a handle and
-    /// has nowhere to put an offset — so the region has to be part of the number, exactly as
-    /// `ClusteredShading.objectBase` and `transformBase` are. Left at zero on a frame that landed in
-    /// region one, this pass culls the lights *another* frame is writing and hands `ForwardPlus` a
-    /// list one to three frames stale: invisible standing still, wrong precisely while anything moves.
-    ///
-    /// ⚠ It is folded in *here* rather than in the shading pass, and that is what keeps the two in
-    /// step. A cluster's entry is therefore an index into the whole buffer, so `ForwardPlus` reads
-    /// `lightBuffer[index]` unchanged and cannot disagree with the culler about which frame's lights
-    /// those were. `ForwardLightingRenderFeature.SceneLightBase` is the number.
-    ///
-    /// Zero is the honest default: a project whose light buffer is not a ring — one uploaded once and
-    /// left alone — wants exactly this pass as it was.
-    var lightBase: int = 0
-
-    /// One invocation per cluster.
-    ///
-    /// 4×4×4 rather than a flat 64: the three dispatch dimensions map straight onto the grid's, so an
-    /// invocation's cluster is its thread id and there is no index arithmetic to get wrong. The grid
-    /// is not a multiple of 4 in y, so the tail invocations have no cluster — the same bounds test
-    /// `ParticleUpdate` needs, and for the same reason.
     [ComputeShader(4, 4, 4)]
     func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
         val x = int(id.x)
         val y = int(id.y)
         val slice = int(id.z)
 
-        if (x >= ClusterGrid.TilesX || y >= ClusterGrid.TilesY || slice >= ClusterGrid.Slices) {
+        // Nine rows are three groups of four, so the last group has invocations past the grid.
+        if (x >= FrameClusters.TilesX || y >= FrameClusters.TilesY || slice >= FrameClusters.Slices) {
             return
         }
 
         val bounds = Bounds(x, y, slice)
+        val first = (x + y * FrameClusters.TilesX + slice * FrameClusters.TilesX * FrameClusters.TilesY) * lightWords
 
-        var list: ClusterLights
-        list.count = 0u
-
-        for (i in 0 .. 1023) {
-            val entry = lightBase + i
-
-            if (i >= lightCount || entry >= lights.Length || list.count >= uint(ClusterGrid.Capacity)) {
+        for (word in 0 .. FrameClusters.MaxWords - 1) {
+            if (word >= lightWords) {
                 break
             }
 
-            // The absolute entry both here and in what is written: `lightCount` counts this frame's
-            // lights and `lightBase` says where they are, so the loop counter is relative and
-            // everything that touches the buffer is not. See `lightBase`.
-            if (Touches(lights[entry], bounds)) {
-                list.indices[int(list.count)] = uint(entry)
-                list.count = list.count + 1u
-            }
-        }
+            var bits = 0u
 
-        // Every entry beyond the count is left as whatever the struct was initialised with, which a
-        // reader never looks at. Zeroing them would be 32 stores per cluster to make a debugger's
-        // view tidier.
-        clusters[ClusterGrid.Index(x, y, slice)] = list
+            for (bit in 0 .. 31) {
+                val index = word * 32 + bit
+
+                if (index >= lightCount) {
+                    break
+                }
+
+                if (Touches(lights[index], bounds)) {
+                    bits = bits | (1u << bit)
+                }
+            }
+
+            clusters[first + word] = bits
+        }
     }
 
-    /// The view-space box a cluster occupies.
-    ///
-    /// The eight corners of the wedge — four tile corners at each of the slab's two depths — reduced
-    /// to their min and max. The box is larger than the wedge, which costs a few false positives at
-    /// the corners and never a false negative, and a false negative is a light that vanishes.
-    ///
-    /// The corners come out with negative `z`, because `ClusterGrid.Ray` points down −Z and the
-    /// slab's depths are positive distances along it. That is the same space `Touches` transforms a
-    /// light into, which is the whole requirement: the component-wise min and max do not care about
-    /// the sign, but the two sides agreeing does.
+    /// The box around a cluster, which is a piece of a pyramid: the four rays through its corners, at
+    /// its two depths.
     func Bounds(x: int, y: int, slice: int): ClusterBounds {
-        val uvMin = float2(float(x) / float(ClusterGrid.TilesX), float(y) / float(ClusterGrid.TilesY))
-        val uvMax = float2(float(x + 1) / float(ClusterGrid.TilesX), float(y + 1) / float(ClusterGrid.TilesY))
+        val uvMin = float2(float(x) / float(FrameClusters.TilesX), float(y) / float(FrameClusters.TilesY))
+        val uvMax = float2(float(x + 1) / float(FrameClusters.TilesX), float(y + 1) / float(FrameClusters.TilesY))
 
-        val near = ClusterGrid.SliceDepth(slice, nearPlane, farPlane)
-        val far = ClusterGrid.SliceDepth(slice + 1, nearPlane, farPlane)
+        val near = FrameClusters.SliceDepth(slice, nearPlane, farPlane)
+        val far = FrameClusters.SliceDepth(slice + 1, nearPlane, farPlane)
 
-        val a = ClusterGrid.Ray(uvMin, tanHalfFov)
-        val b = ClusterGrid.Ray(float2(uvMax.x, uvMin.y), tanHalfFov)
-        val c = ClusterGrid.Ray(float2(uvMin.x, uvMax.y), tanHalfFov)
-        val d = ClusterGrid.Ray(uvMax, tanHalfFov)
+        // The rays are at a distance of one, so the corners of opposite sides bound all four.
+        val low = FrameClusters.Ray(uvMin, tanHalfFov)
+        val high = FrameClusters.Ray(uvMax, tanHalfFov)
 
         var bounds: ClusterBounds
-        bounds.minimum = min(min(a * near, b * near), min(c * near, d * near))
-        bounds.maximum = max(max(a * near, b * near), max(c * near, d * near))
-
-        bounds.minimum = min(bounds.minimum, min(min(a * far, b * far), min(c * far, d * far)))
-        bounds.maximum = max(bounds.maximum, max(max(a * far, b * far), max(c * far, d * far)))
+        bounds.minimum = min(min(low * near, high * near), min(low * far, high * far))
+        bounds.maximum = max(max(low * near, high * near), max(low * far, high * far))
         return bounds
     }
 
-    /// Whether a light reaches anywhere inside a cluster.
-    ///
-    /// A directional light is in every cluster by definition — it has no position to be far from — so
-    /// it short-circuits rather than being tested against a box it would always pass. A spot light is
-    /// tested as the sphere it is bounded by, which over-includes near the cone's apex; the cone test
-    /// costs more per cluster than the extra lights cost per fragment at this grid size.
+    /// Whether a light may reach into a cluster. It may say so where none does, never the reverse.
     func Touches(light: PunctualLight, bounds: ClusterBounds): bool {
+        // A second sun, or the moon, is everywhere.
         if (light.kind == LightKind.Directional) {
             return true
         }
 
-        val center = Math.TransformPoint(view, light.position)
-        val closest = clamp(center, bounds.minimum, bounds.maximum)
-        val offset = center - closest
+        val position = Math.TransformPoint(view, light.position)
+        val closest = clamp(position, bounds.minimum, bounds.maximum)
+        val offset = position - closest
 
-        // The sphere is the light's range, widened by everything that puts its *surface* further out
-        // than its centre: a sphere or tube radius, and half a tube's length or half a rectangle's
-        // width. A shaped light whose centre is out of range still reaches in from its end, and a
-        // cluster that missed it would go dark along one edge of the screen — the failure that made
-        // the radius term necessary in the first place, one shape further on.
+        // A light's reach is measured from its nearest point, which its shape moves outwards.
         val reach = light.range + light.radius + light.halfLength
-        return dot(offset, offset) <= reach * reach
+
+        if (dot(offset, offset) > reach * reach) {
+            return false
+        }
+
+        if (light.kind != LightKind.Spot && light.kind != LightKind.Rect) {
+            return true
+        }
+
+        // The cluster as a sphere, against the cone or the half of space the light shines into.
+        val center = (bounds.minimum + bounds.maximum) * 0.5f
+        val size = length(bounds.maximum - center) + light.radius
+        val toCenter = center - position
+        val along = dot(toCenter, Math.TransformDirection(view, light.direction))
+
+        if (light.kind == LightKind.Rect) {
+            return along >= -(size + light.halfLength)
+        }
+
+        val aside = sqrt(max(dot(toCenter, toCenter) - along * along, 0f))
+        val sinOuter = sqrt(saturate(1f - light.cosOuter * light.cosOuter))
+        return light.cosOuter * aside - along * sinOuter <= size && along >= -size
     }
 }

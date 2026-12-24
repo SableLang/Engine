@@ -1,0 +1,119 @@
+module Rendering.Lights
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+
+/// The lights of a scene, and those of them a frame has.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let scene = SceneLights()
+/// scene.lights = [.directional(Vector3(0, -1, 0), intensity: 100_000), .point(.zero, range: 5)]
+/// assert(scene.sun?.intensity == 100_000)
+/// ```
+public final class SceneLights {
+    /// The most lights a frame has besides the sun. Of more, those that are the
+    /// least bright to the camera are left out.
+    public static const capacity = ClusterGrid.maximumWords * 32
+
+    /// Every light. The program sets them, in each frame or when one changes.
+    public var lights: RenderLight[] = []
+
+    /// Which of `lights` the frame has, in the order the shaders have them.
+    public private(set) var selected: Int[] = []
+
+    /// How many the camera may see the light of and are left out.
+    public private(set) var droppedCount: Int = 0
+
+    /// By place in `selected`, the first of its places among the shadows.
+    var shadowTiles: Int?[] = []
+
+    var records: PunctualLight[] = []
+    var buffer: UploadBuffer<PunctualLight>? = none
+
+    public init() { }
+
+    /// The brightest light from a direction.
+    public var sun: RenderLight? => sunIndex.map { lights[$0] }
+
+    /// Its place in `lights`.
+    public var sunIndex: Int? {
+        get {
+            var found: Int? = none
+            var brightest: F32 = 0
+            for (index, light) in lights.enumerated() where light.kind == .Directional {
+                let luminance = Photometry.luminance(light.radiance)
+                if found == none || luminance > brightest {
+                    (found, brightest) = (index, luminance)
+                }
+            }
+
+            return found
+        }
+    }
+
+    /// How many words each cluster has.
+    public var words: Int => ClusterGrid.words(for: selected.count)
+
+    /// What the shaders read of the lights the frame has.
+    public var sent: PunctualLight[:] => records[0...]
+
+    /// Finds the lights whose light the view may see. None has a shadow yet.
+    public fn select(for view: RenderView) {
+        selected.removeAll(keepingCapacity: true)
+        shadowTiles.removeAll(keepingCapacity: true)
+        droppedCount = 0
+        let sun = sunIndex
+        for (index, light) in lights.enumerated() where index != sun && reaches(light, view) {
+            selected.append(index)
+        }
+
+        if selected.count > SceneLights.capacity {
+            droppedCount = selected.count - SceneLights.capacity
+            let scored = selected.map { (index: $0, score: score(lights[$0], from: view.position)) }.sorted { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
+            // In the scene's order, so that a frame like the last one is the same.
+            selected = scored[..<SceneLights.capacity].map { $0.index }.sorted()
+        }
+
+        shadowTiles = Int?[](repeating: none, count: selected.count)
+    }
+
+    fn reaches(_ light: RenderLight, _ view: RenderView) -> Bool {
+        if light.kind == .Directional {
+            return light.intensity > 0
+        }
+
+        return light.range > 0 && light.intensity > 0 && view.frustum.intersects(light.bounds)
+    }
+
+    // How bright it is to the camera, more or less.
+    fn score(_ light: RenderLight, from position: Vector3) -> F32 {
+        if light.kind == .Directional {
+            return .infinity
+        }
+
+        let distance = (light.position.distance(to: position) - light.range).max(other: 0)
+        return Photometry.luminance(light.radiance) / (distance * distance + 1)
+    }
+
+    // Sends them. A shader is bound something even where there is no light.
+    fn upload(to device: any GraphicsDevice) throws(GraphicsError) -> UploadBuffer<PunctualLight> {
+        let buffer = buffer ?? UploadBuffer(device, "Lights")
+        self.buffer = buffer
+        records.removeAll(keepingCapacity: true)
+        for (place, index) in selected.enumerated() {
+            records.append(lights[index].record(shadowTile: shadowTiles[place]))
+        }
+
+        buffer.begin()
+        _ = buffer.add(records[0...])
+        if records.isEmpty {
+            _ = buffer.add(RenderLight(kind: .Point).record())
+        }
+
+        try buffer.upload()
+        return buffer
+    }
+}

@@ -1,0 +1,92 @@
+module TestShaders
+
+// The shaders of the packages through Raven, so that what the host sets is
+// held to the names and the places a shader really has.
+
+import Raven.Artefacts
+import Raven.Binding
+import Raven.CodeGen.Targets
+import Raven.IR
+import Raven.Lowering
+import Raven.Parsing
+import Raven.Reflection
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Syntax
+import Sable.Testing
+import Shaders
+import Shaders.Raven
+import Shaders.Translation
+
+struct Source {
+    let text: String
+    let package: String
+    let imports: String[]
+}
+
+fn sources() throws -> Source[] {
+    var found: Source[] = []
+    for folder in ["packages/shaders/shaders", "packages/renderer/shaders"] {
+        for try entry in try Directory.walk(folder) where entry.isFile {
+            let text = try File.read(entry.path)
+            let lines = text.split("\n").map { $0.trimmed().toString() }
+            let package = lines.first(where: { $0.hasPrefix("package ") })?.replacing("package ", with: "") ?? ""
+            found.append(Source(text: text, package: package, imports: lines.filter { $0.hasPrefix("import ") }.map { $0.replacing("import ", with: "") }))
+        }
+    }
+
+    return found
+}
+
+// What was compiled, each once. A `let` would be compiled as the program starts,
+// and a test of a trap starts it again.
+let made: Mutex<[String: EffectData]> = Mutex([:])
+
+/// A shader of `package` as a renderer is given it. The package's other shaders
+/// are compiled too, so what they need to be given is as well.
+public fn compiledShader(_ name: String, in package: String, defines: String[] = [], composes: String[] = shadingSlots) -> EffectData {
+    return made.withLock { made in
+        let id = "\(package).\(name) \(defines) \(composes)"
+        if let found = made[id] {
+            return found
+        }
+
+        let compiled = compile(name, in: package, defines, composes)
+        made[id] = compiled
+        return compiled
+    }
+}
+
+fn compile(_ name: String, in package: String, _ defines: String[], _ composes: String[]) -> EffectData {
+    let all = try! sources()
+    var reached = Set<String>()
+    var ahead = [package]
+    while let next = ahead.popLast() {
+        if reached.insert(next) {
+            for one in all where one.package == next {
+                ahead.append(contentsOf: one.imports)
+            }
+        }
+    }
+
+    let used = all.filter { reached.contains($0.package) }
+    let values = PermutationValues.parse(defines)
+    let compilation = Compilation.create("Test", values, .parse(composes), used.map { RavenSyntaxTree.parse($0.text, path: $0.package) })
+    let errors = compilation.getDiagnostics().filter { $0.isError }
+    require(errors.isEmpty, "\(errors)")
+    let bag = DiagnosticBag()
+    let lowered = Lowerer.lower(compilation, bag)
+    let shader = require(lowered.shaders.first(where: { $0.name == name }))
+    let units = TargetBackends.create("spirv")!.generate(lowered, bag)
+    require(!bag.toArray().contains(where: { $0.isError }))
+    let reflection = ReflectionBuilder.describe(shader, compilation.usedPermutationKeys)
+    let bytes = CompiledEffectWriter.write(.create(name, "spirv", units, reflection, values, used.map { $0.text }, compositions: shader.compositions))
+    return try! EffectTranslator.translate(try! RavenEffect.read(bytes))
+}
+
+/// What a shading pass has to be given.
+public let shadingSlots: String[] = [
+    "surface=MetalRoughnessSurface", "shading=StandardShading", "first=IdentitySurface", "second=IdentitySurface", "third=IdentitySurface",
+    "fourth=IdentitySurface", "fifth=IdentitySurface", "sixth=IdentitySurface", "seventh=IdentitySurface", "eighth=IdentitySurface",
+]

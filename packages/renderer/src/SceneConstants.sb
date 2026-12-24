@@ -5,7 +5,8 @@ import Shaders
 
 /// What every shader reads of the scene, bound for the whole frame: the light,
 /// the shadows, the buffers of records. Whoever has one of them sets it here
-/// by the shader's name for it, and each shader is given what it declares.
+/// under `Scene` by the name shaders have for it, and each shader is given what
+/// it declares. What is set under a shader's own name is for that one alone.
 ///
 /// ```sable
 /// import Platform.Graphics
@@ -14,10 +15,13 @@ import Shaders
 ///
 /// let device = NullDevice()
 /// let scene = SceneConstants(device, DescriptorAllocator(device))
-/// scene.parameters.set(ParameterKey<F32>("Sky.brightness"), 2)
+/// scene.parameters.set(ParameterKey<F32>("Scene.ambientIntensity"), 2)
 /// assert(scene.missing.isEmpty)
 /// ```
 public final class SceneConstants {
+    /// The name in place of a shader's.
+    public static let shader: String = "Scene"
+
     let device: any GraphicsDevice
     let descriptors: DescriptorAllocator
 
@@ -27,6 +31,13 @@ public final class SceneConstants {
 
     public let parameters: ParameterCollection = ParameterCollection()
     public let resources: ResourceParameters = ResourceParameters()
+
+    /// What the pass that is recorded was given by the nodes before it, which
+    /// is looked at first (`CompositorFrame.publish`).
+    let published: ResourceParameters = ResourceParameters()
+
+    // The sets of this frame, and what they were made of.
+    var bound: [VariantIdentity: BoundScene] = [:]
 
     /// What was set for no name of a shader, by the shader: it is drawn with
     /// no scene, so that a program is to look here.
@@ -44,27 +55,74 @@ public final class SceneConstants {
     /// that reads nothing of it, and for one that something is missing for.
     @discardable
     public fn bind(_ commands: any CommandList, for variant: Effect) throws -> Bool {
-        let shader = variant.key.shaderName
         if !variant.data.bindings.contains(where: { $0.slot == .PerFrame }) {
             return false
         }
 
-        var filled: DescriptorWrite? = none
-        if variant.block(in: .PerFrame) != none {
-            let id = VariantIdentity(variant: variant)
-            let own = constants[id] ?? EffectConstants(device, "Scene.\(shader)")
-            constants[id] = own
-            filled = try own.update(variant, in: .PerFrame, parameters)
+        let id = VariantIdentity(variant: variant)
+        let versions = SceneVersions(parameters: parameters.version, resources: resources.version, published: published.version)
+        if let made = bound[id], made.versions == versions {
+            commands.bindDescriptorSet(.PerFrame, made.set, dynamicOffsets: [])
+            writeCount += 1
+            return true
         }
 
-        let set = ResourceSet(variant, .PerFrame, resources, constants: filled)
+        let shader = variant.key.shaderName
+        var filled: DescriptorWrite? = none
+        if variant.block(in: .PerFrame) != none {
+            let own = constants[id] ?? EffectConstants(device, "Scene.\(shader)")
+            constants[id] = own
+            filled = try own.update(variant, in: .PerFrame, parameters, writtenFor: SceneConstants.shader)
+        }
+
+        let set = ResourceSet(variant, .PerFrame, published, fallback: resources, writtenFor: SceneConstants.shader, constants: filled)
         missing[shader] = set.missing.isEmpty ? none : set.missing
         if !set.isComplete {
             return false
         }
 
-        commands.bindDescriptorSet(.PerFrame, try descriptors.allocate(variant.setLayouts[DescriptorSetSlot.PerFrame as Int], set.writes[0...]), dynamicOffsets: [])
+        let made = try descriptors.allocate(variant.setLayouts[DescriptorSetSlot.PerFrame as Int], set.writes[0...])
+        bound[id] = BoundScene(set: made, versions: versions)
+        commands.bindDescriptorSet(.PerFrame, made, dynamicOffsets: [])
         writeCount += 1
         return true
     }
+
+    // Gives a pass what was published before it.
+    fn publish(_ textures: (key: ParameterKey<TextureViewHandle>, value: TextureViewHandle)[], _ buffers: (key: ParameterKey<BufferHandle>, value: BufferHandle)[]) {
+        if published.count > textures.count + buffers.count {
+            published.clear()
+        }
+
+        for one in textures {
+            published.set(one.key, one.value)
+        }
+
+        for one in buffers {
+            published.set(one.key, one.value)
+        }
+
+        if published.count > textures.count + buffers.count {
+            // Something was there that this pass has not.
+            published.clear()
+            publish(textures, buffers)
+        }
+    }
+
+    // The sets of the last frame are no more.
+    fn beginFrame() {
+        bound.removeAll(keepingCapacity: true)
+    }
+}
+
+struct BoundScene {
+    let set: DescriptorSetHandle
+    let versions: SceneVersions
+}
+
+@derive(Equatable)
+struct SceneVersions {
+    let parameters: Int
+    let resources: Int
+    let published: Int
 }

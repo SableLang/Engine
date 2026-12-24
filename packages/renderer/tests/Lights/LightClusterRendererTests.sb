@@ -1,0 +1,144 @@
+module LightClusterRendererTests
+
+// With the shaders as they are, compiled: what the host sets is what they read.
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Lights
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+import TestShaders
+import Textures.Environment
+
+enum Compiled {
+    static var culling: EffectData => compiledShader("ClusterCulling", in: "Renderer.Pipeline")
+    static var forward: EffectData => compiledShader("ForwardPlus", in: "Renderer.Pipeline")
+}
+
+// The numbers of a set that are no buffer's.
+fn constants(_ shader: EffectData, _ slot: DescriptorSetSlot) -> EffectValue[] {
+    let block = shader.bindings.first(where: { $0.slot == slot && $0.kind == .UniformBuffer })!
+    return shader.values.filter { $0.slot == slot && $0.binding == block.binding }
+}
+
+// A frame that finds the clusters and has one pass, in which a surface of the
+// real shader is bound the scene.
+final class Lit {
+    let frame: TestFrame
+    let lighting: SceneLighting = SceneLighting()
+    let clusters: LightClusterRenderer
+    let surface: Effect
+    let compositor: GraphicsCompositor
+    var wasBound: Bool = false
+
+    init(culled: Bool = true) throws {
+        frame = try TestFrame([], culled ? [Compiled.culling] : [])
+        frame.view.camera = RenderCamera(forward: Vector3(0, 0, 1))
+        surface = try frame.resources.effects.loader.load(Compiled.forward)
+        clusters = LightClusterRenderer(frame.resources, lighting, frame.view)
+        compositor = frame.compositor()
+        compositor.imports["Colour"] = try frame.imported("Colour")
+        // What a feature of the meshes gives.
+        let transforms = try frame.device.createBuffer(BufferDescription(size: 256, usage: .Storage))
+        frame.resources.scene.resources.set(ParameterKey("Scene.transforms"), transforms)
+        let bind = DelegateSceneRenderer(recording: [unowned self] { _, context in self.wasBound = try context.resources.scene.bind(context.commands, for: self.surface) })
+        compositor.game = SceneRendererSequence([clusters, frame.pass("Main", ["Colour"], bind)])
+    }
+
+    var scene: SceneConstants => frame.resources.scene
+
+    fn draw() throws {
+        frame.device.recorder!.clear()
+        wasBound = false
+        try frame.draw(compositor)
+    }
+}
+
+@test
+fn aSceneWithNoLightIsBoundWhole() throws {
+    let lit = try Lit()
+    try lit.draw()
+    expect(lit.wasBound && lit.scene.missing.isEmpty, "\(lit.scene.missing)")
+    expect(lit.clusters.degraded == none)
+    let dispatched = commands(lit.frame.device, .Dispatch)
+    expect(dispatched.count == 1 && [dispatched[0].a, dispatched[0].b, dispatched[0].c] == [4, 3, 6])
+    expect(lit.scene.parameters.get(SceneKeys.lightColour) == .zero && lit.scene.parameters.get(SceneKeys.ambientIntensity) == 0)
+}
+
+@test
+fn everyNumberOfTheSceneIsSetByItsName() throws {
+    let lit = try Lit()
+    let device = lit.frame.device
+    lit.lighting.environment = try EnvironmentLight(device, CubeImage(size: 2, .one), samples: 4)
+    var hall = ReflectionProbe(at: Vector3(0, 0, 10), radius: 5)
+    hall.reflections = try UploadedTexture(device, CubeImage(size: 2).texture(), "Hall")
+    lit.lighting.probes = ReflectionProbe[](repeating: hall, count: 8)
+    try lit.draw()
+    let given = Set(lit.scene.parameters.keys.map { $0.name })
+    // Shadows are a node's own, and where an object is a mesh's.
+    let others = ["cascades", "shadow", "transformBase"]
+    let unset = constants(Compiled.forward, .PerFrame).map { $0.name.replacing("ForwardPlus.", with: "") }.filter { name in
+        !others.contains(where: { name.hasPrefix($0) }) && !given.contains("Scene.\(name)")
+    }
+
+    expect(unset.isEmpty, "\(unset)")
+    expect(constants(Compiled.culling, .PerMaterial).map { $0.name.replacing("ClusterCulling.", with: "") } == ["tanHalfFov", "nearPlane", "farPlane", "view", "lightCount", "lightWords"])
+}
+
+@test
+fn aLightsRecordIsWhereTheShaderReadsIt() {
+    let places = Compiled.culling.values.filter { $0.name.hasPrefix("ClusterCulling.lights.") }.map { $0.offset }
+    expect(places == [0, 12, 16, 28, 32, 44, 48, 52, 56, 60, 64, 76])
+    var light = RenderLight(kind: .Tube, position: Vector3(1, 2, 3), range: 4, tangent: .unitY, halfLength: 5).record(shadowTile: 7)
+    light.cosOuter = 6
+    let bytes = [light].bytes
+    fn number(_ offset: Int) -> F32 => .read(from: bytes, at: offset)
+    expect(number(0) == 1 && number(12) == 3 && number(28) == 4 && number(52) == 6 && number(56) == 7 && number(68) == 1 && number(76) == 5)
+}
+
+@test
+fn texturesAreSentOnce() throws {
+    let lit = try Lit()
+    lit.lighting.environment = try EnvironmentLight(lit.frame.device, CubeImage(size: 4, .one), samples: 4)
+    try lit.draw()
+    // No light and no shadow, and three levels of the sky.
+    expect(commands(lit.frame.device, .CopyBufferToTexture).count == 6 + 1 + 18)
+    expect(lit.scene.parameters.get(SceneKeys.environmentMipCount) == 3)
+    try lit.draw()
+    expect(commands(lit.frame.device, .CopyBufferToTexture).isEmpty && lit.wasBound)
+}
+
+@test
+fn theClustersGrowWithTheLights() throws {
+    let lit = try Lit()
+    lit.lighting.lights.lights = RenderLight[](repeating: .point(Vector3(0, 0, 10), range: 3), count: 33)
+    lit.lighting.lights.lights.append(.directional(Vector3(0, -1, 0), intensity: 3))
+    try lit.draw()
+    expect(lit.wasBound && lit.scene.parameters.get(SceneKeys.lightWords) == 2)
+    expect(lit.scene.parameters.get(SceneKeys.lightColour) == Vector3(3, 3, 3))
+    expect(lit.lighting.lights.sent.count == 33)
+    let written = lit.frame.device.recordedWrites!.filter { $0.kind == .StorageBuffer }
+    expect(written.contains(where: { $0.size == 33 * 80 }))
+}
+
+@test
+fn withoutItsShaderThereIsStillTheSun() throws {
+    let lit = try Lit(culled: false)
+    lit.lighting.lights.lights = [.directional(Vector3(0, -1, 0)), .point(Vector3(0, 0, 10), range: 3)]
+    try lit.draw()
+    expect(lit.clusters.degraded?.contains("ClusterCulling") == true)
+    expect(lit.wasBound && lit.scene.parameters.get(SceneKeys.lightWords) == 1 && lit.scene.parameters.get(SceneKeys.lightColour) == .one)
+}
+
+@test
+fn aViewWithNoCameraIsLeftDark() throws {
+    let lit = try Lit()
+    lit.frame.view.camera = none
+    try lit.draw()
+    expect(lit.clusters.degraded == "the view 'camera' has no camera, so that nothing is lit")
+    expect(commands(lit.frame.device, .Dispatch).isEmpty && !lit.wasBound)
+}

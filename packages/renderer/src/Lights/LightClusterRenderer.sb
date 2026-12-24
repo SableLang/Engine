@@ -1,0 +1,104 @@
+module Rendering.Lights
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+
+/// Gives a view's light to the shaders, and finds which lights reach each
+/// cluster of it.
+///
+/// Every render pass after it reads the clusters. Until its shader has compiled
+/// there is the light of the sun and of the sky alone.
+public final class LightClusterRenderer: SceneRenderer {
+    /// What the frame calls the clusters.
+    public static let bufferName: String = "LightClusters"
+
+    let resources: RenderResources
+
+    public let lighting: SceneLighting
+
+    public let view: RenderView
+
+    let culling: ComputeRenderer
+
+    public init(_ resources: RenderResources, _ lighting: SceneLighting, _ view: RenderView) {
+        self.resources = resources
+        self.lighting = lighting
+        self.view = view
+        culling = ComputeRenderer(resources, "ClusterCulling")
+        culling.groups = ClusterGrid.groups
+        super.init()
+    }
+
+    override fn unnamed() -> String => "the light clusters"
+
+    public override fn collect(_ _compositor: GraphicsCompositor) {
+        lighting.lights.select(for: view)
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        guard let camera = view.camera else {
+            degraded = "the view '\(view.name)' has no camera, so that nothing is lit"
+            return
+        }
+
+        let lights = lighting.lights
+        let size = ClusterGrid.byteCount(words: lights.words)
+        let waiting: UploadedTexture[]
+        do {
+            waiting = try lighting.prepare(for: view, camera, resources)
+        } catch {
+            throw .Device(node: description(), reason: error.message)
+        }
+
+        if !waiting.isEmpty {
+            try frame.addPass(for: self, { pass in
+                pass.kind = .Transfer
+                // The textures are none of the graph's.
+                pass.sideEffect()
+            }, { graph in
+                for texture in waiting {
+                    try texture.upload(graph.commandList)
+                }
+            })
+        }
+
+        let made = BufferDescription(size: size, usage: .Storage, name: LightClusterRenderer.bufferName)
+        do {
+            frame.add(LightClusterRenderer.bufferName, try frame.graph.createBuffer(made), made)
+        } catch {
+            throw .Graph(node: description(), reason: error.message)
+        }
+
+        let sent = lights.buffer!
+        culling.name = description()
+        culling.bufferWrites = [LightClusterRenderer.bufferName]
+        culling.descriptors.bindings = [
+            ResourceBinding("lights", .Buffer(buffer: sent.buffer), offset: sent.offset, size: sent.count * MemoryLayout<PunctualLight>.stride),
+            ResourceBinding("clusters", .Resource(name: LightClusterRenderer.bufferName)),
+        ]
+        culling.parameters.set(ClusterCullingKeys.tanHalfFov, ClusterGrid.tanHalfFov(of: camera))
+        culling.parameters.set(ClusterCullingKeys.nearPlane, camera.near)
+        culling.parameters.set(ClusterCullingKeys.farPlane, camera.far)
+        culling.parameters.set(ClusterCullingKeys.view, camera.view)
+        culling.parameters.set(ClusterCullingKeys.lightCount, I32(lights.selected.count))
+        culling.parameters.set(ClusterCullingKeys.lightWords, I32(lights.words))
+        try culling.build(compositor, frame)
+        degraded = culling.degraded
+        if degraded == none {
+            frame.publish("clusters", try frame.buffer(LightClusterRenderer.bufferName, for: self))
+            resources.scene.parameters.set(SceneKeys.lightWords, I32(lights.words))
+        }
+    }
+}
+
+// The numbers of Pipeline/ClusterCulling.rvn.
+enum ClusterCullingKeys {
+    static let tanHalfFov: ParameterKey<Vector2> = ParameterKey("ClusterCulling.tanHalfFov")
+    static let nearPlane: ParameterKey<F32> = ParameterKey("ClusterCulling.nearPlane")
+    static let farPlane: ParameterKey<F32> = ParameterKey("ClusterCulling.farPlane")
+    static let view: ParameterKey<Matrix4x4> = ParameterKey("ClusterCulling.view")
+    static let lightCount: ParameterKey<I32> = ParameterKey("ClusterCulling.lightCount")
+    static let lightWords: ParameterKey<I32> = ParameterKey("ClusterCulling.lightWords")
+}

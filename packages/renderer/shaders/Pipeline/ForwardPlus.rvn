@@ -15,29 +15,17 @@ import Renderer.Material
 // glossiness, normal maps or emission — it fills a `MaterialData` from whatever feature the material
 // chose, and shades it. Adding a material feature does not touch this file.
 //
-// "Forward *plus*" names the light culling: a compute pass bins lights into clusters so a fragment
-// iterates only the lights that reach it instead of all of them. Both halves now exist —
-// `ClusterCulling.rvn` is the binning pass — and `[Permutation] UseClusteredLights` chooses which
-// loop this shader has:
+// "Forward *plus*" names the light culling: a compute pass, `ClusterCulling.rvn`, sorts the lights into
+// clusters, so that a fragment looks only at those that reach it.
 //
-//   off  a uniform array of `MaxLights`, filled by the host. Right for a scene with a handful of
-//        lights, where a dispatch and a 450 KB buffer cost more than iterating all of them.
-//   on   the cluster list, read from the buffer the culling pass wrote.
-//
-// It is a permutation rather than a branch because the two need different *code*: off, the clustered
-// variant's `positionVS` stream folds away entirely, and with it the interpolator every fragment
-// would otherwise pay for. A runtime branch would keep both loops in every variant.
-//
-// ⚠ It does **not** fold the bindings. A binding is in the plan because it is declared, not because
-// a variant reads it, so a shader compiled with clustering on still declares the per-object light
-// list and one with `UseImageBasedLighting` off still declares the environment cube — and a host
-// still has to bind them, because a set is written wholly or not at all. Eliminating bindings no
-// variant reads is a compiler feature Raven does not have; this comment claimed it did.
+// ⚠ A binding is in the plan because it is declared, not because a variant reads it, so a shader
+// compiled with `UseImageBasedLighting` off still declares the environment cube — and a host still has
+// to bind it, because a set is written wholly or not at all.
 //
 // **The lighting lives in `ClusteredShading`, which this derives from.** The light loops, the shadow
-// cascades and the ambient term were all here, and all of them read exactly three things a rasterizer
-// hands a fragment — the world position, the view-space position and the object index — and nothing
-// else about how the pixel was found. Passing those three down as a `ShadingPoint` is what lets a
+// cascades and the ambient term were all here, and all of them read exactly two things a rasterizer
+// hands a fragment — the world position and the view-space position — and nothing
+// else about how the pixel was found. Passing those two down as a `ShadingPoint` is what lets a
 // visibility-buffer resolve shade the same surfaces with the same lights: see
 // `docs/plan/22-virtualized-geometry.md` phase 5, and `VisibilityResolve.rvn`.
 
@@ -318,29 +306,11 @@ shader ForwardPlus : ClusteredShading {
     stream var uv: float2
 
 
-    /// Which object this fragment belongs to, when the scalars are records.
+    /// View-space position, for finding the fragment's cluster and its cascade.
     ///
-    /// The instance index, carried across the rasteriser so the fragment stage can address the same
-    /// record the vertex stage could. `SV_InstanceID` is a vertex-stage built-in and there is no
-    /// fragment counterpart, so a varying is the only route — and an integer varying is `flat` by
-    /// necessity rather than by choice: there is no interpolation an index could take.
-    ///
-    /// Costs a location only in the variant that reads it, because the write below is inside the
-    /// permutation and a stream nothing writes is not an output.
-    stream var objectIndex: int
-
-
-    /// View-space position, for finding the fragment's cluster.
-    ///
-    /// Carried from the vertex stage rather than recovered in the fragment stage, because
-    /// `ClusterCulling.Of` finds a cluster from a *view-space* position and a window position is not
-    /// one: recovering it would put the viewport's size and the projection's depth mapping into the
-    /// fragment stage to rebuild what the vertex stage already had. ⚠ The reason this used to give —
-    /// that Raven has no fragment-stage `SV_Position` to read — was false (#1379): it has had one
-    /// since 289b50247, and `Foliage.rvn`, `Grass.rvn` and `WaterMesh.rvn` take it. Interpolating
-    /// costs a location, which the unclustered variant does not pay: the write below is inside the
-    /// permutation, so with clustering off there is no write, and a stream nothing writes is not an
-    /// output.
+    /// Carried from the vertex stage rather than recovered in the fragment stage, because a window
+    /// position is not one: recovering it would put the viewport's size and the projection's depth
+    /// mapping into the fragment stage to rebuild what the vertex stage already had.
     stream var positionVS: float3
 
 
@@ -368,18 +338,12 @@ shader ForwardPlus : ClusteredShading {
             objectToWorld = transforms[transformBase + instance].world
         }
 
-        if (UseObjectRecords) {
-            objectIndex = instance
-        }
-
         positionWS = Math.TransformPoint(objectToWorld, position)
         normalWS = Math.TransformNormalRigid(objectToWorld, normal)
         tangentWS = float4(Math.TransformDirection(objectToWorld, tangent.xyz), tangent.w)
         uv = texcoord
 
-        if (UseClusteredLights) {
-            positionVS = Math.TransformPoint(view, positionWS)
-        }
+        positionVS = Math.TransformPoint(view, positionWS)
 
         // Two matrices the stage already has, rather than their product uploaded per object.
         return Transform.ObjectToClip(viewProjection, positionWS)
@@ -403,25 +367,11 @@ shader ForwardPlus : ClusteredShading {
         val n = Normals.FaceForward(Math.SafeNormalize(d.normalWS), v)
         val alpha = Brdf.Alpha(d.perceptualRoughness)
 
-        // The three things lighting needs to know about where this pixel is, which used to be read from
-        // the streams inside each function. A resolve fills the same struct from a triangle.
-        //
-        // ⚠ The two optional streams are read **inside their own permutations**, matching the guards the
-        // vertex stage writes them under. A ternary would read both operands and so declare the input in
-        // every variant — and a fragment input the vertex stage does not write is a pipeline the driver
-        // refuses, which is what this looked like before the guards went back in.
+        // What lighting needs to know about where this pixel is. A resolve fills the same struct from a
+        // triangle.
         var p: ShadingPoint
         p.positionWS = positionWS
-        p.positionVS = float3(0f, 0f, 0f)
-        p.objectIndex = -1
-
-        if (UseClusteredLights) {
-            p.positionVS = positionVS
-        }
-
-        if (UseObjectRecords) {
-            p.objectIndex = objectIndex
-        }
+        p.positionVS = positionVS
 
         // ⚠ **Into `d.occlusion`, which is read by the ambient term and by nothing else.** That is the
         // whole reason this is here rather than multiplied over the frame afterwards: `Ambient` hands

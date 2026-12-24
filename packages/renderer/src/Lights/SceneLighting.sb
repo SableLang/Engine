@@ -1,0 +1,119 @@
+module Rendering.Lights
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+import Textures
+import Textures.Environment
+
+/// All that lights a scene. The program sets it, and what draws a frame gives it
+/// to the shaders.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let lighting = SceneLighting()
+/// lighting.lights.lights.append(.directional(Vector3(0, -1, 0), intensity: 100_000))
+/// assert(lighting.environment == none)
+/// ```
+public final class SceneLighting {
+    public let lights: SceneLights = SceneLights()
+
+    /// The light from all around; none for darkness.
+    public var environment: EnvironmentLight? = none
+
+    /// The rooms, of which the nearest `ReflectionProbe.capacity` are seen.
+    public var probes: ReflectionProbe[] = []
+
+    /// How much of the light from around smooth surfaces show, where they are not
+    /// split from the rest: 0 for a frame that has their reflections from
+    /// elsewhere.
+    public var reflectionScale: F32 = 1
+
+    /// The probes of the last frame, in the shaders' order.
+    public private(set) var seenProbes: ReflectionProbe[] = []
+
+    // What a shader is bound where there is nothing: no light, no shadow.
+    var black: UploadedTexture? = none
+    var open: UploadedTexture? = none
+    var empty: UploadBuffer<U32>? = none
+
+    public init() { }
+
+    // Sets what the shaders read of a view's light, and gives the textures that
+    // are not on the device yet.
+    fn prepare(for view: RenderView, _ camera: RenderCamera, _ resources: RenderResources) throws(GraphicsError) -> UploadedTexture[] {
+        let scene = resources.scene
+        let parameters = scene.parameters
+        var needed = try bindNothing(resources)
+
+        let sun = lights.sun
+        parameters.set(SceneKeys.lightDirection, sun?.direction ?? .zero)
+        parameters.set(SceneKeys.lightColour, sun?.radiance ?? .zero)
+        parameters.set(SceneKeys.tanHalfFov, ClusterGrid.tanHalfFov(of: camera))
+        parameters.set(SceneKeys.nearPlane, camera.near)
+        parameters.set(SceneKeys.farPlane, camera.far)
+        let sent = try lights.upload(to: resources.device)
+        scene.resources.set(SceneKeys.lights, sent.buffer, offset: sent.offset, size: sent.count * MemoryLayout<PunctualLight>.stride)
+
+        parameters.set(SceneKeys.ambientIntensity, environment?.intensity ?? 0)
+        parameters.set(SceneKeys.ambientSpecularScale, reflectionScale)
+        if let environment {
+            needed.append(environment.reflections)
+            scene.resources.set(SceneKeys.environment, environment.reflections.view)
+            parameters.set(SceneKeys.environmentMipCount, environment.reflections.levelCount as F32)
+            for i in 0..<SphericalHarmonicsL2.count {
+                parameters.set(SceneKeys.environmentSh[i], environment.irradiance.coefficients[i])
+            }
+        }
+
+        seenProbes = ReflectionProbe.chosen(from: probes, for: view)
+        parameters.set(SceneKeys.probeCount, I32(seenProbes.count))
+        for i in 0..<ReflectionProbe.capacity {
+            guard i < seenProbes.count, let picture = seenProbes[i].reflections else {
+                scene.resources.set(SceneKeys.probes[i], black!.view)
+                continue
+            }
+
+            let probe = seenProbes[i]
+            let keys = SceneKeys.probeVolumes[i]
+            needed.append(picture)
+            scene.resources.set(SceneKeys.probes[i], picture.view)
+            parameters.set(keys.minimum, probe.bounds.minimum)
+            parameters.set(keys.maximum, probe.bounds.maximum)
+            parameters.set(keys.center, probe.position)
+            parameters.set(keys.radius, probe.radius)
+            parameters.set(keys.mipCount, picture.levelCount as F32)
+            parameters.set(keys.blendDistance, probe.blendDistance)
+        }
+
+        return needed.filter { !$0.isUploaded }
+    }
+
+    // A set is bound whole or not at all, so each thing in it is something from
+    // the start; what a node has of it is published over this.
+    fn bindNothing(_ resources: RenderResources) throws(GraphicsError) -> UploadedTexture[] {
+        let device = resources.device
+        let given = resources.scene.resources
+        if black == none {
+            black = try UploadedTexture(device, TextureData(.Rgba16Float, width: 1, height: 1, faceCount: 6), "NoLight")
+            // No surface is behind what is as far as can be.
+            open = try UploadedTexture(device, TextureData(.R32Float, width: 1, height: 1), "NoShadow")
+            let unlit = UploadBuffer<U32>(device, "NoLights")
+            _ = unlit.add(U32[](repeating: 0, count: ClusterGrid.count)[0...])
+            try unlit.upload()
+            empty = unlit
+            let smooth = try resources.samplers.getOrCreate(.linearClamp)
+            given.set(SceneKeys.environmentSampler, smooth)
+            given.set(SceneKeys.probeSampler, smooth)
+            given.set(SceneKeys.shadowSampler, try resources.samplers.getOrCreate(.pointClamp))
+        }
+
+        given.set(SceneKeys.environment, black!.view)
+        given.set(SceneKeys.shadowMap, open!.view)
+        given.set(SceneKeys.clusters, empty!.buffer)
+        resources.scene.parameters.set(SceneKeys.lightWords, 1)
+        return [black!, open!]
+    }
+}

@@ -1,0 +1,100 @@
+module Rendering
+
+import Platform.Graphics
+import Sable.Math.Geometry
+import Textures
+
+/// A texture on the device that is filled once, with what the host has.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Platform.Graphics.Null
+/// import Textures
+///
+/// let device = NullDevice()
+/// let white = try! UploadedTexture(device, TextureData(.Rgba8UNorm, width: 1, height: 1), "White")
+/// try! white.upload(device.beginCommandList())
+/// assert(white.isUploaded)
+/// ```
+public final class UploadedTexture {
+    let device: any GraphicsDevice
+    let name: String
+
+    // Until it is sent.
+    var data: TextureData?
+
+    public let texture: TextureHandle
+
+    /// All of it.
+    public let view: TextureViewHandle
+
+    public let levelCount: Int
+
+    public init(_ device: any GraphicsDevice, _ data: TextureData, _ name: String) throws(GraphicsError) {
+        self.device = device
+        self.data = data
+        self.name = name
+        levelCount = data.levelCount
+        let dimension: TextureDimension = data.faceCount == 6 ? .TextureCube : data.depth > 1 ? .Texture3D : .Texture2D
+        texture = try device.createTexture(TextureDescription(
+            format: data.format, width: data.width, height: data.height, usage: TextureUsage.Sampled | .CopyDestination, depth: data.depth, mipLevels: data.levelCount,
+            arrayLayers: data.imageCount, dimension: dimension, name: name))
+        view = try device.createTextureView(texture)
+    }
+
+    deinit {
+        device.destroy(view)
+        device.destroy(texture)
+    }
+
+    /// Whether it was filled, and may be read.
+    public var isUploaded: Bool => data == none
+
+    /// Fills it, outside of any pass. Does nothing the second time.
+    public fn upload(_ commands: any CommandList) throws(GraphicsError) {
+        guard let data else {
+            return
+        }
+
+        // Each row is where a copy has it, which is not next to the one before.
+        var places: (offset: Int, level: Int, image: Int)[] = []
+        var size = 0
+        for (index, level) in data.levels.enumerated() {
+            let layout = data.format.copyLayout(width: level.width, height: level.height, depth: level.depth)
+            for image in 0..<data.imageCount {
+                places.append((offset: size, level: index, image: image))
+                size += layout.rowPitch * layout.rowsPerImage * layout.imageCount
+            }
+        }
+
+        var bytes = U8[](repeating: 0, count: size)
+        for place in places {
+            let level = data.levels[place.level]
+            let layout = data.format.copyLayout(width: level.width, height: level.height, depth: level.depth)
+            let rows = layout.rowsPerImage * layout.imageCount
+            let source = data.image(place.image, level: place.level)
+            let length = source.count / rows
+            for row in 0..<rows {
+                let (from, to) = (source.startIndex + row * length, place.offset + row * layout.rowPitch)
+                bytes[to..<to + length].copy(from: source[from..<from + length])
+            }
+        }
+
+        let staging = try device.createBuffer(BufferDescription(size: size, usage: .CopySource, access: .HostUpload, name: "\(name).Staging"))
+        // It is kept for as long as the device copies from it.
+        defer {
+            device.destroy(staging)
+        }
+
+        try device.write(staging, offset: 0, bytes[0...])
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .CopyDestination)]))
+        for place in places {
+            let level = data.levels[place.level]
+            commands.copyBufferToTexture(
+                staging, sourceOffset: place.offset, to: TextureRegion(texture: texture, mipLevel: place.level, arrayLayer: place.image), size: Int3(I32(level.width), I32(level.height), I32(level.depth)))
+        }
+
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .ShaderRead)]))
+        self.data = none
+    }
+}
