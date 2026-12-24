@@ -1,0 +1,649 @@
+module Textures.Blocks
+
+/// BC7: colours with alpha, in one of eight modes. A mode has one part, two or
+/// three, each a line of its own; or one, and one more for the alpha, or for
+/// a channel that changed places with it.
+package struct Bc7: Sendable {
+    alias Lanes = SIMD<F32, 16>
+
+    /// What a mode has room for.
+    package struct Mode: Sendable {
+        package let parts: Int
+        package let partitionBits: Int
+        package let rotationBits: Int
+        package let selectionBits: Int
+        package let colourBits: Int
+        package let alphaBits: Int
+        let parity: Parity
+        package let indexBits: Int
+        package let secondBits: Int
+
+        init(_ parts: Int, _ partitionBits: Int, _ rotationBits: Int, _ selectionBits: Int, _ colourBits: Int, _ alphaBits: Int, _ parity: Parity, _ indexBits: Int, _ secondBits: Int) {
+            self.parts = parts
+            self.partitionBits = partitionBits
+            self.rotationBits = rotationBits
+            self.selectionBits = selectionBits
+            self.colourBits = colourBits
+            self.alphaBits = alphaBits
+            self.parity = parity
+            self.indexBits = indexBits
+            self.secondBits = secondBits
+        }
+    }
+
+    /// Whether the numbers of a colour share a lowest bit, and whether the two
+    /// ends of a line share it too.
+    enum Parity {
+        None
+        Each
+        Shared
+    }
+
+    package static let modes: Mode[] = [
+        Mode(3, 4, 0, 0, 4, 0, .Each, 3, 0),
+        Mode(2, 6, 0, 0, 6, 0, .Shared, 3, 0),
+        Mode(3, 6, 0, 0, 5, 0, .None, 2, 0),
+        Mode(2, 6, 0, 0, 7, 0, .Each, 2, 0),
+        Mode(1, 0, 2, 1, 5, 6, .None, 2, 3),
+        Mode(1, 0, 2, 0, 7, 8, .None, 2, 2),
+        Mode(1, 0, 0, 0, 7, 7, .Each, 4, 0),
+        Mode(2, 6, 0, 0, 5, 5, .Each, 2, 0),
+    ]
+
+    // How a line of a mode is written: how many bits a number has, the shared
+    // one with them, or 0 of what it has not.
+    struct Kind {
+        let colourBits: Int
+        let alphaBits: Int
+        let parity: Parity
+        let indexBits: Int
+
+        // What `expanded` moves a number's bits by, up and back down.
+        let up: SIMD<I32, 4>
+        let down: SIMD<I32, 4>
+        let base: SIMD<I32, 4>
+
+        init(_ colourBits: Int, _ alphaBits: Int, _ parity: Parity, _ indexBits: Int) {
+            self.colourBits = colourBits
+            self.alphaBits = alphaBits
+            self.parity = parity
+            self.indexBits = indexBits
+            let (colour, alpha) = (colourBits as I32, alphaBits as I32)
+            up = lanes(8 - colour, 8 - colour, 8 - colour, 8 - alpha)
+            down = lanes(colour, colour, colour, alpha)
+            base = lanes(0 as I32, 0, 0, alphaBits == 0 ? 255 : 0)
+        }
+
+        init(of mode: Mode) {
+            let more = mode.parity == .None ? 0 : 1
+            self.init(mode.colourBits + more, mode.alphaBits == 0 ? 0 : mode.alphaBits + more, mode.parity, mode.indexBits)
+        }
+
+        // The colour whose numbers these are: their bits again below them.
+        @inline(always)
+        fn expanded(_ codes: SIMD<I32, 4>) -> SIMD<I32, 4> {
+            let high = codes << up
+            return (high | (high >> down)) | base
+        }
+
+        fn bits(_ channel: Int) -> Int => channel == 3 ? alphaBits : colourBits
+    }
+
+    // The numbers of a line's two ends.
+    struct Codes {
+        var low: SIMD<I32, 4>
+        var high: SIMD<I32, 4>
+
+        init(_ low: SIMD<I32, 4>, _ high: SIMD<I32, 4>) {
+            self.low = low
+            self.high = high
+        }
+    }
+
+    struct Fit {
+        var error: F32
+        var codes: Codes
+        var indices: SIMD<U8, 16>
+    }
+
+    // The best way of writing the block yet.
+    struct Found {
+        var mode: Int
+        var partition: Int = 0
+        var rotation: Int = 0
+        var selection: Int = 0
+        var error: F32
+        var codes: Codes[3]
+        var indices: SIMD<U8, 16> = SIMD()
+        var alphas: SIMD<U8, 16> = SIMD()
+
+        init(_ mode: Int, error: F32) {
+            self.mode = mode
+            self.error = error
+            let empty = Bc7.Codes(SIMD(), SIMD())
+            codes = [empty, empty, empty]
+        }
+    }
+
+    let twoParts: Int
+    let threeParts: Int
+    let refinements: Int
+    let hasAll: Bool
+    let enough: F32
+    let walks: Int
+
+    // The number nearest to a byte, of so many bits, with either lowest bit
+    // or with one of them.
+    let nearest: U8[]
+    let flats: (low: U8, high: U8)[]
+    let tables: BptcTables = .shared
+
+    // The modes tried of blocks of two parts and three, and how the lines of
+    // each mode are written.
+    let kinds: Kind[]
+    let opaqueModes = [1, 3]
+    let alphaModes = [7, 1, 3]
+    let threePartModes = [2]
+    let smallModes = [0]
+    let steps: I32[] = [-1, 1]
+
+    package init(_ quality: BlockQuality) {
+        (twoParts, threeParts, refinements, hasAll, enough, walks) = match quality {
+            case .Fast     => (1, 0, 1, false, 64, 0)
+            case .Balanced => (4, 3, 2, true, 12, 0)
+            case .Best     => (16, 12, 4, true, 0, 3)
+        }
+
+        var nearest: U8[] = .init(repeating: 0, count: 9 * 3 * 256)
+        for bits in 1...8 {
+            for parity in -1...1 {
+                for value in 0..<256 {
+                    var off = Int.max
+                    for code in 0..<1 << bits {
+                        let here = (Bc7.expanded(code, bits) - value).abs()
+                        if (parity < 0 || (code & 1) == parity) && here < off {
+                            off = here
+                            nearest[Bc7.place(bits, parity, value)] = code as U8
+                        }
+                    }
+                }
+            }
+        }
+
+        self.nearest = nearest
+        kinds = Bc7.modes.map { Kind(of: $0) }
+        flats = (0..<256).map { value in
+            var (best, off) = ((low: 0 as U8, high: 0 as U8), Int.max)
+            for low in (value / 2 - 4).max(other: 0)...(value / 2 + 4).min(other: 127) {
+                for high in (value / 2 - 4).max(other: 0)...(value / 2 + 4).min(other: 127) {
+                    let here = ((43 * Bc7.expanded(low, 7) + 21 * Bc7.expanded(high, 7) + 32) / 64 - value).abs()
+                    if here < off {
+                        off = here
+                        best = (low: low as U8, high: high as U8)
+                    }
+                }
+            }
+
+            return best
+        }
+    }
+
+    static fn expanded(_ code: Int, _ bits: Int) -> Int => (code << (8 - bits)) | ((code << (8 - bits)) >> bits)
+
+    static fn place(_ bits: Int, _ parity: Int, _ value: Int) -> Int => (bits * 3 + parity + 1) * 256 + value
+
+    // MARK: Reading
+
+    package static fn decode(_ block: BlockBits) -> BlockTexels {
+        var texels = BlockTexels()
+        if (block.low & 0xFF) == 0 {
+            // It says no mode: nothing, and not even that it is there.
+            texels.channels[3] = Lanes()
+            return texels
+        }
+
+        let number = block.low.trailingZeroCount
+        let mode = modes[number]
+        var place = number + 1
+        let partition = block.read(mode.partitionBits, at: &place)
+        let rotation = block.read(mode.rotationBits, at: &place)
+        let selection = block.read(mode.selectionBits, at: &place)
+        var ends: Int[4][6] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+        for channel in 0..<4 {
+            for end in 0..<mode.parts * 2 {
+                ends[end][channel] = block.read(channel == 3 ? mode.alphaBits : mode.colourBits, at: &place)
+            }
+        }
+
+        var parities: Int[6] = [0, 0, 0, 0, 0, 0]
+        if mode.parity != .None {
+            for end in 0..<mode.parts * 2 {
+                let isRead = mode.parity == .Each || end % 2 == 0
+                parities[end] = isRead ? block.read(1, at: &place) : parities[end - 1]
+            }
+        }
+
+        let more = mode.parity == .None ? 0 : 1
+        for end in 0..<mode.parts * 2 {
+            for channel in 0..<4 {
+                let bits = channel == 3 ? mode.alphaBits : mode.colourBits
+                ends[end][channel] = bits == 0 ? 255 : expanded(ends[end][channel] << more | parities[end] * more, bits + more)
+            }
+        }
+
+        let pattern = BptcTables.shared.pattern(mode.parts, partition)
+        let first = readIndices(block, &place, mode.indexBits, mode.parts, partition, pattern)
+        let second = mode.secondBits == 0 ? first : readIndices(block, &place, mode.secondBits, 1, 0, pattern)
+        let secondBits = mode.secondBits == 0 ? mode.indexBits : mode.secondBits
+        let (colours, colourWeights) = selection == 1 ? (second, BptcTables.weights(secondBits)) : (first, BptcTables.weights(mode.indexBits))
+        let (alphas, alphaWeights) = selection == 1 ? (first, BptcTables.weights(mode.indexBits)) : (second, BptcTables.weights(secondBits))
+        for texel in 0..<16 {
+            let part = pattern[texel] as Int
+            var value: Int[4] = [0, 0, 0, 0]
+            for channel in 0..<4 {
+                let weight = (channel == 3 ? alphaWeights[alphas[texel] as Int] : colourWeights[colours[texel] as Int]) as Int
+                value[channel] = ((64 - weight) * ends[part * 2][channel] + weight * ends[part * 2 + 1][channel] + 32) >> 6
+            }
+
+            if rotation > 0 {
+                (value[rotation - 1], value[3]) = (value[3], value[rotation - 1])
+            }
+
+            texels[texel] = lanes(value[0] as F32, value[1] as F32, value[2] as F32, value[3] as F32)
+        }
+
+        return texels
+    }
+
+    static fn readIndices(_ block: BlockBits, _ place: inout Int, _ bits: Int, _ parts: Int, _ partition: Int, _ pattern: SIMD<U8, 16>) -> SIMD<U8, 16> {
+        var indices = SIMD<U8, 16>()
+        for texel in 0..<16 {
+            let isAnchor = texel == BptcTables.anchor(parts, partition, pattern[texel] as Int)
+            indices[texel] = block.read(isAnchor ? bits - 1 : bits, at: &place) as U8
+        }
+
+        return indices
+    }
+
+    // MARK: Writing
+
+    package fn encode(_ texels: BlockTexels) -> BlockBits {
+        if texels.isFlat {
+            return written(flat(texels[0]))
+        }
+
+        let all = Lanes(repeating: 1)
+        let isOpaque = texels.channels[3] == Lanes(repeating: 255)
+        var best = Found(6, error: .infinity)
+        if let fit = fitted(texels, all, texels.line(all), kinds[6], limit: .infinity) {
+            best.error = fit.error
+            best.codes[0] = fit.codes
+            best.indices = fit.indices
+        }
+
+        if best.error > enough && (hasAll || !isOpaque) {
+            trySeparate(texels, &best)
+        }
+
+        if best.error > enough {
+            let modes = isOpaque ? opaqueModes : alphaModes
+            for partition in tables.best(texels, parts: 2, among: 64, count: twoParts) {
+                tryParts(texels, modes, partition, &best)
+                if best.error <= enough {
+                    break
+                }
+            }
+        }
+
+        if best.error > enough && threeParts > 0 {
+            for partition in tables.best(texels, parts: 3, among: 64, count: threeParts) {
+                tryParts(texels, threePartModes, partition, &best)
+            }
+
+            for partition in tables.best(texels, parts: 3, among: 16, count: threeParts) {
+                tryParts(texels, smallModes, partition, &best)
+            }
+        }
+
+        if walks > 0 && best.error > 0 {
+            walk(texels, &best)
+        }
+
+        return written(best)
+    }
+
+    fn flat(_ colour: SIMD<F32, 4>) -> Found {
+        var found = Found(5, error: 0)
+        for channel in 0..<3 {
+            let ends = flats[colour[channel] as Int]
+            found.codes[0].low[channel] = ends.low as I32
+            found.codes[0].high[channel] = ends.high as I32
+        }
+
+        found.codes[0].low[3] = colour[3] as I32
+        found.codes[0].high[3] = colour[3] as I32
+        found.indices = SIMD(repeating: 1)
+        return found
+    }
+
+    fn tryParts(_ texels: BlockTexels, _ modes: Int[], _ partition: Int, _ best: inout Found) {
+        let parts = Bc7.modes[modes[0]].parts
+        let pattern = tables.pattern(parts, partition)
+        var members: Lanes[3] = [Lanes(), Lanes(), Lanes()]
+        var lines: BlockLine[3] = [BlockLine(SIMD(), SIMD()), BlockLine(SIMD(), SIMD()), BlockLine(SIMD(), SIMD())]
+        for part in 0..<parts {
+            members[part] = BptcTables.members(pattern, part)
+            lines[part] = texels.line(members[part])
+        }
+
+        for mode in modes {
+            var found = Found(mode, error: 0)
+            found.partition = partition
+            let kind = kinds[mode]
+            for part in 0..<parts {
+                guard let fit = fitted(texels, members[part], lines[part], kind, limit: best.error - found.error) else {
+                    found.error = .infinity
+                    break
+                }
+
+                found.error += fit.error
+                found.codes[part] = fit.codes
+                found.indices = .select(pattern.lanesEqual(SIMD(repeating: part as U8)), fit.indices, found.indices)
+            }
+
+            if found.error < best.error {
+                best = found
+            }
+        }
+    }
+
+    // The colours on a line of their own, and the alpha, or the channel that
+    // changes places with it.
+    fn trySeparate(_ texels: BlockTexels, _ best: inout Found) {
+        let all = Lanes(repeating: 1)
+        for rotation in 0..<(hasAll ? 4 : 1) {
+            let (colours, alphas) = Bc7.separated(texels, rotation)
+            let (line, alphaLine) = (colours.line(all), alphas.line(all))
+            for way in 0..<(hasAll ? 3 : 1) {
+                let (number, selection) = (way == 0 ? 5 : 4, way / 2)
+                let (kind, alphaKind) = Bc7.kinds(Bc7.modes[number], selection)
+                guard let fit = fitted(colours, all, line, kind, limit: best.error), let alpha = fitted(alphas, all, alphaLine, alphaKind, limit: best.error - fit.error) else {
+                    continue
+                }
+
+                var found = Found(number, error: fit.error + alpha.error)
+                if found.error >= best.error {
+                    continue
+                }
+
+                found.rotation = rotation
+                found.selection = selection
+                found.codes[0] = fit.codes
+                found.codes[0].low[3] = alpha.codes.low[3]
+                found.codes[0].high[3] = alpha.codes.high[3]
+                found.indices = fit.indices
+                found.alphas = alpha.indices
+                best = found
+            }
+        }
+    }
+
+    static fn separated(_ texels: BlockTexels, _ rotation: Int) -> (colours: BlockTexels, alphas: BlockTexels) {
+        var (colours, alphas) = (texels, BlockTexels())
+        alphas.channels[3] = texels.channels[rotation == 0 ? 3 : rotation - 1]
+        if rotation > 0 {
+            colours.channels[rotation - 1] = texels.channels[3]
+        }
+
+        colours.channels[3] = Lanes(repeating: 255)
+        return (colours: colours, alphas: alphas)
+    }
+
+    static fn kinds(_ mode: Mode, _ selection: Int) -> (colours: Kind, alphas: Kind) {
+        let (bits, alphaBits) = selection == 1 ? (mode.secondBits, mode.indexBits) : (mode.indexBits, mode.secondBits)
+        return (colours: Kind(mode.colourBits, 0, .None, bits), alphas: Kind(0, mode.alphaBits, .None, alphaBits))
+    }
+
+    // The members on a line as a mode writes it, or none where they are not
+    // nearer to it than `limit`.
+    fn fitted(_ texels: BlockTexels, _ members: Lanes, _ seed: BlockLine, _ kind: Kind, limit: F32) -> Fit? {
+        var line = seed
+        // The first try may be worse than the last will be.
+        var best = Fit(error: limit * 2, codes: Codes(SIMD(), SIMD()), indices: SIMD())
+        var hasSpread = false
+        for round in 0...refinements {
+            let isLast = round == refinements
+            let ways = kind.parity == .Shared ? 2 : kind.parity == .Each && hasAll && (isLast || round == 0) ? 4 : 1
+            var isBetter = false
+            for way in 0..<ways {
+                let codes = written(line, kind, ways == 1 ? none : way)
+                let (error, indices) = measured(texels, members, codes, kind)
+                if error < best.error {
+                    best = Fit(error: error, codes: codes, indices: indices)
+                    isBetter = true
+                }
+            }
+
+            if !isBetter || best.error == 0 || isLast {
+                break
+            }
+
+            if let next = texels.solved(BptcTables.places(best.indices, kind.indexBits), members) {
+                line = next
+                continue
+            }
+
+            // Every member has the same index: they are nearer to each other
+            // than two numbers are, and suit a place between two best.
+            if hasSpread {
+                break
+            }
+
+            hasSpread = true
+            let more = kind.parity == .None ? 0 : 1
+            let colour: F32 = kind.colourBits == 0 ? 0 : (256 >> (kind.colourBits - more)) as F32
+            let alpha: F32 = kind.alphaBits == 0 ? 0 : (256 >> (kind.alphaBits - more)) as F32
+            let step = lanes(colour, colour, colour, alpha)
+            let low = (line.low + line.high) * 0.5 - step / 3
+            line = BlockLine(low, low + step)
+        }
+
+        return best.error < limit ? best : none
+    }
+
+    @inline(always)
+    fn measured(_ texels: BlockTexels, _ members: Lanes, _ codes: Codes, _ kind: Kind) -> (error: F32, indices: SIMD<U8, 16>) {
+        let (low, high) = (kind.expanded(codes.low), kind.expanded(codes.high))
+        let weights = BptcTables.weights(kind.indexBits)
+        var palette = BlockPalette(count: 1 << kind.indexBits)
+        for entry in 0..<palette.count {
+            let weight = weights[entry] as I32
+            let sum = low &* SIMD(repeating: 64 - weight) &+ high &* SIMD(repeating: weight) &+ SIMD(repeating: 32)
+            palette.entries[entry] = .converting(sum >> SIMD(repeating: 6))
+        }
+
+        return texels.nearest(palette, members)
+    }
+
+    // The numbers nearest to a line's ends: with the lowest bits a way says,
+    // or with the best.
+    fn written(_ line: BlockLine, _ kind: Kind, _ way: Int?) -> Codes {
+        match kind.parity {
+            case .None   => { return Codes(numbers(line.low, kind, -1), numbers(line.high, kind, -1)) }
+            case .Shared => { return Codes(numbers(line.low, kind, way ?? 0), numbers(line.high, kind, way ?? 0)) }
+            case .Each => {
+                if let way {
+                    return Codes(numbers(line.low, kind, way & 1), numbers(line.high, kind, way >> 1))
+                }
+
+                return Codes(closest(line.low, kind), closest(line.high, kind))
+            }
+        }
+    }
+
+    fn closest(_ end: SIMD<F32, 4>, _ kind: Kind) -> SIMD<I32, 4> {
+        let (even, odd) = (numbers(end, kind, 0), numbers(end, kind, 1))
+        let wanted = kind.alphaBits == 0 ? lanes(end[0], end[1], end[2], 255) : end
+        let offEven = SIMD<F32, 4>.converting(kind.expanded(even)) - wanted
+        let offOdd = SIMD<F32, 4>.converting(kind.expanded(odd)) - wanted
+        return (offEven * offEven).reduceAdd() <= (offOdd * offOdd).reduceAdd() ? even : odd
+    }
+
+    fn numbers(_ end: SIMD<F32, 4>, _ kind: Kind, _ parity: Int) -> SIMD<I32, 4> {
+        let bytes = SIMD<I32, 4>.converting(end.clamped(lower: SIMD(), upper: SIMD(repeating: 255)) + SIMD(repeating: 0.5))
+        var numbers = SIMD<I32, 4>()
+        for channel in 0..<4 {
+            let bits = kind.bits(channel)
+            if bits > 0 {
+                numbers[channel] = nearest[Bc7.place(bits, parity, bytes[channel] as Int)] as I32
+            }
+        }
+
+        return numbers
+    }
+
+    // Each number a step up and down, for as long as that is better.
+    fn walk(_ texels: BlockTexels, _ best: inout Found) {
+        let mode = Bc7.modes[best.mode]
+        let all = Lanes(repeating: 1)
+        if mode.secondBits != 0 {
+            let (colours, alphas) = Bc7.separated(texels, best.rotation)
+            let (kind, alphaKind) = Bc7.kinds(mode, best.selection)
+            let fit = walked(colours, all, best.codes[0], kind)
+            let alpha = walked(alphas, all, best.codes[0], alphaKind)
+            best.codes[0] = fit.codes
+            best.codes[0].low[3] = alpha.codes.low[3]
+            best.codes[0].high[3] = alpha.codes.high[3]
+            best.indices = fit.indices
+            best.alphas = alpha.indices
+            best.error = fit.error + alpha.error
+            return
+        }
+
+        let pattern = tables.pattern(mode.parts, best.partition)
+        best.error = 0
+        for part in 0..<mode.parts {
+            let fit = walked(texels, BptcTables.members(pattern, part), best.codes[part], kinds[best.mode])
+            best.codes[part] = fit.codes
+            best.error += fit.error
+            best.indices = .select(pattern.lanesEqual(SIMD(repeating: part as U8)), fit.indices, best.indices)
+        }
+    }
+
+    fn walked(_ texels: BlockTexels, _ members: Lanes, _ from: Codes, _ kind: Kind) -> Fit {
+        // Those of what the line has not are not its own.
+        var codes = from
+        for channel in 0..<4 {
+            if kind.bits(channel) == 0 {
+                codes.low[channel] = 0
+                codes.high[channel] = 0
+            }
+        }
+
+        let (error, indices) = measured(texels, members, codes, kind)
+        var best = Fit(error: error, codes: codes, indices: indices)
+        let step: I32 = kind.parity == .None ? 1 : 2
+        for _ in 0..<walks {
+            let before = best.error
+            for at in 0..<8 {
+                let bits = kind.bits(at & 3)
+                if bits == 0 || best.error == 0 {
+                    continue
+                }
+
+                for way in steps {
+                    var moves = best.codes
+                    let moved = (at < 4 ? moves.low[at] : moves.high[at - 4]) + way * step
+                    if moved < 0 || moved >= 1 << (bits as I32) {
+                        continue
+                    }
+
+                    if at < 4 {
+                        moves.low[at] = moved
+                    } else {
+                        moves.high[at - 4] = moved
+                    }
+
+                    let found = measured(texels, members, moves, kind)
+                    if found.error < best.error {
+                        best = Fit(error: found.error, codes: moves, indices: found.indices)
+                    }
+                }
+            }
+
+            if best.error == before {
+                break
+            }
+        }
+
+        return best
+    }
+
+    // The bits of a block. The first index of each part has its highest bit
+    // left out, which is 0: where it is not, the line is turned round.
+    fn written(_ found: Found) -> BlockBits {
+        let mode = Bc7.modes[found.mode]
+        var (codes, indices, alphas) = (found.codes, found.indices, found.alphas)
+        let pattern = tables.pattern(mode.parts, found.partition)
+        let isSeparate = mode.secondBits != 0
+        let isSwapped = found.selection == 1
+        let indexBits = isSwapped ? mode.secondBits : mode.indexBits
+        for part in 0..<mode.parts {
+            let half = 1 << (indexBits - 1)
+            if indices[BptcTables.anchor(mode.parts, found.partition, part)] as Int >= half {
+                let turned = SIMD<U8, 16>(repeating: (half * 2 - 1) as U8) &- indices
+                indices = .select(pattern.lanesEqual(SIMD(repeating: part as U8)), turned, indices)
+                let (low, high) = (codes[part].low, codes[part].high)
+                codes[part] = Codes(high, low)
+                if isSeparate {
+                    codes[part].low[3] = low[3]
+                    codes[part].high[3] = high[3]
+                }
+            }
+        }
+
+        let alphaBits = isSwapped ? mode.indexBits : mode.secondBits
+        if isSeparate && alphas[0] as Int >= 1 << (alphaBits - 1) {
+            alphas = SIMD(repeating: ((1 << alphaBits) - 1) as U8) &- alphas
+            (codes[0].low[3], codes[0].high[3]) = (codes[0].high[3], codes[0].low[3])
+        }
+
+        var (block, place) = (BlockBits(), 0)
+        block.write(1 << found.mode, found.mode + 1, at: &place)
+        block.write(found.partition, mode.partitionBits, at: &place)
+        block.write(found.rotation, mode.rotationBits, at: &place)
+        block.write(found.selection, mode.selectionBits, at: &place)
+        let shared: I32 = mode.parity == .None ? 0 : 1
+        for channel in 0..<4 {
+            let bits = channel == 3 ? mode.alphaBits : mode.colourBits
+            for part in 0..<mode.parts {
+                block.write((codes[part].low[channel] >> shared) as Int, bits, at: &place)
+                block.write((codes[part].high[channel] >> shared) as Int, bits, at: &place)
+            }
+        }
+
+        if mode.parity != .None {
+            for part in 0..<mode.parts {
+                block.write((codes[part].low[0] & 1) as Int, 1, at: &place)
+                if mode.parity == .Each {
+                    block.write((codes[part].high[0] & 1) as Int, 1, at: &place)
+                }
+            }
+        }
+
+        let (first, second) = isSwapped ? (alphas, indices) : (indices, alphas)
+        Bc7.writeIndices(&block, &place, first, mode.indexBits, mode.parts, found.partition, pattern)
+        if isSeparate {
+            Bc7.writeIndices(&block, &place, second, mode.secondBits, 1, 0, pattern)
+        }
+
+        return block
+    }
+
+    static fn writeIndices(_ block: inout BlockBits, _ place: inout Int, _ indices: SIMD<U8, 16>, _ bits: Int, _ parts: Int, _ partition: Int, _ pattern: SIMD<U8, 16>) {
+        for texel in 0..<16 {
+            let isAnchor = texel == BptcTables.anchor(parts, partition, pattern[texel] as Int)
+            block.write(indices[texel] as Int, isAnchor ? bits - 1 : bits, at: &place)
+        }
+    }
+}

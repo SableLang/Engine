@@ -1,0 +1,206 @@
+module BlockCompressorTests
+
+import BlockSamples
+import Platform.Graphics
+import ReferenceImages
+import Sable.Concurrency
+import Sable.Testing
+import TestTextures
+import Textures
+import Textures.Blocks
+import Textures.Files
+
+@test
+fn aChainIsAsLargeAsItsBlocks() {
+    let made = BlockCompressor.encode(filled(TextureData(.Rgba8UNorm, width: 16, height: 16)), to: .Bc7RgbaUNorm, quality: .Fast)
+    expect(made.format == .Bc7RgbaUNorm)
+    expect((0..<made.levelCount).map { made.level($0).count } == [256, 64, 16, 16, 16])
+    expect(BlockCompressor.encode(filled(TextureData(.Rgba8UNorm, width: 16, height: 16, levelCount: 1)), to: .Bc1RgbaUNorm).pixels.count == 128)
+}
+
+@test
+fn aTextureOfPartsOfBlocksKeepsItsTexels() {
+    var image = TextureData(.Rgba8UNorm, width: 5, height: 3, levelCount: 1)
+    image.modify(level: 0) { bytes in
+        for texel in 0..<15 {
+            let isLast = texel % 5 == 4
+            for channel in 0..<4 {
+                bytes[texel * 4 + channel] = channel == 3 ? 255 : isLast ? 200 : 40
+            }
+        }
+    }
+
+    // What is past the edge is as the edge, so each block is of one colour.
+    expect(BlockCompressor.decode(BlockCompressor.encode(image, to: .Bc7RgbaUNorm)) == image)
+}
+
+@test(arguments: [PixelFormat.Bc7RgbaUNorm, .Bc1RgbaUNorm, .Bc4RUNorm, .Bc5RgUNorm])
+fn aChainGoesDownToOneTexel(_ format: PixelFormat) {
+    let made = BlockCompressor.decode(BlockCompressor.encode(filled(TextureData(.Rgba16UNorm, width: 37, height: 13)), to: format, quality: .Fast))
+    expect(made.levelCount == 6)
+    expect(made.levels[5].width == 1 && made.levels[5].height == 1)
+}
+
+@test
+fn facesAndLayersAreEachTheirOwn() {
+    var cube = TextureData(.Rgba8UNorm, width: 8, height: 8, levelCount: 2, layerCount: 2, faceCount: 6)
+    for level in 0..<2 {
+        cube.modify(level: level) { bytes in
+            let size = bytes.count / 12
+            for at in 0..<bytes.count {
+                bytes[at] = (at / size * 20 + 10) as U8
+            }
+        }
+    }
+
+    let made = BlockCompressor.encode(cube, to: .Bc7RgbaUNorm)
+    expect(made.layerCount == 2 && made.faceCount == 6)
+    expect(BlockCompressor.decode(made) == cube)
+}
+
+@test
+fn aCompressedTextureGoesThroughAFile() throws {
+    let made = BlockCompressor.encode(ReferenceImage.NormalMap.made(32), to: .Bc5RgUNorm)
+    expect(try Ktx2.read(try Ktx2.write(made)) == made)
+}
+
+@test
+fn blueMayBeFirst() {
+    var image = TextureData(.Bgra8UNorm, width: 4, height: 4, levelCount: 1)
+    image.modify(level: 0) { bytes in
+        for texel in 0..<16 {
+            for (channel, value) in [10, 20, 30, 255].enumerated() {
+                bytes[texel * 4 + channel] = value as U8
+            }
+        }
+    }
+
+    expect(BlockCompressor.decode(BlockCompressor.encode(image, to: .Bc7RgbaUNorm)).pixels[..<4] == ([30, 20, 10, 255] as U8[])[0...])
+}
+
+// MARK: What it is made from
+
+@test
+fn sixteenBitsAreRoundedToEight() {
+    for (format, channels) in [(PixelFormat.Rgba16UNorm, 4), (.Rg16UNorm, 2), (.R16UNorm, 1)] {
+        let wide = filled(TextureData(format, width: 8, height: 8, levelCount: 1))
+        var narrow = TextureData(.Rgba8UNorm, width: 8, height: 8, levelCount: 1)
+        narrow.modify(level: 0) { bytes in
+            for texel in 0..<64 {
+                for channel in 0..<4 {
+                    let value = channel < channels ? wide.pixels.readU16(at: (texel * channels + channel) * 2, endian: .Little) as F64 : 0
+                    bytes[texel * 4 + channel] = channel < channels ? .clamping((value / 257).rounded()) : channel == 3 ? 255 : 0
+                }
+            }
+        }
+
+        for target in [.Bc7RgbaUNorm, .Bc1RgbaUNorm, .Bc4RUNorm, .Bc5RgUNorm] as PixelFormat[] {
+            expect(BlockCompressor.encode(narrow, to: target, quality: .Fast) == BlockCompressor.encode(wide, to: target, quality: .Fast), "\(format) to \(target)")
+        }
+    }
+}
+
+fn texture(_ texel: F32[]) -> TextureData {
+    var made = TextureData(.Rgba32Float, width: 4, height: 4, levelCount: 1)
+    made.modify(level: 0) { bytes in
+        for at in 0..<64 {
+            bytes.writeF32(texel[at % 4], at: at * 4, endian: .Little)
+        }
+    }
+
+    return made
+}
+
+@test
+fn numbersPastTheEndsAreAtThem() {
+    let made = BlockCompressor.decode(BlockCompressor.encode(texture([5, -3, .nan, 0.5]), to: .Bc7RgbaUNorm))
+    expect(made.pixels[..<4] == ([255, 0, 0, 128] as U8[])[0...])
+}
+
+@test
+fn onlyTheFormatWithASignKeepsWhatIsBelowNothing() {
+    let light = texture([-2, 2, .infinity, .nan])
+    fn read(_ format: PixelFormat) -> F32[] {
+        let made = BlockCompressor.decode(BlockCompressor.encode(light, to: format))
+        return (0..<4).map { made.pixels.readF16(at: $0 * 2, endian: .Little) as F32 }
+    }
+
+    let signed = read(.Bc6HRgbSFloat)
+    let unsigned = read(.Bc6HRgbUFloat)
+    expect((signed[0] + 2).abs() < 0.05 && (signed[1] - 2).abs() < 0.05)
+    expect(unsigned[0] == 0 && (unsigned[1] - 2).abs() < 0.05)
+    expect(signed[2] > 60000 && signed[2].isFinite && unsigned[2] > 60000 && unsigned[2].isFinite)
+    expect(signed[3] == 1 && unsigned[3] == 1)
+}
+
+@test
+fn whatIsInTheCurveOfAScreenSaysSo() {
+    let wide = filled(TextureData(.Rgba16UNorm, width: 4, height: 4, levelCount: 1))
+    let curved = BlockCompressor.encode(wide, to: .Bc7RgbaUNormSrgb, isInCurve: true)
+    expect(curved.format == .Bc7RgbaUNormSrgb)
+    expect(curved.pixels == BlockCompressor.encode(wide, to: .Bc7RgbaUNorm).pixels)
+    expect(BlockCompressor.decode(curved).format == .Rgba8UNormSrgb)
+}
+
+@test
+fn onlyBlocksItWritesAreSaidToBe() {
+    expect(BlockCompressor.canEncode(to: .Bc7RgbaUNormSrgb) && BlockCompressor.canEncode(to: .Bc6HRgbSFloat))
+    expect(!BlockCompressor.canEncode(to: .Rgba8UNorm))
+}
+
+// MARK: How it is made
+
+@test(arguments: [PixelFormat.Bc7RgbaUNorm, .Bc1RgbaUNorm])
+fn theBytesAreThoseOfABlockAfterAnother(_ format: PixelFormat) {
+    let image = ReferenceImage.IndependentAlpha.made(128)
+    let coder = BlockCoder(format, .Fast)
+    var bytes: U8[] = []
+    for block in 0..<32 * 32 {
+        let made = coder.encode(texels { texel in
+            let at = ((block / 32 * 4 + texel / 4) * 128 + block % 32 * 4 + texel % 4) * 4
+            return [image.pixels[at] as Int, image.pixels[at + 1] as Int, image.pixels[at + 2] as Int, image.pixels[at + 3] as Int]
+        })
+
+        for i in 0..<format.blockSize {
+            let half = i < 8 ? made.low : made.high
+            bytes.append(.truncating(half >> ((i % 8 * 8) as U64)))
+        }
+    }
+
+    // However many threads there were, and in whatever order.
+    expect(BlockCompressor.encode(image, to: format, quality: .Fast).pixels[0...] == bytes[0...])
+}
+
+@test
+fn progressClimbsToTheTotal() {
+    let seen = Mutex([] as BlockProgress[])
+    let image = filled(TextureData(.Rgba8UNorm, width: 64, height: 64))
+    _ = BlockCompressor.encode(image, to: .Bc1RgbaUNorm) { progress in
+        seen.withLock { $0.append(progress) }
+    }
+
+    let reports = seen.withLock { $0 }
+    expect(reports.count == 16 + 8 + 4 + 2 + 1 + 1 + 1)
+    expect(reports.last == BlockProgress(done: 256 + 64 + 16 + 4 + 1 + 1 + 1, total: 256 + 64 + 16 + 4 + 1 + 1 + 1))
+    for i in 1..<reports.count {
+        expect(reports[i - 1].done < reports[i].done)
+    }
+}
+
+@derive(Equatable)
+enum Stop: Error {
+    Asked
+}
+
+@test
+fn whatProgressThrowsEndsIt() {
+    let done = Mutex(0)
+    expectThrows(Stop.Asked) {
+        _ = try BlockCompressor.encode(filled(TextureData(.Rgba8UNorm, width: 1024, height: 1024, levelCount: 1)), to: .Bc4RUNorm) { progress in
+            done.withLock { $0 = progress.done }
+            throw Stop.Asked
+        }
+    }
+
+    expect(done.withLock { $0 } < 256 * 256 / 2)
+}

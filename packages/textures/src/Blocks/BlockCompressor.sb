@@ -1,0 +1,150 @@
+module Textures.Blocks
+
+import Platform.Graphics
+import Sable.Concurrency
+import Textures
+
+/// Compresses textures into blocks, and reads them back.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Textures
+///
+/// var texture = TextureData(.Rgba8UNorm, width: 8, height: 8)
+/// texture.fill(200)
+/// let compressed = BlockCompressor.encode(texture, to: .Bc7RgbaUNorm)
+/// assert(compressed.pixels.count == 4 * 16 + 16 + 16 + 16)
+/// assert(BlockCompressor.decode(compressed) == texture)
+/// ```
+public enum BlockCompressor {
+    public static fn canEncode(to format: PixelFormat) -> Bool => match format.toLinear {
+        case .Bc1RgbaUNorm, .Bc3RgbaUNorm, .Bc4RUNorm, .Bc5RgUNorm, .Bc6HRgbUFloat, .Bc6HRgbSFloat, .Bc7RgbaUNorm => true
+        case _                                                                                                    => false
+    }
+
+    /// Whether a format is of light, which may be more than 1.
+    static fn isLight(_ format: PixelFormat) -> Bool => format == .Bc6HRgbUFloat || format == .Bc6HRgbSFloat
+
+    /// Compresses every level, layer and face, on as many threads as there
+    /// are.
+    ///
+    /// The texture and the format are both sRGB or neither is. A texture of
+    /// numbers that no sRGB format holds, such as of 16 bits, may have been
+    /// written in the curve of a screen all the same: `isInCurve` says so.
+    ///
+    /// Of light (BC6H) the texture has numbers of 16 bits or 32. What is
+    /// infinite becomes the largest number, what is none 0, and what is
+    /// negative 0 where the format has no sign.
+    public static fn encode(_ source: TextureData, to format: PixelFormat, quality: BlockQuality = .Balanced, isInCurve: Bool = false) -> TextureData {
+        return encode(source, to: format, quality: quality, isInCurve: isInCurve) { _ in }
+    }
+
+    /// The same, and says how far it is after each row of blocks, a thread at
+    /// a time. What `progress` throws ends it, and is thrown.
+    ///
+    /// ```sable
+    /// import Platform.Graphics
+    /// import Textures
+    ///
+    /// // Stops when the task it is in is cancelled.
+    /// fn compress(_ texture: TextureData) throws -> TextureData {
+    ///     return try BlockCompressor.encode(texture, to: .Bc7RgbaUNorm) { progress in
+    ///         try Task.checkCancellation()
+    ///     }
+    /// }
+    /// ```
+    public static fn encode<E: Error>(_ source: TextureData, to format: PixelFormat, quality: BlockQuality = .Balanced, isInCurve: Bool = false, progress: @Sendable (BlockProgress) throws(E) -> Void) throws(E) -> TextureData {
+        precondition(canEncode(to: format), "\(format) is not made here: BC1, BC3, BC4, BC5, BC6H and BC7 are")
+        precondition(source.format.isSrgb == format.isSrgb || (isInCurve && format.isSrgb), "\(source.format) is not compressed to \(format): one of them is sRGB, and the other is not")
+        guard let kind = SampleKind.of(source.format), !isLight(format) || kind.number != .Byte else {
+            preconditionFailure("\(source.format) is not compressed to \(format)")
+        }
+
+        var target = TextureData(
+            format, width: source.width, height: source.height, depth: source.depth, levelCount: source.levelCount, layerCount: source.layerCount, faceCount: source.faceCount)
+        let coder = BlockCoder(format, quality)
+        let size = format.blockSize
+        let gate = Mutex(BlockProgress(done: 0, total: target.pixels.count / size))
+        for level in 0..<source.levelCount {
+            let extent = source.levels[level]
+            let across = (extent.width + 3) / 4
+            let down = (extent.height + 3) / 4
+            let pictures = source.level(level)
+            let reader = BlockReader(source.format, kind, extent)
+            try target.modifyInParallel(level: level, of: across * size) { (chunk) throws(E) in
+                let row = chunk.startIndex / (across * size)
+                for column in 0..<across {
+                    let texels = reader.read(pictures, x: column * 4, y: row % down * 4, picture: row / down, isLight: isLight(format), isSigned: format == .Bc6HRgbSFloat)
+                    BlockCompressor.store(coder.encode(texels), chunk, column * size, size)
+                }
+
+                try gate.withLock { (state) throws(E) in
+                    state = BlockProgress(done: state.done + across, total: state.total)
+                    try progress(state)
+                }
+            }
+        }
+
+        return target
+    }
+
+    static fn store(_ block: BlockBits, _ chunk: ArrayChunk<U8>, _ at: Int, _ size: Int) {
+        for i in 0..<size {
+            let half = i >= 8 ? block.high : block.low
+            let bits = half >> ((i % 8 * 8) as U64)
+            chunk[at + i] = .truncating(bits)
+        }
+    }
+
+    /// The texels of a compressed texture: bytes, or halves of light. What a
+    /// format has not is 0, and the alpha 1.
+    public static fn decode(_ source: TextureData) -> TextureData {
+        let format = source.format
+        precondition(canEncode(to: format), "\(format) is not read here: BC1, BC3, BC4, BC5, BC6H and BC7 are")
+        let made: PixelFormat = isLight(format) ? .Rgba16Float : format.isSrgb ? .Rgba8UNormSrgb : .Rgba8UNorm
+        var target = TextureData(
+            made, width: source.width, height: source.height, depth: source.depth, levelCount: source.levelCount, layerCount: source.layerCount, faceCount: source.faceCount)
+        let size = format.blockSize
+        for level in 0..<source.levelCount {
+            let extent = source.levels[level]
+            let across = (extent.width + 3) / 4
+            let down = (extent.height + 3) / 4
+            let blocks = source.level(level)
+            // A row of texels each, so a row of blocks is read four times: this
+            // is for tools and tests, and a device reads blocks itself.
+            target.modifyInParallel(level: level, of: extent.width * made.blockSize) { chunk in
+                let row = chunk.startIndex / (extent.width * made.blockSize)
+                let (picture, y) = (row / extent.height, row % extent.height)
+                for column in 0..<across {
+                    let at = ((picture * down + y / 4) * across + column) * size
+                    let texels = decodeBlock(blocks[at..<at + size], format)
+                    for x in 0..<(extent.width - column * 4).min(other: 4) {
+                        BlockCompressor.store(texels[y % 4 * 4 + x], chunk, (column * 4 + x) * made.blockSize, isLight: isLight(format))
+                    }
+                }
+            }
+        }
+
+        return target
+    }
+
+    static fn store(_ texel: SIMD<F32, 4>, _ chunk: ArrayChunk<U8>, _ at: Int, isLight: Bool) {
+        for channel in 0..<4 {
+            if isLight {
+                let bits = channel == 3 ? 0x3C00 : halfBits(texel[channel])
+                chunk[at + channel * 2] = .truncating(bits)
+                chunk[at + channel * 2 + 1] = .truncating(bits >> 8)
+            } else {
+                chunk[at + channel] = texel[channel] as U8
+            }
+        }
+    }
+
+    // The bits of a half, from what they are as a number.
+    static fn halfBits(_ number: F32) -> U16 => number < 0 ? 0x8000 | (-number) as U16 : number as U16
+
+    package static fn decodeBlock(_ bytes: U8[:], _ format: PixelFormat) -> BlockTexels {
+        let bits = BlockBits(low: bytes.readU64(at: 0, endian: .Little), high: bytes.count > 8 ? bytes.readU64(at: 8, endian: .Little) : 0)
+        return BlockCoder.decode(bits, format)
+    }
+}

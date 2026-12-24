@@ -1,0 +1,161 @@
+module Textures.Blocks
+
+/// The sixteen texels of a block, a channel after another. Of bytes they are
+/// from 0 to 255, and of light the bits of a half as a number.
+package struct BlockTexels: Sendable {
+    package alias Lanes = SIMD<F32, 16>
+
+    package var channels: Lanes[4]
+
+    package init() {
+        channels = [Lanes(), Lanes(), Lanes(), Lanes(repeating: 255)]
+    }
+
+    /// Of numbers, four a texel.
+    package init(_ numbers: F32[:]) {
+        self.init()
+        for texel in 0..<16 {
+            for channel in 0..<4 {
+                channels[channel][texel] = numbers[texel * 4 + channel]
+            }
+        }
+    }
+
+    package subscript(texel: Int) -> SIMD<F32, 4> {
+        get {
+            var value = SIMD<F32, 4>()
+            for channel in 0..<4 {
+                value[channel] = channels[channel][texel]
+            }
+
+            return value
+        }
+        set {
+            for channel in 0..<4 {
+                channels[channel][texel] = newValue[channel]
+            }
+        }
+    }
+
+    /// The nearest of a palette's colours for each texel, and how far they are
+    /// off, squared and added up over the members: those whose weight is 1 and
+    /// not 0. Where two are as near it is the first.
+    @inline(always)
+    fn nearest(_ palette: BlockPalette, _ members: Lanes) -> (error: F32, indices: SIMD<U8, 16>) {
+        var best = Lanes(repeating: .infinity)
+        var indices = Lanes()
+        for entry in 0..<palette.count {
+            let distance = distance(palette.entries[entry])
+            let isNearer = distance.lanesLess(than: best)
+            best = .select(isNearer, distance, best)
+            indices = .select(isNearer, Lanes(repeating: entry as F32), indices)
+        }
+
+        return (error: (best * members).reduceAdd(), indices: .converting(indices))
+    }
+
+    /// How far each texel is from a colour, squared.
+    @inline(always)
+    fn distance(_ colour: SIMD<F32, 4>) -> Lanes {
+        let red = channels[0] - Lanes(repeating: colour[0])
+        let green = channels[1] - Lanes(repeating: colour[1])
+        let blue = channels[2] - Lanes(repeating: colour[2])
+        let alpha = channels[3] - Lanes(repeating: colour[3])
+        return red * red + green * green + blue * blue + alpha * alpha
+    }
+
+    /// The line the members lie along best, from the first of them to the
+    /// last: their mean, and the way they are spread most.
+    fn line(_ members: Lanes) -> BlockLine {
+        let share = 1 / members.reduceAdd()
+        var mean = SIMD<F32, 4>()
+        var centred: Lanes[4] = [Lanes(), Lanes(), Lanes(), Lanes()]
+        for channel in 0..<4 {
+            mean[channel] = (channels[channel] * members).reduceAdd() * share
+            centred[channel] = (channels[channel] - Lanes(repeating: mean[channel])) * members
+        }
+
+        var spread: SIMD<F32, 4>[4] = [SIMD(), SIMD(), SIMD(), SIMD()]
+        for row in 0..<4 {
+            for column in row..<4 {
+                let shared = (centred[row] * centred[column]).reduceAdd()
+                spread[row][column] = shared
+                spread[column][row] = shared
+            }
+        }
+
+        let axis = BlockTexels.axis(spread)
+        var along = Lanes()
+        for channel in 0..<4 {
+            along += centred[channel] * Lanes(repeating: axis[channel])
+        }
+
+        return BlockLine(mean + axis * along.reduceMin(), mean + axis * along.reduceMax())
+    }
+
+    /// The way of the largest spread. It begins with the largest row, which is
+    /// never across it, as a way chosen beforehand may be.
+    package static fn axis(_ spread: SIMD<F32, 4>[4]) -> SIMD<F32, 4> {
+        var axis = SIMD<F32, 4>(repeating: 1)
+        var largest: F32 = 0
+        for row in 0..<4 {
+            let size = (spread[row] * spread[row]).reduceAdd()
+            if size > largest {
+                largest = size
+                axis = spread[row]
+            }
+        }
+
+        if largest < 1e-12 {
+            return SIMD(repeating: 1)
+        }
+
+        axis = axis / largest.squareRoot()
+        for _ in 0..<8 {
+            let next = spread[0] * axis[0] + spread[1] * axis[1] + spread[2] * axis[2] + spread[3] * axis[3]
+            let length = (next * next).reduceAdd().squareRoot()
+            if length < 1e-6 {
+                break
+            }
+
+            axis = next / length
+        }
+
+        return axis
+    }
+
+    /// The line that suits the members best, each where it is on it: 0 at its
+    /// low end and 1 at its high. None where they are all at one place.
+    fn solved(_ places: Lanes, _ members: Lanes) -> BlockLine? {
+        let rest = Lanes(repeating: 1) - places
+        let (toLow, toHigh) = (rest * members, places * members)
+        let (a, b, c) = ((rest * toLow).reduceAdd(), (rest * toHigh).reduceAdd(), (places * toHigh).reduceAdd())
+        let determinant = a * c - b * b
+        if determinant.abs() < 1e-4 {
+            return none
+        }
+
+        var line = BlockLine(SIMD(), SIMD())
+        let scale = 1 / determinant
+        for channel in 0..<4 {
+            let (low, high) = ((channels[channel] * toLow).reduceAdd(), (channels[channel] * toHigh).reduceAdd())
+            line.low[channel] = (low * c - high * b) * scale
+            line.high[channel] = (high * a - low * b) * scale
+        }
+
+        return line
+    }
+
+    /// Whether every texel is the same.
+    var isFlat: Bool {
+        get {
+            for channel in 0..<4 {
+                if channels[channel] != Lanes(repeating: channels[channel][0]) {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+}

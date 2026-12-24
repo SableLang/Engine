@@ -1,0 +1,208 @@
+module Textures.Blocks
+
+/// BC1: two colours of 16 bits and two between them, or one between them and
+/// a hole.
+struct Bc1: Sendable {
+    alias Lanes = SIMD<F32, 16>
+
+    /// What has less alpha than this is a hole.
+    static const cutoff: F32 = 128
+
+    let quality: BlockQuality
+
+    /// The two numbers whose value a third of the way is nearest to a byte, of
+    /// 5 bits and of 6: a block of one colour is made of them.
+    let flat5: (first: Int, second: Int)[]
+    let flat6: (first: Int, second: Int)[]
+
+    init(_ quality: BlockQuality) {
+        self.quality = quality
+        flat5 = Bc1.flats(31)
+        flat6 = Bc1.flats(63)
+    }
+
+    static fn flats(_ largest: Int) -> (first: Int, second: Int)[] {
+        return (0..<256).map { value in
+            var best = (first: 0, second: 0)
+            var off = Int.max
+            for first in 0...largest {
+                for second in (first - 3).max(other: 0)...(first + 3).min(other: largest) {
+                    // Of two as near, the two that are nearest to each other:
+                    // devices are not all exact between them.
+                    let here = (scaled(2 * first + second, 3, largest) - value).abs() * 16 + (first - second).abs()
+                    if here < off {
+                        off = here
+                        best = (first: first, second: second)
+                    }
+                }
+            }
+
+            return best
+        }
+    }
+
+    // A number of `parts` whole ones of `largest`, as a byte.
+    static fn scaled(_ value: Int, _ parts: Int, _ largest: Int) -> Int => (value * 510 + parts * largest) / (2 * parts * largest)
+
+    static fn split(_ colour: Int) -> Int[3] => [(colour >> 11) & 31, (colour >> 5) & 63, colour & 31]
+
+    static fn largest(_ channel: Int) -> Int => channel == 1 ? 63 : 31
+
+    /// The four colours. BC3's block is always of the first kind.
+    static fn palette(_ first: Int, _ second: Int, isWhole: Bool) -> BlockPalette {
+        let (low, high) = (split(first), split(second))
+        var palette = BlockPalette(count: 4)
+        let hasFour = isWhole || first > second
+        for channel in 0..<3 {
+            let (a, b, most) = (low[channel], high[channel], largest(channel))
+            palette.entries[0][channel] = scaled(a, 1, most) as F32
+            palette.entries[1][channel] = scaled(b, 1, most) as F32
+            palette.entries[2][channel] = (hasFour ? scaled(2 * a + b, 3, most) : scaled(a + b, 2, most)) as F32
+            palette.entries[3][channel] = hasFour ? scaled(a + 2 * b, 3, most) as F32 : 0
+        }
+
+        for entry in 0..<4 {
+            palette.entries[entry][3] = entry == 3 && !hasFour ? 0 : 255
+        }
+
+        return palette
+    }
+
+    static fn decode(_ bits: U64, isWhole: Bool) -> BlockTexels {
+        let palette = palette((bits & 0xFFFF) as Int, ((bits >> 16) & 0xFFFF) as Int, isWhole: isWhole)
+        var texels = BlockTexels()
+        for texel in 0..<16 {
+            texels[texel] = palette.entries[((bits >> ((32 + texel * 2) as U64)) & 3) as Int]
+        }
+
+        return texels
+    }
+
+    /// With `hasHoles` a texel of little alpha is one.
+    fn encode(_ texels: BlockTexels, hasHoles: Bool) -> U64 {
+        let isThere = texels.channels[3].lanesGreaterOrEqual(to: Lanes(repeating: Bc1.cutoff))
+        let isWhole = !hasHoles || isThere.allTrue
+        if !isWhole && !isThere.anyTrue {
+            return 0xFFFF_FFFF_0000_0000
+        }
+
+        let members = isWhole ? Lanes(repeating: 1) : .select(isThere, Lanes(repeating: 1), Lanes())
+        var colours = texels
+        colours.channels[3] = Lanes(repeating: 255)
+        if isWhole && colours.isFlat {
+            return flat(colours[0])
+        }
+
+        var line = colours.line(members)
+        var best = fitted(colours, members, Bc1.packed(line.low), Bc1.packed(line.high), isWhole)
+        let rounds = quality == .Fast ? 2 : 4
+        for _ in 0..<rounds {
+            guard best.error > 0, let next = colours.solved(best.places, members) else {
+                break
+            }
+
+            line = next
+            let found = fitted(colours, members, Bc1.packed(line.low), Bc1.packed(line.high), isWhole)
+            if found.error >= best.error {
+                break
+            }
+
+            best = found
+        }
+
+        if quality != .Fast {
+            best = walked(colours, members, best, isWhole, rounds: quality == .Best ? 8 : 1)
+        }
+
+        return best.bits
+    }
+
+    struct Fit {
+        var error: F32
+        var first: Int
+        var second: Int
+        var indices: SIMD<U8, 16>
+        var isWhole: Bool
+        let members: Lanes
+
+        // Where each texel is between the two.
+        var places: SIMD<F32, 16> {
+            get {
+                let table: SIMD<U8, 16> = isWhole ? SIMD([0, 6, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) : SIMD([0, 6, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                return .converting(table.swizzled(indices)) * SIMD(repeating: 1.0 / 6)
+            }
+        }
+
+        var bits: U64 {
+            get {
+                var bits = (first as U64) | (second as U64) << 16
+                for texel in 0..<16 {
+                    let index = members[texel] == 0 ? 3 : indices[texel] as U64
+                    bits |= index << ((32 + texel * 2) as U64)
+                }
+
+                return bits
+            }
+        }
+    }
+
+    // The order of the two says which kind a block is, so they may have to
+    // change places.
+    fn fitted(_ texels: BlockTexels, _ members: Lanes, _ a: Int, _ b: Int, _ isWhole: Bool) -> Fit {
+        let isRight = isWhole ? a >= b : a <= b
+        let (first, second) = isRight ? (a, b) : (b, a)
+        var palette = Bc1.palette(first, second, isWhole: isWhole)
+        if !isWhole {
+            palette.count = 3
+        }
+
+        let (error, indices) = texels.nearest(palette, members)
+        return Fit(error: error, first: first, second: second, indices: indices, isWhole: isWhole, members: members)
+    }
+
+    // Each number of the two colours a step up and a step down, for as long as
+    // that is better.
+    fn walked(_ texels: BlockTexels, _ members: Lanes, _ from: Fit, _ isWhole: Bool, rounds: Int) -> Fit {
+        var best = from
+        for _ in 0..<rounds {
+            let before = best.error
+            for (shift, largest) in [(11, 31), (5, 63), (0, 31)] {
+                for (first, second) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)] {
+                    let a = ((best.first >> shift) & largest) + first
+                    let b = ((best.second >> shift) & largest) + second
+                    if best.error == 0 || a < 0 || a > largest || b < 0 || b > largest {
+                        continue
+                    }
+
+                    let found = fitted(texels, members, best.first + (first << shift), best.second + (second << shift), isWhole)
+                    if found.error < best.error {
+                        best = found
+                    }
+                }
+            }
+
+            if best.error == before {
+                break
+            }
+        }
+
+        return best
+    }
+
+    static fn packed(_ colour: SIMD<F32, 4>) -> Int {
+        fn part(_ channel: Int, _ largest: Int) -> Int => .clamping((colour[channel].clamped(to: 0...255) * (largest as F32) / 255).rounded())
+        return part(0, 31) << 11 | part(1, 63) << 5 | part(2, 31)
+    }
+
+    fn flat(_ colour: SIMD<F32, 4>) -> U64 {
+        let (red, green, blue) = (flat5[colour[0] as Int], flat6[colour[1] as Int], flat5[colour[2] as Int])
+        let first = red.first << 11 | green.first << 5 | blue.first
+        let second = red.second << 11 | green.second << 5 | blue.second
+        // Every texel a third of the way from the first, which is the index 2,
+        // or 3 where the two change places. Where they are the same it is
+        // read as the other kind, of which 0 is the first.
+        let (low, high) = first >= second ? (first, second) : (second, first)
+        let indices: U64 = first == second ? 0 : first > second ? 0xAAAA_AAAA : 0xFFFF_FFFF
+        return (low as U64) | (high as U64) << 16 | indices << 32
+    }
+}

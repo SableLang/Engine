@@ -78,6 +78,11 @@ nothing to run.
 
 A test too slow for a pull request is `@test(tags: ["nightly"])`.
 
+Some tests hold what we write to another program, and are skipped where it is
+not there: Khronos's `ktx` and `ffmpeg` read our files, and a device reads our
+blocks through the program `ENGINE_BCN_ORACLE` names, which on a Mac is Vixen's
+`Tools/Vixen.BcnOracle`. Run them after a change to `packages/textures`.
+
 ## Adding a package
 
 1. Make `packages/<package>/` with a `package.sb` like the others'. The
