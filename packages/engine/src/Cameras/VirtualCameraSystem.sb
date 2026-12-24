@@ -1,0 +1,307 @@
+module Engine.Cameras
+
+import Ecs
+import Engine
+import Sable.Math.Geometry
+
+@query(none: [CameraShot.self])
+struct Unstaged {
+    let entity: Entity
+    let camera: VirtualCamera
+}
+
+@query(none: [CameraTargets.self])
+struct Untargeted {
+    let entity: Entity
+    let camera: VirtualCamera
+}
+
+@query
+struct Staged {
+    let camera: VirtualCamera
+    var shot: CameraShot
+}
+
+@query(all: [VirtualCamera.self], none: [FollowBody.self, FramingBody.self, OrbitBody.self, HardLockBody.self, TrackedDollyBody.self])
+struct Bodyless {
+    let entity: Entity
+    var shot: CameraShot
+}
+
+@query(all: [VirtualCamera.self], none: [ComposerAim.self, HardLookAim.self, PovAim.self, MatchTargetAim.self])
+struct Aimless {
+    let entity: Entity
+    var shot: CameraShot
+}
+
+@query
+struct Following {
+    let targets: CameraTargets
+    let body: FollowBody
+    var shot: CameraShot
+}
+
+@query
+struct Framing {
+    let targets: CameraTargets
+    let body: FramingBody
+    var shot: CameraShot
+}
+
+@query
+struct Orbiting {
+    let targets: CameraTargets
+    let body: OrbitBody
+    var shot: CameraShot
+}
+
+@query
+struct Locked {
+    let targets: CameraTargets
+    let body: HardLockBody
+    var shot: CameraShot
+}
+
+@query
+struct Drawn {
+    let targets: CameraTargets
+    var body: TrackedDollyBody
+}
+
+// Of no targets: one that is moved by hand has nobody to follow.
+@query
+struct Riding {
+    let body: TrackedDollyBody
+    var shot: CameraShot
+}
+
+@query
+struct Confined {
+    let confiner: CameraConfiner
+    var shot: CameraShot
+}
+
+@query
+struct Occluded {
+    let targets: CameraTargets
+    var occlusion: CameraOcclusion
+    var shot: CameraShot
+}
+
+@query
+struct Composing {
+    let targets: CameraTargets
+    let aim: ComposerAim
+    var shot: CameraShot
+}
+
+@query
+struct Looking {
+    let targets: CameraTargets
+    let aim: HardLookAim
+    var shot: CameraShot
+}
+
+@query
+struct Turned {
+    let aim: PovAim
+    var shot: CameraShot
+}
+
+@query
+struct Matching {
+    let targets: CameraTargets
+    let aim: MatchTargetAim
+    var shot: CameraShot
+}
+
+@query
+struct Trembling {
+    let noise: CameraNoise
+    var shot: CameraShot
+}
+
+@query
+struct Listening {
+    let listener: CameraImpulseListener
+    var shot: CameraShot
+}
+
+/// Works out where every `VirtualCamera` is, enabled or not, so that one is
+/// where it belongs when it is shown: its body, then what holds it, its aim, and
+/// its shake (see the module). It writes `CameraShot`s, and adds those and
+/// `CameraTargets` where they are missing, to be worked out the next frame.
+///
+/// With no frame loop, as in a tool, `evaluate` does the same.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Engine.Cameras
+/// import Sable.Math.Geometry
+/// import Sable.Time
+///
+/// var loop = EngineLoop()
+/// loop.add(VirtualCameraSystem())
+/// let car = Hierarchy.createTransform(in: &loop.world)
+/// let shot = VirtualCameras.create(targets: CameraTargets(both: car), in: &loop.world)
+/// loop.world.add(FollowBody.behind(distance: 6, height: 2), to: shot)
+/// loop.world.add(HardLookAim(), to: shot)
+/// loop.frame(.milliseconds(16))
+/// assert(loop.world.read(CameraShot.self, of: shot).position.distance(to: Vector3(0, 2, 6)) < 0.001)
+/// ```
+@system(.LateUpdate)
+public final class VirtualCameraSystem {
+    /// The jolts that shots with a `CameraImpulseListener` feel.
+    public let impulses: CameraImpulses = CameraImpulses()
+
+    /// How much wider than high the picture is that shots are framed for.
+    public var aspectRatio: F32 = 16.0 / 9
+
+    /// Which way is up, as long as 1.
+    public var up: Vector3 = .up
+
+    /// What `CameraOcclusion` asks; without it nothing is in the way.
+    public var obstacles: (any CameraObstacles)? = none
+
+    /// What `TrackedDollyBody` asks for its tracks; without it one stays where
+    /// it is.
+    public var splines: (any SplineSource)? = none
+
+    var unscaledSeconds: F64 = 0
+    var lacking: Entity[] = []
+
+    public init() { }
+
+    fn update(_ unstaged: Query<Unstaged>, _ untargeted: Query<Untargeted>, _ staged: Query<Staged>, _ bodyless: Query<Bodyless>, _ aimless: Query<Aimless>, _ following: Query<Following>, _ framing: Query<Framing>, _ orbiting: Query<Orbiting>, _ locked: Query<Locked>, _ drawn: Query<Drawn>, _ riding: Query<Riding>, _ confined: Query<Confined>, _ occluded: Query<Occluded>, _ composing: Query<Composing>, _ looking: Query<Looking>, _ turned: Query<Turned>, _ matching: Query<Matching>, _ trembling: Query<Trembling>, _ listening: Query<Listening>, _ standing: Query<Standing>, _ hung: Query<Hung>, _ placed: Query<Placed>, _ time: GameTime, _ commands: inout CommandBuffer) {
+        attach(unstaged, untargeted, &commands)
+        let step = CameraStep(seconds: time.deltaSeconds, up: up, aspectRatio: aspectRatio)
+        let places = WorldPlaces(standing: standing, hung: hung, placed: placed)
+        unscaledSeconds += F64(time.unscaledDeltaSeconds)
+        impulses.advance(by: step.seconds)
+        VirtualCameraSystem.begin(staged, bodyless, aimless, places)
+
+        following.forEach { targets, body, shot in
+            if let subject = places.subject(targets.follow) {
+                body.place(&shot, subject, step)
+            }
+        }
+
+        framing.forEach { targets, body, shot in
+            if let subject = places.subject(targets.follow) {
+                body.place(&shot, subject, step)
+            }
+        }
+
+        orbiting.forEach { targets, body, shot in
+            if let subject = places.subject(targets.follow) {
+                body.place(&shot, subject, step)
+            }
+        }
+
+        locked.forEach { targets, body, shot in
+            if let subject = places.subject(targets.follow) {
+                body.place(&shot, subject)
+            }
+        }
+
+        if let splines {
+            VirtualCameraSystem.ride(splines, drawn, riding, places, step)
+        }
+
+        confined.forEach { confiner, shot in confiner.hold(&shot, step) }
+        if let obstacles {
+            occluded.forEach { targets, occlusion, shot in
+                if let subject = places.subject(targets.lookAt.isNull ? targets.follow : targets.lookAt) {
+                    occlusion.avoid(&shot, subject.position, obstacles, step)
+                }
+            }
+        }
+
+        composing.forEach { targets, aim, shot in
+            if let subject = places.subject(targets.lookAt) {
+                aim.turn(&shot, subject, step)
+            }
+        }
+
+        looking.forEach { targets, aim, shot in
+            if let subject = places.subject(targets.lookAt) {
+                aim.turn(&shot, subject, step)
+            }
+        }
+
+        turned.forEach { aim, shot in aim.turn(&shot, step) }
+        matching.forEach { targets, aim, shot in
+            if let subject = places.subject(targets.follow.isNull ? targets.lookAt : targets.follow) {
+                step.turn(&shot, to: subject.rotation, damping: aim.damping)
+            }
+        }
+
+        trembling.forEach { noise, shot in noise.shake(&shot, at: noise.isUnscaled ? unscaledSeconds : time.totalSeconds) }
+        if impulses.count > 0 {
+            listening.forEach { listener, shot in listener.shake(&shot, by: impulses.displacement(at: shot.position)) }
+        }
+
+        staged.forEach { _, shot in shot.hasHistory = true }
+    }
+
+    /// Works them all out, for what has a world and no frame loop. One without a
+    /// `CameraShot` is given it first.
+    public fn evaluate(in world: inout World, at time: GameTime) {
+        var commands = CommandBuffer()
+        attach(world.query(Unstaged.self), world.query(Untargeted.self), &commands)
+        commands.playback(into: &world)
+        update(
+            world.query(Unstaged.self), world.query(Untargeted.self), world.query(Staged.self), world.query(Bodyless.self), world.query(Aimless.self),
+            world.query(Following.self), world.query(Framing.self), world.query(Orbiting.self), world.query(Locked.self), world.query(Drawn.self), world.query(Riding.self),
+            world.query(Confined.self), world.query(Occluded.self), world.query(Composing.self), world.query(Looking.self), world.query(Turned.self), world.query(Matching.self),
+            world.query(Trembling.self), world.query(Listening.self), world.query(Standing.self), world.query(Hung.self), world.query(Placed.self), time, &commands,
+        )
+        _ = world.advanceVersion()
+    }
+
+    // By way of 'lacking': a closure that recorded it itself would be allocated
+    // every frame.
+    fn attach(_ unstaged: Query<Unstaged>, _ untargeted: Query<Untargeted>, _ commands: inout CommandBuffer) {
+        lacking.removeAll(keepingCapacity: true)
+        unstaged.forEach { entity, _ in lacking.append(entity) }
+        for entity in lacking {
+            commands.add(CameraShot(), to: entity)
+        }
+
+        lacking.removeAll(keepingCapacity: true)
+        untargeted.forEach { entity, _ in lacking.append(entity) }
+        for entity in lacking {
+            commands.add(CameraTargets(), to: entity)
+        }
+    }
+
+    // What of a shot is not worked out from its last frame.
+    static fn begin(_ staged: Query<Staged>, _ bodyless: Query<Bodyless>, _ aimless: Query<Aimless>, _ places: WorldPlaces) {
+        staged.forEach { camera, shot in
+            shot.lens = camera.lens
+            shot.shakePosition = .zero
+            shot.shakeRotation = .identity
+            if !shot.hasHistory {
+                shot.rotation = .identity
+            }
+        }
+
+        bodyless.forEach { entity, shot in shot.position = places.matrix(of: entity)?.translation ?? .zero }
+        aimless.forEach { entity, shot in shot.rotation = places.subject(entity)?.rotation ?? .identity }
+    }
+
+    static fn ride(_ splines: any SplineSource, _ drawn: Query<Drawn>, _ riding: Query<Riding>, _ places: WorldPlaces, _ step: CameraStep) {
+        drawn.forEach { targets, body in
+            if body.mode == .NearestToTarget, let track = splines.spline(named: body.track), let subject = places.subject(targets.follow) {
+                body.position = track.distance(atParameter: track.nearestParameter(to: subject.position))
+            }
+        }
+
+        riding.forEach { body, shot in
+            if let track = splines.spline(named: body.track) {
+                body.place(&shot, on: track, step)
+            }
+        }
+    }
+}

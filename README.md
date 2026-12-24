@@ -34,7 +34,7 @@ as decided in [#2](https://github.com/SableLang/Engine/issues/2); a package is
 made when its issue starts. So far there are `ecs`; `content`; `assets`; `input`;
 `models`; `textures`; `shaders`; `renderer`, which has its core, the compositor, the standard frame,
 meshes and materials, and lights with their shadows; `engine`, which has the frame loop, behaviours and coroutines,
-transforms, scenes and what a camera is; `world-renderer`, which draws a world: its components, its assets, and the frame made of them;
+transforms, scenes, cameras with their blends and shakes, players and splines; `world-renderer`, which draws a world: its components, its assets, and the frame made of them;
 `gpu-culling`, which finds what is seen on the device and draws it with commands written there; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each

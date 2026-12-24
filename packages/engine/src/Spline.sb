@@ -1,0 +1,149 @@
+module Engine
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A path through points: a camera's track, a road, a river. It is gone along
+/// by a parameter, of which each segment is 1, or by the distance from its
+/// start. Before its start an open one is at its start, and past its end at its
+/// end; a closed one goes round.
+///
+/// It is made once, with an allocation, and asking it allocates nothing.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let track = Spline(through: [.zero, Vector3(10, 0, 0), Vector3(10, 0, 10)])
+/// assert(track.segmentCount == 2 && track.point(at: 1) == Vector3(10, 0, 0))
+/// assert(track.length > 20)
+/// let half = track.point(atDistance: track.length / 2)
+/// assert(half.distance(to: Vector3(10, 0, 0)) < 1)
+/// ```
+@immutable
+public final class Spline: Sendable {
+    public let points: SplinePoint[]
+
+    /// Whether its last point leads to its first.
+    public let isClosed: Bool
+
+    let table: ArcLengthTable<SplineCurve>
+
+    /// The path through the points, of which there are at least two.
+    public init(_ points: SplinePoint[], isClosed: Bool = false) {
+        precondition(points.count >= 2, "a spline goes through at least two points, and \(points.count) were given")
+        self.points = points
+        self.isClosed = isClosed
+        table = ArcLengthTable(SplineCurve(points: points, isClosed: isClosed))
+    }
+
+    /// The path that goes through each position without a corner. `tension` is
+    /// 0 for the roundest, and 1 for straight lines.
+    public convenience init(through positions: Vector3[], isClosed: Bool = false, tension: F32 = 0) {
+        self.init(Spline.smooth(positions, isClosed: isClosed, tension: tension), isClosed: isClosed)
+    }
+
+    /// Points at the positions, each gone through in the direction from the one
+    /// before to the one after.
+    public static fn smooth(_ positions: Vector3[], isClosed: Bool = false, tension: F32 = 0) -> SplinePoint[] {
+        let scale = (1 - tension.clamped(to: 0...1)) * 0.5
+        let last = positions.count - 1
+        return positions.enumerated().map { index, position in
+            let previous = index > 0 ? positions[index - 1] : isClosed ? positions[last] : position
+            let next = index < last ? positions[index + 1] : isClosed ? positions[0] : position
+            return SplinePoint(position, smooth: (next - previous) * scale)
+        }.toArray()
+    }
+
+    /// How many segments it has, which is also its greatest parameter.
+    public var segmentCount: Int => table.curve.segmentCount
+
+    /// How long it is, in metres.
+    public var length: F32 => table.length
+
+    public fn point(at parameter: F32) -> Vector3 => table.curve.point(at: held(parameter))
+
+    /// Which way it goes there, as long as 1.
+    public fn tangent(at parameter: F32) -> Vector3 {
+        let (index, local) = table.curve.locate(held(parameter))
+        let piece = table.curve.segment(index)
+        let velocity = piece.derivative(at: local)
+        if velocity.lengthSquared > 1e-12 {
+            return velocity.normalized()
+        }
+
+        // A straight segment stands still at its ends, and one between two
+        // points in one place everywhere.
+        let chord = piece.end - piece.start
+        return chord.lengthSquared > 1e-12 ? chord.normalized() : .unitZ
+    }
+
+    /// The place there with what is along it, up and right of it.
+    public fn frame(at parameter: F32, up: Vector3 = .up) -> SplineFrame {
+        let along = tangent(at: parameter)
+        var right = along.cross(up)
+        if right.lengthSquared < 1e-8 {
+            // Straight up or down any side is as good.
+            right = along.cross(.unitZ)
+            if right.lengthSquared < 1e-8 {
+                right = along.cross(.unitX)
+            }
+        }
+
+        right = right.normalized()
+        let normal = right.cross(along).normalized()
+        let lean = roll(at: parameter)
+        let (sine, cosine) = (F32.sin(lean), F32.cos(lean))
+        return SplineFrame(position: point(at: parameter), tangent: along, normal: normal * cosine + right * sine, binormal: right * cosine - normal * sine)
+    }
+
+    /// How far it leans there, between what the points beside it say.
+    public fn roll(at parameter: F32) -> F32 {
+        let (index, local) = table.curve.locate(held(parameter))
+        let from = points[index].roll
+        return from + (points[(index + 1) % points.count].roll - from) * local
+    }
+
+    /// The parameter so far from its start, in metres.
+    public fn parameter(atDistance distance: F32) -> F32 => table.parameter(atDistance: distance)
+
+    /// How far from its start a parameter is, in metres.
+    public fn distance(atParameter parameter: F32) -> F32 => table.distance(atParameter: parameter)
+
+    public fn point(atDistance distance: F32) -> Vector3 => point(at: parameter(atDistance: distance))
+
+    /// The parameter of the place on it nearest a point.
+    public fn nearestParameter(to target: Vector3) -> F32 => table.curve.closestPoint(to: target).parameter
+
+    // Within what it has: at an end, or once more round.
+    fn held(_ parameter: F32) -> F32 {
+        let end = F32(segmentCount)
+        if !parameter.isFinite {
+            return 0
+        }
+
+        if !isClosed {
+            return parameter.clamped(to: F32.zero...end)
+        }
+
+        if parameter >= 0 && parameter <= end {
+            return parameter
+        }
+
+        let wrapped = parameter % end
+        return wrapped < 0 ? wrapped + end : wrapped
+    }
+}
+
+// The segments of it, for the library to go along.
+struct SplineCurve: PiecewiseCubic, Sendable {
+    let points: SplinePoint[]
+    let isClosed: Bool
+
+    var segmentCount: Int => isClosed ? points.count : points.count - 1
+
+    fn segment(_ index: Int) -> CubicBezier<Vector3> {
+        let from = points[index]
+        let to = points[(index + 1) % points.count]
+        return CubicBezier(hermite: from.position, from.leaving, to.position, -to.arriving)
+    }
+}

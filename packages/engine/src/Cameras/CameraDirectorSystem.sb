@@ -1,0 +1,274 @@
+module Engine.Cameras
+
+import Ecs
+import Engine
+import Sable.Math.Geometry
+
+@query
+struct Showable {
+    let entity: Entity
+    let camera: VirtualCamera
+    let shot: CameraShot
+}
+
+@query
+struct Directing {
+    let entity: Entity
+    let director: CameraDirector
+    var camera: Camera
+    var local: LocalTransform
+}
+
+/// Moves each `Camera` with a `CameraDirector` to the best shot of its channel:
+/// the enabled one with the highest priority, and of two as high the one
+/// enabled last. When that becomes another it blends from one to the other,
+/// both still moving; and if it becomes another again before that is done, from
+/// where the camera is by then.
+///
+/// While there is no shot for it a camera stays where it is, and any system may
+/// move it.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Engine.Cameras
+/// import Sable.Math.Geometry
+/// import Sable.Time
+///
+/// var loop = EngineLoop()
+/// let director = CameraDirectorSystem()
+/// loop.add(VirtualCameraSystem())
+/// loop.add(director)
+/// let eye = Hierarchy.createTransform(in: &loop.world)
+/// loop.world.add(Camera(), to: eye)
+/// loop.world.add(CameraDirector(), to: eye)
+/// let shot = VirtualCameras.create(at: LocalTransform(position: Vector3(3, 0, 0)), in: &loop.world)
+/// loop.frame(.milliseconds(16))
+/// assert(director.liveShot(of: eye) == shot)
+/// assert(loop.world.read(LocalTransform.self, of: eye).position == Vector3(3, 0, 0))
+/// ```
+@system(.LateUpdate, after: [VirtualCameraSystem.self])
+public final class CameraDirectorSystem {
+    /// The blends between shots that are not as their director says.
+    public var blends: CameraBlendTable = CameraBlendTable()
+
+    var states: [Entity: DirectorState] = [:]
+    var activations: [Entity: ShotActivation] = [:]
+    var best: [I32: ShotCandidate] = [:]
+    var stale: Entity[] = []
+    var enabledSoFar: Int = 0
+    var frame: Int = 0
+
+    public init() { }
+
+    fn update(_ shots: Query<Showable>, _ directing: Query<Directing>, _ standing: Query<Standing>, _ hung: Query<Hung>, _ placed: Query<Placed>, _ time: GameTime) {
+        frame += 1
+        nominate(shots)
+        let places = WorldPlaces(standing: standing, hung: hung, placed: placed)
+        directing.forEach { entity, director, camera, local in
+            states[entity]?.frame = frame
+            guard let pose = drive(entity, director, shots, time.deltaSeconds) else {
+                return
+            }
+
+            CameraDirectorSystem.place(&local, pose, under: places.parent(of: entity), places)
+            if director.writesLens {
+                pose.lens.apply(to: &camera)
+            }
+        }
+
+        forgetDirectors()
+    }
+
+    /// Moves them all, for what has a world and no frame loop.
+    public fn direct(in world: inout World, at time: GameTime) {
+        update(world.query(Showable.self), world.query(Directing.self), world.query(Standing.self), world.query(Hung.self), world.query(Placed.self), time)
+        _ = world.advanceVersion()
+    }
+
+    // ---- What is on screen ------------------------------------------------
+
+    /// The shot a director shows, or is blending to: no entity before its first.
+    public fn liveShot(of director: Entity) -> Entity => states[director]?.live ?? .null
+
+    /// The shot it is blending from: no entity if it is not, or from where a
+    /// blend was when it was broken off.
+    public fn outgoingShot(of director: Entity) -> Entity {
+        guard let state = states[director], state.isBlending, !state.isFrozen else {
+            return .null
+        }
+
+        return state.from
+    }
+
+    /// Whether it is between two shots.
+    public fn isBlending(_ director: Entity) -> Bool => states[director]?.isBlending ?? false
+
+    /// How far it is from one to the other, from 0 to 1: 1 when it is not
+    /// between two.
+    public fn blendProgress(of director: Entity) -> F32 {
+        guard let state = states[director], state.isBlending else {
+            return 1
+        }
+
+        return state.blend.progress(after: state.elapsed)
+    }
+
+    /// Forgets what it shows, so that the next shot is there at once: after a
+    /// teleport, or a level.
+    public fn reset(_ director: Entity) {
+        states.remove(director)
+    }
+
+    // ---- Choosing ---------------------------------------------------------
+
+    fn nominate(_ shots: Query<Showable>) {
+        best.removeAll(keepingCapacity: true)
+        shots.forEach { entity, camera, _ in
+            var known = activations[entity] ?? ShotActivation(isEnabled: false, order: 0, frame: 0)
+            if camera.isEnabled && !known.isEnabled {
+                enabledSoFar += 1
+                known.order = enabledSoFar
+            }
+
+            known.isEnabled = camera.isEnabled
+            known.frame = frame
+            activations[entity] = known
+            if !camera.isEnabled {
+                return
+            }
+
+            let candidate = ShotCandidate(entity: entity, priority: camera.priority, order: known.order)
+            if best[camera.channel].map({ candidate.beats($0) }) ?? true {
+                best[camera.channel] = candidate
+            }
+        }
+
+        if activations.count > shots.entityCount {
+            stale.removeAll(keepingCapacity: true)
+            for (entity, activation) in activations {
+                if activation.frame != frame {
+                    stale.append(entity)
+                }
+            }
+
+            for entity in stale {
+                activations.remove(entity)
+            }
+        }
+    }
+
+    // ---- Moving -----------------------------------------------------------
+
+    // Where a director's camera is to be, or none while there is nothing to
+    // show.
+    fn drive(_ entity: Entity, _ director: CameraDirector, _ shots: Query<Showable>, _ seconds: F32) -> CameraPose? {
+        guard let chosen = best[director.channel]?.entity, let target = CameraDirectorSystem.pose(of: chosen, shots) else {
+            return none
+        }
+
+        var state = states[entity] ?? DirectorState(target)
+        if state.live != chosen {
+            state.go(to: chosen, blends.blend(from: state.live, to: chosen, else: director.blend))
+        }
+
+        var pose = target
+        if state.isBlending {
+            state.elapsed += seconds
+            // One that is gone is blended from where it last was.
+            if !state.isFrozen, let moved = CameraDirectorSystem.pose(of: state.from, shots) {
+                state.source = moved
+            }
+
+            pose = state.source.blended(with: target, by: state.blend.progress(after: state.elapsed))
+            state.isBlending = state.elapsed < state.blend.duration
+        }
+
+        state.shown = pose
+        state.frame = frame
+        states[entity] = state
+        return pose
+    }
+
+    static fn pose(of shot: Entity, _ shots: Query<Showable>) -> CameraPose? {
+        guard let place = shots.place(of: shot) else {
+            return none
+        }
+
+        return CameraPose(of: shots.read(CameraShot.self, at: place))
+    }
+
+    static fn place(_ local: inout LocalTransform, _ pose: CameraPose, under parent: Entity, _ places: WorldPlaces) {
+        local.position = pose.position
+        local.rotation = pose.rotation
+        if !parent.isNull, let above = places.matrix(of: parent), let inverse = above.inverted() {
+            local.position = inverse.transformPosition(pose.position)
+            if let turn = above.decomposed()?.rotation {
+                local.rotation = pose.rotation * turn.conjugate
+            }
+        }
+    }
+
+    // Those that are no more.
+    fn forgetDirectors() {
+        stale.removeAll(keepingCapacity: true)
+        for (entity, state) in states {
+            if state.frame != frame {
+                stale.append(entity)
+            }
+        }
+
+        for entity in stale {
+            states.remove(entity)
+        }
+    }
+}
+
+struct DirectorState {
+    var live: Entity = .null
+    var from: Entity = .null
+    var isBlending: Bool = false
+
+    // Whether it blends from a place and not from a shot.
+    var isFrozen: Bool = false
+    var blend: CameraBlend = .cut
+    var elapsed: F32 = 0
+
+    // What it blends from, and what it showed last.
+    var source: CameraPose
+    var shown: CameraPose
+
+    // When its director was last seen.
+    var frame: Int = 0
+
+    init(_ pose: CameraPose) {
+        source = pose
+        shown = pose
+    }
+
+    mutating fn go(to shot: Entity, _ next: CameraBlend) {
+        isFrozen = isBlending
+        from = live
+        source = shown
+        blend = next
+        elapsed = 0
+        isBlending = !next.isCut && !live.isNull
+        live = shot
+    }
+}
+
+struct ShotActivation {
+    var isEnabled: Bool
+    var order: Int
+
+    // When it was last seen.
+    var frame: Int
+}
+
+struct ShotCandidate {
+    let entity: Entity
+    let priority: I32
+    let order: Int
+
+    fn beats(_ other: ShotCandidate) -> Bool => priority != other.priority ? priority > other.priority : order > other.order
+}
