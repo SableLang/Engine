@@ -1,0 +1,1044 @@
+// What Sable calls of Jolt Physics. C functions, each of which does as much as
+// it can in one call: a step gives every event of it at once, and a thousand
+// bodies are read by one call and not by three thousand.
+//
+// The structs here are those of src/Native/, field for field.
+//
+// Nothing here is called from two threads at once for one world: a
+// PhysicsWorld is not Sendable. What Jolt calls back is called from many.
+
+#include <Jolt/Jolt.h>
+
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Core/UnorderedMap.h>
+#include <Jolt/Core/UnorderedSet.h>
+#include <Jolt/Physics/Body/BodyActivationListener.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Character/CharacterVirtual.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollidePointResult.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/GroupFilter.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/PlaneShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Constraints/ConeConstraint.h>
+#include <Jolt/Physics/Constraints/DistanceConstraint.h>
+#include <Jolt/Physics/Constraints/FixedConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/PointConstraint.h>
+#include <Jolt/Physics/Constraints/SliderConstraint.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/RegisterTypes.h>
+
+#include <algorithm>
+#include <mutex>
+
+using namespace JPH;
+
+namespace {
+
+// ---------------------------------------------------------------- What crosses
+
+struct Triple {
+    float x, y, z;
+};
+
+struct Turn {
+    float x, y, z, w;
+};
+
+struct WorldSettings {
+    Triple gravity;
+    uint32 maxBodies;
+    uint32 maxBodyPairs;
+    uint32 maxContacts;
+    uint32 mutexes;
+    int32 threads;
+    uint32 velocitySteps;
+    uint32 positionSteps;
+    uint32 sleeping;
+};
+
+struct BodySettings {
+    const Shape *shape;
+    uint64 user;
+    Triple position;
+    Turn rotation;
+    Triple linearVelocity;
+    Triple angularVelocity;
+    float mass;
+    float gravityFactor;
+    float friction;
+    float restitution;
+    float linearDamping;
+    float angularDamping;
+    uint32 motion;
+    uint32 continuous;
+    uint32 layer;
+    uint32 freedom;
+    uint32 sensor;
+    uint32 sleeping;
+};
+
+struct BodyState {
+    Triple position;
+    Turn rotation;
+    Triple linearVelocity;
+    Triple angularVelocity;
+    uint8 active;
+};
+
+struct Contact {
+    uint8 phase;
+    uint32 first;
+    uint32 second;
+    Triple position;
+    Triple normal;
+    float depth;
+    float speed;
+    uint32 firstPart;
+    uint32 secondPart;
+};
+
+struct Trigger {
+    uint8 phase;
+    uint32 sensor;
+    uint32 other;
+};
+
+struct Child {
+    const Shape *shape;
+    Triple position;
+    Turn rotation;
+};
+
+struct Filter {
+    uint32 layers;
+    uint32 ignored;
+    uint32 sensors;
+};
+
+struct Hit {
+    uint32 body;
+    Triple position;
+    Triple normal;
+    // The fraction of a cast, the depth of an overlap.
+    float amount;
+};
+
+struct ConstraintSettingsOfOurs {
+    uint32 kind;
+    uint32 first;
+    uint32 second;
+    Triple firstAnchor;
+    Triple secondAnchor;
+    Triple axis;
+    float minimum;
+    float maximum;
+    float halfConeAngle;
+    float frequency;
+    float damping;
+    uint32 motor;
+    float motorTarget;
+    float motorMaximum;
+};
+
+struct CharacterSettingsOfOurs {
+    const Shape *shape;
+    Triple up;
+    Triple position;
+    Turn rotation;
+    float maxSlope;
+    float mass;
+    float maxPush;
+    float recovery;
+    float predictive;
+    uint32 layer;
+};
+
+struct CharacterStateOfOurs {
+    Triple position;
+    Turn rotation;
+    Triple velocity;
+    Triple groundNormal;
+    Triple groundVelocity;
+    uint32 ground;
+    uint32 groundBody;
+};
+
+enum Phase : uint8 { Began, Continued, Ended };
+
+const uint32 nobody = 0xffffffff;
+
+Vec3 in(Triple v) { return Vec3(v.x, v.y, v.z); }
+
+// Normalised: a rotation that is a little off, after many products, is not
+// what Jolt takes.
+Quat in(Turn q) {
+    Quat given(q.x, q.y, q.z, q.w);
+    float length = given.LengthSq();
+    return length > 1.0e-12f ? given / sqrt(length) : Quat::sIdentity();
+}
+
+Triple out(Vec3Arg v) { return {v.GetX(), v.GetY(), v.GetZ()}; }
+
+Turn out(QuatArg q) { return {q.GetX(), q.GetY(), q.GetZ(), q.GetW()}; }
+
+thread_local String lastError;
+
+// ------------------------------------------------------------------ The runtime
+
+// Once for the process and never undone: what is left at its end is a table.
+void start() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        RegisterDefaultAllocator();
+        Factory::sInstance = new Factory();
+        RegisterTypes();
+    });
+}
+
+const Shape *finish(const ShapeSettings::ShapeResult &result) {
+    if (result.HasError()) {
+        lastError = result.GetError();
+        return nullptr;
+    }
+
+    const Shape *shape = result.Get().GetPtr();
+    shape->AddRef();
+    return shape;
+}
+
+const Shape *keep(const Shape *shape) {
+    shape->AddRef();
+    return shape;
+}
+
+// ------------------------------------------------------------------- The layers
+
+const BroadPhaseLayer resting(0);
+const BroadPhaseLayer moving(1);
+
+// What Jolt calls an object layer is one of the game's 32 and whether the body
+// can move, so that the level is in a tree of its own, which a step has not to
+// look over, without anyone having to say so.
+const uint32 movingBit = 32;
+
+ObjectLayer layerOf(uint32 layer, bool moves) { return ObjectLayer(moves ? layer | movingBit : layer); }
+
+uint32 gameLayer(ObjectLayer layer) { return layer & (movingBit - 1); }
+
+class Layers final : public BroadPhaseLayerInterface, public ObjectVsBroadPhaseLayerFilter, public ObjectLayerPairFilter {
+public:
+    explicit Layers(const uint32 *given) { memcpy(matrix, given, sizeof(matrix)); }
+
+    uint GetNumBroadPhaseLayers() const override { return 2; }
+
+    BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer layer) const override { return (layer & movingBit) != 0 ? moving : resting; }
+
+#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
+    const char *GetBroadPhaseLayerName(BroadPhaseLayer layer) const override { return layer == resting ? "resting" : "moving"; }
+#endif
+
+    bool ShouldCollide(ObjectLayer layer, BroadPhaseLayer) const override { return matrix[gameLayer(layer)] != 0; }
+
+    bool ShouldCollide(ObjectLayer first, ObjectLayer second) const override { return (matrix[gameLayer(first)] >> gameLayer(second) & 1) != 0; }
+
+private:
+    // For each layer, those it collides with, a bit each.
+    uint32 matrix[32];
+};
+
+// ------------------------------------------------- Pairs that do not collide
+
+uint64 pairOf(uint32 first, uint32 second) { return first < second ? uint64(first) << 32 | second : uint64(second) << 32 | first; }
+
+// A body's subgroup is its own number, so that a pair is a pair of bodies.
+// Read by every thread of a step, and written only between steps.
+class Pairs final : public GroupFilter {
+public:
+    bool CanCollide(const CollisionGroup &first, const CollisionGroup &second) const override {
+        return apart.find(pairOf(first.GetSubGroupID(), second.GetSubGroupID())) == apart.end();
+    }
+
+    UnorderedSet<uint64> apart;
+};
+
+// -------------------------------------------------------------------- The events
+
+// Whether a body is in a sensor: by how many of their parts, and whether what
+// is known of it is from before the body fell asleep.
+struct Within {
+    int32 parts = 0;
+    uint32 sensor = nobody;
+    uint32 other = nobody;
+    bool asleep = false;
+    bool woken = false;
+};
+
+class Events final : public ContactListener, public BodyActivationListener {
+public:
+    void begin() {
+        contacts.clear();
+        triggers.clear();
+    }
+
+    // In an order that is the same however the threads came by.
+    void end(const BodyInterface &bodies) {
+        settle(bodies);
+        std::sort(contacts.begin(), contacts.end(), [](const Contact &a, const Contact &b) {
+            if (a.first != b.first) return a.first < b.first;
+            if (a.second != b.second) return a.second < b.second;
+            if (a.firstPart != b.firstPart) return a.firstPart < b.firstPart;
+            if (a.secondPart != b.secondPart) return a.secondPart < b.secondPart;
+            return a.phase < b.phase;
+        });
+        std::sort(triggers.begin(), triggers.end(), [](const Trigger &a, const Trigger &b) {
+            if (a.sensor != b.sensor) return a.sensor < b.sensor;
+            if (a.other != b.other) return a.other < b.other;
+            return a.phase < b.phase;
+        });
+        std::sort(woke.begin(), woke.end());
+        std::sort(slept.begin(), slept.end());
+    }
+
+    void OnContactAdded(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &) override { touch(Began, first, second, manifold); }
+
+    void OnContactPersisted(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &) override { touch(Continued, first, second, manifold); }
+
+    void OnContactRemoved(const SubShapeIDPair &pair) override {
+        uint32 first = pair.GetBody1ID().GetIndexAndSequenceNumber();
+        uint32 second = pair.GetBody2ID().GetIndexAndSequenceNumber();
+        std::lock_guard<std::mutex> hold(gate);
+        // By what was noted as it began, as a body may be gone by now.
+        auto found = inside.find(pairOf(first, second));
+        if (found != inside.end()) {
+            found->second.parts--;
+            return;
+        }
+
+        contacts.push_back({Ended, first, second, {0, 0, 0}, {0, 0, 0}, 0, 0, pair.GetSubShapeID1().GetValue(), pair.GetSubShapeID2().GetValue()});
+    }
+
+    void OnBodyActivated(const BodyID &body, uint64) override {
+        std::lock_guard<std::mutex> hold(gate);
+        woke.push_back(body.GetIndexAndSequenceNumber());
+    }
+
+    void OnBodyDeactivated(const BodyID &body, uint64) override {
+        std::lock_guard<std::mutex> hold(gate);
+        slept.push_back(body.GetIndexAndSequenceNumber());
+    }
+
+    Array<Contact> contacts;
+    Array<Trigger> triggers;
+    Array<uint32> woke;
+    Array<uint32> slept;
+
+private:
+    void touch(Phase phase, const Body &first, const Body &second, const ContactManifold &manifold) {
+        uint32 a = first.GetID().GetIndexAndSequenceNumber();
+        uint32 b = second.GetID().GetIndexAndSequenceNumber();
+        if (first.IsSensor() || second.IsSensor()) {
+            if (phase == Began) {
+                std::lock_guard<std::mutex> hold(gate);
+                Within &within = inside[pairOf(a, b)];
+                if (within.sensor == nobody) {
+                    within.sensor = first.IsSensor() ? a : b;
+                    within.other = first.IsSensor() ? b : a;
+                    triggers.push_back({Began, within.sensor, within.other});
+                }
+
+                if (within.asleep) {
+                    within.asleep = false;
+                    within.parts = 0;
+                }
+
+                within.parts++;
+            }
+
+            return;
+        }
+
+        RVec3 point = manifold.GetWorldSpaceContactPointOn1(0);
+        // Before the solver has had its say: how hard they meet.
+        float speed = (first.GetPointVelocity(point) - second.GetPointVelocity(point)).Dot(manifold.mWorldSpaceNormal);
+        Contact contact = {phase, a, b, out(Vec3(point)), out(manifold.mWorldSpaceNormal), manifold.mPenetrationDepth, speed, manifold.mSubShapeID1.GetValue(), manifold.mSubShapeID2.GetValue()};
+        std::lock_guard<std::mutex> hold(gate);
+        contacts.push_back(contact);
+    }
+
+    // What has left its sensor. A body that falls asleep in one loses its
+    // contacts, and has not left: that is known once it is awake again and
+    // has had a whole step to be found in.
+    void settle(const BodyInterface &bodies) {
+        gone.clear();
+        for (auto &entry : inside) {
+            Within &within = entry.second;
+            if (within.parts > 0 && !within.asleep) {
+                continue;
+            }
+
+            BodyID sensor(within.sensor);
+            BodyID other(within.other);
+            bool there = bodies.IsAdded(sensor) && bodies.IsAdded(other);
+            bool awake = bodies.IsActive(sensor) || bodies.IsActive(other);
+            if (there && !awake) {
+                within.asleep = true;
+                within.woken = false;
+                continue;
+            }
+
+            if (there && within.asleep && !within.woken) {
+                within.woken = true;
+                continue;
+            }
+
+            triggers.push_back({Ended, within.sensor, within.other});
+            gone.push_back(entry.first);
+        }
+
+        for (uint64 pair : gone) {
+            inside.erase(pair);
+        }
+    }
+
+    // The events only. A lock and no queue: what it holds is an append.
+    std::mutex gate;
+    UnorderedMap<uint64, Within> inside;
+    Array<uint64> gone;
+};
+
+// -------------------------------------------------------------------- The queries
+
+class LayerMask final : public ObjectLayerFilter {
+public:
+    explicit LayerMask(uint32 mask) : mask(mask) {}
+    bool ShouldCollide(ObjectLayer layer) const override { return (mask >> gameLayer(layer) & 1) != 0; }
+
+private:
+    uint32 mask;
+};
+
+class Others final : public BodyFilter {
+public:
+    explicit Others(const Filter &filter) : ignored(filter.ignored), sensors(filter.sensors != 0) {}
+    bool ShouldCollide(const BodyID &body) const override { return body.GetIndexAndSequenceNumber() != ignored; }
+    bool ShouldCollideLocked(const Body &body) const override { return sensors || !body.IsSensor(); }
+
+private:
+    uint32 ignored;
+    bool sensors;
+};
+
+Triple direction(Vec3Arg axis, float sign) {
+    float length = axis.Length();
+    return length > 1.0e-9f ? out(axis * (sign / length)) : Triple{0, 1, 0};
+}
+
+// --------------------------------------------------------------------- The world
+
+struct World {
+    JPH_OVERRIDE_NEW_DELETE
+
+    World(const WorldSettings &settings, const uint32 *matrix) :
+        layers(matrix), scratch(16 * 1024 * 1024), jobs(cMaxPhysicsJobs, cMaxPhysicsBarriers, settings.threads), pairs(new Pairs()) {
+        system.Init(settings.maxBodies, settings.mutexes, settings.maxBodyPairs, settings.maxContacts, layers, layers, layers);
+        PhysicsSettings tuning = system.GetPhysicsSettings();
+        tuning.mNumVelocitySteps = settings.velocitySteps;
+        tuning.mNumPositionSteps = settings.positionSteps;
+        tuning.mAllowSleeping = settings.sleeping != 0;
+        system.SetPhysicsSettings(tuning);
+        system.SetGravity(in(settings.gravity));
+        system.SetContactListener(&events);
+        system.SetBodyActivationListener(&events);
+    }
+
+    Body *body(uint32 id) { return system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id)); }
+    BodyInterface &bodies() { return system.GetBodyInterfaceNoLock(); }
+
+    // What lay still on something that is gone would go on lying there.
+    void wakeAround(AABox place) {
+        place.ExpandBy(Vec3::sReplicate(0.05f));
+        bodies().ActivateBodiesInAABox(place, {}, {});
+    }
+
+    Hit describe(const RayCastResult &result, const RRayCast &ray) {
+        RVec3 point = ray.GetPointOnRay(result.mFraction);
+        Body *struck = body(result.mBodyID.GetIndexAndSequenceNumber());
+        Vec3 normal = struck != nullptr ? struck->GetWorldSpaceSurfaceNormal(result.mSubShapeID2, point) : Vec3::sZero();
+        return {result.mBodyID.GetIndexAndSequenceNumber(), out(Vec3(point)), out(normal), result.mFraction};
+    }
+
+    Layers layers;
+    TempAllocatorImplWithMallocFallback scratch;
+    JobSystemThreadPool jobs;
+    Ref<Pairs> pairs;
+    Events events;
+    PhysicsSystem system;
+    Array<Hit> hits;
+};
+
+EMotionType motionOf(uint32 motion) { return motion == 0 ? EMotionType::Static : motion == 1 ? EMotionType::Kinematic : EMotionType::Dynamic; }
+
+EActivation activation(bool wakes) { return wakes ? EActivation::Activate : EActivation::DontActivate; }
+
+BodyCreationSettings settingsOf(const BodySettings &given) {
+    BodyCreationSettings settings(given.shape, in(given.position), in(given.rotation), motionOf(given.motion), layerOf(given.layer, given.motion != 0));
+    settings.mUserData = given.user;
+    settings.mLinearVelocity = in(given.linearVelocity);
+    settings.mAngularVelocity = in(given.angularVelocity);
+    settings.mAllowedDOFs = EAllowedDOFs(given.freedom);
+    settings.mIsSensor = given.sensor != 0;
+    settings.mAllowSleeping = given.sleeping != 0;
+    settings.mFriction = given.friction;
+    settings.mRestitution = given.restitution;
+    settings.mLinearDamping = given.linearDamping;
+    settings.mAngularDamping = given.angularDamping;
+    settings.mGravityFactor = given.gravityFactor;
+    settings.mMotionQuality = given.continuous != 0 ? EMotionQuality::LinearCast : EMotionQuality::Discrete;
+    // A body that may be made to move later has to have been made for it.
+    settings.mAllowDynamicOrKinematic = given.motion == 0 && !given.shape->MustBeStatic();
+    if (given.mass > 0) {
+        settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+        settings.mMassPropertiesOverride.mMass = given.mass;
+    } else if (given.shape->MustBeStatic()) {
+        // Moved by the game alone, so any will do, and it has none.
+        settings.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+        settings.mMassPropertiesOverride.SetMassAndInertiaOfSolidBox(Vec3::sReplicate(1), 1000);
+    }
+
+    return settings;
+}
+
+SpringSettings spring(const ConstraintSettingsOfOurs &given) { return SpringSettings(ESpringMode::FrequencyAndDamping, given.frequency, given.damping); }
+
+EMotorState motorOf(uint32 motor) { return motor == 1 ? EMotorState::Velocity : motor == 2 ? EMotorState::Position : EMotorState::Off; }
+
+void drive(Constraint *constraint, uint32 motor, float target) {
+    if (constraint->GetSubType() == EConstraintSubType::Hinge) {
+        HingeConstraint *hinge = static_cast<HingeConstraint *>(constraint);
+        hinge->SetMotorState(motorOf(motor));
+        if (motor == 1) {
+            hinge->SetTargetAngularVelocity(target);
+        } else if (motor == 2) {
+            hinge->SetTargetAngle(target);
+        }
+    } else if (constraint->GetSubType() == EConstraintSubType::Slider) {
+        SliderConstraint *slider = static_cast<SliderConstraint *>(constraint);
+        slider->SetMotorState(motorOf(motor));
+        if (motor == 1) {
+            slider->SetTargetVelocity(target);
+        } else if (motor == 2) {
+            slider->SetTargetPosition(target);
+        }
+    }
+}
+
+template <class Settings>
+void anchored(Settings &settings, const ConstraintSettingsOfOurs &given) {
+    settings.mSpace = EConstraintSpace::WorldSpace;
+    settings.mPoint1 = in(given.firstAnchor);
+    settings.mPoint2 = in(given.secondAnchor);
+}
+
+Constraint *build(const ConstraintSettingsOfOurs &given, Body &first, Body &second) {
+    Vec3 axis = in(given.axis);
+    switch (given.kind) {
+        case 0: {
+            FixedConstraintSettings settings;
+            anchored(settings, given);
+            return settings.Create(first, second);
+        }
+        case 1: {
+            PointConstraintSettings settings;
+            anchored(settings, given);
+            return settings.Create(first, second);
+        }
+        case 2: {
+            HingeConstraintSettings settings;
+            anchored(settings, given);
+            settings.mHingeAxis1 = settings.mHingeAxis2 = axis;
+            settings.mNormalAxis1 = settings.mNormalAxis2 = axis.GetNormalizedPerpendicular();
+            settings.mLimitsMin = given.minimum;
+            settings.mLimitsMax = given.maximum;
+            settings.mLimitsSpringSettings = spring(given);
+            if (given.motorMaximum > 0) {
+                settings.mMotorSettings.SetTorqueLimit(given.motorMaximum);
+            }
+
+            return settings.Create(first, second);
+        }
+        case 3: {
+            SliderConstraintSettings settings;
+            anchored(settings, given);
+            settings.mSliderAxis1 = settings.mSliderAxis2 = axis;
+            settings.mNormalAxis1 = settings.mNormalAxis2 = axis.GetNormalizedPerpendicular();
+            settings.mLimitsMin = given.minimum;
+            settings.mLimitsMax = given.maximum;
+            settings.mLimitsSpringSettings = spring(given);
+            if (given.motorMaximum > 0) {
+                settings.mMotorSettings.SetForceLimit(given.motorMaximum);
+            }
+
+            return settings.Create(first, second);
+        }
+        case 4: {
+            DistanceConstraintSettings settings;
+            anchored(settings, given);
+            settings.mMinDistance = given.minimum;
+            settings.mMaxDistance = given.maximum;
+            settings.mLimitsSpringSettings = spring(given);
+            return settings.Create(first, second);
+        }
+        default: {
+            ConeConstraintSettings settings;
+            anchored(settings, given);
+            settings.mTwistAxis1 = settings.mTwistAxis2 = axis;
+            settings.mHalfConeAngle = given.halfConeAngle;
+            return settings.Create(first, second);
+        }
+    }
+}
+
+// --------------------------------------------------------------- The characters
+
+struct Character {
+    JPH_OVERRIDE_NEW_DELETE
+
+    World *world;
+    ObjectLayer layer;
+    Ref<CharacterVirtual> body;
+};
+
+} // namespace
+
+extern "C" {
+
+const char *engine_physics_error() { return lastError.c_str(); }
+
+// -------------------------------------------------------------------- Shapes
+
+void engine_physics_shape_release(const Shape *shape) { shape->Release(); }
+
+const Shape *engine_physics_sphere(float radius) {
+    start();
+    return keep(new SphereShape(radius));
+}
+
+const Shape *engine_physics_box(Triple half, float convexRadius) {
+    start();
+    return keep(new BoxShape(in(half), convexRadius));
+}
+
+const Shape *engine_physics_capsule(float halfHeight, float radius) {
+    start();
+    return keep(new CapsuleShape(halfHeight, radius));
+}
+
+const Shape *engine_physics_cylinder(float halfHeight, float radius, float convexRadius) {
+    start();
+    return keep(new CylinderShape(halfHeight, radius, convexRadius));
+}
+
+// The surface is where dot(normal, p) is 'distance', and what is below solid.
+const Shape *engine_physics_plane(Triple normal, float distance) {
+    start();
+    return finish(PlaneShapeSettings(Plane(in(normal), -distance)).Create());
+}
+
+const Shape *engine_physics_hull(const Triple *points, int64 count, float convexRadius) {
+    start();
+    Array<Vec3> given;
+    given.reserve(size_t(count));
+    for (int64 i = 0; i < count; i++) {
+        given.push_back(in(points[i]));
+    }
+
+    return finish(ConvexHullShapeSettings(given, convexRadius).Create());
+}
+
+const Shape *engine_physics_mesh(const Triple *vertices, int64 vertexCount, const int32 *indices, int64 indexCount) {
+    start();
+    VertexList places;
+    places.reserve(size_t(vertexCount));
+    for (int64 i = 0; i < vertexCount; i++) {
+        places.push_back(Float3(vertices[i].x, vertices[i].y, vertices[i].z));
+    }
+
+    IndexedTriangleList triangles;
+    triangles.reserve(size_t(indexCount / 3));
+    for (int64 i = 0; i + 2 < indexCount; i += 3) {
+        triangles.push_back(IndexedTriangle(uint32(indices[i]), uint32(indices[i + 1]), uint32(indices[i + 2]), 0));
+    }
+
+    return finish(MeshShapeSettings(std::move(places), std::move(triangles)).Create());
+}
+
+const Shape *engine_physics_height_field(const float *heights, uint32 side, Triple offset, Triple scale, uint32 block) {
+    start();
+    HeightFieldShapeSettings settings(heights, in(offset), in(scale), side);
+    settings.mBlockSize = block;
+    settings.mBitsPerSample = 8;
+    return finish(settings.Create());
+}
+
+const Shape *engine_physics_compound(const Child *children, int64 count) {
+    start();
+    if (count == 1) {
+        return keep(new RotatedTranslatedShape(in(children[0].position), in(children[0].rotation), children[0].shape));
+    }
+
+    StaticCompoundShapeSettings settings;
+    for (int64 i = 0; i < count; i++) {
+        settings.AddShape(in(children[i].position), in(children[i].rotation), children[i].shape, uint32(i));
+    }
+
+    return finish(settings.Create());
+}
+
+// -------------------------------------------------------------------- The world
+
+// 'matrix' has 32 elements: for each layer, those it collides with.
+World *engine_physics_world_create(const WorldSettings *settings, const uint32 *matrix) {
+    start();
+    return new World(*settings, matrix);
+}
+
+void engine_physics_world_destroy(World *world) {
+    BodyIDVector all;
+    world->system.GetBodies(all);
+    if (!all.empty()) {
+        world->bodies().RemoveBodies(all.data(), int(all.size()));
+        world->bodies().DestroyBodies(all.data(), int(all.size()));
+    }
+
+    delete world;
+}
+
+uint32 engine_physics_world_step(World *world, float seconds, int32 collisionSteps) {
+    world->events.begin();
+    EPhysicsUpdateError error = world->system.Update(seconds, collisionSteps, &world->scratch, &world->jobs);
+    world->events.end(world->bodies());
+    return uint32(error);
+}
+
+void engine_physics_world_optimize(World *world) { world->system.OptimizeBroadPhase(); }
+
+void engine_physics_world_gravity(World *world, Triple gravity) { world->system.SetGravity(in(gravity)); }
+
+int64 engine_physics_world_active(World *world) { return world->system.GetNumActiveBodies(EBodyType::RigidBody); }
+
+// What a step left is read by where it is and how much of it there is: 0 for
+// the contacts, 1 for the triggers, 2 for who woke and 3 for who fell asleep.
+int64 engine_physics_world_count(World *world, uint32 what) {
+    const Events &events = world->events;
+    return int64(what == 0 ? events.contacts.size() : what == 1 ? events.triggers.size() : what == 2 ? events.woke.size() : events.slept.size());
+}
+
+void engine_physics_world_contacts(World *world, Contact *into) { std::copy(world->events.contacts.begin(), world->events.contacts.end(), into); }
+
+void engine_physics_world_triggers(World *world, Trigger *into) { std::copy(world->events.triggers.begin(), world->events.triggers.end(), into); }
+
+void engine_physics_world_turned(World *world, uint32 what, uint32 *into) {
+    Array<uint32> &from = what == 2 ? world->events.woke : world->events.slept;
+    std::copy(from.begin(), from.end(), into);
+    // From now on those that turn before the next step, by what is done to them.
+    from.clear();
+}
+
+// ------------------------------------------------------------------ The bodies
+
+// Many at once go into the broad phase as a tree of their own, which is what
+// makes a level's worth of them cheap. Gives how many there was room for.
+int64 engine_physics_bodies_create(World *world, const BodySettings *settings, int64 count, uint32 *into) {
+    BodyInterface &bodies = world->bodies();
+    Array<BodyID> still;
+    Array<BodyID> awake;
+    int64 made = 0;
+    for (; made < count; made++) {
+        Body *body = bodies.CreateBody(settingsOf(settings[made]));
+        if (body == nullptr) {
+            break;
+        }
+
+        into[made] = body->GetID().GetIndexAndSequenceNumber();
+        if (count == 1) {
+            bodies.AddBody(body->GetID(), activation(settings[made].motion != 0));
+        } else {
+            (settings[made].motion == 0 ? still : awake).push_back(body->GetID());
+        }
+    }
+
+    for (Array<BodyID> *group : {&still, &awake}) {
+        if (!group->empty()) {
+            BodyInterface::AddState state = bodies.AddBodiesPrepare(group->data(), int(group->size()));
+            bodies.AddBodiesFinalize(group->data(), int(group->size()), state, activation(group == &awake));
+        }
+    }
+
+    return made;
+}
+
+void engine_physics_bodies_destroy(World *world, const uint32 *ids, int64 count) {
+    Array<BodyID> all;
+    Array<AABox> places;
+    all.reserve(size_t(count));
+    for (int64 i = 0; i < count; i++) {
+        const Body &body = *world->body(ids[i]);
+        all.push_back(body.GetID());
+        if (!body.IsSensor()) {
+            places.push_back(body.GetWorldSpaceBounds());
+        }
+    }
+
+    world->bodies().RemoveBodies(all.data(), int(count));
+    for (const AABox &place : places) {
+        world->wakeAround(place);
+    }
+
+    world->bodies().DestroyBodies(all.data(), int(count));
+}
+
+void engine_physics_bodies_read(World *world, const uint32 *ids, int64 count, BodyState *into) {
+    for (int64 i = 0; i < count; i++) {
+        const Body &body = *world->body(ids[i]);
+        bool moves = !body.IsStatic();
+        into[i] = {out(Vec3(body.GetPosition())), out(body.GetRotation()), moves ? out(body.GetLinearVelocity()) : Triple{0, 0, 0}, moves ? out(body.GetAngularVelocity()) : Triple{0, 0, 0}, body.IsActive()};
+    }
+}
+
+void engine_physics_body_place(World *world, uint32 id, Triple position, Turn rotation, uint32 wakes) {
+    if (world->body(id)->IsStatic()) {
+        world->wakeAround(world->body(id)->GetWorldSpaceBounds());
+    }
+
+    world->bodies().SetPositionAndRotation(BodyID(id), in(position), in(rotation), activation(wakes != 0));
+}
+
+void engine_physics_body_drive(World *world, uint32 id, Triple position, Turn rotation, float seconds) { world->bodies().MoveKinematic(BodyID(id), in(position), in(rotation), seconds); }
+
+void engine_physics_body_velocity(World *world, uint32 id, Triple velocity) { world->bodies().SetLinearVelocity(BodyID(id), in(velocity)); }
+
+void engine_physics_body_spin(World *world, uint32 id, Triple velocity) { world->bodies().SetAngularVelocity(BodyID(id), in(velocity)); }
+
+void engine_physics_body_force(World *world, uint32 id, Triple force) { world->bodies().AddForce(BodyID(id), in(force)); }
+
+void engine_physics_body_force_at(World *world, uint32 id, Triple force, Triple point) { world->bodies().AddForce(BodyID(id), in(force), in(point)); }
+
+void engine_physics_body_torque(World *world, uint32 id, Triple torque) { world->bodies().AddTorque(BodyID(id), in(torque)); }
+
+void engine_physics_body_impulse(World *world, uint32 id, Triple impulse) { world->bodies().AddImpulse(BodyID(id), in(impulse)); }
+
+void engine_physics_body_impulse_at(World *world, uint32 id, Triple impulse, Triple point) { world->bodies().AddImpulse(BodyID(id), in(impulse), in(point)); }
+
+void engine_physics_body_angular_impulse(World *world, uint32 id, Triple impulse) { world->bodies().AddAngularImpulse(BodyID(id), in(impulse)); }
+
+void engine_physics_body_wake(World *world, uint32 id, uint32 wakes) {
+    if (wakes != 0) {
+        world->bodies().ActivateBody(BodyID(id));
+    } else {
+        world->bodies().DeactivateBody(BodyID(id));
+    }
+}
+
+void engine_physics_body_motion(World *world, uint32 id, uint32 motion, uint32 wakes) {
+    BodyInterface &bodies = world->bodies();
+    bodies.SetObjectLayer(BodyID(id), layerOf(gameLayer(bodies.GetObjectLayer(BodyID(id))), motion != 0));
+    bodies.SetMotionType(BodyID(id), motionOf(motion), activation(wakes != 0));
+}
+
+void engine_physics_body_quality(World *world, uint32 id, uint32 continuous) { world->bodies().SetMotionQuality(BodyID(id), continuous != 0 ? EMotionQuality::LinearCast : EMotionQuality::Discrete); }
+
+void engine_physics_body_friction(World *world, uint32 id, float friction) { world->bodies().SetFriction(BodyID(id), friction); }
+
+void engine_physics_body_restitution(World *world, uint32 id, float restitution) { world->bodies().SetRestitution(BodyID(id), restitution); }
+
+void engine_physics_body_gravity(World *world, uint32 id, float factor) { world->bodies().SetGravityFactor(BodyID(id), factor); }
+
+void engine_physics_body_damping(World *world, uint32 id, float linear, float angular) {
+    Body &body = *world->body(id);
+    if (!body.IsStatic()) {
+        body.GetMotionProperties()->SetLinearDamping(linear);
+        body.GetMotionProperties()->SetAngularDamping(angular);
+    }
+}
+
+void engine_physics_body_shape(World *world, uint32 id, const Shape *shape, uint32 updatesMass) { world->bodies().SetShape(BodyID(id), shape, updatesMass != 0, EActivation::Activate); }
+
+float engine_physics_body_mass(World *world, uint32 id) {
+    const Body &body = *world->body(id);
+    return body.IsDynamic() ? 1 / body.GetMotionProperties()->GetInverseMass() : 0;
+}
+
+void engine_physics_wake_around(World *world, Triple lower, Triple upper) { world->bodies().ActivateBodiesInAABox(AABox(in(lower), in(upper)), {}, {}); }
+
+void engine_physics_body_bounds(World *world, uint32 id, Triple *into) {
+    const AABox &bounds = world->body(id)->GetWorldSpaceBounds();
+    into[0] = out(bounds.mMin);
+    into[1] = out(bounds.mMax);
+}
+
+// Whether two bodies are kept apart from colliding.
+void engine_physics_pair(World *world, uint32 first, uint32 second, uint32 apart) {
+    if (apart == 0) {
+        world->pairs->apart.erase(pairOf(first, second));
+        return;
+    }
+
+    world->pairs->apart.insert(pairOf(first, second));
+    for (uint32 id : {first, second}) {
+        world->bodies().SetCollisionGroup(BodyID(id), CollisionGroup(world->pairs, 0, id));
+    }
+}
+
+// ------------------------------------------------------------------ The queries
+
+uint32 engine_physics_ray(World *world, Triple origin, Triple along, const Filter *filter, Hit *into) {
+    RRayCast ray(in(origin), in(along));
+    RayCastResult result;
+    if (!world->system.GetNarrowPhaseQueryNoLock().CastRay(ray, result, {}, LayerMask(filter->layers), Others(*filter))) {
+        return 0;
+    }
+
+    *into = world->describe(result, ray);
+    return 1;
+}
+
+// Those of a query for all of them are kept until the next, and copied by
+// 'engine_physics_hits'.
+int64 engine_physics_ray_all(World *world, Triple origin, Triple along, const Filter *filter) {
+    RRayCast ray(in(origin), in(along));
+    AllHitCollisionCollector<CastRayCollector> all;
+    world->system.GetNarrowPhaseQueryNoLock().CastRay(ray, RayCastSettings(), all, {}, LayerMask(filter->layers), Others(*filter));
+    // Of two as far along the body made first, so that the order is the same
+    // every time.
+    std::sort(all.mHits.begin(), all.mHits.end(), [](const RayCastResult &a, const RayCastResult &b) { return a.mFraction != b.mFraction ? a.mFraction < b.mFraction : a.mBodyID < b.mBodyID; });
+    world->hits.clear();
+    for (const RayCastResult &result : all.mHits) {
+        world->hits.push_back(world->describe(result, ray));
+    }
+
+    return int64(world->hits.size());
+}
+
+int64 engine_physics_overlap(World *world, const Shape *shape, Triple position, Turn rotation, const Filter *filter) {
+    AllHitCollisionCollector<CollideShapeCollector> all;
+    RMat44 place = RMat44::sRotationTranslation(in(rotation), in(position)).PreTranslated(shape->GetCenterOfMass());
+    world->system.GetNarrowPhaseQueryNoLock().CollideShape(shape, Vec3::sReplicate(1), place, CollideShapeSettings(), in(position), all, {}, LayerMask(filter->layers), Others(*filter));
+    world->hits.clear();
+    for (const CollideShapeResult &result : all.mHits) {
+        world->hits.push_back({result.mBodyID2.GetIndexAndSequenceNumber(), out(in(position) + result.mContactPointOn1), direction(result.mPenetrationAxis, 1), result.mPenetrationDepth});
+    }
+
+    std::stable_sort(world->hits.begin(), world->hits.end(), [](const Hit &a, const Hit &b) { return a.body < b.body; });
+    return int64(world->hits.size());
+}
+
+void engine_physics_hits(World *world, Hit *into) { std::copy(world->hits.begin(), world->hits.end(), into); }
+
+uint32 engine_physics_cast(World *world, const Shape *shape, Triple position, Turn rotation, Triple along, const Filter *filter, Hit *into) {
+    ClosestHitCollisionCollector<CastShapeCollector> closest;
+    RMat44 place = RMat44::sRotationTranslation(in(rotation), in(position));
+    RShapeCast cast = RShapeCast::sFromWorldTransform(shape, Vec3::sReplicate(1), place, in(along));
+    world->system.GetNarrowPhaseQueryNoLock().CastShape(cast, ShapeCastSettings(), in(position), closest, {}, LayerMask(filter->layers), Others(*filter));
+    if (!closest.HadHit()) {
+        return 0;
+    }
+
+    const ShapeCastResult &result = closest.mHit;
+    *into = {result.mBodyID2.GetIndexAndSequenceNumber(), out(in(position) + result.mContactPointOn2), direction(result.mPenetrationAxis, -1), result.mFraction};
+    return 1;
+}
+
+uint32 engine_physics_point(World *world, Triple point, const Filter *filter) {
+    AnyHitCollisionCollector<CollidePointCollector> any;
+    world->system.GetNarrowPhaseQueryNoLock().CollidePoint(in(point), any, {}, LayerMask(filter->layers), Others(*filter));
+    return any.HadHit();
+}
+
+// -------------------------------------------------------------- The constraints
+
+Constraint *engine_physics_constraint_create(World *world, const ConstraintSettingsOfOurs *settings) {
+    Body &first = *world->body(settings->first);
+    Body &second = settings->second == nobody ? Body::sFixedToWorld : *world->body(settings->second);
+    Constraint *constraint = build(*settings, first, second);
+    drive(constraint, settings->motor, settings->motorTarget);
+    // The world's own reference keeps it, until it is removed.
+    world->system.AddConstraint(constraint);
+    return constraint;
+}
+
+void engine_physics_constraint_destroy(World *world, Constraint *constraint) { world->system.RemoveConstraint(constraint); }
+
+void engine_physics_constraint_enable(Constraint *constraint, uint32 enabled) { constraint->SetEnabled(enabled != 0); }
+
+void engine_physics_constraint_motor(Constraint *constraint, uint32 motor, float target) { drive(constraint, motor, target); }
+
+// --------------------------------------------------------------- The characters
+
+Character *engine_physics_character_create(World *world, const CharacterSettingsOfOurs *given) {
+    CharacterVirtualSettings settings;
+    settings.mShape = given->shape;
+    settings.mUp = in(given->up);
+    settings.mMaxSlopeAngle = given->maxSlope;
+    settings.mMass = given->mass;
+    settings.mMaxStrength = given->maxPush;
+    settings.mPenetrationRecoverySpeed = given->recovery;
+    settings.mPredictiveContactDistance = given->predictive;
+    Character *character = new Character();
+    character->world = world;
+    character->layer = layerOf(given->layer, true);
+    character->body = new CharacterVirtual(&settings, in(given->position), in(given->rotation), 0, &world->system);
+    return character;
+}
+
+void engine_physics_character_destroy(Character *character) { delete character; }
+
+void engine_physics_character_read(Character *character, CharacterStateOfOurs *into) {
+    const CharacterVirtual &body = *character->body;
+    *into = {out(Vec3(body.GetPosition())), out(body.GetRotation()), out(body.GetLinearVelocity()), out(body.GetGroundNormal()), out(body.GetGroundVelocity()), uint32(body.GetGroundState()), body.GetGroundBodyID().GetIndexAndSequenceNumber()};
+}
+
+void engine_physics_character_position(Character *character, Triple position) { character->body->SetPosition(in(position)); }
+
+void engine_physics_character_rotation(Character *character, Turn rotation) { character->body->SetRotation(in(rotation)); }
+
+void engine_physics_character_velocity(Character *character, Triple velocity) { character->body->SetLinearVelocity(in(velocity)); }
+
+void engine_physics_character_slope(Character *character, float angle) { character->body->SetMaxSlopeAngle(angle); }
+
+void engine_physics_character_update(Character *character, float seconds, Triple stepUp, Triple stickDown) {
+    PhysicsSystem &system = character->world->system;
+    CharacterVirtual::ExtendedUpdateSettings settings;
+    settings.mWalkStairsStepUp = in(stepUp);
+    settings.mStickToFloorStepDown = in(stickDown);
+    character->body->ExtendedUpdate(seconds, system.GetGravity(), settings, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
+}
+
+Triple engine_physics_character_cancel(Character *character, Triple wanted) { return out(character->body->CancelVelocityTowardsSteepSlopes(in(wanted))); }
+
+uint32 engine_physics_character_shape(Character *character, const Shape *shape, float maxPenetration) {
+    PhysicsSystem &system = character->world->system;
+    return character->body->SetShape(shape, maxPenetration, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
+}
+
+void engine_physics_character_refresh(Character *character) {
+    PhysicsSystem &system = character->world->system;
+    character->body->RefreshContacts(system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
+}
+
+} // extern "C"

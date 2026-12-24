@@ -1,0 +1,408 @@
+module Physics
+
+import Physics.Native
+import Physics.Shapes
+import Sable.Math.Geometry
+
+extension PhysicsWorld {
+    /// Makes a body, awake if it moves. What it gives is of nothing where the
+    /// world has all the bodies it has room for.
+    ///
+    /// The shape of a dynamic body must be one that can be moved, as
+    /// `PhysicsShapes.canBeDynamic` says.
+    public fn createBody(_ description: BodyDescription) -> BodyHandle {
+        check(description)
+        var settings = description.settings(shapes.native(description.shape))
+        var handle = BodyHandle.nothing
+        let made = Memory.withPointer(to: &settings) { given in
+            Memory.withPointer(to: &handle) { into in
+                unsafe {
+                    return joltCreateBodies(self.native, given, 1, into.cast(to: U32.self))
+                }
+            }
+        }
+
+        if made == 1 {
+            keep(handle, description)
+        }
+
+        return handle
+    }
+
+    /// Makes many bodies at once, which is a lot quicker than one at a time.
+    /// There are fewer handles than descriptions where the world has no room
+    /// for them all.
+    public fn createBodies(_ descriptions: BodyDescription[]) -> BodyHandle[] {
+        if descriptions.isEmpty {
+            return []
+        }
+
+        let settings = descriptions.map { description in
+            self.check(description)
+            return description.settings(self.shapes.native(description.shape))
+        }
+
+        var handles = BodyHandle[](repeating: .nothing, count: descriptions.count)
+        let made = settings.withPointer { given in
+            handles.withMutablePointer { into in
+                unsafe {
+                    return joltCreateBodies(self.native, given, descriptions.count, into.cast(to: U32.self))
+                }
+            }
+        }
+
+        handles.removeLast(descriptions.count - made)
+        for index in 0..<made {
+            keep(handles[index], descriptions[index])
+        }
+
+        return handles
+    }
+
+    /// Takes a body away, with the constraints that hold it. One that is gone
+    /// already is no trouble.
+    public fn destroyBody(_ body: BodyHandle) {
+        destroyBodies([body])
+    }
+
+    /// Takes many away at once.
+    public fn destroyBodies(_ bodies: BodyHandle[]) {
+        var there: BodyHandle[] = []
+        there.reserveCapacity(bodies.count)
+        for body in bodies where contains(body) {
+            letGo(of: body)
+            slots[body.place] = Slot()
+            there.append(body)
+        }
+
+        if there.isEmpty {
+            return
+        }
+
+        there.withPointer { all in
+            unsafe {
+                joltDestroyBodies(self.native, all.cast(to: U32.self), there.count)
+            }
+        }
+
+        bodyCount -= there.count
+    }
+
+    /// Whether the body is one of this world's.
+    public fn contains(_ body: BodyHandle) -> Bool => !body.isNothing && body.place < slots.count && slots[body.place].handle == body
+
+    /// Every body there is.
+    public var bodies: BodyHandle[] => slots.filter { !$0.handle.isNothing }.map { $0.handle }
+
+    // -- What it is.
+
+    /// What it was made with, or 0 for a body that is gone: an event can be of
+    /// one.
+    public fn userData(of body: BodyHandle) -> U64 => contains(body) ? slots[body.place].userData : 0
+
+    public fn shape(of body: BodyHandle) -> ShapeId => slots[index(of: body)].shape
+
+    public fn layer(of body: BodyHandle) -> PhysicsLayer => slots[index(of: body)].layer
+
+    public fn motion(of body: BodyHandle) -> BodyMotion => slots[index(of: body)].motion
+
+    public fn isSensor(_ body: BodyHandle) -> Bool => slots[index(of: body)].isSensor
+
+    /// In kilograms. 0 for one that isn't dynamic.
+    public fn mass(of body: BodyHandle) -> F32 {
+        check(body)
+        return unsafe { joltMass(native, body.value) }
+    }
+
+    /// Gives a body another shape, and the mass of it unless told not to.
+    public fn setShape(_ shape: ShapeId, of body: BodyHandle, updatesMass: Bool = true) {
+        let place = index(of: body)
+        precondition(slots[place].motion != .Dynamic || shapes.canBeDynamic(shape), "a dynamic body can't be made of \(shapes[shape])")
+        unsafe {
+            joltSetShape(native, body.value, shapes.native(shape), updatesMass ? 1 : 0)
+        }
+
+        slots[place].shape = shape
+    }
+
+    /// Makes a body still, driven or free.
+    public fn setMotion(_ motion: BodyMotion, of body: BodyHandle) {
+        let place = index(of: body)
+        precondition(motion == .Static || slots[place].canMove, "a body made static of \(shapes[slots[place].shape]) can't move")
+        precondition(motion != .Dynamic || shapes.canBeDynamic(slots[place].shape), "a dynamic body can't be made of \(shapes[slots[place].shape])")
+        unsafe {
+            joltSetMotion(native, body.value, motion as U32, motion == .Static ? 0 : 1)
+        }
+
+        slots[place].motion = motion
+    }
+
+    /// Whether it is followed all along its way in a step.
+    public fn setContinuous(_ continuous: Bool, of body: BodyHandle) {
+        check(body)
+        unsafe {
+            joltSetQuality(native, body.value, continuous ? 1 : 0)
+        }
+    }
+
+    public fn setFriction(_ friction: F32, of body: BodyHandle) {
+        check(body)
+        unsafe {
+            joltSetFriction(native, body.value, friction)
+        }
+    }
+
+    public fn setRestitution(_ restitution: F32, of body: BodyHandle) {
+        check(body)
+        unsafe {
+            joltSetRestitution(native, body.value, restitution)
+        }
+    }
+
+    public fn setGravityFactor(_ factor: F32, of body: BodyHandle) {
+        check(body)
+        unsafe {
+            joltSetGravityFactor(native, body.value, factor)
+        }
+    }
+
+    public fn setDamping(linear: F32, angular: F32, of body: BodyHandle) {
+        check(body)
+        unsafe {
+            joltSetDamping(native, body.value, linear, angular)
+        }
+    }
+
+    // -- Where it is.
+
+    public fn state(of body: BodyHandle) -> BodyState {
+        check(body)
+        var state = BodyState()
+        var value = body.value
+        Memory.withPointer(to: &state) { into in
+            Memory.withPointer(to: &value) { which in
+                unsafe {
+                    joltReadBodies(self.native, which, 1, into.cast(to: U8.self))
+                }
+            }
+        }
+
+        return state
+    }
+
+    /// Where many are, in their order: quicker than asking for each.
+    public fn read(_ bodies: BodyHandle[], into states: inout BodyState[]) {
+        states.removeAll(keepingCapacity: true)
+        for body in bodies {
+            check(body)
+        }
+
+        if bodies.isEmpty {
+            return
+        }
+
+        states.append(repeating: BodyState(), count: bodies.count)
+        bodies.withPointer { which in
+            states.withMutablePointer { into in
+                unsafe {
+                    joltReadBodies(self.native, which.cast(to: U32.self), bodies.count, into.cast(to: U8.self))
+                }
+            }
+        }
+    }
+
+    public fn position(of body: BodyHandle) -> Vector3 => state(of: body).position
+
+    public fn rotation(of body: BodyHandle) -> Quaternion => state(of: body).rotation
+
+    public fn linearVelocity(of body: BodyHandle) -> Vector3 => state(of: body).linearVelocity
+
+    public fn angularVelocity(of body: BodyHandle) -> Vector3 => state(of: body).angularVelocity
+
+    public fn isAwake(_ body: BodyHandle) -> Bool => state(of: body).isAwake
+
+    /// The box it is in, in the world.
+    public fn bounds(of body: BodyHandle) -> BoundingBox {
+        check(body)
+        var bounds = BoundingBox(.zero, .zero)
+        Memory.withPointer(to: &bounds) { into in
+            unsafe {
+                joltReadBounds(self.native, body.value, into.cast(to: Vector3.self))
+            }
+        }
+
+        return bounds
+    }
+
+    /// Puts a body somewhere at once, through whatever is between.
+    public fn place(_ body: BodyHandle, at position: Vector3, rotation: Quaternion, wakes: Bool = true) {
+        let place = index(of: body)
+        unsafe {
+            joltPlace(native, body.value, position, rotation, wakes && slots[place].motion != .Static ? 1 : 0)
+        }
+    }
+
+    /// Gives a kinematic body the speed to be somewhere so many seconds on,
+    /// which is what makes it push and carry what it meets. Without another
+    /// call before the step after, it keeps on going.
+    public fn drive(_ body: BodyHandle, to position: Vector3, rotation: Quaternion, in seconds: F32) {
+        precondition(slots[index(of: body)].motion == .Kinematic, "only a kinematic body can be driven")
+        precondition(seconds > 0, "a body can't be somewhere in \(seconds) seconds")
+        unsafe {
+            joltDrive(native, body.value, position, rotation, seconds)
+        }
+    }
+
+    // -- What moves it. Each wakes it.
+
+    public fn setLinearVelocity(_ velocity: Vector3, of body: BodyHandle) {
+        checkMoves(body)
+        unsafe {
+            joltSetVelocity(native, body.value, velocity)
+        }
+    }
+
+    public fn setAngularVelocity(_ velocity: Vector3, of body: BodyHandle) {
+        checkMoves(body)
+        unsafe {
+            joltSetSpin(native, body.value, velocity)
+        }
+    }
+
+    /// Pushes a dynamic body for the next step, through its middle.
+    public fn applyForce(_ force: Vector3, to body: BodyHandle) {
+        checkDynamic(body)
+        unsafe {
+            joltForce(native, body.value, force)
+        }
+    }
+
+    /// Pushes it at a point of the world, which turns it too.
+    public fn applyForce(_ force: Vector3, to body: BodyHandle, at point: Vector3) {
+        checkDynamic(body)
+        unsafe {
+            joltForceAt(native, body.value, force, point)
+        }
+    }
+
+    /// Turns it for the next step.
+    public fn applyTorque(_ torque: Vector3, to body: BodyHandle) {
+        checkDynamic(body)
+        unsafe {
+            joltTorque(native, body.value, torque)
+        }
+    }
+
+    /// Hits a dynamic body, through its middle: its speed changes at once, by
+    /// the impulse over its mass.
+    public fn applyImpulse(_ impulse: Vector3, to body: BodyHandle) {
+        checkDynamic(body)
+        unsafe {
+            joltImpulse(native, body.value, impulse)
+        }
+    }
+
+    /// Hits it at a point of the world, which turns it too.
+    public fn applyImpulse(_ impulse: Vector3, to body: BodyHandle, at point: Vector3) {
+        checkDynamic(body)
+        unsafe {
+            joltImpulseAt(native, body.value, impulse, point)
+        }
+    }
+
+    public fn applyAngularImpulse(_ impulse: Vector3, to body: BodyHandle) {
+        checkDynamic(body)
+        unsafe {
+            joltAngularImpulse(native, body.value, impulse)
+        }
+    }
+
+    public fn wake(_ body: BodyHandle) {
+        checkMoves(body)
+        unsafe {
+            joltWake(native, body.value, 1)
+        }
+    }
+
+    /// Wakes every body in a box, such as those an explosion will reach.
+    /// What lies on a body that is taken away, or on a static one that is put
+    /// elsewhere, is woken by itself.
+    public fn wakeBodies(in box: BoundingBox) {
+        unsafe {
+            joltWakeAround(native, box.minimum, box.maximum)
+        }
+    }
+
+    /// Lays a body to rest, until something touches or moves it.
+    public fn sleep(_ body: BodyHandle) {
+        checkMoves(body)
+        unsafe {
+            joltWake(native, body.value, 0)
+        }
+    }
+
+    // -- Checks.
+
+    fn check(_ description: BodyDescription) {
+        precondition(shapes.contains(description.shape), "a body needs a shape of its world's")
+        precondition(description.motion != .Dynamic || shapes.canBeDynamic(description.shape), "a dynamic body can't be made of \(shapes[description.shape])")
+        precondition(layers.contains(description.layer), "the world has \(layers.count) layers, and \(description.layer.index) isn't one")
+        precondition(description.mass >= 0 && description.mass.isFinite, "a body can't weigh \(description.mass) kg")
+        precondition(description.position.isFinite, "a body can't be at \(description.position)")
+        precondition(description.motion != .Dynamic || description.freedom != .None, "a dynamic body that can't move at all is a static one")
+    }
+
+    fn check(_ body: BodyHandle) {
+        precondition(contains(body), "the body isn't in this world")
+    }
+
+    fn index(of body: BodyHandle) -> Int {
+        check(body)
+        return body.place
+    }
+
+    fn checkMoves(_ body: BodyHandle) {
+        precondition(slots[index(of: body)].motion != .Static, "a static body doesn't move")
+    }
+
+    fn checkDynamic(_ body: BodyHandle) {
+        precondition(slots[index(of: body)].motion == .Dynamic, "only a dynamic body is moved by a force")
+    }
+
+    fn keep(_ body: BodyHandle, _ description: BodyDescription) {
+        if body.place >= slots.count {
+            slots.append(repeating: Slot(), count: body.place + 1 - slots.count)
+        }
+
+        var slot = Slot()
+        slot.handle = body
+        slot.shape = description.shape
+        slot.userData = description.userData
+        slot.layer = description.layer
+        slot.motion = description.motion
+        slot.canMove = description.motion != .Static || shapes.canBeDynamic(description.shape)
+        slot.isSensor = description.isSensor
+        slots[body.place] = slot
+        bodyCount += 1
+    }
+
+    // What refers to a body that is about to go.
+    fn letGo(of body: BodyHandle) {
+        if slots[body.place].constraints > 0 {
+            for constraint in constraints(of: body) {
+                destroyConstraint(constraint)
+            }
+        }
+
+        if slots[body.place].pairs > 0 {
+            var held: U64[] = []
+            for (key, _) in pairs where (key >> 32) as U32 == body.value || (key & 0xFFFFFFFF) as U32 == body.value {
+                held.append(key)
+            }
+
+            for key in held {
+                collide(key)
+            }
+        }
+    }
+}

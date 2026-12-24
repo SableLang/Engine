@@ -1,0 +1,184 @@
+module Physics
+
+import Physics.Native
+import Physics.Shapes
+import Sable.Math.Geometry
+
+/// Bodies, and the steps that move them.
+///
+/// It is stepped by the same short time every time, 1/60 of a second or less,
+/// and not by how long a frame took. After a step `contacts`, `triggers`,
+/// `woken` and `slept` say what happened in it.
+///
+/// Bodies made in the same order and stepped alike end up the same to the bit,
+/// on every platform and with any number of threads. A world is one thread's:
+/// the threads that share a step are its own.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let world = PhysicsWorld()
+/// _ = world.createBody(BodyDescription(try! world.shapes.plane(), motion: .Static))
+/// let ball = world.createBody(BodyDescription(try! world.shapes.sphere(0.5), at: Vector3(0, 3, 0)))
+/// for _ in 0..<180 {
+///     world.step(1.0 / 60)
+/// }
+///
+/// assert((world.position(of: ball).y - 0.5).abs() < 0.02)
+/// ```
+public final class PhysicsWorld {
+    // What is known of a body here, at its handle's place.
+    struct Slot {
+        var handle: BodyHandle = .nothing
+        var shape: ShapeId = .nothing
+        var userData: U64 = 0
+
+        // How many constraints hold it, and how many pairs it is in that
+        // don't collide.
+        var constraints: I32 = 0
+        var pairs: I32 = 0
+        var layer: PhysicsLayer = .first
+        var motion: BodyMotion = .Static
+
+        // Whether it was made so that it may be made to move.
+        var canMove: Bool = false
+        var isSensor: Bool = false
+    }
+
+    struct Pair {
+        var byCaller: Bool = false
+        var byConstraints: Int = 0
+    }
+
+    /// The shapes its bodies can have.
+    public let shapes: PhysicsShapes
+    public let settings: PhysicsWorldSettings
+    package let native: RawPtr<U8>
+    var slots: Slot[] = []
+
+    // The pairs that don't collide, by both handles, the lower first.
+    var pairs: [U64: Pair] = [:]
+    var constraints: ConstraintSlot[] = []
+    var freeConstraints: Int[] = []
+
+    public private(set) var bodyCount: Int = 0
+    public private(set) var constraintCount: Int = 0
+
+    /// How many steps were made.
+    public private(set) var stepCount: Int = 0
+
+    /// What touched in the last step, by the bodies' handles.
+    public private(set) var contacts: ContactEvent[] = []
+
+    /// What went into a sensor or left one in the last step.
+    public private(set) var triggers: TriggerEvent[] = []
+
+    /// The bodies that the last step woke, or that were woken or made since
+    /// the one before.
+    public private(set) var woken: BodyHandle[] = []
+
+    /// The bodies that came to rest in it.
+    public private(set) var slept: BodyHandle[] = []
+
+    /// What pulls every body, in metres a second each second. Those that sleep
+    /// don't notice until they are woken.
+    public var gravity: Vector3 {
+        didSet {
+            unsafe {
+                joltSetGravity(native, gravity)
+            }
+        }
+    }
+
+    /// With shapes of its own, unless given some that other worlds share.
+    public init(_ settings: PhysicsWorldSettings = PhysicsWorldSettings(), shapes: PhysicsShapes = PhysicsShapes()) {
+        precondition(settings.maxBodies > 0 && settings.maxBodies <= 0x7FFFFF, "a world can't have \(settings.maxBodies) bodies")
+        precondition(settings.maxBodyPairs > 0 && settings.maxContacts > 0, "a world needs room for what touches")
+        precondition(settings.substeps > 0, "a step is made of one part at least")
+        precondition(settings.velocityIterations >= 2 && settings.positionIterations >= 0, "a step goes over the velocities twice at least")
+        self.shapes = shapes
+        self.settings = settings
+        self.gravity = settings.gravity
+        var given = JoltWorldSettings(
+            gravity: settings.gravity,
+            maxBodies: settings.maxBodies as U32,
+            maxBodyPairs: settings.maxBodyPairs as U32,
+            maxContacts: settings.maxContacts as U32,
+            mutexes: 0,
+            threads: (settings.threads ?? -1) as I32,
+            velocitySteps: settings.velocityIterations as U32,
+            positionSteps: settings.positionIterations as U32,
+            sleeping: settings.allowsSleeping ? 1 : 0)
+        let matrix = settings.layers.matrix
+        self.native = matrix.withPointer { layers in
+            Memory.withPointer(to: &given) { settings in
+                unsafe {
+                    return joltCreateWorld(settings, layers)
+                }
+            }
+        }
+    }
+
+    deinit {
+        unsafe {
+            joltDestroyWorld(native)
+        }
+    }
+
+    public var layers: PhysicsLayers => settings.layers
+
+    /// How many bodies are stepped: those that move and aren't asleep.
+    public var awakeCount: Int => unsafe { joltActiveBodies(native) }
+
+    /// Moves everything on by so many seconds, and says what there wasn't
+    /// enough room for.
+    @discardable
+    public fn step(_ seconds: F32) -> PhysicsShortage {
+        precondition(seconds > 0 && seconds.isFinite, "a step can't take \(seconds) seconds")
+        let short = unsafe { joltStep(native, seconds, settings.substeps as I32) }
+        stepCount += 1
+        read(&contacts, 0, ContactEvent()) { into in
+            unsafe {
+                joltReadContacts(self.native, into)
+            }
+        }
+
+        read(&triggers, 1, TriggerEvent()) { into in
+            unsafe {
+                joltReadTriggers(self.native, into)
+            }
+        }
+
+        read(&woken, 2, .nothing) { into in
+            unsafe {
+                joltReadTurned(self.native, 2, into.cast(to: U32.self))
+            }
+        }
+
+        read(&slept, 3, .nothing) { into in
+            unsafe {
+                joltReadTurned(self.native, 3, into.cast(to: U32.self))
+            }
+        }
+
+        return ((short & 7) as U8) as PhysicsShortage
+    }
+
+    /// Puts what was made one at a time in order, so that finding what is near
+    /// is quick. For once a level is loaded, and not for every frame: bodies
+    /// made together by `createBodies` are in order already.
+    public fn optimize() {
+        unsafe {
+            joltOptimize(native)
+        }
+    }
+
+    fn read<T>(_ into: inout T[], _ what: U32, _ empty: T, _ fill: (RawPtr<U8>) -> Void) {
+        let count = unsafe { joltEventCount(native, what) }
+        into.removeAll(keepingCapacity: true)
+        if count > 0 {
+            into.append(repeating: empty, count: count)
+            into.withMutablePointer { all in fill(all.cast(to: U8.self)) }
+        }
+    }
+}

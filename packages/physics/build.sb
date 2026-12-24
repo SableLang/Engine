@@ -1,0 +1,123 @@
+module Build
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+// Compiles Jolt Physics and the C functions over it (native/) into one static
+// library, which whatever links this package links too.
+//
+// The sources are compiled in a few files that include them, a compiler at
+// work on each: a third of the time of a file at a time, and no CMake. Not
+// 'async', as a script's 'async' main is not run (#90).
+//
+// The code is the same in every profile. Physics that is not optimised is of
+// no use, and a game that is debugged should behave as the one that ships.
+
+let parts = 8
+
+fn main() {
+    let made = Environment.variable("OUT_DIR")!
+    let system = Environment.variable("SABLE_TARGET_OS")!
+    let architecture = Environment.variable("SABLE_TARGET_ARCH")!
+    let arguments = flags(system, architecture)
+
+    var sources: String[] = []
+    find("native/Jolt", &sources)
+    sources.sort()
+    sources.append("native/Binding.cpp")
+    var objects: String[] = []
+    var running: Child[] = []
+    let compiler = chosen(["clang++", "c++"])
+    for part in 0..<parts {
+        var text = "// Written by build.sb.\n"
+        for index in 0..<sources.count where index % parts == part {
+            // From 'native', which is where headers are looked for.
+            text += "#include \"\(sources[index].replacing("native/", with: ""))\"\n"
+        }
+
+        let source = Path.join(made, "part\(part).cpp")
+        let object = Path.join(made, "part\(part).o")
+        try! File.write(source, text)
+        objects.append(object)
+        running.append(try! Command(compiler).arguments(arguments).arguments(["-c", source, "-o", object]).spawn())
+    }
+
+    for child in running {
+        waitFor(child)
+    }
+
+    let windows = system == "windows"
+    let library = Path.join(made, windows ? "engine-physics.lib" : "libengine-physics.a")
+    let archived = try! Process.run(windows ? "llvm-ar" : "ar", [["rcs", library], objects].joined().toArray())
+    if !archived.succeeded {
+        fatalError("Jolt could not be made a library: \(archived.errors)")
+    }
+
+    print("sable:rerun-if-changed=native/Binding.cpp")
+    print("sable:rerun-if-changed=native/README.md")
+    print("sable:link-search=\(made)")
+    print("sable:link-lib=engine-physics")
+    if system == "macos" {
+        print("sable:link-lib=c++")
+    } else if system == "linux" {
+        print("sable:link-lib=stdc++")
+    }
+}
+
+fn flags(_ system: String, _ architecture: String) -> String[] {
+    // JPH_CROSS_PLATFORM_DETERMINISTIC: the same result to the bit on every
+    // system and processor, for replays and for games in lockstep.
+    var found = ["-std=c++17", "-O2", "-DNDEBUG", "-DJPH_CROSS_PLATFORM_DETERMINISTIC", "-ffp-contract=off", "-fno-rtti", "-fno-exceptions", "-w", "-Inative"]
+    if architecture == "x86_64" {
+        // What every processor has that Windows 11 runs on.
+        found.append("-msse4.2")
+        found.append("-mpopcnt")
+    }
+
+    match system {
+        case "macos"   => found.append("--target=\(architecture == "x86_64" ? "x86_64" : "arm64")-apple-macosx13.0")
+        case "linux"   => found.append("-fPIC")
+        case "windows" => found.append("-fms-runtime-lib=static")
+        default        => fatalError("the physics package is not made for \(system) yet: Linux, macOS and Windows")
+    }
+
+    return found
+}
+
+// Every C++ source under a folder.
+fn find(_ folder: String, _ into: inout String[]) {
+    for name in try! Directory.list(folder) {
+        let path = "\(folder)/\(name)"
+        if Directory.exists(path) {
+            find(path, &into)
+        } else if path.hasSuffix(".cpp") {
+            into.append(path)
+        }
+    }
+}
+
+// The first of some programs that is there.
+fn chosen(_ programs: String[]) -> String {
+    for program in programs {
+        if let answer = try? Process.run(program, ["--version"]), answer.succeeded {
+            return program
+        }
+    }
+
+    fatalError("the physics package needs a C++ compiler, to compile Jolt Physics: \(programs.joined(separator: " or "))")
+}
+
+fn waitFor(_ child: Child) {
+    while true {
+        if let status = child.tryWait() {
+            if !status.success {
+                fatalError("Jolt Physics does not compile")
+            }
+
+            return
+        }
+
+        Thread.sleep(.milliseconds(20))
+    }
+}

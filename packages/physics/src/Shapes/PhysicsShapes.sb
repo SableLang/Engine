@@ -1,0 +1,265 @@
+module Physics.Shapes
+
+import Physics
+import Physics.Native
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// The shapes that bodies are made of. Each is made once, by `add`, and as
+/// many bodies as like share it.
+///
+/// Two spheres, boxes, capsules, cylinders or planes that measure the same are
+/// one, and stay for as long as this does. The others can be a great deal of
+/// memory, and `remove` gives it back.
+///
+/// ```sable
+/// let shapes = PhysicsShapes()
+/// let first = try! shapes.box(0.5)
+/// let second = try! shapes.box(0.5)
+/// assert(first == second && shapes.count == 1)
+/// ```
+public final class PhysicsShapes {
+    struct Place {
+        var description: ShapeDescription
+
+        // Null where there's none.
+        var native: RawPtr<U8>
+        var generation: U32
+
+        // How many compounds are made of it.
+        var parents: Int
+    }
+
+    var places: Place[] = []
+    var free: Int[] = []
+    var shared: [ShapeDescription: ShapeId] = [:]
+
+    // How round the edges of boxes, cylinders and hulls are, which makes
+    // finding what touches them cheaper and steadier.
+    static let edge: F32 = 0.05
+
+    public init() { }
+
+    deinit {
+        // Those Jolt still has bodies of stay until these are gone.
+        for place in places where !place.native.isNull {
+            unsafe {
+                joltReleaseShape(place.native)
+            }
+        }
+    }
+
+    public var count: Int => places.count - free.count
+
+    public fn contains(_ id: ShapeId) -> Bool {
+        let place = id.place
+        return place >= 0 && place < places.count && places[place].generation == id.generation && !places[place].native.isNull
+    }
+
+    /// What a shape that is here was made from.
+    public subscript(id: ShapeId) -> ShapeDescription {
+        get {
+            check(id)
+            return places[id.place].description
+        }
+    }
+
+    /// Whether a body made of it can be moved by what hits it.
+    public fn canBeDynamic(_ id: ShapeId) -> Bool {
+        if case .Compound(let children) = self[id] {
+            return children.allSatisfy { self.canBeDynamic($0.shape) }
+        }
+
+        return self[id].canBeDynamic
+    }
+
+    /// Makes a shape, or finds one that is the same.
+    public fn add(_ description: ShapeDescription) throws(PhysicsError) -> ShapeId {
+        if description.isShared {
+            if let known = shared[description] {
+                return known
+            }
+        }
+
+        try validate(description)
+        let native = make(description)
+        guard !native.isNull else {
+            throw .Refused(shape: description.name, reason: joltError().string)
+        }
+
+        if case .Compound(let children) = description {
+            for child in children {
+                places[child.shape.place].parents += 1
+            }
+        }
+
+        let id: ShapeId
+        if let place = free.last {
+            free.removeLast()
+            places[place].description = description
+            places[place].native = native
+            places[place].parents = 0
+            id = ShapeId(place: place, generation: places[place].generation)
+        } else {
+            precondition(places.count < 1 << 20, "there can't be more than \(1 << 20) shapes")
+            id = ShapeId(place: places.count, generation: 0)
+            places.append(Place { description: description, native: native, generation: 0, parents: 0 })
+        }
+
+        if description.isShared {
+            shared[description] = id
+        }
+
+        return id
+    }
+
+    public fn sphere(_ radius: F32) throws(PhysicsError) -> ShapeId => try add(.Sphere(radius: radius))
+
+    public fn box(_ halfExtents: Vector3) throws(PhysicsError) -> ShapeId => try add(.Box(halfExtents: halfExtents))
+
+    /// A cube.
+    public fn box(_ halfExtent: F32) throws(PhysicsError) -> ShapeId => try box(Vector3(repeating: halfExtent))
+
+    public fn capsule(halfHeight: F32, radius: F32) throws(PhysicsError) -> ShapeId => try add(.Capsule(halfHeight: halfHeight, radius: radius))
+
+    public fn cylinder(halfHeight: F32, radius: F32) throws(PhysicsError) -> ShapeId => try add(.Cylinder(halfHeight: halfHeight, radius: radius))
+
+    public fn plane(normal: Vector3 = .up, distance: F32 = 0) throws(PhysicsError) -> ShapeId => try add(.Plane(normal: normal, distance: distance))
+
+    public fn convexHull(_ points: Vector3[]) throws(PhysicsError) -> ShapeId => try add(.ConvexHull(points: points))
+
+    public fn mesh(_ vertices: Vector3[], indices: I32[]) throws(PhysicsError) -> ShapeId => try add(.Mesh(vertices: vertices, indices: indices))
+
+    public fn heightField(_ field: HeightField) throws(PhysicsError) -> ShapeId => try add(.HeightField(field: field))
+
+    public fn compound(_ children: CompoundChild[]) throws(PhysicsError) -> ShapeId => try add(.Compound(children: children))
+
+    /// Gives up a hull, a mesh, a height field or a compound, such as that of a
+    /// piece of the level that has been left. Bodies made of it keep it until
+    /// they go, but its name is of nothing from here on. A shape that a
+    /// compound is made of can't go before the compound, and one that others
+    /// may share is left as it is.
+    public fn remove(_ id: ShapeId) {
+        check(id)
+        let place = places[id.place]
+        if place.description.isShared {
+            return
+        }
+
+        precondition(place.parents == 0, "a compound is made of the shape")
+        if case .Compound(let children) = place.description {
+            for child in children {
+                places[child.shape.place].parents -= 1
+            }
+        }
+
+        unsafe {
+            joltReleaseShape(place.native)
+        }
+
+        places[id.place].native = .null
+        places[id.place].description = .Sphere(radius: 0)
+        // The names of a place are used up after 4096 of them, and it is left.
+        if place.generation < 4095 {
+            places[id.place].generation += 1
+            free.append(id.place)
+        }
+    }
+
+    // The shape as Jolt has it, which is this registry's.
+    package fn native(_ id: ShapeId) -> RawPtr<U8> {
+        check(id)
+        return places[id.place].native
+    }
+
+    fn check(_ id: ShapeId) {
+        precondition(contains(id), "the shape isn't in this registry")
+    }
+
+    package static fn positive(_ value: F32, _ measure: String, of shape: String) throws(PhysicsError) {
+        guard value > 0 && value.isFinite else {
+            throw .BadMeasure(shape: shape, measure: measure, value: value)
+        }
+    }
+
+    fn validate(_ description: ShapeDescription) throws(PhysicsError) {
+        let name = description.name
+        match description {
+            case .Sphere(let radius) => try Self.positive(radius, "radius", of: name)
+            case .Box(let half) => {
+                try Self.positive(half.x, "half extent in X", of: name)
+                try Self.positive(half.y, "half extent in Y", of: name)
+                try Self.positive(half.z, "half extent in Z", of: name)
+            }
+            case .Capsule(let halfHeight, let radius) => {
+                try Self.positive(halfHeight, "half height", of: name)
+                try Self.positive(radius, "radius", of: name)
+            }
+            case .Cylinder(let halfHeight, let radius) => {
+                try Self.positive(halfHeight, "half height", of: name)
+                try Self.positive(radius, "radius", of: name)
+            }
+            case .Plane(let normal, let distance) => {
+                try Self.positive(normal.length, "normal", of: name)
+                guard distance.isFinite else {
+                    throw .BadMeasure(shape: name, measure: "distance", value: distance)
+                }
+            }
+            case .ConvexHull(let points) => {
+                guard points.count >= 4 else {
+                    throw .BadCount(shape: name, what: "points", needed: "4 or more", count: points.count)
+                }
+            }
+            case .Mesh(let vertices, let indices) => {
+                guard !indices.isEmpty && indices.count % 3 == 0 else {
+                    throw .BadCount(shape: name, what: "indices", needed: "three a triangle of", count: indices.count)
+                }
+
+                for index in indices where index < 0 || (index as Int) >= vertices.count {
+                    throw .BadIndex(index: index as Int, vertices: vertices.count)
+                }
+            }
+            case .HeightField(let field) => try field.check()
+            case .Compound(let children) => {
+                guard !children.isEmpty else {
+                    throw .BadCount(shape: name, what: "children", needed: "1 or more", count: 0)
+                }
+
+                for (index, child) in children.enumerated() where !contains(child.shape) {
+                    throw .UnknownChild(child: index)
+                }
+            }
+        }
+    }
+
+    fn make(_ description: ShapeDescription) -> RawPtr<U8> => match description {
+        case .Sphere(let radius) => joltSphere(radius)
+        // Never so round that nothing flat is left.
+        case .Box(let half)                        => joltBox(half, Self.edge.minimum(half.minComponent * 0.5))
+        case .Capsule(let halfHeight, let radius)  => joltCapsule(halfHeight, radius)
+        case .Cylinder(let halfHeight, let radius) => joltCylinder(halfHeight, radius, Self.edge.minimum(halfHeight.minimum(radius) * 0.5))
+        case .Plane(let normal, let distance)      => joltPlane(normal.normalized(), distance)
+        case .ConvexHull(let points) => points.withPointer { all in
+            unsafe {
+                return joltHull(all, points.count, Self.edge)
+            }
+        }
+        case .Mesh(let vertices, let indices) => vertices.withPointer { all in
+            indices.withPointer { corners in
+                unsafe {
+                    return joltMesh(all, vertices.count, corners, indices.count)
+                }
+            }
+        }
+        case .HeightField(let field) => field.heights.withPointer { all in
+            unsafe {
+                return joltHeightField(all, field.side as U32, field.offset, field.scale, (HeightField.block(side: field.side)) as U32)
+            }
+        }
+        case .Compound(let children) => children.map { JoltChild(self.native($0.shape), $0.position, $0.rotation) }.withPointer { all in
+            unsafe {
+                return joltCompound(all, children.count)
+            }
+        }
+    }
+}

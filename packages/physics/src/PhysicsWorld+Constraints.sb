@@ -1,0 +1,168 @@
+module Physics
+
+import Physics.Native
+import Sable.Math.Geometry
+
+extension PhysicsWorld {
+    /// Holds two bodies together, or one to the world. They must already be
+    /// where they belong. It goes when one of them does.
+    public fn createConstraint(_ description: ConstraintDescription) -> ConstraintHandle {
+        let first = state(of: description.first)
+        precondition(description.first != description.second, "a constraint is between two bodies")
+        precondition(!description.kind.hasAxis || description.axis.length > 1e-6, "a constraint's axis has a length")
+        precondition(description.minimum <= description.maximum, "a constraint can't be held from \(description.minimum) to \(description.maximum)")
+        var settings = description.settings()
+        var slot = ConstraintSlot()
+        slot.kind = description.kind
+        slot.first = description.first
+        slot.second = description.second
+        slot.firstAnchor = first.rotation.conjugate.transform(description.firstAnchor - first.position)
+        slot.secondAnchor = description.secondAnchor
+        slot.axis = description.kind.hasAxis ? first.rotation.conjugate.transform(settings.axis) : .zero
+        if !description.second.isNothing {
+            let second = state(of: description.second)
+            precondition(motion(of: description.first) == .Dynamic || motion(of: description.second) == .Dynamic, "one of the bodies a constraint holds must be dynamic")
+            slot.secondAnchor = second.rotation.conjugate.transform(description.secondAnchor - second.position)
+            slot.parts = !description.collides
+            slots[description.second.place].constraints += 1
+        } else {
+            precondition(motion(of: description.first) == .Dynamic, "a body held to the world must be dynamic")
+        }
+
+        slots[description.first.place].constraints += 1
+        slot.native = Memory.withPointer(to: &settings) { given in
+            unsafe {
+                return joltCreateConstraint(self.native, given)
+            }
+        }
+
+        if slot.parts {
+            part(slot.first, slot.second, 1)
+        }
+
+        let place: Int
+        if let left = freeConstraints.last {
+            freeConstraints.removeLast()
+            place = left
+            slot.generation = constraints[place].generation
+            constraints[place] = slot
+        } else {
+            place = constraints.count
+            constraints.append(slot)
+        }
+
+        constraintCount += 1
+        wakeHeld(slot)
+        return ConstraintHandle(place: place, generation: slot.generation)
+    }
+
+    /// Lets the bodies go. One that is gone already is no trouble.
+    public fn destroyConstraint(_ constraint: ConstraintHandle) {
+        guard contains(constraint) else {
+            return
+        }
+
+        let place = constraint.place as Int
+        let slot = constraints[place]
+        unsafe {
+            joltDestroyConstraint(native, slot.native)
+        }
+
+        slots[slot.first.place].constraints -= 1
+        if !slot.second.isNothing {
+            slots[slot.second.place].constraints -= 1
+        }
+
+        if slot.parts {
+            part(slot.first, slot.second, -1)
+        }
+
+        constraints[place] = ConstraintSlot()
+        constraints[place].generation = slot.generation + 1
+        freeConstraints.append(place)
+        constraintCount -= 1
+        wakeHeld(slot)
+    }
+
+    /// Whether the constraint is one of this world's.
+    public fn contains(_ constraint: ConstraintHandle) -> Bool {
+        let place = constraint.place as Int
+        return place >= 0 && place < constraints.count && constraints[place].generation == constraint.generation && !constraints[place].native.isNull
+    }
+
+    /// Every constraint there is.
+    public var allConstraints: ConstraintHandle[] => handles { _ in true }
+
+    /// Those that hold a body.
+    public fn constraints(of body: BodyHandle) -> ConstraintHandle[] {
+        if slots[index(of: body)].constraints == 0 {
+            return []
+        }
+
+        return handles { $0.first == body || $0.second == body }
+    }
+
+    /// Where it is, as its bodies are now.
+    public fn state(of constraint: ConstraintHandle) -> ConstraintState {
+        let slot = constraints[check(constraint)]
+        let first = state(of: slot.first)
+        var secondAnchor = slot.secondAnchor
+        if !slot.second.isNothing {
+            let second = state(of: slot.second)
+            secondAnchor = second.position + second.rotation.transform(slot.secondAnchor)
+        }
+
+        return ConstraintState(
+            kind: slot.kind,
+            first: slot.first,
+            second: slot.second,
+            firstAnchor: first.position + first.rotation.transform(slot.firstAnchor),
+            secondAnchor: secondAnchor,
+            axis: first.rotation.transform(slot.axis),
+            isEnabled: slot.isEnabled)
+    }
+
+    /// Turns a constraint off, keeping its anchors for when it is turned on
+    /// again.
+    public fn setEnabled(_ enabled: Bool, of constraint: ConstraintHandle) {
+        let place = check(constraint)
+        unsafe {
+            joltEnableConstraint(constraints[place].native, enabled ? 1 : 0)
+        }
+
+        constraints[place].isEnabled = enabled
+        wakeHeld(constraints[place])
+    }
+
+    /// Drives a hinge or a slider, to a speed or a place.
+    public fn setMotor(_ motor: ConstraintMotor, target: F32 = 0, of constraint: ConstraintHandle) {
+        let slot = constraints[check(constraint)]
+        precondition(slot.kind.hasMotor, "a constraint of the kind \(slot.kind) has no motor")
+        unsafe {
+            joltSetMotor(slot.native, motor as U32, target)
+        }
+
+        wakeHeld(slot)
+    }
+
+    fn handles(_ isWanted: (ConstraintSlot) -> Bool) -> ConstraintHandle[] {
+        var found: ConstraintHandle[] = []
+        for (place, slot) in constraints.enumerated() where !slot.native.isNull && isWanted(slot) {
+            found.append(ConstraintHandle(place: place, generation: slot.generation))
+        }
+
+        return found
+    }
+
+    // What hangs still would go on hanging, though what held it is gone.
+    fn wakeHeld(_ slot: ConstraintSlot) {
+        for body in [slot.first, slot.second] where !body.isNothing && slots[body.place].motion != .Static {
+            wake(body)
+        }
+    }
+
+    fn check(_ constraint: ConstraintHandle) -> Int {
+        precondition(contains(constraint), "the constraint isn't in this world")
+        return constraint.place as Int
+    }
+}
