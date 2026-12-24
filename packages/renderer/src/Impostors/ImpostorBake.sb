@@ -1,0 +1,183 @@
+module Rendering.Impostors
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+
+/// The textures of an impostor, and what makes them: `record` has every cell
+/// drawn into, and `finish` fills what is between the pictures and makes the
+/// smaller levels.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let bake = try! ImpostorBake(RenderResources(device, EffectSystem(EffectLoader(device))), ImpostorAtlas(ImpostorGrid(5)))
+/// assert(bake.albedo.isValid && !bake.isFinished)
+/// ```
+public final class ImpostorBake {
+    /// The formats of the two textures, which ImpostorFinish.rvn writes.
+    public static const format: PixelFormat = .Rgba8UNorm
+    public static const depthFormat: PixelFormat = .Depth32Float
+
+    static const alignment = 256
+
+    let resources: RenderResources
+    let planes: ImpostorPlane[]
+    let depth: TextureHandle
+    let depthView: TextureViewHandle
+    var constants: UploadRing
+
+    public let atlas: ImpostorAtlas
+
+    /// Whether the smaller levels are there. Until they are only the first
+    /// one is sampled.
+    public private(set) var isFinished: Bool = false
+
+    public init(_ resources: RenderResources, _ atlas: ImpostorAtlas) throws(GraphicsError) {
+        self.resources = resources
+        self.atlas = atlas
+        let device = resources.device
+        planes = [try ImpostorPlane(device, atlas, "Impostor.Albedo"), try ImpostorPlane(device, atlas, "Impostor.Normals")]
+        depth = try device.createTexture(TextureDescription(
+            format: ImpostorBake.depthFormat, width: atlas.resolution, height: atlas.resolution, usage: .DepthStencilTarget, name: "Impostor.Depth"))
+        depthView = try device.createTextureView(depth)
+        constants = UploadRing(device, "Impostor.Finish", .Uniform)
+    }
+
+    deinit {
+        constants.destroy()
+        resources.device.destroy(depthView)
+        resources.device.destroy(depth)
+    }
+
+    /// The colours, with how much of a texel is covered as their alpha.
+    public var albedo: TextureViewHandle => isFinished ? planes[0].whole : planes[0].levels[0]
+
+    /// The normals, from 0 to 1.
+    public var normals: TextureViewHandle => isFinished ? planes[1].whole : planes[1].levels[0]
+
+    /// Has each cell drawn into, in one pass, with a viewport that is its
+    /// picture. `centre` and `radius` are of a sphere about the mesh.
+    public fn record(_ commands: any CommandList, centre: Vector3, radius: F32, _ draw: (ImpostorCell, ImpostorView) throws -> Void) throws {
+        isFinished = false
+        for plane in planes {
+            plane.transition(commands, 0, .ColourTarget)
+        }
+
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: depth, before: .Undefined, after: .DepthStencilWrite)]))
+        commands.beginRenderPass(RenderPassDescription(
+            colourAttachments: [
+                ColourAttachment(view: planes[0].levels[0], clearColour: Vector4(0, 0, 0, 0)), ColourAttachment(view: planes[1].levels[0], clearColour: Vector4(0.5, 0.5, 1, 0)),
+            ],
+            depthStencil: DepthStencilAttachment(view: depthView), name: "Impostor"))
+        for z in 0..<atlas.grid.side {
+            for x in 0..<atlas.grid.side {
+                let cell = ImpostorCell(x, z)
+                let box = atlas.box(of: cell)
+                commands.setViewport(Viewport(x: box.x as F32, y: box.y as F32, width: box.width as F32, height: box.height as F32))
+                commands.setScissor(box)
+                try draw(cell, ImpostorView(atlas.grid, cell, centre: centre, radius: radius))
+            }
+        }
+
+        commands.endRenderPass()
+        for plane in planes {
+            plane.transition(commands, 0, .ShaderRead)
+        }
+    }
+
+    /// Fills the texels about each picture with its own colours, and makes the
+    /// smaller levels, no texel of which is of two cells. False without
+    /// compute or before the shader has compiled: the first level is there to
+    /// be sampled, and this may be asked again.
+    @discardable
+    public fn finish(_ commands: any CommandList) throws -> Bool {
+        if isFinished || !resources.device.features.hasCompute {
+            return isFinished
+        }
+
+        guard let filling = try part(false), let reducing = try part(true) else {
+            return false
+        }
+
+        constants.advance()
+        _ = try constants.reserve(planes.count * atlas.mipLevels * ImpostorBake.alignment, elementSize: 1)
+        var slot = 0
+        for plane in planes {
+            for level in 0..<atlas.mipLevels {
+                let step = level == 0 ? filling : reducing
+                let padding = ((atlas.padding + (1 << level) - 1) >> level).max(other: 1)
+                try constants.write([I32(atlas.cellSize >> level), I32(padding)], at: slot * ImpostorBake.alignment / 4)
+                plane.transition(commands, level, .ShaderWrite)
+                commands.bindPipeline(step.pipeline)
+                try bind(commands, step.variant, plane, level, constants.offset + slot * ImpostorBake.alignment)
+                let groups = ((atlas.resolution >> level) + 7) / 8
+                commands.dispatch(groups, groups)
+                plane.transition(commands, level, .ShaderRead)
+                slot += 1
+            }
+        }
+
+        isFinished = true
+        return true
+    }
+
+    fn part(_ reduces: Bool) throws -> (variant: Effect, pipeline: PipelineHandle)? {
+        let key = EffectKey("ImpostorFinish", [NamedValue("ImpostorFinish.Reduce", reduces ? "true" : "false")])
+        guard let variant = resources.effects.resolve(key), !variant.isPlaceholder, let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+            return none
+        }
+
+        return (variant: variant, pipeline: pipeline)
+    }
+
+    fn bind(_ commands: any CommandList, _ variant: Effect, _ plane: ImpostorPlane, _ level: Int, _ offset: Int) throws {
+        let given = ResourceParameters()
+        given.set(ParameterKey("ImpostorFinish.target"), plane.levels[level])
+        given.set(ParameterKey("ImpostorFinish.source"), plane.levels[(level - 1).max(other: 0)])
+        let block = variant.block(in: .PerMaterial)!
+        let set = ResourceSet(variant, .PerMaterial, given, constants: variant.write(block, constants.buffer, offset: offset))
+        commands.bindDescriptorSet(.PerMaterial, try resources.descriptors.allocate(variant.setLayouts[DescriptorSetSlot.PerMaterial as Int], set.writes[0...]), dynamicOffsets: [])
+    }
+}
+
+// One of the textures, each level of it alone, and what each is ready for.
+final class ImpostorPlane {
+    let device: any GraphicsDevice
+    let texture: TextureHandle
+    let whole: TextureViewHandle
+    var levels: TextureViewHandle[] = []
+    var states: ResourceState[]
+
+    init(_ device: any GraphicsDevice, _ atlas: ImpostorAtlas, _ name: String) throws(GraphicsError) {
+        self.device = device
+        // Written by a shader only where there is one.
+        let usage = TextureUsage.ColourTarget | .Sampled
+        texture = try device.createTexture(TextureDescription(
+            format: ImpostorBake.format, width: atlas.resolution, height: atlas.resolution, usage: device.features.hasCompute ? usage | .Storage : usage,
+            mipLevels: atlas.mipLevels, name: name))
+        whole = try device.createTextureView(texture)
+        states = ResourceState[](repeating: .Undefined, count: atlas.mipLevels)
+        for level in 0..<atlas.mipLevels {
+            levels.append(try device.createTextureView(texture, format: .Undefined, baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1))
+        }
+    }
+
+    deinit {
+        for view in levels {
+            device.destroy(view)
+        }
+
+        device.destroy(whole)
+        device.destroy(texture)
+    }
+
+    fn transition(_ commands: any CommandList, _ level: Int, _ next: ResourceState) {
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: states[level], after: next, baseMipLevel: level, mipLevelCount: 1)]))
+        states[level] = next
+    }
+}

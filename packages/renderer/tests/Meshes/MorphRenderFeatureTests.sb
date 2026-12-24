@@ -1,0 +1,243 @@
+module MorphRenderFeatureTests
+
+import Models
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+import TestMeshes
+
+let vertexCount = 24
+let size = 48
+
+fn head(_ shaped: Bool = true) throws -> MeshData {
+    var mesh = MeshData()
+    mesh.name = "head"
+    mesh.positions = (0..<vertexCount).map { Vector3($0 as F32, 0, 0) }
+    mesh.normals = Vector3[](repeating: .unitY, count: vertexCount)
+    mesh.indices = (0..<vertexCount).map { U32($0) }
+    if shaped {
+        let jaw: U32[] = [2, 5, 9, 11, 20]
+        mesh.morphTargets = [
+            try MorphTargetData.encode("jawOpen", indices: jaw, positions: jaw.map { _ in Vector3(0, -1, 0) }, normals: jaw.map { _ in Vector3.unitX }),
+            try MorphTargetData.encode("browRaise", indices: [5, 6, 21], positions: [.unitY, .unitY, .unitY]),
+        ]
+    }
+
+    return mesh
+}
+
+fn scatter() -> EffectData {
+    var data = effectData("MorphScatter", [.Compute], bindings: [
+        EffectBinding(name: "constants", slot: .PerDraw, binding: 0, kind: .UniformBuffer, stages: .Compute, byteCount: 32),
+        EffectBinding(name: "vertices", slot: .PerDraw, binding: 1, kind: .StorageBuffer, stages: .Compute),
+        EffectBinding(name: "entries", slot: .PerDraw, binding: 2, kind: .StorageBuffer, stages: .Compute),
+    ])
+    for (i, (name, kind)) in ([
+        ("entryCount", .Int), ("baseVertex", .Int), ("stride", .Int), ("positionOffset", .Int), ("normalOffset", .Int), ("weight", .Float), ("positionStep", .Float),
+        ("normalStep", .Float),
+    ] as (String, ParameterKind)[]).enumerated() {
+        data.values.append(EffectValue(name: "MorphScatter.\(name)", kind: kind, offset: i * 4, byteCount: 4, slot: .PerDraw))
+    }
+
+    return data
+}
+
+final class Faces {
+    let device: NullDevice
+    let resources: RenderResources
+    let geometry: GeometryBuffer
+    let morphs: MorphRenderFeature
+
+    init(vertices: Int = 256, compute: Bool = true, _ shaders: EffectData[] = [scatter()]) throws {
+        var features = NullDevice.everything
+        features.hasCompute = compute
+        device = NullDevice(NullDeviceOptions(record: true, features: features))
+        resources = RenderResources(device, EffectSystem(EffectLoader(device), sources: [TestShaders(shaders)]))
+        geometry = try GeometryBuffer(device, vertexStride: size, vertexCapacity: 4096, indexCapacity: 8192)
+        morphs = MorphRenderFeature(resources, geometry, vertexCapacity: vertices, entryCapacity: 1024)
+        // So that no mesh is at the beginning.
+        _ = geometry.allocate(vertices: 7)
+    }
+
+    fn place(_ mesh: MeshData) throws -> GeometrySlice {
+        let slice = geometry.allocate(vertices: mesh.vertexCount, indices: mesh.indices.count)!
+        try geometry.write(slice, vertices: SurfaceGeometry.packed(mesh)[0...].bytes, indices: mesh.indices[0...].bytes)
+        return slice
+    }
+
+    fn record() throws {
+        device.recorder!.clear()
+        resources.beginFrame()
+        let list = device.beginCommandList()
+        geometry.flush(list)
+        device.recorder!.clear()
+        try morphs.record(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+    }
+
+    var copies: RecordedCommand[] => commands(device, .CopyBuffer).filter { $0.c == morphs.buffer.packed }
+}
+
+@test
+fn anObjectIsDrawnFromVerticesOfItsOwn() throws {
+    let faces = try Faces()
+    let mesh = try head()
+    let slice = try faces.place(mesh)
+    var draw = faces.geometry.draw(slice)
+    expect(try faces.morphs.attach(RenderObjectId(0), mesh, at: slice, &draw))
+    expect(draw.vertexBuffer == faces.morphs.buffer && draw.vertexOffset == 0 && slice.baseVertex != 0)
+    expect(draw.indexBuffer == faces.geometry.indices && draw.count == slice.indexCount && draw.firstIndex == slice.firstIndex)
+    expect(faces.morphs.shapes(of: RenderObjectId(0)) == ["jawOpen", "browRaise"] && faces.morphs.weights(of: RenderObjectId(0)) == [0, 0])
+}
+
+@test
+fn aMeshWithoutShapesStaysWhereItIs() throws {
+    let faces = try Faces()
+    let mesh = try head(false)
+    let slice = try faces.place(mesh)
+    var draw = faces.geometry.draw(slice)
+    let before = draw
+    expect(!(try faces.morphs.attach(RenderObjectId(0), mesh, at: slice, &draw)) && draw == before)
+    expect(faces.morphs.droppedCount == 0 && !faces.morphs.setWeights(RenderObjectId(0), [1]))
+    expect(faces.morphs.weights(of: RenderObjectId(0)).isEmpty && faces.morphs.shapes(of: RenderObjectId(0)).isEmpty)
+}
+
+@test
+fn twoObjectsOfAMeshShareItsShapesAndNotItsVertices() throws {
+    let faces = try Faces()
+    let mesh = try head()
+    let slice = try faces.place(mesh)
+    var (first, second) = (faces.geometry.draw(slice), faces.geometry.draw(slice))
+    expect(try faces.morphs.attach(RenderObjectId(0), mesh, at: slice, &first))
+    let entries = faces.morphs.usedEntries
+    expect(try faces.morphs.attach(RenderObjectId(1), mesh, at: slice, &second))
+    expect(first.vertexOffset != second.vertexOffset)
+    expect(faces.morphs.meshCount == 1 && faces.morphs.objectCount == 2 && faces.morphs.usedEntries == entries)
+    expect(faces.morphs.usedVertices == 2 * vertexCount)
+    // The last takes the shapes with it.
+    expect(faces.morphs.forget(RenderObjectId(0)) && faces.morphs.meshCount == 1)
+    expect(faces.morphs.forget(RenderObjectId(1)) && !faces.morphs.forget(RenderObjectId(1)))
+    expect(faces.morphs.meshCount == 0 && faces.morphs.usedEntries == 0 && faces.morphs.usedVertices == 0)
+}
+
+fn one(_ faces: Faces) throws -> (slice: GeometrySlice, draw: MeshDraw) {
+    let mesh = try head()
+    let slice = try faces.place(mesh)
+    var draw = faces.geometry.draw(slice)
+    expect(try faces.morphs.attach(RenderObjectId(0), mesh, at: slice, &draw))
+    return (slice: slice, draw: draw)
+}
+
+@test
+fn withNoWeightItIsCopiedOnceAndNothingMoves() throws {
+    let faces = try Faces()
+    let (slice, draw) = try one(faces)
+    try faces.record()
+    expect(faces.copies.map { [$0.a, $0.b, $0.d, $0.e] } == [[faces.geometry.vertices.packed, slice.baseVertex * size, draw.vertexOffset * size, vertexCount * size]])
+    expect(faces.morphs.copyCount == 1 && faces.morphs.dispatchCount == 0)
+    try faces.record()
+    expect(faces.copies.isEmpty && faces.morphs.copyCount == 0)
+}
+
+@test
+fn eachShapeThatHasAWeightIsOneDispatch() throws {
+    let faces = try Faces()
+    _ = try one(faces)
+    expect(faces.morphs.setWeights(RenderObjectId(0), [0.5, 0]))
+    try faces.record()
+    expect(commands(faces.device, .Dispatch).map { $0.a } == [1])
+    faces.morphs.setWeights(RenderObjectId(0), [0.5, 1])
+    try faces.record()
+    expect(faces.morphs.dispatchCount == 2 && faces.morphs.degraded == none)
+    // It is copied before, and ready to be drawn after.
+    let order = faces.device.recorder!.all.map { $0.kind }.filter { $0 != .Submit }
+    expect(order.firstIndex(of: .CopyBuffer)! < order.firstIndex(of: .Dispatch)! && order.last! == .Barrier)
+}
+
+@test
+fn objectsMoveTogetherAndOnlyShapesOfOneWait() throws {
+    let faces = try Faces()
+    let mesh = try head()
+    let slice = try faces.place(mesh)
+    for i in 0..<4 {
+        var draw = faces.geometry.draw(slice)
+        expect(try faces.morphs.attach(RenderObjectId(i), mesh, at: slice, &draw))
+        faces.morphs.setWeights(RenderObjectId(i), [1, 1])
+    }
+
+    try faces.record()
+    let order = faces.device.recorder!.all.map { $0.kind }.filter { $0 == .Dispatch || $0 == .Barrier }
+    let first = order.firstIndex(of: .Dispatch)!
+    expect(order[first...].toArray() == [.Dispatch, .Dispatch, .Dispatch, .Dispatch, .Barrier, .Dispatch, .Dispatch, .Dispatch, .Dispatch, .Barrier])
+}
+
+@test
+fn theSameWeightsAgainRecordNothingAndNoneBringItBack() throws {
+    let faces = try Faces()
+    _ = try one(faces)
+    faces.morphs.setWeights(RenderObjectId(0), [1, 0.25])
+    try faces.record()
+    faces.morphs.setWeights(RenderObjectId(0), [1, 0.25])
+    try faces.record()
+    expect(faces.count(.CopyBuffer) + faces.count(.Barrier) == 0 && faces.morphs.dispatchCount == 0)
+    faces.morphs.setWeights(RenderObjectId(0), [])
+    try faces.record()
+    expect(faces.morphs.copyCount == 1 && faces.morphs.dispatchCount == 0)
+}
+
+@test
+fn withoutItsShaderItIsAtRestAndSaysSo() throws {
+    let faces = try Faces([])
+    _ = try one(faces)
+    faces.morphs.setWeights(RenderObjectId(0), [1, 1])
+    try faces.record()
+    expect(faces.morphs.copyCount == 1 && faces.morphs.dispatchCount == 0)
+    expect(faces.morphs.degraded?.contains("MorphScatter") == true)
+}
+
+@test
+fn withoutComputeTheHostMovesThem() throws {
+    let faces = try Faces(compute: false)
+    let (_, draw) = try one(faces)
+    faces.morphs.setWeights(RenderObjectId(0), [1, 0.5])
+    try faces.record()
+    expect(faces.copies.map { [$0.d, $0.e] } == [[draw.vertexOffset * size, vertexCount * size]])
+    expect(faces.count(.Dispatch) == 0 && faces.morphs.degraded == none && faces.morphs.usedEntries == 0)
+    try faces.record()
+    expect(faces.copies.isEmpty)
+    expect(faces.morphs.forget(RenderObjectId(0)) && faces.morphs.meshCount == 0)
+}
+
+extension Faces {
+    fn count(_ kind: RecordedCommandKind) -> Int => commands(device, kind).count
+}
+
+@test
+fn oneThereIsNoRoomForStaysWhereItIsAndIsCounted() throws {
+    let faces = try Faces(vertices: vertexCount)
+    let (slice, _) = try one(faces)
+    var draw = faces.geometry.draw(slice)
+    expect(!(try faces.morphs.attach(RenderObjectId(1), try head(), at: slice, &draw)))
+    expect(faces.morphs.droppedCount == 1 && draw == faces.geometry.draw(slice))
+    // Nor are the shapes of one that never came kept.
+    let entries = faces.morphs.usedEntries
+    let other = try faces.place(try head())
+    expect(!(try faces.morphs.attach(RenderObjectId(2), try head(), at: other, &draw)) && faces.morphs.usedEntries == entries)
+}
+
+@test
+fn aShapeOfAnotherMeshIsRefused() throws {
+    let faces = try Faces()
+    var mesh = try head()
+    mesh.morphTargets = [try MorphTargetData.encode("other", indices: [900], positions: [.unitX])]
+    let slice = try faces.place(mesh)
+    var draw = faces.geometry.draw(slice)
+    expect(expectThrows(GraphicsError.self) { _ = try faces.morphs.attach(RenderObjectId(0), mesh, at: slice, &draw) }?.message.contains("'other' moves the vertex 900") == true)
+    expect(faces.morphs.usedVertices == 0)
+}

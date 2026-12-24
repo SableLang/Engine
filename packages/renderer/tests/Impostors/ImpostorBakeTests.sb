@@ -1,0 +1,150 @@
+module ImpostorBakeTests
+
+import Models
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Impostors
+import Rendering.Meshes
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+import TestMeshes
+
+fn finishing() -> EffectData => effectData(ofShader: "ImpostorFinish", at: "Impostor/ImpostorFinish.rvn", [.Compute])
+
+fn capturing() -> EffectData => effectData(ofShader: "ImpostorCapture", at: "Impostor/ImpostorCapture.rvn")
+
+final class Studio {
+    let device: NullDevice
+    let resources: RenderResources
+    let bake: ImpostorBake
+
+    init(_ atlas: ImpostorAtlas = ImpostorAtlas(ImpostorGrid(3), cellSize: 32, padding: 2), compute: Bool = true, shaders: EffectData[] = [finishing(), capturing()]) throws {
+        var features = NullDevice.everything
+        features.hasCompute = compute
+        device = NullDevice(NullDeviceOptions(record: true, features: features))
+        resources = RenderResources(device, EffectSystem(EffectLoader(device), sources: [TestShaders(shaders)]))
+        bake = try ImpostorBake(resources, atlas)
+    }
+
+    fn submit(_ work: (any CommandList) throws -> Void) throws {
+        device.recorder!.clear()
+        resources.beginFrame()
+        let list = device.beginCommandList()
+        try work(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+    }
+
+    fn count(_ kind: RecordedCommandKind) -> Int => commands(device, kind).count
+}
+
+@test
+fn everyCellIsDrawnInOnePassFromItsOwnDirection() throws {
+    let studio = try Studio()
+    var seen: ImpostorCell[] = []
+    try studio.submit { list in
+        try studio.bake.record(list, centre: Vector3(1, 2, 3), radius: 6) { cell, view in
+            seen.append(cell)
+            expect(view == ImpostorView(studio.bake.atlas.grid, cell, centre: Vector3(1, 2, 3), radius: 6))
+            list.draw(3, instanceCount: 1, firstVertex: 0, firstInstance: 0)
+        }
+    }
+
+    expect(seen.count == 9 && Set(seen).count == 9)
+    expect(studio.count(.BeginRenderPass) == 1 && studio.count(.EndRenderPass) == 1 && studio.count(.Draw) == 9)
+    expect(studio.count(.SetViewport) == 9 && studio.count(.SetScissor) == 9)
+}
+
+@test
+fn finishingFillsThenHalvesEachLevelOfBoth() throws {
+    let studio = try Studio()
+    let first = studio.bake.albedo
+    try studio.submit { list in
+        try studio.bake.record(list, centre: .zero, radius: 1) { _, _ in }
+        expect(try studio.bake.finish(list))
+    }
+
+    let levels = studio.bake.atlas.mipLevels
+    let pipelines = commands(studio.device, .BindPipeline).map { $0.a }
+    expect(studio.count(.Dispatch) == 2 * levels && pipelines.count == 2 * levels)
+    expect(pipelines[0] != pipelines[1] && pipelines[1] == pipelines[2] && pipelines[0] == pipelines[levels])
+    // 96 texels a side, in groups of 8.
+    expect(commands(studio.device, .Dispatch)[..<levels].map { $0.a } == [12, 6, 3, 2, 1, 1])
+    expect(studio.bake.isFinished && studio.bake.albedo != first && studio.bake.normals != studio.bake.albedo)
+    // Each level has constants of its own.
+    expect(Set(commands(studio.device, .BindDescriptorSet).map { $0.b }).count == 2 * levels)
+    // Again is nothing.
+    try studio.submit { list in
+        expect(try studio.bake.finish(list))
+    }
+
+    expect(studio.count(.Dispatch) == 0)
+}
+
+@test
+fn eachLevelWaitsForTheOneItReads() throws {
+    let studio = try Studio(ImpostorAtlas(ImpostorGrid(2), cellSize: 16, padding: 2))
+    try studio.submit { list in
+        try studio.bake.record(list, centre: .zero, radius: 1) { _, _ in }
+        try studio.bake.finish(list)
+    }
+
+    let order = studio.device.recorder!.all.map { $0.kind }.filter { $0 == .Barrier || $0 == .Dispatch }
+    let from = order.firstIndex(of: .Dispatch)! - 1
+    expect(order[from...].toArray() == (0..<10).flatMap { _ in [RecordedCommandKind.Barrier, .Dispatch, .Barrier] })
+}
+
+@test
+fn withoutComputeOrItsShaderTheFirstLevelIsSampled() throws {
+    for studio in [try Studio(compute: false), try Studio(shaders: [])] {
+        let first = studio.bake.albedo
+        try studio.submit { list in
+            try studio.bake.record(list, centre: .zero, radius: 1) { _, _ in }
+            expect(!(try studio.bake.finish(list)))
+        }
+
+        expect(studio.count(.Dispatch) == 0 && !studio.bake.isFinished && studio.bake.albedo == first)
+    }
+}
+
+fn parts(_ studio: Studio, _ count: Int = 1) throws -> ImpostorPart[] {
+    let geometry = try GeometryBuffer(studio.device, vertexStride: SurfaceVertex.schema.stride, vertexCapacity: 64, indexCapacity: 64)
+    return (0..<count).map { _ in ImpostorPart(geometry.draw(geometry.allocate(vertices: 4, indices: 6)!), colour: .one) }
+}
+
+@test
+fn aMeshIsCapturedPartByPartInEveryCell() throws {
+    let studio = try Studio()
+    let capture = ImpostorCapture(studio.resources)
+    let mesh = try parts(studio, 2)
+    try studio.submit { list in
+        expect(try capture.record(list, mesh, within: BoundingSphere(.zero, 2), to: studio.bake))
+    }
+
+    let draws = commands(studio.device, .DrawIndexed)
+    expect(draws.count == 18 && draws.allSatisfy { $0.a == 6 } && draws[0].c == mesh[0].draw.firstIndex && draws[1].c == mesh[1].draw.firstIndex)
+    expect(studio.count(.BeginRenderPass) == 1 && Set(commands(studio.device, .BindPipeline).map { $0.a }).count == 1)
+    expect(Set(commands(studio.device, .BindDescriptorSet).map { $0.b }).count == 18)
+}
+
+@test
+fn whatIsNothingIsNotCaptured() throws {
+    let studio = try Studio()
+    let capture = ImpostorCapture(studio.resources)
+    let mesh = try parts(studio)
+    let bare = try Studio(shaders: [])
+    try studio.submit { list in
+        expect(!(try capture.record(list, [], within: BoundingSphere(.zero, 2), to: studio.bake)))
+        expect(!(try capture.record(list, [ImpostorPart(MeshDraw(), colour: .one)], within: BoundingSphere(.zero, 2), to: studio.bake)))
+        expect(!(try capture.record(list, mesh, within: BoundingSphere(.zero, 0), to: studio.bake)))
+    }
+
+    expect(studio.count(.BeginRenderPass) == 0)
+    try bare.submit { list in
+        expect(!(try ImpostorCapture(bare.resources).record(list, try parts(bare), within: BoundingSphere(.zero, 2), to: bare.bake)))
+    }
+}

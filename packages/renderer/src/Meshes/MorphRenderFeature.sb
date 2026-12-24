@@ -1,0 +1,468 @@
+module Rendering.Meshes
+
+import Models
+import Platform.Graphics
+import Rendering
+import Shaders
+
+/// Moves the vertices of meshes by their blend shapes, once a frame and
+/// before anything draws them: each object that has some has vertices of its
+/// own, and every pass draws those as it would the mesh's.
+///
+/// `record` does it, after what the geometry buffer waits to copy is copied
+/// and before the frame's passes. An object whose weights did not change costs
+/// nothing.
+///
+/// Without compute the host moves them, for which it keeps the mesh's
+/// vertices. Where the shader is not there yet, or there is no room for an
+/// object, it is drawn at rest, and `degraded` or `droppedCount` says so.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let geometry = try! GeometryBuffer(device, vertexStride: 48, vertexCapacity: 4096, indexCapacity: 4096)
+/// let morphs = MorphRenderFeature(RenderResources(device, EffectSystem(EffectLoader(device))), geometry)
+/// assert(morphs.meshCount == 0 && morphs.degraded == none)
+/// ```
+public final class MorphRenderFeature: SubRenderFeature {
+    // The shader's workgroup, and where a part of a buffer may begin.
+    static const groupSize = 64
+    static const alignment = 256
+    static const vertexSize = 48
+    static const entrySize = MorphKernel.entryWords * 4
+
+    let resources: RenderResources
+    let source: GeometryBuffer
+    let onDevice: Bool
+    var vertices: BufferHandle = .null
+    var entries: BufferHandle = .null
+    var vertexState: ResourceState = .Undefined
+    var entryState: ResourceState = .Undefined
+    let vertexRanges: RangeAllocator
+    let entryRanges: RangeAllocator
+    var staged: StagedCopies
+    var constants: UploadRing
+
+    // The meshes whose shapes are there, by where the mesh itself is, and the
+    // objects.
+    var meshes: [GeometrySlice: MorphMesh] = [:]
+    var objects: [RenderObjectId: MorphObject] = [:]
+    var changed: RenderObjectId[] = []
+    var checked: Effect? = none
+
+    /// How many vertices the objects may have in all.
+    public let vertexCapacity: Int
+
+    /// How many vertices the shapes of all the meshes may move.
+    public let entryCapacity: Int
+
+    /// How many shapes the last `record` moved vertices by.
+    public private(set) var dispatchCount: Int = 0
+
+    /// How many objects' vertices it began anew.
+    public private(set) var copyCount: Int = 0
+
+    /// How many objects were refused for want of room.
+    public private(set) var droppedCount: Int = 0
+
+    /// Whether anything is drawn worse than it was meant to be, and why.
+    public private(set) var degraded: String? = none
+
+    /// For the meshes of a geometry buffer, whose vertices are
+    /// `SurfaceVertex`.
+    public init(_ resources: RenderResources, _ source: GeometryBuffer, vertexCapacity: Int = 1 << 16, entryCapacity: Int = 1 << 18) {
+        precondition(source.vertexStride == MorphRenderFeature.vertexSize, "blend shapes move a SurfaceVertex, and '\(source.vertexStride)' bytes are none")
+        self.resources = resources
+        self.source = source
+        self.vertexCapacity = vertexCapacity
+        self.entryCapacity = entryCapacity
+        onDevice = resources.device.features.hasCompute
+        vertexRanges = RangeAllocator(capacity: vertexCapacity, checksLeaks: false)
+        entryRanges = RangeAllocator(capacity: entryCapacity, checksLeaks: false)
+        staged = StagedCopies(resources.device, "Morph")
+        constants = UploadRing(resources.device, "Morph.Constants", .Uniform)
+        super.init("Morph")
+    }
+
+    deinit {
+        staged.destroy()
+        constants.destroy()
+        for buffer in [vertices, entries] where buffer.isValid {
+            resources.device.destroy(buffer)
+        }
+    }
+
+    // ---- Which objects have some ------------------------------------------
+
+    /// How many meshes have their shapes here.
+    public var meshCount: Int => meshes.count
+
+    /// How many objects have vertices of their own.
+    public var objectCount: Int => objects.count
+
+    /// The buffer they are in.
+    public var buffer: BufferHandle => vertices
+
+    /// How many vertices are taken.
+    public var usedVertices: Int => vertexRanges.allocatedBytes
+
+    /// How many entries of shapes are taken.
+    public var usedEntries: Int => entryRanges.allocatedBytes
+
+    /// Gives an object vertices of its own, which its shapes move, and has
+    /// `draw` draw those. False, and `draw` as it was, for a mesh without
+    /// shapes and where there is no room.
+    ///
+    /// `rest` is where the mesh is in the geometry buffer, and stays there
+    /// until the object is forgotten.
+    public fn attach(_ object: RenderObjectId, _ mesh: MeshData, at rest: GeometrySlice, _ draw: inout MeshDraw) throws(GraphicsError) -> Bool {
+        precondition(objects[object] == none, "the object \(object.index) has blend shapes already")
+        if mesh.morphTargets.allSatisfy({ $0.count == 0 }) {
+            return false
+        }
+
+        try makeBuffers()
+        guard let shapes = try meshes[rest] ?? resident(mesh) else {
+            droppedCount += 1
+            return false
+        }
+
+        guard let base = vertexRanges.allocate(rest.vertexCount)?.lowerBound else {
+            release(shapes)
+            droppedCount += 1
+            return false
+        }
+
+        shapes.users += 1
+        meshes[rest] = shapes
+        objects[object] = MorphObject(shapes, base, rest)
+        draw.vertexBuffer = vertices
+        if draw.isIndexed {
+            draw.vertexOffset = base
+        } else {
+            draw.firstIndex = base
+        }
+
+        return true
+    }
+
+    /// Gives the room of an object back. Nothing may draw it any more.
+    @discardable
+    public fn forget(_ object: RenderObjectId) -> Bool {
+        guard let gone = objects.remove(object) else {
+            return false
+        }
+
+        vertexRanges.free(at: gone.base)
+        gone.mesh.users -= 1
+        if gone.mesh.users == 0 {
+            meshes.remove(gone.rest)
+        }
+
+        release(gone.mesh)
+        return true
+    }
+
+    // Gives back the shapes no object has.
+    fn release(_ mesh: MorphMesh) {
+        if mesh.users == 0 && onDevice {
+            entryRanges.free(at: mesh.first)
+        }
+    }
+
+    /// Sets how much of each shape there is, in the mesh's order. Those left
+    /// out are 0. False for an object that has none.
+    @discardable
+    public fn setWeights(_ object: RenderObjectId, _ weights: F32[:]) -> Bool {
+        guard let one = objects[object] else {
+            return false
+        }
+
+        for i in 0..<one.weights.count {
+            let weight = i < weights.count ? weights[weights.startIndex + i] : 0
+            if one.weights[i] != weight {
+                one.weights[i] = weight
+                one.isChanged = true
+            }
+        }
+
+        return true
+    }
+
+    /// How much of each shape an object has.
+    public fn weights(of object: RenderObjectId) -> F32[] => objects[object]?.weights ?? []
+
+    /// What the shapes of an object are called, in the order of its weights.
+    public fn shapes(of object: RenderObjectId) -> String[] => objects[object]?.mesh.shapes.map { $0.name } ?? []
+
+    // The shapes of a mesh, on the device where it is to read them.
+    fn resident(_ mesh: MeshData) throws(GraphicsError) -> MorphMesh? {
+        for shape in mesh.morphTargets {
+            if let last = shape.indices.max(), last as Int >= mesh.vertexCount {
+                throw .Invalid("'\(shape.name)' moves the vertex \(last), and '\(mesh.name)' has \(mesh.vertexCount)")
+            }
+        }
+
+        if !onDevice {
+            return MorphMesh(mesh.morphTargets, vertices: SurfaceGeometry.packed(mesh))
+        }
+
+        // Each begins where a part of the buffer may be bound from.
+        let whole = MorphRenderFeature.alignment / MorphRenderFeature.entrySize
+        var words: U32[] = []
+        var firsts: Int[] = []
+        for shape in mesh.morphTargets {
+            firsts.append(words.count / MorphKernel.entryWords)
+            words.append(contentsOf: MorphKernel.pack(shape))
+            while words.count % (whole * MorphKernel.entryWords) != 0 {
+                words.append(0)
+            }
+        }
+
+        let bytes = words[0...].bytes
+        guard try staged.reserve(staged.used + bytes.count), let first = entryRanges.allocate(words.count / MorphKernel.entryWords, alignment: whole)?.lowerBound else {
+            return none
+        }
+
+        _ = try staged.write(bytes, to: entries, at: first * MorphRenderFeature.entrySize)
+        return MorphMesh(mesh.morphTargets, first: first, firsts: firsts)
+    }
+
+    fn makeBuffers() throws(GraphicsError) {
+        if vertices.isValid {
+            return
+        }
+
+        vertices = try resources.device.createBuffer(BufferDescription(
+            size: vertexCapacity * MorphRenderFeature.vertexSize, usage: BufferUsage.Vertex | .Storage | .CopyDestination | .CopySource, name: "Morph.Vertices"))
+        if onDevice {
+            entries = try resources.device.createBuffer(BufferDescription(
+                size: entryCapacity * MorphRenderFeature.entrySize, usage: BufferUsage.Storage | .CopyDestination, name: "Morph.Entries"))
+        }
+    }
+
+    // ---- A frame -----------------------------------------------------------
+
+    /// Moves the vertices of every object whose weights changed. At most once
+    /// a frame, and in no render pass.
+    public fn record(_ commands: any CommandList) throws {
+        dispatchCount = 0
+        copyCount = 0
+        degraded = none
+        changed.removeAll(keepingCapacity: true)
+        for (id, one) in objects where one.isChanged {
+            changed.append(id)
+        }
+
+        if !onDevice {
+            try moveOnHost(commands)
+            return
+        }
+
+        if staged.used > 0 {
+            transition(commands, entries, &entryState, .CopyDestination)
+            _ = staged.record(commands)
+            transition(commands, entries, &entryState, .ShaderRead)
+        }
+
+        if changed.isEmpty {
+            return
+        }
+
+        // In one order, whatever the dictionary's is.
+        changed.sort { $0.index < $1.index }
+        source.transition(commands, to: .CopySource)
+        transition(commands, vertices, &vertexState, .CopyDestination)
+        let size = MorphRenderFeature.vertexSize
+        for id in changed {
+            let one = objects[id]!
+            commands.copyBuffer(source.vertices, sourceOffset: one.rest.baseVertex * size, to: vertices, destinationOffset: one.base * size, size: one.rest.vertexCount * size)
+            copyCount += 1
+        }
+
+        source.transition(commands, to: .VertexInput)
+        let rounds = plan()
+        let isDone = try rounds.isEmpty || move(commands, rounds)
+        transition(commands, vertices, &vertexState, .VertexInput)
+        if isDone {
+            for id in changed {
+                objects[id]!.isChanged = false
+            }
+        }
+    }
+
+    // What there is to dispatch, in rounds: the first shape of every object,
+    // then the second. Two shapes of one object may move one vertex, and are
+    // to be apart; those of two never do.
+    fn plan() -> MorphDispatch[][] {
+        var rounds: MorphDispatch[][] = []
+        for id in changed {
+            let one = objects[id]!
+            var round = 0
+            for (i, shape) in one.mesh.shapes.enumerated() where one.weights[i] != 0 && shape.count > 0 {
+                if round == rounds.count {
+                    rounds.append([])
+                }
+
+                rounds[round].append(MorphDispatch(first: one.mesh.first + one.mesh.firsts[i], constants: MorphConstants(
+                    entryCount: I32(shape.count), baseVertex: I32(one.base), weight: one.weights[i], positionStep: MorphKernel.step(shape.positionScale),
+                    normalStep: MorphKernel.step(shape.normalScale))))
+                round += 1
+            }
+        }
+
+        return rounds
+    }
+
+    // Whether the shader was there to do it.
+    fn move(_ commands: any CommandList, _ rounds: MorphDispatch[][]) throws -> Bool {
+        let name = MorphConstants.shaderName
+        guard let variant = resources.effects.resolve(EffectKey(name)), !variant.isPlaceholder, let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+            degraded = "Drawn at rest: '\(name)' has not compiled."
+            return false
+        }
+
+        if checked !== variant {
+            _ = try variant.block(of: MorphConstants.self)
+            checked = variant
+        }
+
+        let block = variant.block(in: .PerDraw)!
+        let target = try variant.binding(named: "vertices")
+        let read = try variant.binding(named: "entries")
+        var bytes: U8[] = []
+        for round in rounds {
+            for one in round {
+                bytes.append(contentsOf: one.constants.bytes())
+                bytes.append(contentsOf: U8[](repeating: 0, count: MorphRenderFeature.alignment - MorphConstants.byteCount))
+            }
+        }
+
+        constants.advance()
+        _ = try constants.reserve(bytes.count, elementSize: 1)
+        try constants.write(bytes[0...], at: 0)
+        transition(commands, vertices, &vertexState, .ShaderWrite)
+        commands.bindPipeline(pipeline)
+        for (number, round) in rounds.enumerated() {
+            if number > 0 {
+                commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: vertices, before: .ShaderWrite, after: .ShaderWrite)]))
+            }
+
+            for one in round {
+                let size = MorphRenderFeature.entrySize
+                let count = one.constants.entryCount as Int
+                let writes = [
+                    variant.write(block, constants.buffer, offset: constants.offset + dispatchCount * MorphRenderFeature.alignment),
+                    DescriptorWrite(binding: target.binding, kind: target.kind, buffer: vertices),
+                    DescriptorWrite(binding: read.binding, kind: read.kind, buffer: entries, offset: one.first * size, size: count * size),
+                ]
+                commands.bindDescriptorSet(.PerDraw, try resources.descriptors.allocate(variant.setLayouts[DescriptorSetSlot.PerDraw as Int], writes[0...]), dynamicOffsets: [])
+                commands.dispatch((count + MorphRenderFeature.groupSize - 1) / MorphRenderFeature.groupSize)
+                dispatchCount += 1
+            }
+        }
+
+        return true
+    }
+
+    // Without compute: the vertices are worked out here and copied over.
+    fn moveOnHost(_ commands: any CommandList) throws {
+        if changed.isEmpty {
+            return
+        }
+
+        changed.sort { $0.index < $1.index }
+        let size = MorphRenderFeature.vertexSize
+        _ = try staged.reserve(changed.map { objects[$0]!.rest.vertexCount * size }.reduce(0) { $0 + $1 })
+        for id in changed {
+            let one = objects[id]!
+            var moved = one.mesh.vertices
+            MorphKernel.apply(one.mesh.shapes, one.weights, to: &moved)
+            _ = try staged.write(moved[0...].bytes, to: vertices, at: one.base * size)
+            one.isChanged = false
+        }
+
+        transition(commands, vertices, &vertexState, .CopyDestination)
+        copyCount = staged.record(commands)
+        transition(commands, vertices, &vertexState, .VertexInput)
+    }
+
+    fn transition(_ commands: any CommandList, _ buffer: BufferHandle, _ state: inout ResourceState, _ next: ResourceState) {
+        if state != next {
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: state, after: next)]))
+            state = next
+        }
+    }
+}
+
+// The shapes of a mesh: where they are on the device, or the vertices they
+// move here.
+final class MorphMesh {
+    let shapes: MorphTargetData[]
+    let first: Int
+    let firsts: Int[]
+    let vertices: SurfaceVertex[]
+    var users: Int = 0
+
+    init(_ shapes: MorphTargetData[], first: Int = 0, firsts: Int[] = [], vertices: SurfaceVertex[] = []) {
+        self.shapes = shapes
+        self.first = first
+        self.firsts = firsts
+        self.vertices = vertices
+    }
+}
+
+final class MorphObject {
+    let mesh: MorphMesh
+    let base: Int
+    let rest: GeometrySlice
+    var weights: F32[]
+
+    // What it has is to be begun anew, as it is at first.
+    var isChanged: Bool = true
+
+    init(_ mesh: MorphMesh, _ base: Int, _ rest: GeometrySlice) {
+        self.mesh = mesh
+        self.base = base
+        self.rest = rest
+        weights = F32[](repeating: 0, count: mesh.shapes.count)
+    }
+}
+
+struct MorphDispatch {
+    let first: Int
+    let constants: MorphConstants
+}
+
+// What MorphScatter.rvn is told of a shape.
+struct MorphConstants: ConstantBlock {
+    var entryCount: I32
+    var baseVertex: I32
+    var weight: F32
+    var positionStep: F32
+    var normalStep: F32
+
+    static let shaderName: String = "MorphScatter"
+    static let slot: DescriptorSetSlot = .PerDraw
+    static let byteCount: Int = 32
+
+    static let members: ConstantMember[] = [
+        ConstantMember("entryCount", offset: 0, byteCount: 4), ConstantMember("baseVertex", offset: 4, byteCount: 4), ConstantMember("stride", offset: 8, byteCount: 4),
+        ConstantMember("positionOffset", offset: 12, byteCount: 4), ConstantMember("normalOffset", offset: 16, byteCount: 4),
+        ConstantMember("weight", offset: 20, byteCount: 4), ConstantMember("positionStep", offset: 24, byteCount: 4), ConstantMember("normalStep", offset: 28, byteCount: 4),
+    ]
+
+    // Counted in numbers of 4 bytes, as SurfaceVertex has them.
+    fn write(to buffer: inout U8[:]) {
+        for (i, value) in [entryCount, baseVertex, 12, 0, 3].enumerated() {
+            value.write(to: &buffer, at: i * 4)
+        }
+
+        for (i, value) in [weight, positionStep, normalStep].enumerated() {
+            value.write(to: &buffer, at: 20 + i * 4)
+        }
+    }
+}

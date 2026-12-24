@@ -1,0 +1,198 @@
+module Rendering.Sprites
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Shaders
+
+/// Draws sprites: each object one, with the shader its `MaterialRenderFeature`
+/// found and where the other sub-features say.
+///
+/// The quads of what is seen are made anew each frame, in one buffer. Vertices
+/// are `SpriteVertex`.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Rendering.Materials
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let sprites = RenderSystem().add(SpriteRenderFeature(resources))
+/// sprites.add(MaterialRenderFeature(resources))
+/// assert(sprites.quadCount == 0)
+/// ```
+public final class SpriteRenderFeature: RootRenderFeature {
+    let resources: RenderResources
+    let pipelines: SchemaPipelines
+    let vertices: UploadBuffer<SpriteVertex>
+    var indices: BufferHandle = .null
+    var indexedQuads: Int = 0
+    var corners: SpriteVertex[] = []
+
+    // Every sprite an object was given, and its number from 1.
+    var known: Sprite[] = []
+    var numbers: [Sprite: Int] = [:]
+    var shown: RenderDataColumn<I32>? = none
+    var looks: RenderDataColumn<SpriteAppearance>? = none
+    var quads: RenderDataColumn<SpriteDraw>? = none
+    var groupKey: RenderDataKey<U32>? = none
+
+    /// How many quads the last frame has.
+    public private(set) var quadCount: Int = 0
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        pipelines = SchemaPipelines(resources)
+        vertices = UploadBuffer(resources.device, "Sprite.Vertices", usage: .Vertex)
+        super.init("Sprite")
+    }
+
+    deinit {
+        if indices.isValid {
+            resources.device.destroy(indices)
+        }
+    }
+
+    /// How many different sprites there are.
+    public var spriteCount: Int => known.count
+
+    public override fn initialize(_ system: RenderSystem) {
+        shown = system.objects.data[system.objects.data.register(0 as I32)]
+        looks = system.objects.data[system.objects.data.register(SpriteAppearance())]
+        quads = system.objects.data[system.objects.data.register(SpriteDraw())]
+        groupKey = system.objects.data.register(0 as U32)
+    }
+
+    /// Gives an object its sprite, or none.
+    public fn setSprite(_ object: RenderObjectId, _ sprite: Sprite?) {
+        guard let shown else {
+            fatalError("an object is given a sprite once the feature is in a renderer")
+        }
+
+        guard let sprite else {
+            shown[object.index] = 0
+            return
+        }
+
+        if numbers[sprite] == none {
+            known.append(sprite)
+            numbers[sprite] = known.count
+        }
+
+        shown[object.index] = I32(numbers[sprite]!)
+    }
+
+    /// Says how an object shows its sprite.
+    public fn setAppearance(_ object: RenderObjectId, _ look: SpriteAppearance) {
+        guard let looks, let system, let groupKey else {
+            fatalError("an object is given an appearance once the feature is in a renderer")
+        }
+
+        looks[object.index] = look
+        system.objects.data[groupKey][object.index] = look.sortGroup
+    }
+
+    /// The sprite of an object.
+    public fn sprite(of object: RenderObjectId) -> Sprite? {
+        let number = Int(shown![object.index])
+        return number > 0 ? known[number - 1] : none
+    }
+
+    /// The quads of an object in this frame.
+    public fn draw(of object: RenderObjectId) -> SpriteDraw => quads![object.index]
+
+    public override fn sortGroups(in _stage: RenderStage) -> RenderDataKey<U32>? => groupKey
+
+    public override fn prepare(_ system: RenderSystem) throws {
+        vertices.begin()
+        quadCount = 0
+        var most = 0
+        for index in 0..<system.objects.count {
+            let id = RenderObjectId(index)
+            let number = Int(shown!.values[index])
+            if number == 0 || !system.views.contains(where: { system.visibility.isVisible(id, in: $0.index) }) {
+                quads![index] = SpriteDraw()
+                continue
+            }
+
+            corners.removeAll(keepingCapacity: true)
+            let count = SpriteGeometry.append(known[number - 1], looks!.values[index], to: &corners)
+            quads![index] = SpriteDraw(firstVertex: count > 0 ? vertices.add(corners[0...]) : 0, quadCount: count)
+            quadCount += count
+            most = most.max(other: count)
+        }
+
+        try vertices.upload()
+        try reserveIndices(most)
+    }
+
+    // One list serves every sprite, as each says where its corners begin.
+    fn reserveIndices(_ quads: Int) throws(GraphicsError) {
+        if quads <= indexedQuads {
+            return
+        }
+
+        let wanted = quads.max(other: indexedQuads * 2).max(other: 64)
+        let list = SpriteGeometry.indices(of: wanted)
+        let made = try resources.device.createBuffer(BufferDescription(size: list.count * 4, usage: .Index, access: .HostUpload, name: "Sprite.Indices"))
+        try resources.device.write(made, offset: 0, list[0...].bytes)
+        if indices.isValid {
+            resources.device.destroy(indices)
+        }
+
+        indices = made
+        indexedQuads = wanted
+    }
+
+    public override fn draw(_ _system: RenderSystem, _ context: RenderDrawContext, _ nodes: RenderNode[:]) throws {
+        guard let stage = context.stage, let materials = subFeatures.compactMap({ $0 as? MaterialRenderFeature }).first else {
+            return
+        }
+
+        let commands = context.commands
+        let contributors = subFeatures.compactMap { $0 as? any DrawSubFeature }
+        let binder = MaterialBinder(resources, materials, context)
+        var pushing: (by: any DrawSubFeature, at: PushConstantPlace)[] = []
+        var pipeline = PipelineHandle.null
+        var hasGeometry = false
+        for node in nodes {
+            let object = node.object
+            let draw = quads!.values[object.index]
+            if draw.quadCount == 0 {
+                continue
+            }
+
+            if binder.use(materials.number(of: object, in: stage)) {
+                let variant = binder.variant!
+                pushing = contributors.compactMap { one in
+                    one.place(in: variant).map { (by: one, at: $0) }
+                }
+
+                let made = try pipelines.get(variant, stage, context.output, [SpriteVertex.schema], 0)
+                if made != pipeline {
+                    commands.bindPipeline(made)
+                    pipeline = made
+                }
+            }
+
+            if !(try binder.bind()) {
+                continue
+            }
+
+            for one in pushing {
+                one.by.push(object, context, at: one.at)
+            }
+
+            if !hasGeometry {
+                commands.bindVertexBuffer(0, vertices.buffer, offset: vertices.offset)
+                commands.bindIndexBuffer(indices, format: .UInt32)
+                hasGeometry = true
+            }
+
+            commands.drawIndexed(draw.quadCount * SpriteGeometry.indicesPerQuad, instanceCount: 1, firstIndex: 0, vertexOffset: draw.firstVertex, firstInstance: 0)
+        }
+    }
+}

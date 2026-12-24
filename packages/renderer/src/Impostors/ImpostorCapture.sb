@@ -1,0 +1,86 @@
+module Rendering.Impostors
+
+import Platform.Graphics
+import Rendering
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Shaders
+
+/// Draws a mesh into every cell of an `ImpostorBake`: its colours, and which
+/// way it looks.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let capture = ImpostorCapture(RenderResources(device, EffectSystem(EffectLoader(device))))
+/// assert(capture.shaderName == "ImpostorCapture")
+/// ```
+public final class ImpostorCapture {
+    static const alignment = 256
+
+    let resources: RenderResources
+    let pipelines: SchemaPipelines
+    let stage: RenderStage = RenderStage("Impostor")
+    var constants: UploadRing
+
+    public let shaderName: String = "ImpostorCapture"
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        pipelines = SchemaPipelines(resources)
+        constants = UploadRing(resources.device, "Impostor.Capture", .Uniform)
+        // A leaf is seen from both sides.
+        stage.rasterizer.cull = .None
+    }
+
+    deinit {
+        constants.destroy()
+    }
+
+    /// Draws the parts of a mesh into each cell. `bounds` is a sphere about
+    /// it. False, with nothing recorded, where there is nothing to draw or the
+    /// shader has not compiled.
+    @discardable
+    public fn record(_ commands: any CommandList, _ parts: ImpostorPart[], within bounds: BoundingSphere, to bake: ImpostorBake) throws -> Bool {
+        let drawn = parts.filter { $0.draw.isDrawable }
+        if drawn.isEmpty || bounds.radius <= 0 {
+            return false
+        }
+
+        guard let variant = resources.effects.resolve(EffectKey(shaderName)), !variant.isPlaceholder, let block = variant.block(in: .PerMaterial) else {
+            return false
+        }
+
+        let output = RenderOutput([ImpostorBake.format, ImpostorBake.format], depth: ImpostorBake.depthFormat)
+        let layout = variant.setLayouts[DescriptorSetSlot.PerMaterial as Int]
+        let values = ParameterCollection()
+        constants.advance()
+        _ = try constants.reserve(bake.atlas.grid.cellCount * drawn.count * ImpostorCapture.alignment, elementSize: 1)
+        var slot = 0
+        try bake.record(commands, centre: bounds.center, radius: bounds.radius) { _, view in
+            values.set(ParameterKey("ImpostorCapture.viewProjection"), view.view * view.projection)
+            for part in drawn {
+                values.set(ParameterKey("ImpostorCapture.baseColour"), part.colour)
+                let offset = slot * ImpostorCapture.alignment
+                try constants.write(EffectConstants.bytes(of: block, values)[0...], at: offset)
+                slot += 1
+                let draw = part.draw
+                commands.bindPipeline(try pipelines.get(variant, stage, output, [SurfaceVertex.schema], 0))
+                let set = try resources.descriptors.allocate(layout, [variant.write(block, constants.buffer, offset: constants.offset + offset)])
+                commands.bindDescriptorSet(.PerMaterial, set, dynamicOffsets: [])
+                commands.bindVertexBuffer(0, draw.vertexBuffer)
+                if draw.isIndexed {
+                    commands.bindIndexBuffer(draw.indexBuffer, format: draw.indexFormat)
+                    commands.drawIndexed(draw.count, instanceCount: 1, firstIndex: draw.firstIndex, vertexOffset: draw.vertexOffset, firstInstance: 0)
+                } else {
+                    commands.draw(draw.count, instanceCount: 1, firstVertex: draw.firstIndex, firstInstance: 0)
+                }
+            }
+        }
+
+        return true
+    }
+}
