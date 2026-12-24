@@ -1,0 +1,230 @@
+module VirtualShadowMapTests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import VirtualShadows
+
+let sun: Vector3 = Vector3(-0.4, -1, -0.3).normalized()
+const extent: F32 = 10
+const range: F32 = 400
+
+fn level(_ index: Int, _ camera: Vector3, light: Vector3 = sun) -> VirtualShadowLevel => VirtualShadowMap.fit(index, firstExtent: extent, camera: camera, light: light, depthRange: range)
+
+// The middle of a page and of the depth, in the world.
+fn middle(_ level: VirtualShadowLevel, _ page: Int2, _ within: Vector2 = Vector2(0.5, 0.5)) -> Vector3 {
+    let u = (page.x as F32 + within.x) / 32
+    let v = (page.y as F32 + within.y) / 32
+    return level.viewProjection.inverted()!.transformPosition(Vector3(u * 2 - 1, 1 - v * 2, 0.5))
+}
+
+fn turned(_ direction: Vector3, _ degrees: F32) -> Vector3 {
+    let azimuth = F32.atan2(y: direction.z, x: direction.x) + degrees * F32.pi / 180
+    let elevation = F32.asin(direction.y)
+    let flat = F32.cos(elevation)
+    return Vector3(.cos(azimuth) * flat, .sin(elevation), .sin(azimuth) * flat)
+}
+
+@test
+fn eachLevelIsTwiceAsWide() {
+    for i in 0..<8 {
+        expectClose(VirtualShadowMap.extent(of: i, firstExtent: extent), extent * ((1 << i) as F32), within: 0.0001)
+        expectClose(VirtualShadowMap.texel(of: i, firstExtent: extent), VirtualShadowMap.extent(of: i, firstExtent: extent) / 4096, within: 0.000001)
+    }
+}
+
+@test
+fn theLevelIsTheFinestNoCoarserThanAPixel() {
+    let first = VirtualShadowMap.texel(of: 0, firstExtent: extent)
+    fn chosen(_ size: F32) -> Int => VirtualShadowMap.level(for: first * size, firstExtent: extent, levels: 8)
+    let sizes: F32[] = [0, 0.25, 1, 1.01, 2, 2.01, 8, 4096]
+    expect(sizes.map { chosen($0) } == [0, 0, 0, 1, 1, 2, 3, 7])
+    expectClose(VirtualShadowMap.pixelSize(at: 10, screenHeightScale: 2, screenHeight: 100), 0.1, within: 0.0001)
+    expect(VirtualShadowMap.pixelSize(at: 10, screenHeightScale: 0, screenHeight: 100) == 0)
+}
+
+@test
+fn aCameraThatMovesLessThanAPageMovesNothing() {
+    let page = VirtualShadowMap.page(of: 0, firstExtent: extent)
+    let sides = VirtualShadowMap.basis(sun)
+    let camera = (sides.right * 5.5 - sides.up * 3.5 + sun * 2.5) * page
+    expect(level(0, camera) == level(0, camera + (sides.right + sides.up) * page * 0.1))
+    expect(level(0, camera) != level(0, camera + sides.right * page * 1.5))
+}
+
+@test
+fn aPageKeepsItsAddressAsTheLevelSlides() {
+    let sides = VirtualShadowMap.basis(sun)
+    for i in 0..<4 {
+        let page = VirtualShadowMap.page(of: i, firstExtent: extent)
+        let anchor = (sides.right * 5.5 - sides.up * 3.5 + sun * 2.5) * page
+        let point = anchor + (sides.right * 0.37 - sides.up * 1.63) * page
+        for (right, up) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
+            var addresses = Set<Int>()
+            for step in -6...6 {
+                let level = level(i, anchor + (sides.right * (step * right) as F32 + sides.up * (step * up) as F32) * page)
+                let cell = require(VirtualShadowMap.page(of: level, containing: point))
+                addresses.insert(VirtualShadowMap.index(0, VirtualShadowMap.address(of: cell, origin: level.origin)))
+            }
+
+            expect(addresses.count == 1, "level \(i) along \(right), \(up): \(addresses.count)")
+        }
+    }
+}
+
+@test
+fn anAddressNamesThePageItIsOf() {
+    for origin in [Int2(0, 0), Int2(1, 0), Int2(0, 1), Int2(31, 17), Int2(-1, -1), Int2(-97, 4192)] {
+        var seen = Set<Int>()
+        for i in 0..<1024 {
+            let cell = Int2(I32(i % 32), I32(i / 32))
+            let address = VirtualShadowMap.address(of: cell, origin: origin)
+            seen.insert(VirtualShadowMap.index(0, address))
+            expect(VirtualShadowMap.page(at: address, origin: origin) == cell)
+        }
+
+        expect(seen.count == 1024 && seen.allSatisfy { $0 >= 0 && $0 < 1024 })
+    }
+}
+
+@test
+fn aSlideLosesOneAddressForEachPageItWent() {
+    for before in [-40, -33, -5, 0, 9, 40] {
+        for slide in -40...40 {
+            let lost = (0..<32).count(where: { !VirtualShadowMap.survives(I32($0), from: I32(before), to: I32(before + slide)) })
+            expect(lost == slide.abs().min(other: 32))
+        }
+    }
+}
+
+@test
+fn aCameraAlongTheLightChangesALevelRarely() {
+    let start = sun * 100 + Vector3(3, 1.5, -7)
+    fn along(_ i: Int, _ distance: F32) -> I32 => VirtualShadowMap.cell(of: i, firstExtent: extent, camera: start + sun * distance, light: sun, depthRange: range).along
+    for i in 0..<8 {
+        expect(VirtualShadowMap.depthStep(of: i, firstExtent: extent, depthRange: range) >= range / 32)
+        expect(Set((0...100).map { along(i, $0 as F32 * 0.01) }).count <= 2)
+    }
+
+    expect(along(0, 0) != along(0, 25))
+}
+
+@test
+fn aWideLevelIsDeeper() {
+    expect(VirtualShadowMap.depth(of: 0, firstExtent: extent, depthRange: range) == 400)
+    expect(VirtualShadowMap.depth(of: 7, firstExtent: extent, depthRange: range) == 2560)
+    // A metre is as much of the depth as the level says.
+    for i in [0, 7] {
+        let level = level(i, .zero)
+        let (near, far) = (level.viewProjection.transformPosition(sun * -0.5), level.viewProjection.transformPosition(sun * 0.5))
+        expectClose((near.z - far.z) / level.depthScale, 1, within: 0.001)
+    }
+}
+
+@test
+fn aPageIsInOnePageOfTheNextLevel() {
+    let sides = VirtualShadowMap.basis(sun)
+    for offset in [0, 0.37, 4.2, 11.9] as F32[] {
+        let camera = (sides.right + sides.up * 0.5 + sun * 0.25) * offset
+        for i in 0..<7 {
+            let (fine, coarse) = (level(i, camera), level(i + 1, camera))
+            for cell in stride(from: 0, to: 1024, by: 37) {
+                let page = Int2(I32(cell % 32), I32(cell / 32))
+                let parents = [Vector2(0.01, 0.01), Vector2(0.99, 0.01), Vector2(0.01, 0.99), Vector2(0.99, 0.99)].map { VirtualShadowMap.page(of: coarse, containing: middle(fine, page, $0)) }
+                expect(parents[0] != none && parents.allSatisfy { $0 == parents[0] })
+            }
+        }
+    }
+}
+
+@test
+fn aSunThatCreepsStaysWhereItIs() {
+    let anchored = VirtualShadowMap.snap(sun, degrees: 0.5)
+    expect(VirtualShadowMap.snap(turned(anchored, 0.1), degrees: 0.5) == anchored)
+    expect(VirtualShadowMap.snap(turned(anchored, 2), degrees: 0.5) != anchored)
+    expect(VirtualShadowMap.snap(sun * 3, degrees: 0) == (sun * 3).normalized())
+    // One from right above has sides too.
+    let sides = VirtualShadowMap.basis(Vector3(0, -1, 0))
+    expectClose(sides.right.dot(sides.up), 0, within: 0.0001)
+    expectClose(sides.right.length, 1, within: 0.0001)
+}
+
+@test
+fn aPointIsInThePageAboutIt() {
+    let level = level(2, Vector3(3, 2, -5))
+    for cell in stride(from: 0, to: 1024, by: 5) {
+        let page = Int2(I32(cell % 32), I32(cell / 32))
+        expect(VirtualShadowMap.page(of: level, containing: middle(level, page)) == page)
+    }
+}
+
+@test
+fn aPointOutsideHasNoPage() {
+    let level = level(0, .zero)
+    let right = VirtualShadowMap.basis(sun).right
+    expect(VirtualShadowMap.page(of: level, containing: .zero) != none)
+    for point in [right * extent, right * -extent, sun * 800, sun * -800] {
+        expect(VirtualShadowMap.page(of: level, containing: point) == none)
+    }
+}
+
+@test
+fn aCasterHasThePagesUnderItAlone() {
+    let level = level(0, .zero)
+    let page = VirtualShadowMap.page(of: 0, firstExtent: extent)
+    let sides = VirtualShadowMap.basis(sun)
+    let center = (sides.right * 3.5 - sides.up * 0.5) * page
+    let cell = require(VirtualShadowMap.page(of: level, containing: center))
+    let small = require(VirtualShadowMap.pages(of: level, under: BoundingSphere(center, 0.05 * page)))
+    expect(small.first == cell && small.last == cell)
+    let large = require(VirtualShadowMap.pages(of: level, under: BoundingSphere(center, page)))
+    let size = large.last - large.first
+    expect(size.x >= 2 && size.x <= 5 && size.y >= 2 && size.y <= 5)
+    expect(large.first.x <= cell.x && cell.x <= large.last.x && large.first.y <= cell.y && cell.y <= large.last.y)
+}
+
+@test
+fn aCasterOverTheEdgeHasThoseInside() {
+    let level = level(0, .zero)
+    let right = VirtualShadowMap.basis(sun).right
+    let span = require(VirtualShadowMap.pages(of: level, under: BoundingSphere(right * extent * 0.6, extent * 0.25)))
+    expect(span.last.x == 31 && span.first.x > 0)
+    for center in [right * extent * 2, sun * 1600, sun * -1600] {
+        expect(VirtualShadowMap.pages(of: level, under: BoundingSphere(center, extent * 0.1)) == none)
+    }
+}
+
+@test
+fn aPagesProjectionShowsThatPage() {
+    let level = level(1, Vector3(7, 1, 2))
+    for page in [Int2(0, 0), Int2(31, 0), Int2(0, 31), Int2(31, 31), Int2(17, 5)] {
+        let projection = VirtualShadowMap.projection(of: page, in: level)
+        let place = projection.transformPosition(middle(level, page))
+        expectClose(place.x, 0, within: 0.001)
+        expectClose(place.y, 0, within: 0.001)
+        expectClose(place.z, 0.5, within: 0.0001)
+        let corner = projection.transformPosition(middle(level, page, Vector2(0, 0)))
+        expectClose(corner.x, -1, within: 0.001)
+        expectClose(corner.y, 1, within: 0.001)
+    }
+}
+
+@test
+fn noTwoLevelsShareAPage() {
+    var seen = Set<Int>()
+    for i in 0..<VirtualShadowMap.maxLevels {
+        for cell in 0..<1024 {
+            seen.insert(VirtualShadowMap.index(level(i, .zero).first, Int2(I32(cell % 32), I32(cell / 32))))
+        }
+    }
+
+    expect(seen.count == VirtualShadowMap.maxPages && seen.allSatisfy { $0 >= 0 && $0 < VirtualShadowMap.maxPages })
+}
+
+@test
+fn aLevelThatIsNotThereIsAMistake() {
+    expectPanic("there is no level 16 of 16") { _ = level(16, .zero) }
+    expectPanic("has nothing in it") { _ = VirtualShadowMap.fit(0, firstExtent: 0, camera: .zero, light: sun, depthRange: 1) }
+}

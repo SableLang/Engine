@@ -228,15 +228,17 @@ struct VirtualShadowLevel {
     /// window cell are the same number, which is what the whole spot path was written against.
     var origin: int2
 
-    /// Two words of tail padding, so the record is ninety-six bytes on both sides.
-    ///
-    /// `CullView`'s padding makes the argument at length: the matrix aligns this record to sixteen, so
-    /// the device's array stride is the size rounded up to it — and a stride the host and the device
-    /// disagree about reads level one out of the middle of level zero, which is every page of every
-    /// level addressed into another level's world.
-    var padding0: int
+    /// One over how many metres deep this map is, which is what turns a distance into its depth. The
+    /// levels are not equally deep: a wide one has to be, or what is far off under a low sun is out
+    /// of it.
+    var depthScale: float
 
-    var padding1: int
+    /// Tail padding, so the record is ninety-six bytes on both sides.
+    ///
+    /// The matrix aligns this record to sixteen, so the device's array stride is the size rounded up
+    /// to it — and a stride the host and the device disagree about reads level one out of the middle
+    /// of level zero, which is every page of every level addressed into another level's world.
+    var padding: int
 }
 
 /// The virtual shadow map, sampled per pixel at the level that pixel needs.
@@ -274,25 +276,12 @@ shader VirtualShadowLookup : IDirectionalShadowSource {
 
     [PerFrame] var shadowScreenHeight: int = 1080
 
-    /// Constant and slope-scaled bias, in the map's own normalised depth.
-    ///
-    /// ⚠ **A distance divided by the level's depth range, and the division is what makes it one.** A
-    /// clipmap level's box is `depthRange` metres deep — four hundred in the shipped frame — so one
-    /// unit of the depth this compares in is four hundred metres of world. These two used to stand at
-    /// 0.002 and 0.004 and were never published by a host at all: 0.8 m of constant bias and 1.6 m per
-    /// unit of slope, against a cascade path whose own biases are 0.008 m and 0.01 m. On a floor under
-    /// this level's low sun the slope term alone reached fourteen metres, which is every shadow within
-    /// fourteen metres of its caster biased out of existence — but only where a page had been drawn,
-    /// because everywhere else `ClusteredShading.Shadow` falls through to the cascades and their bias
-    /// is a distance. Two answers that cannot agree, and a page arriving is a shadow going out. See
-    /// `VirtualShadowMap.DepthScale` and `ShadowCascade.depthScale`, which is the same lesson learned
-    /// on the cascade path first.
-    ///
-    /// The defaults here are the shipped conversion — 0.008 m and 0.01 m over four hundred — so a host
-    /// that publishes nothing gets the cascades' own bias rather than a hundred times it.
-    [PerFrame] var shadowPageConstantBias: float = 0.00002f
+    /// Constant and slope-scaled bias, in metres, as the cascades' are. A level's depth is
+    /// normalised over its own range, so each multiplies them by its `depthScale`: one number for
+    /// all would be a millimetre in one level and a metre in another.
+    [PerFrame] var shadowPageConstantBias: float = 0.008f
 
-    [PerFrame] var shadowPageSlopeBias: float = 0.000025f
+    [PerFrame] var shadowPageSlopeBias: float = 0.01f
 
     /// The lookup: choose the level, find the page, and compare.
     func Sample(positionWS: float3, n: float3, NdotL: float, viewDistance: float): DirectionalShadowSample {
@@ -313,58 +302,34 @@ shader VirtualShadowLookup : IDirectionalShadowSource {
         // off the view axis, which at this frame's 60° vertical field over 16:9 reaches 1/1.55 in the
         // corners. `LevelFor` is a `ceil(log2(·))`, so a factor of 1.55 is up to a whole level: the
         // lookup asked for a level finer than any pixel had marked, over a wide band of the screen, and
-        // the fallback below then answered at level + 1 — which is exactly the level the marking pass
-        // had asked for. That is why the fallback appeared to work "for a reason worth keeping": most
-        // of what it was covering for was this mismatch and not the annulus geometry it was credited
-        // to. The two shaders now derive the level from the same distance.
+        // the fallback below then answered at level + 1, which hid it. The two shaders derive the level
+        // from the same distance.
         val texel = Vsm.WorldTexelSize(viewDistance, shadowScreenHeightScale, shadowScreenHeight)
         val level = Vsm.LevelFor(texel, shadowFirstTexel, shadowClipmapLevels)
 
-        // Offset along the normal before projecting, exactly as the cascade path does: a bias applied
-        // to the depth alone cannot fix a surface at a grazing angle, where one shadow texel spans
-        // metres of it.
-        val offset = Lighting.NormalOffset(positionWS, n, NdotL, texel * 2f)
+        // The finest first, and then whatever coarser level has a page there. The marking pass asks for
+        // the pixel's own level and for the coarsest there is: the coarsest is a few pages for the whole
+        // scene, so it is there while the finer ones wait for their turn to be drawn, and a scene with
+        // no cascades to fall through to still has its shadows. It does not ask for the levels between,
+        // whose pages would compete with the finer ones for the same draws; what is found in those is
+        // what a pixel further off asked for.
+        for (coarser in 0 .. Vsm.MaxLevels - 1) {
+            if (level + coarser >= shadowClipmapLevels) {
+                break
+            }
 
-        val fromLevel = Look(level, offset, NdotL)
+            val answer = Look(level + coarser, positionWS, n, NdotL, texel)
 
-        if (fromLevel.found > 0f) {
-            return fromLevel
+            if (answer.found > 0f) {
+                return answer
+            }
         }
 
-        // A page that is not there yet, at the level this pixel wanted.
-        //
-        // ⚠ **Nothing guarantees the coarser page is there either, because the marking pass never asks
-        // for it.** `VirtualShadowMark.Main` marks `LevelFor` alone — the level the pixel itself needs
-        // — so a page at `level + 1` exists only where some *other*, further-away pixel's own level was
-        // the coarser one. That is not the same set, and the old comment here claimed it was: it said
-        // the next level out "is very often resident when the finer one is not", argued from its
-        // covering four times the area at half the density, which is a statement about the map's shape
-        // and not about what was allocated.
-        //
-        // Measured instead, in sample 13 over 398 frames with the camera walking at a 60 Hz frame's
-        // pace: the lookup misses at its own level on 31% of the pages a frame asks for, and this line
-        // answers 22% of those misses — some 7% of every page demanded, which is not the "very often"
-        // that stood here and is not nothing either. It works for a reason worth keeping: a level's
-        // pixels form an annulus that *ends* where the next level's begins, so pixels just beyond a
-        // level boundary mark exactly the coarse pages that pixels just inside it fall into — 85% of
-        // the successful fallbacks land on a page another pixel marked that same frame — and a coarse
-        // level refits at twice the camera travel of the one below it, so what it has it keeps.
-        //
-        // ⚠ **Marking `level + 1` as well, to make this hold always, was measured and is worse.** It
-        // lifts the pages answered from 76% to 85%, and drops the pages answered *at the level the
-        // pixel asked for* from 69% to 64%, because the coarse duplicates compete for the same sixteen
-        // allocations and sixteen draws a frame and fill the slot pool (913 of 1024 resident, against
-        // 1001 with them). It buys half-resolution answers with full-resolution ones. What the misses
-        // actually are is budget-starvation — raising `pagesPerFrame` from 16 to 64 alone takes the
-        // 69% to 83% — so the page to spend is the finer one, every time.
-        //
-        // Missing here is not a hole: `ClusteredShading.Shadow` falls through to the cascades, so what
-        // this line changes is a cascade's answer into a clipmap page one level coarse than ideal.
-        return Look(level + 1, offset, NdotL)
+        return result
     }
 
     /// One level's answer, or "nothing here".
-    func Look(level: int, offset: float3, NdotL: float): DirectionalShadowSample {
+    func Look(level: int, positionWS: float3, n: float3, NdotL: float, texel: float): DirectionalShadowSample {
         var result: DirectionalShadowSample
         result.visibility = 1f
         result.found = 0f
@@ -374,6 +339,11 @@ shader VirtualShadowLookup : IDirectionalShadowSource {
         }
 
         val record = shadowLevels[level]
+
+        // Offset along the normal before projecting, exactly as the cascade path does: a bias applied
+        // to the depth alone cannot fix a surface at a grazing angle, where one shadow texel spans
+        // metres of it. By this level's texel, which is the pixel's or, in a coarser one, larger.
+        val offset = Lighting.NormalOffset(positionWS, n, NdotL, max(texel, record.texelWorldSize) * 2f)
         val uv = Vsm.MapUv(record.viewProjection, offset)
 
         if (uv.z == 0f) {
@@ -418,7 +388,7 @@ shader VirtualShadowLookup : IDirectionalShadowSource {
         val clamped = clamp(within, float2(margin, margin), float2(1f - margin, 1f - margin))
         val tap = (corner + clamped) / float(shadowAtlasPages)
 
-        val bias = Lighting.ShadowBias(NdotL, shadowPageConstantBias, shadowPageSlopeBias)
+        val bias = Lighting.ShadowBias(NdotL, shadowPageConstantBias, shadowPageSlopeBias) * record.depthScale
 
         // Added, not subtracted: reverse-Z, so toward the light is numerically up — see
         // `Lighting.ShadowTap` for the compare this sign agrees with.

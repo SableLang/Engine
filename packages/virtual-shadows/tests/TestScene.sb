@@ -1,0 +1,157 @@
+module TestScene
+
+// The standard frame with this package, its shaders as they are: a camera that
+// looks down on boxes, and the sun.
+
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Shaders
+import TestShaders
+import VirtualShadows
+
+/// A device with the shaders as they are.
+public final class TestDevice {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+
+    public init(_ device: any GraphicsDevice) {
+        self.device = device
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        resources.effects.add(ShaderSources())
+    }
+
+    /// One frame, and the device done with it.
+    public fn frame(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    /// The bytes of a buffer the program can read.
+    public fn read(_ buffer: BufferHandle, _ count: Int) throws -> U8[] {
+        var bytes = U8[](repeating: 0, count: count)
+        try device.read(buffer, offset: 0, into: &bytes[0...])
+        return bytes
+    }
+
+    /// A buffer the device reads, with this in it.
+    public fn buffer(_ bytes: U8[:], _ usage: BufferUsage, _ name: String) throws -> BufferHandle {
+        let made = try device.createBuffer(BufferDescription(size: bytes.count, usage: usage, access: .HostUpload, name: name))
+        try device.write(made, offset: 0, bytes)
+        return made
+    }
+}
+
+public final class Scene {
+    public let test: TestDevice
+    public let lighting: SceneLighting = SceneLighting()
+    public let view: RenderView = RenderView("Camera")
+    public let setup: RenderSetup
+    public let builder: CompositorBuilder
+    public let compositor: GraphicsCompositor
+    public let shadows: VirtualShadowRenderer
+    public let target: ImportedTexture
+
+    public static const side = 256
+
+    let graph: RenderGraph
+    let meshes: MeshRenderFeature
+    let materials: MaterialRenderFeature
+    let transforms: TransformRenderFeature
+    let paint: Material
+    let vertices: BufferHandle
+    let indices: BufferHandle
+
+    /// `settings` are those of the standard frame, as a document has them.
+    public init(_ device: any GraphicsDevice, _ quality: QualityTier, _ settings: String = "") throws {
+        let test = TestDevice(device)
+        self.test = test
+        setup = try RenderSetup(device, [LightsPackage(lighting), VirtualShadowsPackage(lighting)], threads: 1)
+        builder = CompositorBuilder(setup, test.resources)
+        graph = RenderGraph(device)
+        view.camera = RenderCamera(position: Vector3(0, 8, -8), forward: Vector3(0, -1, 1), aspectRatio: 1)
+        builder.views["Camera"] = view
+        meshes = setup.system.add(MeshRenderFeature(test.resources))
+        materials = MaterialRenderFeature(test.resources)
+        transforms = TransformRenderFeature(test.resources)
+        meshes.add(materials)
+        meshes.add(transforms)
+        transforms.enableRecords(PermutationKey("ForwardPlus.UseTransformRecords", default: false), materials)
+        paint = MaterialCompiler.compile(MaterialDescriptor(), indexesTextures: false).material!
+
+        // A cube, whose sides are two across, with normals of its own to each.
+        var corners: SurfaceVertex[] = []
+        var faces: U16[] = []
+        for normal in [Vector3(1, 0, 0), Vector3(-1, 0, 0), Vector3(0, 1, 0), Vector3(0, -1, 0), Vector3(0, 0, 1), Vector3(0, 0, -1)] {
+            let across = Vector3(normal.y, normal.z, normal.x)
+            let along = normal.cross(across)
+            let first = U16(corners.count)
+            for (x, y) in [(-1, -1), (1, -1), (1, 1), (-1, 1)] as (F32, F32)[] {
+                corners.append(SurfaceVertex(position: normal + across * x + along * y, normal: normal, tangent: Vector4(across.x, across.y, across.z, 1), texCoord: .zero))
+            }
+
+            faces.append(contentsOf: [first, first + 1, first + 2, first, first + 2, first + 3])
+        }
+
+        vertices = try test.buffer(corners[0...].bytes, .Vertex, "Vertices")
+        indices = try test.buffer(faces[0...].bytes, .Index, "Indices")
+        let asset = "game: {kind: StandardFrame, name: Frame, quality: \(quality), settings: {\(settings)}}"
+        compositor = try builder.build(try GraphicsCompositorAsset.parse(asset))
+        compositor.frameSize = Int2(I32(Scene.side), I32(Scene.side))
+        shadows = builder.node("VirtualShadows", VirtualShadowRenderer.self)!
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: Scene.side, height: Scene.side, usage: TextureUsage.ColourTarget | .Sampled | .CopySource, name: "SceneColour")
+        let texture = try device.createTexture(description)
+        target = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+        compositor.imports["SceneColour"] = target
+        var sun = RenderLight.directional(Vector3(0.6, -1, 0), intensity: 3)
+        sun.castsShadows = true
+        lighting.lights.lights = [sun]
+    }
+
+    /// Puts a box somewhere, of half this many metres.
+    @discardable
+    public fn add(_ position: Vector3, size: Vector3, moves: Bool = false) -> RenderObjectId {
+        let traits: RenderObjectTraits = moves ? [.Opaque, .CastsShadow, .Moves] : [.Opaque, .CastsShadow]
+        let id = setup.system.objects.add(RenderObject(BoundingSphere(position, size.length), stages: setup.system.stages(for: traits), featureIndex: meshes.index))
+        meshes.draws[id.index] = MeshDraw(vertexBuffer: vertices, indexBuffer: indices, indexFormat: .UInt16, count: 36)
+        materials.assign(id, paint)
+        place(id, position, size)
+        return id
+    }
+
+    public fn place(_ id: RenderObjectId, _ position: Vector3, _ size: Vector3) {
+        setup.system.objects[id].bounds = BoundingSphere(position, size.length)
+        transforms.world[id.index] = Matrix4x4(scale: size) * Matrix4x4(translation: position)
+    }
+
+    public fn draw() throws {
+        try test.frame { commands in
+            graph.reset()
+            let frame = try compositor.build(graph)
+            try frame.execute(commands)
+        }
+    }
+
+    /// How bright the picture is, row by row.
+    public fn picture() throws -> Int[] {
+        let bytes = Scene.side * Scene.side * 4
+        let buffer = try test.device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "Pixels"))
+        try test.frame { commands in
+            commands.copyTextureToBuffer(TextureRegion(texture: target.texture), size: Int3(I32(Scene.side), I32(Scene.side), 1), to: buffer, destinationOffset: 0)
+        }
+
+        let all = try test.read(buffer, bytes)
+        test.device.destroy(buffer)
+        return (0..<Scene.side * Scene.side).map { Int(all[$0 * 4 + 1]) }
+    }
+}

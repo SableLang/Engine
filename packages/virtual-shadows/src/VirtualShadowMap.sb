@@ -1,0 +1,193 @@
+module VirtualShadows
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// How the map is laid out, as the shaders have it too (`Vsm`).
+///
+/// The sun has some levels about the camera, each twice as wide as the one
+/// before it and with as many texels. A level is 32 by 32 pages of 128 by 128
+/// texels, and most of its pages are never drawn.
+///
+/// A level moves with the camera by whole pages. What is under a page does not
+/// move with it: a page is called by its place in a grid without end that lies
+/// still in the world, wrapped to the level's size (`address`). So a camera that
+/// walks loses the pages at one edge of a level, and no others.
+///
+/// ```sable
+/// // A level is chosen by how large a pixel is where it looks.
+/// let texel = VirtualShadowMap.texel(of: 0, firstExtent: 10)
+/// assert(VirtualShadowMap.level(for: texel, firstExtent: 10, levels: 8) == 0)
+/// assert(VirtualShadowMap.level(for: texel * 3, firstExtent: 10, levels: 8) == 2)
+/// ```
+public enum VirtualShadowMap {
+    /// How many texels a page has on a side.
+    public static const pageTexels = 128
+
+    /// How many pages a level has on a side.
+    public static const pagesPerSide = 32
+
+    public static const pagesPerLevel = 1024
+
+    /// The most levels there can be.
+    public static const maxLevels = 16
+
+    /// How many pages all of them have.
+    public static const maxPages = 16384
+
+    /// How many pixels on a side `VirtualShadowMark` asks for at once, and how
+    /// many a workgroup of it does.
+    public static const markBlock = 4
+    public static const markTile = 32
+
+    /// What the table has for a page that is not drawn.
+    public static const pageAbsent: U32 = 0xFFFF_FFFF
+
+    static const near: F32 = 0.0625
+
+    /// How large a pixel is at a distance, in metres. `screenHeightScale` is one
+    /// over the tangent of half the field of view.
+    public static fn pixelSize(at distance: F32, screenHeightScale: F32, screenHeight: Int) -> F32 {
+        return screenHeightScale <= 0 || screenHeight <= 0 ? 0 : 2 * distance.max(other: 0) / (screenHeightScale * (screenHeight as F32))
+    }
+
+    /// How wide a level is, in metres.
+    public static fn extent(of level: Int, firstExtent: F32) -> F32 => firstExtent * ((1 << level) as F32)
+
+    /// How wide a page of a level is.
+    public static fn page(of level: Int, firstExtent: F32) -> F32 => extent(of: level, firstExtent: firstExtent) / (pagesPerSide as F32)
+
+    /// How wide a texel of a level is.
+    public static fn texel(of level: Int, firstExtent: F32) -> F32 => page(of: level, firstExtent: firstExtent) / (pageTexels as F32)
+
+    /// The finest level whose texels are no smaller than a pixel.
+    public static fn level(for pixelSize: F32, firstExtent: F32, levels: Int) -> Int {
+        let ratio = pixelSize / texel(of: 0, firstExtent: firstExtent)
+        return ratio <= 1 ? 0 : Int(F32.log2(ratio).ceiling()).min(other: levels.max(other: 1) - 1)
+    }
+
+    /// How deep a level is, in metres, half of it on each side of the camera. A
+    /// wide one is deeper than was asked for, or under a low sun what is at its
+    /// edge would be out of it.
+    public static fn depth(of level: Int, firstExtent: F32, depthRange: F32) -> F32 => depthRange.max(other: 2 * extent(of: level, firstExtent: firstExtent))
+
+    /// One over that, as the projection has it: a distance times this is a
+    /// difference of depth.
+    public static fn depthScale(_ depth: F32) -> F32 => 1 / (depth - near).max(other: 0.001)
+
+    /// How far a camera goes along the light before a level is another.
+    public static fn depthStep(of level: Int, firstExtent: F32, depthRange: F32) -> F32 => depth(of: level, firstExtent: firstExtent, depthRange: depthRange) / (pagesPerSide as F32)
+
+    /// The sides of a level that light in a direction has. `reference` is what
+    /// was taken for up.
+    public static fn basis(_ light: Vector3) -> (right: Vector3, up: Vector3, reference: Vector3) {
+        let back = -light.normalized()
+        let reference: Vector3 = back.y.abs() > 0.99 ? .unitZ : .unitY
+        let right = reference.cross(back).normalized()
+        return (right: right, up: back.cross(right), reference: reference)
+    }
+
+    /// In which page a camera is, and in which step along the light: a level is
+    /// the same for as long as this is.
+    public static fn cell(of level: Int, firstExtent: F32, camera: Vector3, light: Vector3, depthRange: F32) -> (right: I32, up: I32, along: I32) {
+        let sides = basis(light)
+        let page = page(of: level, firstExtent: firstExtent)
+        let step = depthStep(of: level, firstExtent: firstExtent, depthRange: depthRange)
+        return (right: I32((camera.dot(sides.right) / page).floor()), up: I32((camera.dot(sides.up) / page).floor()), along: I32((camera.dot(light.normalized()) / step).floor()))
+    }
+
+    /// Where a level is in the light's endless grid of pages. A row further down
+    /// the picture is lower in the world, and so `up` counts the other way.
+    public static fn origin(_ cell: (right: I32, up: I32, along: I32)) -> Int2 => Int2(cell.right, -cell.up)
+
+    /// A level about a camera, whole.
+    public static fn fit(_ level: Int, firstExtent: F32, camera: Vector3, light: Vector3, depthRange: F32) -> VirtualShadowLevel {
+        precondition(firstExtent > 0 && depthRange > 0, "a level of \(firstExtent) by \(depthRange) metres has nothing in it")
+        precondition(level >= 0 && level < maxLevels, "there is no level \(level) of \(maxLevels)")
+        let sides = basis(light)
+        let direction = light.normalized()
+        let cell = cell(of: level, firstExtent: firstExtent, camera: camera, light: light, depthRange: depthRange)
+        let page = page(of: level, firstExtent: firstExtent)
+        let depth = depth(of: level, firstExtent: firstExtent, depthRange: depthRange)
+        let half = extent(of: level, firstExtent: firstExtent) * 0.5
+        let along = cell.along as F32 * depthStep(of: level, firstExtent: firstExtent, depthRange: depthRange)
+        let center = sides.right * (cell.right as F32 * page) + sides.up * (cell.up as F32 * page) + direction * along
+        let view = Matrix4x4.lookTo(eye: center - direction * (depth * 0.5), direction: direction, up: sides.reference)
+        let projection = Matrix4x4.orthographicOffCenter(left: -half, right: half, bottom: -half, top: half, near: near, far: depth)
+        return VirtualShadowLevel(
+            viewProjection: view * projection, first: U32(level * pagesPerLevel), texelWorldSize: texel(of: level, firstExtent: firstExtent),
+            origin: origin(cell), depthScale: depthScale(depth))
+    }
+
+    /// The direction nearest to one that is a whole number of steps of so many
+    /// degrees. A sun that creeps would have every page drawn each frame.
+    public static fn snap(_ direction: Vector3, degrees: F32) -> Vector3 {
+        let unit = direction.normalized()
+        if degrees <= 0 {
+            return unit
+        }
+
+        let step = degrees * F32.pi / 180
+        let azimuth = (F32.atan2(y: unit.z, x: unit.x) / step).rounded() * step
+        let elevation = (F32.asin(unit.y.max(other: -1).min(other: 1)) / step).rounded() * step
+        let flat = F32.cos(elevation)
+        return Vector3(.cos(azimuth) * flat, .sin(elevation), .sin(azimuth) * flat)
+    }
+
+    // ---- Pages -----------------------------------------------------------
+
+    /// What a page of a level's window is called, wherever the window is.
+    public static fn address(of page: Int2, origin: Int2) -> Int2 => Int2((page.x + origin.x) & 31, (page.y + origin.y) & 31)
+
+    /// Where in the window the page of an address is.
+    public static fn page(at address: Int2, origin: Int2) -> Int2 => Int2((address.x - origin.x) & 31, (address.y - origin.y) & 31)
+
+    /// Whether an address, along one side, is the same place of the world after
+    /// the window went from one origin to another.
+    public static fn survives(_ address: I32, from before: I32, to after: I32) -> Bool {
+        let place = before + ((address - before) & 31)
+        return place >= after && place < after + 32
+    }
+
+    /// The number of a page, of all levels'.
+    public static fn index(_ first: U32, _ address: Int2) -> Int => Int(first) + Int(address.y) * pagesPerSide + Int(address.x)
+
+    /// The page of the window that a point is in; none outside the level.
+    public static fn page(of level: VirtualShadowLevel, containing point: Vector3) -> Int2? {
+        let place = level.viewProjection.transformPosition(point)
+        let (u, v) = (place.x * 0.5 + 0.5, 0.5 - place.y * 0.5)
+        if place.z < 0 || place.z > 1 || u < 0 || u >= 1 || v < 0 || v >= 1 {
+            return none
+        }
+
+        return Int2(I32(u * (pagesPerSide as F32)), I32(v * (pagesPerSide as F32)))
+    }
+
+    /// The pages of the window that something in a sphere may cast a shadow on,
+    /// the first and the last; none for one outside the level.
+    public static fn pages(of level: VirtualShadowLevel, under bounds: BoundingSphere) -> (first: Int2, last: Int2)? {
+        let projection = level.viewProjection
+        let place = projection.transformPosition(bounds.center)
+        // Of a box about it: a little more than the sphere.
+        let radius = bounds.radius.abs()
+        let x = radius * (projection.m11.abs() + projection.m21.abs() + projection.m31.abs())
+        let y = radius * (projection.m12.abs() + projection.m22.abs() + projection.m32.abs())
+        let z = radius * (projection.m13.abs() + projection.m23.abs() + projection.m33.abs())
+        let (left, right) = ((place.x - x) * 0.5 + 0.5, (place.x + x) * 0.5 + 0.5)
+        let (top, bottom) = (0.5 - (place.y + y) * 0.5, 0.5 - (place.y - y) * 0.5)
+        if place.z + z < 0 || place.z - z > 1 || right < 0 || left >= 1 || bottom < 0 || top >= 1 {
+            return none
+        }
+
+        fn whole(_ value: F32) -> I32 => I32((value.max(other: 0).min(other: 1) * (pagesPerSide as F32)).floor()).min(other: 31)
+
+        return (first: Int2(whole(left), whole(top)), last: Int2(whole(right), whole(bottom)))
+    }
+
+    /// From the world to the clip space of one page of the window.
+    public static fn projection(of page: Int2, in level: VirtualShadowLevel) -> Matrix4x4 {
+        let count = pagesPerSide as F32
+        let window = Matrix4x4(scale: Vector3(count, count, 1)) * Matrix4x4(translation: Vector3(count - 1 - 2 * (page.x as F32), 2 * (page.y as F32) + 1 - count, 0))
+        return level.viewProjection * window
+    }
+}

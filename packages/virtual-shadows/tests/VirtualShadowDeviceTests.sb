@@ -1,0 +1,147 @@
+module VirtualShadowDeviceTests
+
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import TestScene
+import VirtualShadows
+
+// Where the box is: not at a corner of any level, so that no page has the
+// address of its place in the window.
+let place: Vector3 = Vector3(37.5, 1, -21.25)
+
+// A box on a floor, with nothing but the pages for shadows.
+fn boxed(_ device: any GraphicsDevice, moves: Bool = false) throws -> (scene: Scene, box: RenderObjectId) {
+    let scene = try Scene(device, .High, "lights: {cascadeCount: 0, lampTilesPerSide: 0}")
+    stand(scene, place)
+    scene.add(Vector3(place.x, -1, place.z), size: Vector3(60, 1, 60))
+    return (scene: scene, box: scene.add(place, size: .one, moves: moves))
+}
+
+fn stand(_ scene: Scene, _ about: Vector3) {
+    scene.view.camera = RenderCamera(position: Vector3(about.x, 8, about.z - 8), forward: Vector3(0, -1, 1), aspectRatio: 1)
+}
+
+// Until nothing is asked for that is not there.
+fn settle(_ scene: Scene) throws {
+    for _ in 0..<60 {
+        try scene.draw()
+    }
+
+    let atlas = scene.shadows.atlas
+    expect(scene.compositor.degradations.isEmpty, "\(scene.compositor.degradations.map { $0.reason })")
+    expect(atlas.markedCount > 4 && atlas.answeredCount == atlas.markedCount && scene.shadows.drawnCount == 0, "\(atlas.markedCount) \(atlas.answeredCount) \(scene.shadows.drawnCount)")
+}
+
+// How bright the floor is at some places beside a box.
+fn floor(_ scene: Scene, _ picture: Int[], _ about: Vector3, _ xs: F32[]) -> Int[] {
+    var found: Int[] = []
+    for x in xs {
+        for z in [-0.7, -0.2, 0.3, 0.7] as F32[] {
+            let seen = scene.view.viewProjection.transformPosition(Vector3(about.x + x, 0, about.z + z))
+            let (column, row) = (Int((seen.x * 0.5 + 0.5) * (Scene.side as F32)), Int((0.5 - seen.y * 0.5) * (Scene.side as F32)))
+            found.append(picture[row * Scene.side + column])
+        }
+    }
+
+    return found
+}
+
+// The sun goes 0.6 to the side for each metre it goes down, so that a box two
+// metres high has its shadow from its side to 2.2 metres from its middle. Its
+// edge is soft over some texels, which are 8 centimetres here.
+fn expectShadow(_ scene: Scene, _ picture: Int[], _ about: Vector3, _ name: String) {
+    let dark = floor(scene, picture, about, [1.4, 1.6, 1.85])
+    let bright = floor(scene, picture, about, [2.55, 2.8, 3.2])
+    expect(dark.allSatisfy { $0 < 20 } && bright.allSatisfy { $0 > 80 }, "\(name): \(dark) \(bright)")
+}
+
+@test(tags: ["nightly"])
+fn aBoxHasItsShadowWhereTheSunPutsIt() throws {
+    try VulkanTestDevice.run { device in
+        let (scene, _) = try boxed(device)
+        try settle(scene)
+        expect(scene.shadows.atlas.levels[0].origin.x % 32 != 0)
+        let picture = try scene.picture()
+        expectShadow(scene, picture, place, "alone")
+        expect(floor(scene, picture, place, [-2, -1.5]).allSatisfy { $0 > 80 })
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn eachPixelHasItsPage() throws {
+    try VulkanTestDevice.run { device in
+        let (scene, _) = try boxed(device)
+        try settle(scene)
+        let atlas = scene.shadows.atlas
+        let camera = scene.view.camera!
+        let inverse = camera.viewProjection.inverted()!
+        var (floor, missing) = (0, 0)
+        for row in 0..<Scene.side {
+            for column in 0..<Scene.side {
+                let (u, v) = ((column as F32 + 0.5) / (Scene.side as F32), (row as F32 + 0.5) / (Scene.side as F32))
+                let far = inverse.transformPosition(Vector3(u * 2 - 1, 1 - v * 2, 0.0001))
+                let along = (far - camera.position).normalized()
+                let point = camera.position - along * (camera.position.y / along.y)
+                // The box, and all it hides, is elsewhere.
+                if (point.x - place.x).abs() < 3 && point.z > place.z - 2 {
+                    continue
+                }
+
+                floor += 1
+                let pixel = VirtualShadowMap.pixelSize(at: point.distance(to: camera.position), screenHeightScale: 1 / (0.5773503 as F32), screenHeight: Scene.side)
+                let level = atlas.levels[VirtualShadowMap.level(for: pixel, firstExtent: 10, levels: 8)]
+                let page = VirtualShadowMap.page(of: level, containing: point).map { VirtualShadowMap.index(level.first, VirtualShadowMap.address(of: $0, origin: level.origin)) }
+                missing += page.flatMap { atlas.pages.slot(of: $0) } == none ? 1 : 0
+            }
+        }
+
+        // One at the edge of a page may be in the next by the last bit.
+        expect(floor > 5000 && missing < floor / 200, "\(missing) of \(floor)")
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aCameraThatWalkedSeesWhatOneThatStoodDoes() throws {
+    try VulkanTestDevice.run { device in
+        let (walked, _) = try boxed(device)
+        let (stood, _) = try boxed(device)
+        for step in 0..<40 {
+            stand(walked, place + Vector3(-6, 0, 4) * (1 - step as F32 / 39))
+            try walked.draw()
+        }
+
+        stand(walked, place)
+        try settle(walked)
+        try settle(stood)
+        let (found, expected) = (try walked.picture(), try stood.picture())
+        let differing = (0..<found.count).filter { found[$0] != expected[$0] }.count
+        // A page drawn on the way has its matrix rounded from another camera, so
+        // that a pixel at the edge of a shadow may go the other way.
+        expect(differing < 16, "\(differing) pixels differ")
+        expectShadow(walked, found, place, "walked")
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aShadowGoesWithItsBox() throws {
+    try VulkanTestDevice.run { device in
+        let (scene, box) = try boxed(device, moves: true)
+        try settle(scene)
+        for step in 1...8 {
+            let now = place - Vector3(step as F32 * 0.25, 0, 0)
+            scene.place(box, now, .one)
+            try scene.draw()
+            expect(scene.shadows.changedCasterCount == 1 && scene.shadows.drawnCount > 0)
+            // In the frame it moved in.
+            expectShadow(scene, try scene.picture(), now, "step \(step)")
+        }
+
+        device.waitIdle()
+    }
+}

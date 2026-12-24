@@ -1,0 +1,251 @@
+module VirtualShadows
+
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+
+/// The map on the device: the texture its pages are drawn in, what the shaders
+/// look a page up with, and which pages the screen asked for.
+///
+/// `VirtualShadowRenderer` draws into it, and `VirtualShadowMarkRenderer` asks.
+/// The answer is read some frames later, once the device is done with it, so
+/// that no frame waits.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let atlas = VirtualShadowAtlas(RenderResources(device, EffectSystem(EffectLoader(device))), pagesPerSide: 8)
+/// assert(atlas.pages.slotCount == 64 && !atlas.isActive)
+/// ```
+public final class VirtualShadowAtlas {
+    public static const format: PixelFormat = .Depth32Float
+
+    static const shaderName = "VirtualShadowMark"
+    static const markBytes = 2048
+
+    public let resources: RenderResources
+
+    public let pages: VirtualShadowPages
+
+    /// The levels of the last frame, the finest first; empty for no shadows.
+    public private(set) var levels: VirtualShadowLevel[] = []
+
+    /// How many pages the last answer asked for, and how many of those the
+    /// shaders find. The others are looked for in a coarser level.
+    public private(set) var markedCount: Int = 0
+    public private(set) var answeredCount: Int = 0
+
+    let records: UploadBuffer<VirtualShadowLevel>
+    let table: UploadBuffer<U32>
+    let constants: EffectConstants
+    let parameters: ParameterCollection = ParameterCollection()
+    var texture: TextureHandle = .null
+    var view: TextureViewHandle = .null
+
+    // Whether something was drawn into the texture.
+    var isReady: Bool = false
+
+    // What is on the device now.
+    var sentLevels: VirtualShadowLevel[]? = none
+    var sentVersion: Int = -1
+    var sentDrawing: Int[] = []
+
+    // A bit for each page; where it is copied to, a part for each frame that
+    // may be running; and in which frame each part was written.
+    var marks: BufferHandle = .null
+    var marksState: ResourceState = .Undefined
+    var zeros: BufferHandle = .null
+    var readback: BufferHandle = .null
+    var written: Int[]
+    var frame: Int = 0
+    var marked: Int[] = []
+
+    public init(_ resources: RenderResources, pagesPerSide: Int = 32) {
+        self.resources = resources
+        pages = VirtualShadowPages(pagesPerSide: pagesPerSide)
+        records = UploadBuffer(resources.device, "VirtualShadow.Levels")
+        table = UploadBuffer(resources.device, "VirtualShadow.PageTable")
+        constants = EffectConstants(resources.device, "VirtualShadowMark.Constants")
+        written = Int[](repeating: .min, count: resources.device.framesInFlight.max(other: 1))
+    }
+
+    deinit {
+        let device = resources.device
+        for buffer in [marks, zeros, readback] where buffer.isValid {
+            device.destroy(buffer)
+        }
+
+        if view.isValid {
+            device.destroy(view)
+        }
+
+        if texture.isValid {
+            device.destroy(texture)
+        }
+    }
+
+    /// Whether the last frame has shadows from here.
+    public var isActive: Bool => !levels.isEmpty
+
+    // Begins a frame that has these levels, with the pages an earlier one asked
+    // for.
+    fn begin(_ levels: VirtualShadowLevel[]) throws(GraphicsError) {
+        self.levels = levels
+        frame += 1
+        let part = frame % written.count
+        if written[part] != frame - written.count {
+            return
+        }
+
+        written[part] = .min
+        var bytes = U8[](repeating: 0, count: VirtualShadowAtlas.markBytes)
+        try resources.device.read(readback, offset: part * VirtualShadowAtlas.markBytes, into: &bytes[0...])
+        let end = levels.count * VirtualShadowMap.pagesPerLevel
+        marked = VirtualShadowAtlas.pages(in: bytes[0...]).filter { $0 < end }
+        markedCount = marked.count
+        pages.request(marked)
+    }
+
+    // The numbers of the bits that are set.
+    package static fn pages(in bytes: U8[:]) -> Int[] {
+        var found: Int[] = []
+        for word in 0..<bytes.count / 4 {
+            var bits = U32.read(from: bytes, at: word * 4)
+            while bits != 0 {
+                found.append(word * 32 + bits.trailingZeroCount)
+                bits &= bits - 1
+            }
+        }
+
+        return found
+    }
+
+    // Sends what the shaders look with, where it is another. The pages that this
+    // frame draws are in the table already: they are drawn before it is read.
+    fn send(drawing: Int[]) throws(GraphicsError) {
+        if sentLevels != levels {
+            records.begin()
+            // A buffer of nothing cannot be bound.
+            _ = records.add((levels.isEmpty ? [VirtualShadowLevel(viewProjection: .zero, first: 0, texelWorldSize: 0, origin: .zero, depthScale: 0)] : levels)[0...])
+            try records.upload()
+            sentLevels = levels
+        }
+
+        var now = pages.table
+        for page in drawing {
+            now[page] = U32(pages.allocation(of: page)!)
+        }
+
+        answeredCount = marked.count(where: { now[$0] != VirtualShadowMap.pageAbsent })
+        if sentVersion != pages.version || sentDrawing != drawing {
+            table.begin()
+            _ = table.add(now[0...])
+            try table.upload()
+            sentVersion = pages.version
+            sentDrawing = drawing
+        }
+    }
+
+    // The texture, as a pass of the frame may draw into it and those after it
+    // may read it.
+    fn imported(_ frame: CompositorFrame, for node: SceneRenderer) throws(FrameError) -> GraphTexture {
+        let description = TextureDescription(
+            format: VirtualShadowAtlas.format, width: pages.atlasSize, height: pages.atlasSize, usage: TextureUsage.DepthStencilTarget | .Sampled, name: "VirtualShadow.Atlas")
+        do {
+            if !view.isValid {
+                texture = try resources.device.createTexture(description)
+                view = try resources.device.createTextureView(texture)
+            }
+        } catch {
+            throw .Device(node: node.description(), reason: error.message)
+        }
+
+        do {
+            return try frame.graph.importTexture(texture, view: view, description, entry: isReady ? .ShaderRead : .Undefined, exit: .ShaderRead)
+        } catch {
+            throw .Graph(node: node.description(), reason: error.message)
+        }
+    }
+
+    // ---- Asking ----------------------------------------------------------
+
+    /// Records what finds the pages that a picture needs, by its depth. False,
+    /// and nothing recorded, until its shader is there.
+    @discardable
+    public fn mark(_ commands: any CommandList, _ depth: TextureViewHandle, _ size: Int2, from camera: RenderCamera) throws -> Bool {
+        guard isActive, size.x > 0 && size.y > 0, let inverse = camera.viewProjection.inverted() else {
+            return false
+        }
+
+        guard let variant = resources.effects.resolve(EffectKey(VirtualShadowAtlas.shaderName)), !variant.isPlaceholder, let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+            return false
+        }
+
+        try reserve()
+        let shader = VirtualShadowAtlas.shaderName
+        parameters.set(ParameterKey("\(shader).inverseViewProjection"), inverse)
+        parameters.set(ParameterKey("\(shader).viewPosition"), camera.position)
+        parameters.set(ParameterKey("\(shader).screenHeightScale"), VirtualShadowAtlas.heightScale(of: camera))
+        parameters.set(ParameterKey("\(shader).screen"), size)
+        parameters.set(ParameterKey("\(shader).levelCount"), I32(levels.count))
+        parameters.set(ParameterKey("\(shader).clipmapLevels"), I32(levels.count))
+        parameters.set(ParameterKey("\(shader).firstTexel"), levels[0].texelWorldSize)
+        let given = ResourceParameters()
+        given.set(ParameterKey("\(shader).sceneDepth"), depth)
+        given.set(ParameterKey("\(shader).levels"), records.buffer, offset: records.offset, size: records.count * MemoryLayout<VirtualShadowLevel>.stride)
+        given.set(ParameterKey("\(shader).marks"), marks)
+        let slot = try variant.binding(named: "marks").slot
+        let set = ResourceSet(variant, slot, given, constants: try constants.update(variant, in: slot, parameters))
+        if !set.isComplete {
+            return false
+        }
+
+        let bytes = VirtualShadowAtlas.markBytes
+        turn(commands, .CopyDestination)
+        commands.copyBuffer(zeros, sourceOffset: 0, to: marks, destinationOffset: 0, size: bytes)
+        turn(commands, .ShaderWrite)
+        commands.bindPipeline(pipeline)
+        commands.bindDescriptorSet(slot, try resources.descriptors.allocate(variant.setLayouts[slot as Int], set.writes[0...]))
+        let tile = VirtualShadowMap.markTile
+        commands.dispatch((Int(size.x) + tile - 1) / tile, (Int(size.y) + tile - 1) / tile)
+        turn(commands, .CopySource)
+        let part = frame % written.count
+        commands.copyBuffer(marks, sourceOffset: 0, to: readback, destinationOffset: part * bytes, size: bytes)
+        written[part] = frame
+        return true
+    }
+
+    // How large a pixel is goes by this, in the shader that asks and in those
+    // that look.
+    static fn heightScale(of camera: RenderCamera) -> F32 => 1 / F32.tan(camera.fieldOfView * 0.5)
+
+    fn turn(_ commands: any CommandList, _ next: ResourceState) {
+        commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: marks, before: marksState, after: next)]))
+        marksState = next
+    }
+
+    fn reserve() throws(GraphicsError) {
+        if readback.isValid {
+            return
+        }
+
+        let bytes = VirtualShadowAtlas.markBytes
+        let device = resources.device
+        if !marks.isValid {
+            marks = try device.createBuffer(BufferDescription(size: bytes, usage: BufferUsage.Storage | .CopySource | .CopyDestination, name: "VirtualShadow.Marks"))
+        }
+
+        if !zeros.isValid {
+            zeros = try device.createBuffer(BufferDescription(size: bytes, usage: .CopySource, access: .HostUpload, name: "VirtualShadow.Zeros"))
+        }
+
+        try device.write(zeros, offset: 0, U8[](repeating: 0, count: bytes)[0...])
+        readback = try device.createBuffer(BufferDescription(size: bytes * written.count, usage: .CopyDestination, access: .HostReadback, name: "VirtualShadow.MarkReadback"))
+    }
+}

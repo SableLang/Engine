@@ -1,0 +1,335 @@
+module VirtualShadows
+
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Shaders
+
+/// Draws the pages of the sun's shadows that are asked for and not there yet,
+/// and has the passes after it find them.
+///
+/// It goes after `lights/Clusters`, which finds the sun, and before what is lit.
+/// A page is kept until the sun moves, the camera leaves it behind, or something
+/// that casts a shadow into it changes.
+///
+/// Where it draws nothing, for there is no sun or the device cannot, the shaders
+/// find no page and go by the cascades, if there are any.
+public final class VirtualShadowRenderer: SceneRenderer {
+    let casters: ShadowCasters
+
+    public let atlas: VirtualShadowAtlas
+
+    public let lighting: SceneLighting
+
+    public let view: RenderView
+
+    /// The texture whose size the picture has.
+    public var depth: String = FramePlane.Depth.texture
+
+    /// How many levels there are; 0 for no shadows. Each is twice as wide as
+    /// the one before it.
+    public var levelCount: Int = 8
+
+    /// How wide the first is, in metres.
+    public var firstExtent: F32 = 10
+
+    /// How deep a level is, in metres, at least (`VirtualShadowMap.depth`).
+    public var depthRange: F32 = 400
+
+    /// In steps of how many degrees the sun moves.
+    public var snapDegrees: F32 = 0.5
+
+    /// As `ShadowMapRenderer` has them, in metres.
+    public var constantBias: F32 = 0.008
+    public var slopeBias: F32 = 0.01
+
+    /// How many pages a frame draws at most.
+    public var pagesPerFrame: Int = 16
+
+    /// To be another when casters are to be drawn again for a reason that is not
+    /// in their bounds, their meshes or which materials they have.
+    public var casterVersion: Int = 0
+
+    /// How many pages the last frame drew.
+    public private(set) var drawnCount: Int = 0
+
+    /// How many levels are elsewhere than in the frame before, and how many
+    /// pages were lost by it.
+    public private(set) var refitCount: Int = 0
+    public private(set) var lostCount: Int = 0
+
+    /// How many casters were changed, and how many pages are drawn again for
+    /// them.
+    public private(set) var changedCasterCount: Int = 0
+    public private(set) var refreshedCount: Int = 0
+
+    // The levels the pages are of, and which casters are in them.
+    var clipmap: VirtualShadowClipmap? = none
+    var watch: CasterWatch = CasterWatch()
+    var version: Int = 0
+
+    // The pages with something in them whose shader was not there yet, and how
+    // many shaders there were.
+    var unsure: Int[] = []
+    var effectCount: Int = 0
+
+    // The pages of this frame, and a view for each, which are kept.
+    var drawing: Int[] = []
+    var pageViews: RenderView[] = []
+
+    public init(_ atlas: VirtualShadowAtlas, _ lighting: SceneLighting, _ view: RenderView, _ casters: ShadowCasters) {
+        self.atlas = atlas
+        self.lighting = lighting
+        self.view = view
+        self.casters = casters
+        super.init("The virtual shadows of the sun")
+    }
+
+    deinit {
+        for one in pageViews {
+            atlas.resources.views.forget(one)
+        }
+    }
+
+    // ---- What is to be drawn ---------------------------------------------
+
+    public override fn collect(_ compositor: GraphicsCompositor) {
+        degraded = none
+        drawnCount = 0
+        refitCount = 0
+        lostCount = 0
+        changedCasterCount = 0
+        refreshedCount = 0
+        drawing = []
+        let before = clipmap
+        clipmap = fit()
+        let levels = clipmap?.levels ?? []
+        if let clipmap {
+            retire(before, clipmap)
+            refresh(compositor.system, levels)
+        } else {
+            // What is there is not kept up.
+            watch = CasterWatch()
+        }
+
+        do {
+            try atlas.begin(levels)
+        } catch {
+            degraded = "the pages that were asked for could not be read: \(error.message)"
+        }
+
+        drawing = atlas.pages.take(pagesPerFrame, below: levels.count * VirtualShadowMap.pagesPerLevel)
+        while pageViews.count < drawing.count {
+            pageViews.append(RenderView("\(description())[\(pageViews.count)]"))
+        }
+
+        for (i, page) in drawing.enumerated() {
+            let level = levels[page / VirtualShadowMap.pagesPerLevel]
+            let one = pageViews[i]
+            one.viewProjection = VirtualShadowMap.projection(of: VirtualShadowMap.page(at: address(page), origin: level.origin), in: level)
+            // As far towards the sun as the level goes, for the order is by it.
+            one.position = view.position - clipmap!.light * (0.5 / level.depthScale)
+            compositor.use(one, casters.still)
+            compositor.use(one, casters.moving)
+        }
+    }
+
+    // The levels for this frame, or none, and why.
+    fn fit() -> VirtualShadowClipmap? {
+        guard levelCount > 0, let sun = lighting.lights.sun, sun.castsShadows && sun.intensity > 0, let camera = view.camera else {
+            return none
+        }
+
+        let resources = atlas.resources
+        let features = resources.device.features
+        if !features.hasCompute || !ShadowMapRenderer.drawsParts(features) {
+            degraded = features.hasCompute ? "the device clears no part of a texture" : "the device runs no compute"
+            return none
+        }
+
+        if let reason = lighting.refusal(resources, casters) {
+            degraded = reason
+            return none
+        }
+
+        let light = VirtualShadowMap.snap(sun.direction, degrees: snapDegrees)
+        return VirtualShadowClipmap(light: light, firstExtent: firstExtent, depthRange: depthRange, camera: camera.position, count: levelCount.min(other: VirtualShadowMap.maxLevels))
+    }
+
+    // Lets go of the pages that are of another part of the world now.
+    fn retire(_ before: VirtualShadowClipmap?, _ now: VirtualShadowClipmap) {
+        guard let before, before.levels.count == now.levels.count else {
+            refitCount = now.levels.count
+            lostCount = atlas.pages.invalidate(all: 0..<VirtualShadowMap.maxPages)
+            return
+        }
+
+        for (i, level) in now.levels.enumerated() where before.levels[i] != level {
+            refitCount += 1
+            let first = Int(level.first)
+            if now.slides(from: before, level: i) {
+                lostCount += slide(first, before.levels[i].origin, level.origin)
+            } else {
+                lostCount += atlas.pages.invalidate(all: first..<first + VirtualShadowMap.pagesPerLevel)
+            }
+        }
+    }
+
+    // Lets go of the columns and rows that came in at one edge, under the
+    // addresses of those that went out at the other.
+    fn slide(_ first: Int, _ before: Int2, _ after: Int2) -> Int {
+        var lost = 0
+        for page in 0..<VirtualShadowMap.pagesPerLevel {
+            let place = address(page)
+            if !VirtualShadowMap.survives(place.x, from: before.x, to: after.x) || !VirtualShadowMap.survives(place.y, from: before.y, to: after.y) {
+                lost += atlas.pages.invalidate(first + page) ? 1 : 0
+            }
+        }
+
+        return lost
+    }
+
+    fn address(_ page: Int) -> Int2 => Int2(I32(page) & 31, I32(page) >> 5 & 31)
+
+    // Has the pages drawn again that something else casts a shadow into now.
+    fn refresh(_ system: RenderSystem, _ levels: VirtualShadowLevel[]) {
+        watch.look(system, casters.still.mask | casters.moving.mask) { was, now in
+            self.changedCasterCount += 1
+            for bounds in [was, now] {
+                if let bounds {
+                    self.refresh(under: bounds, levels)
+                }
+            }
+        }
+
+        if version != casterVersion {
+            version = casterVersion
+            for page in 0..<levels.count * VirtualShadowMap.pagesPerLevel {
+                refresh(page)
+            }
+        }
+
+        let effects = atlas.resources.effects.count
+        if effectCount != effects {
+            effectCount = effects
+            for page in unsure {
+                refresh(page)
+            }
+
+            unsure = []
+        }
+    }
+
+    fn refresh(under bounds: BoundingSphere, _ levels: VirtualShadowLevel[]) {
+        for level in levels {
+            guard let span = VirtualShadowMap.pages(of: level, under: bounds) else {
+                continue
+            }
+
+            for y in span.first.y...span.last.y {
+                for x in span.first.x...span.last.x {
+                    refresh(VirtualShadowMap.index(level.first, VirtualShadowMap.address(of: Int2(x, y), origin: level.origin)))
+                }
+            }
+        }
+    }
+
+    fn refresh(_ page: Int) {
+        if atlas.pages.slot(of: page) != none && !atlas.pages.isStale(page) {
+            refreshedCount += 1
+        }
+
+        atlas.pages.refresh(page)
+    }
+
+    // ---- Drawing ---------------------------------------------------------
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        let size = try frame.textureSize(depth, for: self)
+        do {
+            try atlas.send(drawing: drawing)
+            try tell(size.y)
+        } catch {
+            throw .Device(node: description(), reason: error.message)
+        }
+
+        if !atlas.isActive {
+            return
+        }
+
+        let target = try atlas.imported(frame, for: self)
+        if !drawing.isEmpty || !atlas.isReady {
+            let stages = [casters.still, casters.moving]
+            try frame.addPass(for: self, { pass in
+                try pass.writes(target, state: .DepthStencilWrite)
+                pass.sideEffect()
+            }, { graph in
+                for (i, page) in self.drawing.enumerated() {
+                    try self.record(compositor.system, graph.commandList, graph.view(target), self.pageViews[i], page, stages)
+                }
+
+                self.atlas.isReady = true
+            })
+        }
+
+        frame.publish("VirtualShadowLookup.shadowPages", target)
+    }
+
+    // A page in a pass of its own, which clears no other.
+    fn record(_ system: RenderSystem, _ commands: any CommandList, _ target: TextureViewHandle, _ view: RenderView, _ page: Int, _ stages: RenderStage[]) throws {
+        let corner = atlas.pages.corner(of: atlas.pages.allocation(of: page)!)
+        let size = VirtualShadowMap.pageTexels
+        let area = ScissorRect(x: Int(corner.x), y: Int(corner.y), width: size, height: size)
+        commands.beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: target), name: description(), renderArea: area))
+        let context = RenderDrawContext(commands, atlas.resources)
+        context.output = RenderOutput([], depth: VirtualShadowAtlas.format)
+        context.viewport = Viewport(x: corner.x as F32, y: corner.y as F32, width: size as F32, height: size as F32)
+        commands.setViewport(context.viewport)
+        commands.setScissor(area)
+        for stage in stages {
+            try system.record(view, stage, context)
+        }
+
+        commands.endRenderPass()
+        atlas.pages.drawn(page)
+        drawnCount += 1
+        if stages.contains(where: { isMissingOne(system, view, $0) }) {
+            unsure.append(page)
+        }
+    }
+
+    // Whether a caster was left out, for its shader is not there.
+    fn isMissingOne(_ system: RenderSystem, _ view: RenderView, _ stage: RenderStage) -> Bool {
+        guard let meshes = system.feature(MeshRenderFeature.self), let materials = meshes.part(MaterialRenderFeature.self) else {
+            return false
+        }
+
+        return system.nodes(view, stage).contains(where: { node in
+            system.objects[node.object].featureIndex == meshes.index && materials.variant(of: node.object, in: stage)?.isPlaceholder != false
+        })
+    }
+
+    // What the shaders look with. All of it is there with no shadows too, for a
+    // set is bound whole or not at all.
+    fn tell(_ height: I32) throws(GraphicsError) {
+        let scene = atlas.resources.scene
+        let count = I32(atlas.levels.count)
+        scene.parameters.set(VirtualShadowKeys.levelCount, count)
+        scene.parameters.set(VirtualShadowKeys.clipmapLevels, count)
+        scene.parameters.set(VirtualShadowKeys.firstTexel, atlas.levels.first?.texelWorldSize ?? 0)
+        scene.parameters.set(VirtualShadowKeys.atlasPages, I32(atlas.pages.pagesPerSide))
+        scene.parameters.set(VirtualShadowKeys.screenHeightScale, view.camera.map { VirtualShadowAtlas.heightScale(of: $0) } ?? 0)
+        scene.parameters.set(VirtualShadowKeys.screenHeight, height)
+        scene.parameters.set(VirtualShadowKeys.constantBias, constantBias)
+        scene.parameters.set(VirtualShadowKeys.slopeBias, slopeBias)
+        scene.resources.set(VirtualShadowKeys.pages, try lighting.noShadow(atlas.resources))
+        scene.resources.set(VirtualShadowKeys.sampler, try atlas.resources.samplers.getOrCreate(.pointClamp))
+        let records = atlas.records
+        scene.resources.set(VirtualShadowKeys.levels, records.buffer, offset: records.offset, size: records.count * MemoryLayout<VirtualShadowLevel>.stride)
+        let table = atlas.table
+        scene.resources.set(VirtualShadowKeys.pageTable, table.buffer, offset: table.offset, size: table.count * 4)
+    }
+}

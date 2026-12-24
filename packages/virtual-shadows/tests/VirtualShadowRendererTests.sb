@@ -1,0 +1,256 @@
+module VirtualShadowRendererTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Lights
+import Rendering.Meshes
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestSun
+import VirtualShadows
+
+let page: F32 = VirtualShadowMap.page(of: 0, firstExtent: 10)
+let sides: (right: Vector3, up: Vector3, reference: Vector3) = VirtualShadowMap.basis(steady)
+
+// Not at the edge of a page, or of a step along the light.
+let middle: Vector3 = (sides.right * 4.5 + sides.up * 0.3) * page + steady * 6
+
+fn number(_ sun: SunFrame, _ name: String) -> F32 => sun.resources.scene.parameters.get(ParameterKey("Scene.VirtualShadowLookup.\(name)"))
+
+fn count(_ sun: SunFrame, _ name: String) -> I32 => sun.resources.scene.parameters.get(ParameterKey("Scene.VirtualShadowLookup.\(name)"))
+
+// The row of pages in the middle of the first level, left to right.
+fn row(_ sun: SunFrame) -> Int[] {
+    let origin = sun.atlas.levels[0].origin
+    return (0..<32).map { VirtualShadowMap.index(0, VirtualShadowMap.address(of: Int2(I32($0), 16), origin: origin)) }
+}
+
+// The columns that pages of the first level are in.
+fn columns(_ sun: SunFrame, _ pages: Int[]) -> Int[] {
+    let origin = sun.atlas.levels[0].origin
+    return Set(pages.map { Int(VirtualShadowMap.page(at: Int2(I32($0 % 32), I32($0 / 32)), origin: origin).x) }).sorted()
+}
+
+@test
+fn aFrameDrawsNoMoreThanItMay() throws {
+    let sun = try SunFrame(pagesPerFrame: 4)
+    try sun.draw()
+    expect(sun.node.degraded == none && sun.node.refitCount == 4)
+    sun.atlas.pages.request((0..<12).toArray())
+    for i in 1...3 {
+        try sun.draw()
+        expect(sun.node.drawnCount == 4 && sun.there.count == i * 4)
+    }
+
+    try sun.draw()
+    expect(sun.node.drawnCount == 0 && sun.there.count == 12 && sun.device.recorder!.ofKind(.BeginRenderPass).isEmpty)
+}
+
+@test
+fn eachPageIsAPassOfItsOwn() throws {
+    let sun = try SunFrame()
+    try sun.draw()
+    sun.atlas.pages.request([0, 1])
+    try sun.draw()
+    let passes = sun.device.recorder!.ofKind(.BeginRenderPass)
+    expect(passes.count == 2 && passes.allSatisfy { $0.a == 0 && $0.b == 1 && $0.text == "Pages" && $0.e >> 32 == 128 })
+    expect(Set(passes.map { $0.c * 100_000 + $0.d }).count == 2)
+}
+
+@test
+fn theShadersAreToldOfTheMap() throws {
+    let sun = try SunFrame()
+    try sun.draw()
+    expect(count(sun, "shadowLevelCount") == 4 && count(sun, "shadowClipmapLevels") == 4 && count(sun, "shadowAtlasPages") == 10)
+    // Of what is drawn, not of the output.
+    expect(count(sun, "shadowScreenHeight") == 32)
+    expect(number(sun, "shadowPageConstantBias") == 0.008 && number(sun, "shadowPageSlopeBias") == 0.01)
+    expect(number(sun, "shadowFirstTexel") == VirtualShadowMap.texel(of: 0, firstExtent: 10))
+    let given = sun.resources.scene.resources
+    for name in ["shadowPages", "shadowPageSampler", "shadowLevels", "shadowPageTable"] {
+        expect(given.has(AnyParameterKey.named("Scene.VirtualShadowLookup.\(name)")!), name)
+    }
+}
+
+@test
+fn withNoSunThereIsNoLevel() throws {
+    let sun = try SunFrame()
+    try sun.settle([1, 2])
+    sun.lighting.lights.lights = []
+    try sun.draw()
+    expect(!sun.atlas.isActive && sun.node.degraded == none && count(sun, "shadowClipmapLevels") == 0)
+    expect(sun.device.recorder!.ofKind(.BeginRenderPass).isEmpty)
+    // What was there is not trusted when it is back.
+    sun.light(steady)
+    try sun.draw()
+    expect(sun.atlas.isActive && sun.node.lostCount == 2)
+}
+
+@test
+fn aSunThatCreepsDrawsNothing() throws {
+    let sun = try SunFrame()
+    try sun.settle((0..<8).toArray())
+    for i in 1...6 {
+        sun.light(steady + sides.right * (i as F32 * 0.0002))
+        try sun.draw()
+        expect(sun.node.drawnCount == 0 && sun.node.lostCount == 0 && sun.there.count == 8)
+    }
+}
+
+@test
+fn aSunThatMovesDrawsAllAnew() throws {
+    let sun = try SunFrame(pagesPerFrame: 4)
+    try sun.settle((0..<12).toArray())
+    sun.light(steady + sides.right * 0.05)
+    try sun.draw()
+    expect(sun.node.lostCount == 12 && sun.node.drawnCount == 4 && sun.there.count == 4)
+    try sun.draw()
+    try sun.draw()
+    expect(sun.there.count == 12)
+    try sun.draw()
+    expect(sun.node.drawnCount == 0)
+}
+
+@test
+fn aCameraThatWalksLosesTheColumnItLeft() throws {
+    let sun = try SunFrame()
+    sun.stand(at: middle)
+    let two = (0..<64).toArray()
+    try sun.settle(two)
+    sun.stand(at: middle + sides.right * page)
+    sun.node.pagesPerFrame = 0
+    try sun.draw()
+    expect(sun.node.refitCount == 1 && sun.node.lostCount == 2)
+    let lost = two.filter { sun.atlas.pages.slot(of: $0) == none }
+    expect(lost.count == 2 && lost[0] % 32 == lost[1] % 32 && lost[0] / 32 != lost[1] / 32)
+    sun.node.pagesPerFrame = 64
+    try sun.draw()
+    expect(sun.there == two)
+    // Along the light all is as deep as something else.
+    sun.stand(at: middle + sides.right * page + steady * 12.5)
+    sun.node.pagesPerFrame = 0
+    try sun.draw()
+    expect(sun.there.isEmpty && sun.node.lostCount == 64)
+}
+
+@test
+fn aPageIsDrawnWhereTheWindowHasIt() throws {
+    let sun = try SunFrame(pagesPerFrame: 1)
+    let place = (sides.right * 7.5 + sides.up * 0.3) * page + steady * 6
+    sun.stand(at: place)
+    try sun.draw()
+    let level = sun.atlas.levels[0]
+    let cell = require(VirtualShadowMap.page(of: level, containing: place))
+    let address = VirtualShadowMap.address(of: cell, origin: level.origin)
+    expect(cell != address)
+    sun.atlas.pages.request([VirtualShadowMap.index(0, address)])
+    try sun.draw()
+    let view = require(sun.system.views.first(where: { $0.name == "Pages[0]" }))
+    let seen = view.viewProjection.transformPosition(place)
+    expect(seen.x.abs() <= 1 && seen.y.abs() <= 1 && seen.z > 0 && seen.z < 1)
+}
+
+@test
+fn aCasterThatMovesRedrawsWhereItWasAndWhereItIs() throws {
+    let sun = try SunFrame()
+    try sun.draw()
+    let all = row(sun)
+    let (was, now) = ((sides.right * -4.5 - sides.up * 0.5) * page, (sides.right * 3.5 - sides.up * 0.5) * page)
+    let caster = sun.add(was, radius: 0.1 * page)
+    try sun.settle(all)
+    try sun.draw()
+    expect(sun.node.changedCasterCount == 0 && sun.node.refreshedCount == 0)
+    sun.system.objects[caster].bounds.center = now
+    sun.node.pagesPerFrame = 0
+    try sun.draw()
+    expect(sun.node.refitCount == 0 && sun.node.changedCasterCount == 1 && sun.node.refreshedCount > 0)
+    // The old picture stays until there is another.
+    expect(sun.there.count == all.count)
+    let found = columns(sun, sun.stale)
+    expect(found.count <= 8 && found.last! - found.first! >= 4, "\(found)")
+    sun.node.pagesPerFrame = 64
+    try sun.draw()
+    expect(sun.stale.isEmpty && sun.node.drawnCount == found.count)
+}
+
+@test
+fn aCasterThatIsRemovedRedrawsWhereItWas() throws {
+    let sun = try SunFrame()
+    try sun.draw()
+    let all = row(sun)
+    let caster = sun.add(sides.up * -0.5 * page, radius: 0.1 * page, moves: true)
+    try sun.settle(all)
+    sun.system.objects.remove(caster)
+    try sun.draw()
+    expect(sun.node.changedCasterCount == 1 && sun.node.drawnCount > 0 && sun.node.drawnCount <= 3)
+    // Nor is one there that casts none.
+    _ = sun.system.objects.add(RenderObject(BoundingSphere(.zero, 100), stages: .empty))
+    try sun.draw()
+    expect(sun.node.changedCasterCount == 0 && sun.node.drawnCount == 0)
+    // And the list may be shorter.
+    sun.add(.zero, radius: 0.1)
+    try sun.draw()
+    sun.system.objects.clear()
+    try sun.draw()
+    expect(sun.node.changedCasterCount == 1)
+}
+
+@test
+fn aMeshThatTurnsChangesOrBendsIsDrawnAgain() throws {
+    let sun = try SunFrame()
+    let meshes = sun.system.add(MeshRenderFeature(sun.resources))
+    let transforms = TransformRenderFeature(sun.resources)
+    let skinning = SkinningRenderFeature(sun.device)
+    meshes.add(transforms)
+    meshes.add(skinning)
+    try sun.draw()
+    let all = row(sun)
+    let caster = sun.add(sides.up * -0.5 * page, radius: 0.1 * page, feature: meshes.index)
+    try sun.settle(all)
+    try sun.draw()
+    expect(sun.node.changedCasterCount == 0)
+    transforms.world[caster.index] = Matrix4x4(rotationY: 1)
+    try sun.draw()
+    expect(sun.node.changedCasterCount == 1 && sun.node.drawnCount > 0)
+    meshes.draws[caster.index].count = 3
+    try sun.draw()
+    expect(sun.node.changedCasterCount == 1)
+    try sun.draw()
+    expect(sun.node.changedCasterCount == 0)
+    for _ in 0..<3 {
+        skinning.begin()
+        skinning.setBones(caster, [Matrix4x4.identity][0...])
+        try sun.draw()
+        expect(sun.node.changedCasterCount == 1 && sun.node.drawnCount > 0)
+    }
+
+    sun.node.casterVersion += 1
+    skinning.begin()
+    try sun.draw()
+    expect(sun.node.drawnCount == all.count)
+}
+
+@test
+fn aDeviceThatCannotSaysWhy() throws {
+    var features = NullDevice.everything
+    features.hasCompute = false
+    let sun = try SunFrame(features: features)
+    try sun.draw()
+    expect(!sun.atlas.isActive && sun.node.degraded == "the device runs no compute")
+    features = NullDevice.everything
+    features.shaderDialects = .Wgsl
+    let web = try SunFrame(features: features)
+    try web.draw()
+    expect(!web.atlas.isActive && web.node.degraded == "the device clears no part of a texture")
+}
+
+@test
+fn itGoesAfterTheLights() throws {
+    let sun = try SunFrame()
+    sun.compositor.game = sun.node
+    try sun.draw()
+    expect(sun.node.degraded?.contains("lights/Clusters") == true && !sun.atlas.isActive)
+}

@@ -1,0 +1,213 @@
+module VirtualShadows
+
+import Sable.Math.Geometry
+
+/// Which pages have a place in the atlas, and which of those are drawn.
+///
+/// Each frame the pages the screen needs are asked for (`request`). One without
+/// a place is given that of the page nobody has asked for the longest. `take`
+/// says which to draw, and only what is drawn is in the table that the shaders
+/// look in: a place just given has another page's picture.
+///
+/// ```sable
+/// let pages = VirtualShadowPages(pagesPerSide: 2)
+/// pages.request([7])
+/// assert(pages.slot(of: 7) == none)
+/// for page in pages.take(16) {
+///     pages.drawn(page)
+/// }
+/// assert(pages.slot(of: 7) != none)
+/// ```
+public final class VirtualShadowPages {
+    /// The most pages an atlas can have on a side: 16384 texels.
+    public static const mostPerSide = 128
+
+    /// How many pages the atlas has on a side.
+    public let pagesPerSide: Int
+
+    /// By page, its place in the atlas once it is drawn, or
+    /// `VirtualShadowMap.pageAbsent`.
+    public private(set) var table: U32[] = U32[](repeating: VirtualShadowMap.pageAbsent, count: VirtualShadowMap.maxPages)
+
+    /// Another number whenever the table is another.
+    public private(set) var version: Int = 0
+
+    // By page, its place, drawn or not; and by place, what is there.
+    var places: U32[] = U32[](repeating: VirtualShadowMap.pageAbsent, count: VirtualShadowMap.maxPages)
+    var slots: PageSlot[]
+
+    // How many requests there were, and how many pages were asked to be drawn.
+    var now: Int = 0
+    var asked: Int = 0
+
+    public init(pagesPerSide: Int = 32) {
+        precondition(pagesPerSide > 0 && pagesPerSide <= mostPerSide, "an atlas of \(pagesPerSide) pages on a side cannot be made")
+        self.pagesPerSide = pagesPerSide
+        slots = PageSlot[](repeating: PageSlot(), count: pagesPerSide * pagesPerSide)
+    }
+
+    public var slotCount: Int => slots.count
+
+    /// In texels, on each side.
+    public var atlasSize: Int => pagesPerSide * VirtualShadowMap.pageTexels
+
+    /// How many pages have a place.
+    public var count: Int => slots.count(where: { $0.page >= 0 })
+
+    /// The pages that have a place and are to be drawn, in the order `take` has
+    /// them if all were asked for.
+    public var pending: Int[] => slots.filter { $0.isPending }.sorted(by: { $0.order > $1.order }).map { $0.page }
+
+    /// The place of a page that is drawn.
+    public fn slot(of page: Int) -> Int? => place(table, page)
+
+    /// The place of a page, drawn or not.
+    public fn allocation(of page: Int) -> Int? => place(places, page)
+
+    /// Whether a page is drawn and is to be drawn again.
+    public fn isStale(_ page: Int) -> Bool => slot(of: page).map { slots[$0].isPending } ?? false
+
+    /// The corner of a place, in texels.
+    public fn corner(of slot: Int) -> Int2 => Int2(I32(slot % pagesPerSide * VirtualShadowMap.pageTexels), I32(slot / pagesPerSide * VirtualShadowMap.pageTexels))
+
+    /// Asks for the pages a frame needs, in the order of their numbers: all of
+    /// them, for a page that is not among them may lose its place. Where there
+    /// is no room for all, the finest go without. Says how many got a place.
+    @discardable
+    public fn request(_ wanted: Int[]) -> Int {
+        now += 1
+        var isMissing = false
+        for page in wanted {
+            if let slot = allocation(of: page) {
+                slots[slot].used = now
+            } else {
+                isMissing = true
+            }
+        }
+
+        let given = isMissing ? place(wanted) : 0
+        // The coarsest last, and so drawn first: it stands in for the others.
+        for page in wanted {
+            if let slot = allocation(of: page), slots[slot].isPending {
+                ask(slot)
+            }
+        }
+
+        return given
+    }
+
+    /// The pages to be drawn now, at most so many: of those the last request
+    /// had, those that were asked for last. They are to be drawn until `drawn`
+    /// says so, so that a frame that is given up loses none.
+    public fn take(_ most: Int, below end: Int = VirtualShadowMap.maxPages) -> Int[] {
+        let wanted = slots.filter { $0.isPending && $0.used == now && $0.page < end }
+        return wanted.sorted(by: { $0.order > $1.order }).prefix(most.max(other: 0)).map { $0.page }
+    }
+
+    /// Says that a page is in its place. False for one that has none.
+    @discardable
+    public fn drawn(_ page: Int) -> Bool {
+        guard let slot = allocation(of: page) else {
+            return false
+        }
+
+        slots[slot].isPending = false
+        set(page, U32(slot))
+        return true
+    }
+
+    /// Has a page drawn again, which until then is as it was: something in it
+    /// is elsewhere, and an old shadow is nearer to right than none. False for
+    /// one that has no place.
+    @discardable
+    public fn refresh(_ page: Int) -> Bool {
+        guard let slot = allocation(of: page) else {
+            return false
+        }
+
+        if !slots[slot].isPending {
+            slots[slot].isPending = true
+            ask(slot)
+        }
+
+        return true
+    }
+
+    /// Has a page drawn again, which until then is not there: its number is
+    /// that of another part of the world. False for one that has no place.
+    @discardable
+    public fn invalidate(_ page: Int) -> Bool {
+        if !refresh(page) {
+            return false
+        }
+
+        set(page, VirtualShadowMap.pageAbsent)
+        return true
+    }
+
+    /// Does that with some pages, and says how many had a place.
+    @discardable
+    public fn invalidate(all pages: Range<Int>) -> Int {
+        var count = 0
+        for page in pages {
+            count += invalidate(page) ? 1 : 0
+        }
+
+        return count
+    }
+
+    // Gives places to those that have none, the coarsest first.
+    fn place(_ wanted: Int[]) -> Int {
+        // The empty ones first, and then those that were not asked for longest.
+        let free = (0..<slots.count).filter { slots[$0].used < now }.sorted(by: { slots[$0].used < slots[$1].used })
+        var given = 0
+        for i in 0..<wanted.count {
+            let page = wanted[wanted.count - 1 - i]
+            if page < 0 || page >= places.count || allocation(of: page) != none {
+                continue
+            }
+
+            if given == free.count {
+                break
+            }
+
+            let slot = free[given]
+            given += 1
+            if slots[slot].page >= 0 {
+                places[slots[slot].page] = VirtualShadowMap.pageAbsent
+                set(slots[slot].page, VirtualShadowMap.pageAbsent)
+            }
+
+            places[page] = U32(slot)
+            slots[slot] = PageSlot(page: page, used: now, order: 0, isPending: true)
+        }
+
+        return given
+    }
+
+    fn ask(_ slot: Int) {
+        asked += 1
+        slots[slot].order = asked
+    }
+
+    fn set(_ page: Int, _ slot: U32) {
+        if table[page] != slot {
+            table[page] = slot
+            version += 1
+        }
+    }
+
+    fn place(_ of: U32[], _ page: Int) -> Int? => page >= 0 && page < of.count && of[page] != VirtualShadowMap.pageAbsent ? Int(of[page]) : none
+}
+
+struct PageSlot {
+    // The page that is there; -1 for none.
+    var page: Int = -1
+
+    // The request it was last in.
+    var used: Int = -1
+
+    // Of those to be drawn, the one with the highest goes first.
+    var order: Int = 0
+    var isPending: Bool = false
+}

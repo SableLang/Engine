@@ -35,7 +35,8 @@ made when its issue starts. So far there are `ecs`; `content`; `assets`; `input`
 `models`; `textures`; `shaders`; `renderer`, which has its core, the compositor, the standard frame,
 meshes and materials, and lights with their shadows; `engine`, which has the frame loop, behaviours and coroutines,
 transforms, scenes, cameras with their blends and shakes, players and splines, debug drawing, overlays and a console; `world-renderer`, which draws a world: its components, its assets, the frame made of them, and what is drawn over it for whoever makes it;
-`gpu-culling`, which finds what is seen on the device and draws it with commands written there; and
+`gpu-culling`, which finds what is seen on the device and draws it with commands written there;
+`virtual-shadows`, which gives the sun a shadow map of pages, drawn where the camera sees them and kept until something in them changes; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).

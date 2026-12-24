@@ -1,0 +1,119 @@
+module VirtualShadowsPackageTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Sable.Testing
+import TestScene
+import VirtualShadows
+
+fn names(_ quality: QualityTier, _ settings: String = "") throws -> String[] {
+    let scene = try Scene(NullDevice(), quality, settings)
+    return scene.compositor.game!.nested().map { $0.name }
+}
+
+// How often something is drawn, by the pass it is in.
+fn draws(_ device: NullDevice) -> [String: Int] {
+    var pass = ""
+    var found: [String: Int] = [:]
+    for command in device.recorder!.all {
+        if command.kind == .BeginRenderPass {
+            pass = command.text ?? ""
+        } else if command.kind == .DrawIndexed {
+            found[pass] = found[pass, default: 0] + 1
+        }
+    }
+
+    return found
+}
+
+@test
+fn theStandardFrameDrawsPagesFirstAndAsksForThemAfter() throws {
+    let high = try names(.High)
+    expect(high[..<6].toArray() == ["LightClusters", "SunShadows", "LampShadows", "VirtualShadows", "Main", "VirtualShadowPages"], "\(high)")
+    // The lowest has no levels, and the node that says so.
+    let low = try names(.Low)
+    expect(low.contains("VirtualShadows") && !low.contains("VirtualShadowPages"))
+}
+
+@test
+fn theSettingsAreTheNodes() throws {
+    let scene = try Scene(NullDevice(), .High, "virtual-shadows: {levels: 5, firstExtent: 4, atlasPages: 6, pagesPerFrame: 7}")
+    let node = require(scene.builder.node("VirtualShadows", VirtualShadowRenderer.self))
+    expect(node.levelCount == 5 && node.firstExtent == 4 && node.atlas.pages.pagesPerSide == 6 && node.pagesPerFrame == 7)
+    expect(require(scene.builder.node("VirtualShadowPages", VirtualShadowMarkRenderer.self)).atlas === node.atlas)
+}
+
+@test
+fn aFrameMayHaveThemAlone() throws {
+    let alone = "lights: {cascadeCount: 0, lampTilesPerSide: 0}"
+    let nodes = try names(.High, alone)
+    expect(nodes[..<4].toArray() == ["LightClusters", "VirtualShadows", "Main", "VirtualShadowPages"], "\(nodes)")
+    let device = NullDevice(NullDeviceOptions(record: true))
+    let scene = try Scene(device, .High, alone)
+    scene.add(.zero, size: .one)
+    try scene.draw()
+    scene.shadows.atlas.pages.request([7 * 1024 + 5, 7 * 1024 + 6])
+    device.recorder!.clear()
+    try scene.draw()
+    expect(scene.compositor.degradations.isEmpty, "\(scene.compositor.degradations.map { "\($0.node): \($0.reason)" })")
+    expect(scene.test.resources.scene.missing.isEmpty, "\(scene.test.resources.scene.missing)")
+    expect(scene.shadows.drawnCount == 2 && draws(device)["Main"] == 1)
+}
+
+@test(arguments: [QualityTier.Low, QualityTier.Epic])
+fn aFrameWithNoPagesIsStillLit(_ quality: QualityTier) throws {
+    let device = NullDevice(NullDeviceOptions(record: true))
+    let scene = try Scene(device, quality)
+    scene.lighting.lights.lights = []
+    scene.add(.zero, size: .one)
+    try scene.draw()
+    expect(scene.test.resources.scene.missing.isEmpty && draws(device) == ["Main": 1], "\(scene.test.resources.scene.missing)")
+}
+
+@test
+fn aCasterWhoseShaderIsLateIsDrawnOnceItIsThere() throws {
+    let device = NullDevice(NullDeviceOptions(record: true))
+    let scene = try Scene(device, .High)
+    scene.add(.zero, size: Vector3(50, 1, 50))
+    scene.test.resources.effects.isDeferred = true
+    try scene.draw()
+    let all = (0..<1024).map { 7 * 1024 + $0 }
+    scene.shadows.pagesPerFrame = 1024
+    scene.shadows.atlas.pages.request(all)
+    try scene.draw()
+    expect(scene.shadows.atlas.pages.pending.isEmpty)
+    scene.test.resources.effects.pump()
+    device.recorder!.clear()
+    try scene.draw()
+    let again = scene.shadows.refreshedCount
+    expect(again > 0 && again < 1024 && scene.shadows.drawnCount == again && draws(device)["VirtualShadows"] == again, "\(again)")
+    try scene.draw()
+    expect(scene.shadows.drawnCount == 0)
+}
+
+@test
+fn aDocumentThatIsWrongIsRefused() throws {
+    fn reason(_ text: String) throws -> String {
+        let scene = try Scene(NullDevice(), .High)
+        let asset = try GraphicsCompositorAsset.parse(text)
+        return expectThrows(FrameError.self) { _ = try scene.builder.build(asset) }?.description() ?? ""
+    }
+
+    expect(try reason("game: {kind: virtual-shadows/Pages, name: Pages, view: Camera, atlasPages: 0}").contains("1 to 128 pages"))
+    let device = NullDevice()
+    let setup = try RenderSetup(device, [VirtualShadowsPackage(SceneLighting())])
+    let builder = CompositorBuilder(setup, TestDevice(device).resources)
+    builder.views["Camera"] = RenderView("Camera")
+    let asset = try GraphicsCompositorAsset.parse("game: {kind: virtual-shadows/Mark, name: Mark, view: Camera}")
+    expect(expectThrows(FrameError.self) { _ = try builder.build(asset) }?.description().contains("virtual-shadows/Pages") == true)
+}
+
+@test
+fn theStagesOfTheCastersAreThereWithoutOthers() throws {
+    let scene = try Scene(NullDevice(), .High, "lights: {cascadeCount: 0, lampTilesPerSide: 0}")
+    expect(scene.setup.system.stage(named: LightsPackage.stillStage) != none && scene.setup.system.stage(named: LightsPackage.movingStage) != none)
+}
