@@ -1,0 +1,217 @@
+module DistanceFields
+
+import Geometry.DistanceFields
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// A `GlobalDistanceField` being done again, in as many parts as whoever has it
+/// wants: some in each frame, and the field stays as it was until `publish`.
+/// One that is not wanted any more is let go of.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let field = GlobalDistanceField(resolution: 8, finestExtent: 4, levelCount: 2)
+/// let refresh = field.refresh(about: Vector3(9, 0, 0), [])
+/// refresh.advance(10)
+/// assert(refresh.remaining == 6 && !field.hasContent)
+/// refresh.advance()
+/// refresh.publish()
+/// assert(field.hasContent && field.viewPosition.x == 9)
+/// ```
+public final class ClipmapRefresh {
+    let field: GlobalDistanceField
+
+    // Which contents of the field it is from.
+    let generation: Int
+
+    let position: Vector3
+    let work: ClipmapWork
+
+    var slices: ClipmapSlice[] = []
+
+    init(_ field: GlobalDistanceField, about position: Vector3, _ instances: DistanceFieldInstance[], changed: BoundingBox[]?) {
+        self.field = field
+        self.position = position
+        generation = field.generation
+        var plans: ClipmapPlan[] = []
+        for index in 0..<field.levelCount {
+            let cell = field.cellSize(of: index)
+            let origin = ClipmapLevel.origin(about: position, cell: cell, resolution: field.resolution)
+            plans.append(ClipmapPlan(origin: origin, cell: cell, maximum: field.extent(of: index), old: changed == none || !field.hasContent ? none : field.levels[index]))
+        }
+
+        work = ClipmapWork(resolution: field.resolution, plans: plans, instances: instances, changed: changed ?? [])
+    }
+
+    /// How many parts there are: the layers of every level.
+    public var sliceCount: Int => work.plans.count * work.resolution
+
+    /// How many are still to be done.
+    public var remaining: Int => sliceCount - slices.count
+
+    /// Does so many of them, or all that are left, on several threads if there
+    /// are any.
+    public fn advance(_ count: Int = Int.max, isParallel: Bool = true) {
+        let begin = slices.count
+        let end = begin + count.min(other: remaining)
+        let work = work
+        slices.append(contentsOf: isParallel ? (begin..<end).parallel.map { work.slice($0) } : (begin..<end).map { work.slice($0) })
+    }
+
+    /// Makes it what the field has, which it can once and when all is done. A
+    /// field that something else was published to since is another one than
+    /// this went by.
+    public fn publish() {
+        precondition(remaining == 0, "\(remaining) of \(sliceCount) parts of the field are not done")
+        precondition(generation == field.generation, "the field is another one than this refresh began with")
+        let resolution = work.resolution
+        var levels: ClipmapLevel[] = []
+        var kept = 0
+        for (index, plan) in work.plans.enumerated() {
+            var distances: F32[] = []
+            distances.reserveCapacity(resolution * resolution * resolution)
+            for slice in slices[index * resolution..<(index + 1) * resolution] {
+                distances.append(contentsOf: slice.distances)
+                kept += slice.kept
+            }
+
+            levels.append(ClipmapLevel(origin: plan.origin, cell: plan.cell, resolution: resolution, distances: distances))
+        }
+
+        field.take(levels, about: position, kept: kept)
+    }
+}
+
+// Where a level will be, and what it was where that is still of use.
+struct ClipmapPlan: Sendable {
+    let origin: Int3
+    let cell: F32
+    let maximum: F32
+    let old: ClipmapLevel?
+}
+
+struct ClipmapSlice: Sendable {
+    let distances: F32[]
+    let kept: Int
+}
+
+// What the threads of a refresh share, none of which changes.
+struct ClipmapWork: Sendable {
+    // How many cells on a side are done together.
+    static const tile = 8
+
+    let resolution: Int
+    let plans: ClipmapPlan[]
+    let instances: DistanceFieldInstance[]
+
+    // Where something is that was not, or was that is not.
+    let changed: BoundingBox[]
+
+    fn slice(_ index: Int) -> ClipmapSlice {
+        let plan = plans[index / resolution]
+        let z = index % resolution
+        var distances = F32[](repeating: 0, count: resolution * resolution)
+        var kept = 0
+        var y = 0
+        while y < resolution {
+            var x = 0
+            while x < resolution {
+                kept += fill(&distances, plan, x..<(x + ClipmapWork.tile).min(other: resolution), y..<(y + ClipmapWork.tile).min(other: resolution), z)
+                x += ClipmapWork.tile
+            }
+
+            y += ClipmapWork.tile
+        }
+
+        return ClipmapSlice(distances: distances, kept: kept)
+    }
+
+    // Does some cells that are next to each other, and gives how many of them
+    // are as they were.
+    fn fill(_ distances: inout F32[], _ plan: ClipmapPlan, _ xs: Range<Int>, _ ys: Range<Int>, _ z: Int) -> Int {
+        let box = BoundingBox(position(plan, xs.lowerBound, ys.lowerBound, z), position(plan, xs.upperBound - 1, ys.upperBound - 1, z))
+        let near = changed.filter { ClipmapWork.distance(box, $0) <= plan.maximum }
+        var kept = 0
+        var missing: (x: Int, y: Int)[] = []
+        for y in ys {
+            for x in xs {
+                if let old = keep(plan, near, x, y, z) {
+                    distances[y * resolution + x] = old
+                    kept += 1
+                } else {
+                    missing.append((x: x, y: y))
+                }
+            }
+        }
+
+        if missing.isEmpty {
+            return kept
+        }
+
+        // The nearest first: once one is further than what was found is, so
+        // are all after it.
+        var candidates: (distance: F32, index: Int)[] = []
+        for index in 0..<instances.count {
+            let distance = ClipmapWork.distance(box, instances[index].bounds)
+            if distance < plan.maximum {
+                candidates.append((distance: distance, index: index))
+            }
+        }
+
+        candidates.sort { $0.distance < $1.distance }
+        for (x, y) in missing {
+            distances[y * resolution + x] = nearest(position(plan, x, y, z), candidates, plan.maximum)
+        }
+
+        return kept
+    }
+
+    // What the cell had, if it was in the level and nothing that changed can
+    // have been or now be what it is nearest to.
+    fn keep(_ plan: ClipmapPlan, _ near: BoundingBox[], _ x: Int, _ y: Int, _ z: Int) -> F32? {
+        guard let old = plan.old else {
+            return none
+        }
+
+        let (ox, oy, oz) = (x + Int(plan.origin.x - old.origin.x), y + Int(plan.origin.y - old.origin.y), z + Int(plan.origin.z - old.origin.z))
+        if ox < 0 || oy < 0 || oz < 0 || ox >= resolution || oy >= resolution || oz >= resolution {
+            return none
+        }
+
+        let value = old.field[ox, oy, oz]
+        if !near.isEmpty {
+            let point = position(plan, x, y, z)
+            let reach = value.max(other: 0)
+            if near.contains(where: { ClipmapWork.distance(point, $0) <= reach }) {
+                return none
+            }
+        }
+
+        return value
+    }
+
+    fn nearest(_ point: Vector3, _ candidates: (distance: F32, index: Int)[], _ limit: F32) -> F32 {
+        var best = limit
+        for one in candidates {
+            // In more than one thing it is as deep as in the deepest, whichever
+            // comes first.
+            let reach = best.max(other: 0)
+            if one.distance > reach {
+                break
+            }
+
+            if ClipmapWork.distance(point, instances[one.index].bounds) <= reach {
+                best = best.min(other: instances[one.index].sample(point))
+            }
+        }
+
+        return best.max(other: -limit)
+    }
+
+    fn position(_ plan: ClipmapPlan, _ x: Int, _ y: Int, _ z: Int) -> Vector3 => ClipmapLevel.position(plan.origin + Int3(I32(x), I32(y), I32(z)), plan.cell)
+
+    static fn distance(_ point: Vector3, _ box: BoundingBox) -> F32 => (point - point.max(box.minimum).min(box.maximum)).length
+
+    static fn distance(_ a: BoundingBox, _ b: BoundingBox) -> F32 => (a.minimum - b.maximum).max(b.minimum - a.maximum).max(.zero).length
+}
