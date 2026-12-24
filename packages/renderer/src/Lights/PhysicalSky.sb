@@ -1,0 +1,188 @@
+module Rendering.Lights
+
+import Sable.Math
+import Sable.Math.Geometry
+import Textures.Environment
+
+/// The sky of a day and its sun, worked out from where the sun is, in cd/m²
+/// and lux. Both come of the same air, so that a sun that sinks turns orange
+/// and dims, and the sky with it.
+///
+/// The sky is that of Preetham, Shirley and Smits, "A Practical Analytic Model
+/// for Daylight" (1999). It is one for days: with a low sun its zenith is about
+/// five times too bright, which `diffuseScale` puts right, and what it gives
+/// with the sun below the horizon is a guess at twilight. There is no moon, and
+/// no glow of the night.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Sable.Math.Geometry
+///
+/// let sky = SkyParameters(sun: Vector3(-0.5, -1, 0.2))
+/// let lighting = SceneLighting()
+/// lighting.lights.lights = [PhysicalSky.sun(sky)]
+/// lighting.environment = try! EnvironmentLight(NullDevice(), PhysicalSky.cube(size: 16, sky), samples: 16)
+/// ```
+public enum PhysicalSky {
+    /// What the sun gives above the air, in lux.
+    public static const solarConstant: F32 = 128_000
+
+    // The highest and the lowest the fit is made for.
+    static fn turbidity(_ sky: SkyParameters) -> F32 => sky.turbidity.max(1.8).min(10)
+
+    static fn normalized(_ direction: Vector3) -> Vector3 => direction.lengthSquared < 1e-12 ? .up : direction.normalized()
+
+    // How high the sun is, in radians.
+    static fn elevation(_ sky: SkyParameters) -> F32 => .asin((-normalized(sky.sunDirection).y).max(-1).min(1))
+
+    /// The light of the sky from a direction, that one looks in, in cd/m². The
+    /// ground, below the horizon, has the horizon's as it gives it back. The
+    /// sun itself is not in it.
+    public static fn radiance(_ direction: Vector3, _ sky: SkyParameters) -> Vector3 => PreethamSky(sky).radiance(direction)
+
+    /// How much of the light the fit has for the sky there is, with the sun as
+    /// low as this: 1 with the sun overhead.
+    ///
+    /// The sky is lit by the light the sun is seen by, so it dims with it, but
+    /// less, since what it scatters comes down by a shorter way: as the cube
+    /// root. That is about 4100 cd/m² overhead with the sun 30° up, 1200 at 6°
+    /// and 100 at the horizon, as measured, where the fit has 4500, 2350 and
+    /// 1860. Below the horizon it halves about every 0.8°.
+    public static fn diffuseScale(_ sky: SkyParameters) -> F32 {
+        let elevation = elevation(sky)
+        let turbidity = turbidity(sky)
+        fn root(_ airMass: F32) -> F32 => .cbrt(Photometry.luminance(extinction(airMass, turbidity)))
+        let scale = root(airMass(elevation.max(0))) / root(1)
+        return elevation < 0 ? scale * F32.exp(48 * elevation) : scale
+    }
+
+    /// What the sun gives a surface that faces it, in lux: nothing below the
+    /// horizon.
+    public static fn sunIlluminance(_ sky: SkyParameters) -> F32 => solarConstant * Photometry.luminance(transmittance(sky))
+
+    /// The sun's colour, with a luminance of 1.
+    public static fn sunTint(_ sky: SkyParameters) -> Vector3 {
+        let left = transmittance(sky)
+        let luminance = Photometry.luminance(left)
+        return luminance <= 1e-6 ? .one : left / luminance
+    }
+
+    /// The sun, as a light of the scene that casts shadows.
+    public static fn sun(_ sky: SkyParameters) -> RenderLight => .directional(normalized(sky.sunDirection), colour: sunTint(sky), intensity: sunIlluminance(sky))
+
+    /// The sky all round, whose sides are `size` texels. A small one will do:
+    /// there is nothing finer in it than the glow about the sun.
+    public static fn cube(size: Int, _ sky: SkyParameters) -> CubeImage {
+        let model = PreethamSky(sky)
+        return CubeImage(size: size) { model.radiance($0) }
+    }
+
+    // What is left of the sun's light.
+    static fn transmittance(_ sky: SkyParameters) -> Vector3 {
+        let elevation = elevation(sky)
+        return elevation <= 0 ? .zero : extinction(airMass(elevation), turbidity(sky))
+    }
+
+    // How much more air there is at this height than straight up (Kasten and
+    // Young): below 5° half of what the sine says.
+    static fn airMass(_ elevation: F32) -> F32 => 1 / (F32.sin(elevation) + 0.50572 * F32.pow(6.07995 + elevation * 180 / F32.pi, -1.6364))
+
+    // What is left of red, green and blue after so much air: Rayleigh's
+    // scattering, and the haze's.
+    static fn extinction(_ airMass: F32, _ turbidity: F32) -> Vector3 {
+        let haze = (0.04608 * turbidity - 0.04586).max(0)
+        let depth = (Vector3(0.0656, 0.1001, 0.1985) + Vector3(1.901, 2.175, 2.706) * haze) * -airMass
+        return Vector3(.exp(depth.x), .exp(depth.y), .exp(depth.z))
+    }
+}
+
+// Perez's five numbers, for one of a colour's three.
+struct PerezShape: Sendable {
+    let a: F32
+    let b: F32
+    let c: F32
+    let d: F32
+    let e: F32
+
+    // What it is overhead, or what gives nothing.
+    var zenith: F32 = 0
+
+    // Each is so much for the turbidity, and so much besides.
+    init(_ slopes: F32[5], _ bases: F32[5], turbidity: F32, sunTheta: F32, zenith: F32) {
+        a = slopes[0] * turbidity + bases[0]
+        b = slopes[1] * turbidity + bases[1]
+        c = slopes[2] * turbidity + bases[2]
+        d = slopes[3] * turbidity + bases[3]
+        e = slopes[4] * turbidity + bases[4]
+        let overhead = value(1, sunTheta)
+        self.zenith = overhead.abs() < 1e-6 ? 0 : zenith / overhead
+    }
+
+    // How bright it is towards the horizon, times the glow about the sun.
+    fn value(_ cosTheta: F32, _ gamma: F32) -> F32 {
+        let cosGamma = F32.cos(gamma)
+        return (1 + a * F32.exp(b / cosTheta)) * (1 + c * F32.exp(d * gamma) + e * cosGamma * cosGamma)
+    }
+
+    fn at(_ cosTheta: F32, _ gamma: F32) -> F32 => zenith * value(cosTheta, gamma)
+}
+
+// The fit for one sun, so that a direction costs little.
+struct PreethamSky: Sendable {
+    // Towards the sun.
+    let sun: Vector3
+    let scale: F32
+    let albedo: F32
+    let luminance: PerezShape
+    let x: PerezShape
+    let y: PerezShape
+
+    // Nothing is seen nearer the horizon than this, where the fit runs away.
+    static const lowest: F32 = 0.001
+
+    init(_ sky: SkyParameters) {
+        sun = -PhysicalSky.normalized(sky.sunDirection)
+        scale = PhysicalSky.diffuseScale(sky)
+        albedo = sky.groundAlbedo.max(0).min(1)
+        let t = PhysicalSky.turbidity(sky)
+        // Below the horizon the fit is of a negative sky.
+        let theta = F32.acos(sun.y.max(PreethamSky.lowest).min(1))
+        let powers = Vector4(theta * theta * theta, theta * theta, theta, 1)
+        fn chroma(_ squared: Vector4, _ linear: Vector4, _ constant: Vector4) -> F32 => (squared * (t * t) + linear * t + constant).dot(powers)
+        let chi = (4 / (9 as F32) - t / 120) * (F32.pi - 2 * theta)
+        let overhead = ((4.0453 * t - 4.9710) * F32.tan(chi) - 0.2155 * t + 2.4192).max(0) * 1000
+        luminance = PerezShape([0.1787, -0.3554, -0.0227, 0.1206, -0.0670], [-1.4630, 0.4275, 5.3251, -2.5771, 0.3703], turbidity: t, sunTheta: theta, zenith: overhead)
+        x = PerezShape(
+            [-0.0193, -0.0665, -0.0004, -0.0641, -0.0033], [-0.2592, 0.0008, 0.2125, -0.8989, 0.0452], turbidity: t, sunTheta: theta,
+            zenith: chroma(Vector4(0.00166, -0.00375, 0.00209, 0), Vector4(-0.02903, 0.06377, -0.03202, 0.00394), Vector4(0.11693, -0.21196, 0.06052, 0.25886)))
+        y = PerezShape(
+            [-0.0167, -0.0950, -0.0079, -0.0441, -0.0109], [-0.2608, 0.0092, 0.2102, -1.6537, 0.0529], turbidity: t, sunTheta: theta,
+            zenith: chroma(Vector4(0.00275, -0.00610, 0.00317, 0), Vector4(-0.04214, 0.08970, -0.04153, 0.00516), Vector4(0.15346, -0.26756, 0.06670, 0.26688)))
+    }
+
+    fn radiance(_ direction: Vector3) -> Vector3 {
+        let view = PhysicalSky.normalized(direction)
+        if view.y < 0 {
+            return above(PhysicalSky.normalized(Vector3(view.x, PreethamSky.lowest, view.z))) * (scale * albedo)
+        }
+
+        return above(view) * scale
+    }
+
+    fn above(_ view: Vector3) -> Vector3 {
+        let cosTheta = view.y.max(PreethamSky.lowest)
+        let gamma = F32.acos(view.dot(sun).max(-1).min(1))
+        let light = luminance.at(cosTheta, gamma).max(0)
+        let (cx, cy) = (x.at(cosTheta, gamma), y.at(cosTheta, gamma))
+        if cy <= 1e-4 {
+            return .zero
+        }
+
+        // From how bright it is and its place among colours to red, green and
+        // blue. By the sun it is a colour no screen has.
+        let whole = light / cy
+        let (tx, tz) = (cx * whole, (1 - cx - cy) * whole)
+        return Vector3(
+            3.2404542 * tx - 1.5371385 * light - 0.4985314 * tz, -0.9692660 * tx + 1.8760108 * light + 0.0415560 * tz, 0.0556434 * tx - 0.2040259 * light + 1.0572252 * tz).max(.zero)
+    }
+}

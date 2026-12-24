@@ -1,0 +1,232 @@
+module Rendering.Lights
+
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Textures.Environment
+
+// A tetrahedron of probes, as a place is found in it: a cache line.
+struct ProbeCell: PlainData {
+    // The first probe, and what of the three others there is at a place, by how
+    // far it is from the first.
+    let corner: Vector3
+    let second: Vector3
+    let third: Vector3
+    let fourth: Vector3
+
+    // The cells on the sides that are away from each probe, or -1.
+    var beyond: I32[4] = [-1, -1, -1, -1]
+
+    init(_ a: Vector3D, _ b: Vector3D, _ c: Vector3D, _ d: Vector3D) {
+        let (x, y, z) = (b - a, c - a, d - a)
+        let volume = x.dot(y.cross(z))
+        corner = a.toF32
+        second = (y.cross(z) / volume).toF32
+        third = (z.cross(x) / volume).toF32
+        fourth = (x.cross(y) / volume).toF32
+    }
+
+    // How much of each probe there is: negative past the side away from it.
+    fn weights(_ position: Vector3) -> Vector4 {
+        let from = position - corner
+        let (b, c, d) = (second.dot(from), third.dot(from), fourth.dot(from))
+        return Vector4(1 - b - c - d, b, c, d)
+    }
+}
+
+// A side of a tetrahedron, whichever way round it is.
+@derive(Equatable, Hashable)
+struct ProbeSide {
+    let low: Int
+    let middle: Int
+    let high: Int
+
+    init(_ a: Int, _ b: Int, _ c: Int) {
+        low = a.min(b).min(c)
+        high = a.max(b).max(c)
+        middle = a + b + c - low - high
+    }
+}
+
+/// Probes, and the light between them: what lights a thing that moves, from
+/// what was baked at a few places.
+///
+/// A place among the probes has the light of the four about it, by how near it
+/// is to each. Those four are of the Delaunay tetrahedra of the probes, so they
+/// are the ones about the place, and the light has no step where one four
+/// becomes the next. A place outside has the light of the nearest place on the
+/// probes' hull, so that nothing jumps as it leaves. Probes that are all in one
+/// plane, like a grid over a floor, light by the nearest place in it, and
+/// those on a line by the nearest probe.
+///
+/// Of probes in one place the first counts.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+/// import Textures.Environment
+///
+/// fn probe(_ position: Vector3, _ light: F32) -> LightProbe => LightProbe(at: position, SphericalHarmonicsL2(CubeImage(size: 2, Vector3(repeating: light))))
+///
+/// let volume = LightProbeVolume([probe(.zero, 0), probe(.unitX, 1), probe(.unitY, 0), probe(.unitZ, 0)])
+/// assert(volume.isTetrahedral)
+/// let light = volume.sample(Vector3(0.25, 0.25, 0.25)).reflected(.up)
+/// assert((light.x - 0.25).abs() < 0.01)
+/// ```
+public struct LightProbeVolume {
+    /// The probes, as given.
+    public let probes: LightProbe[]
+
+    let cells: ProbeCell[]
+
+    // The probes of each cell.
+    let corners: I32[4][]
+
+    // The hull, or the plane: none for a line.
+    let surface: TriangleTree?
+
+    public init(_ probes: LightProbe[]) {
+        self.probes = probes
+        let points = probes.map { Vector3D($0.position) }
+        for point in points {
+            precondition(point.isFinite, "a probe is somewhere")
+        }
+
+        var cells: ProbeCell[] = []
+        var corners: I32[4][] = []
+        var open: [ProbeSide: (cell: Int, side: Int)] = [:]
+        for (index, (a, b, c, d)) in DelaunayTetrahedralization(points[0...]).tetrahedra.enumerated() {
+            cells.append(ProbeCell(points[a], points[b], points[c], points[d]))
+            corners.append([I32(a), I32(b), I32(c), I32(d)])
+            for (side, key) in [ProbeSide(b, c, d), ProbeSide(a, c, d), ProbeSide(a, b, d), ProbeSide(a, b, c)].enumerated() {
+                // The second to have a side closes it.
+                if let other = open.remove(key) {
+                    cells[index].beyond[side] = I32(other.cell)
+                    cells[other.cell].beyond[other.side] = I32(index)
+                } else {
+                    open[key] = (index, side)
+                }
+            }
+        }
+
+        self.cells = cells
+        self.corners = corners
+        var indices: Int[] = []
+        for (index, of) in corners.enumerated() {
+            for side in 0..<4 where cells[index].beyond[side] < 0 {
+                for corner in 0..<4 where corner != side {
+                    indices.append(Int(of[corner]))
+                }
+            }
+        }
+
+        if cells.isEmpty {
+            indices = LightProbeVolume.triangles(points)
+        }
+
+        surface = indices.isEmpty ? none : TriangleTree(vertices: probes.map { $0.position }, indices: indices)
+    }
+
+    // The triangles of probes that are in one plane.
+    static fn triangles(_ points: Vector3D[]) -> Int[] {
+        guard let first = points.first, let far = points.max(by: { first.distanceSquared(to: $0) < first.distanceSquared(to: $1) }) else {
+            return []
+        }
+
+        var normal = Vector3D.zero
+        for point in points {
+            let other = (far - first).cross(point - first)
+            if other.lengthSquared > normal.lengthSquared {
+                normal = other
+            }
+        }
+
+        // Seen along the axis the plane faces most, which leaves the numbers as
+        // they are.
+        let (x, y, z) = (normal.x.abs(), normal.y.abs(), normal.z.abs())
+        let flat = points.map { x >= y && x >= z ? ($0.y, $0.z) : y >= z ? ($0.x, $0.z) : ($0.x, $0.y) }
+        var indices: Int[] = []
+        for (a, b, c) in DelaunayTriangulation(flat[0...]).triangles {
+            indices.append(contentsOf: [a, b, c])
+        }
+
+        return indices
+    }
+
+    /// Whether the probes are about a space, and not in one plane.
+    public var isTetrahedral: Bool => !cells.isEmpty
+
+    /// The light at a place.
+    public fn sample(_ position: Vector3) -> SphericalHarmonicsL2 {
+        var cell = 0
+        return sample(position, near: &cell)
+    }
+
+    /// The light at a place, looked for from where the last was found: for one
+    /// thing that moves a little from frame to frame, that is at once. Any
+    /// number will do to begin with.
+    public fn sample(_ position: Vector3, near cell: inout Int) -> SphericalHarmonicsL2 {
+        if !cells.isEmpty {
+            var at = cell >= 0 && cell < cells.count ? cell : 0
+            // No walk is longer than all cells, but for rounding.
+            for _ in 0..<cells.count {
+                let weights = cells[at].weights(position)
+                let (side, least) = LightProbeVolume.least(weights)
+                if least >= 0 {
+                    break
+                }
+
+                let next = cells[at].beyond[side]
+                if next < 0 {
+                    cell = at
+                    return sampleSurface(position)
+                }
+
+                at = Int(next)
+            }
+
+            cell = at
+            // One that rounding kept from being found is next to this.
+            let weights = cells[at].weights(position).max(.zero)
+            let whole = weights / (weights.x + weights.y + weights.z + weights.w)
+            let of = corners[at]
+            return blend([(Int(of[0]), whole.x), (Int(of[1]), whole.y), (Int(of[2]), whole.z), (Int(of[3]), whole.w)])
+        }
+
+        return sampleSurface(position)
+    }
+
+    static fn least(_ weights: Vector4) -> (side: Int, weight: F32) {
+        var found = (side: 0, weight: weights.x)
+        for side in 1..<4 where weights[side] < found.weight {
+            found = (side, weights[side])
+        }
+
+        return found
+    }
+
+    fn sampleSurface(_ position: Vector3) -> SphericalHarmonicsL2 {
+        guard let surface, let near = surface.closestPoint(to: position) else {
+            return nearest(to: position)?.light ?? SphericalHarmonicsL2()
+        }
+
+        let of = near.triangle * 3
+        return blend([(surface.indices[of], near.barycentric.x), (surface.indices[of + 1], near.barycentric.y), (surface.indices[of + 2], near.barycentric.z)])
+    }
+
+    fn blend(_ parts: (Int, F32)[:]) -> SphericalHarmonicsL2 {
+        var made = SphericalHarmonicsL2()
+        for (probe, weight) in parts {
+            for i in 0..<SphericalHarmonicsL2.count {
+                made.coefficients[i] += probes[probe].light.coefficients[i] * weight
+            }
+        }
+
+        return made
+    }
+
+    /// The probe nearest a place, or none where there is no probe. Looks at
+    /// every one.
+    public fn nearest(to position: Vector3) -> LightProbe? {
+        return probes.min(by: { position.distanceSquared(to: $0.position) < position.distanceSquared(to: $1.position) })
+    }
+}
