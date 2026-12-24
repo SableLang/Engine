@@ -1,0 +1,177 @@
+module Physics.Characters
+
+import Ecs
+import Engine.Players
+import Sable.Math
+import Sable.Math.Geometry
+
+/// How a character moves right now. `PhysicsScene` adds it to each entity with
+/// a `CharacterMovement`; animation reads it, and the game writes the little
+/// that is its own: `mode` for one that flies, `immersion` for one in water,
+/// and `velocity` for one that is thrown.
+///
+/// ```sable
+/// import Engine.Players
+/// import Physics.Characters
+/// import Sable.Math.Geometry
+///
+/// let person = CharacterMovement()
+/// var state = CharacterState()
+/// let ahead = MoveIntent(direction: Vector2(0, 1))
+/// for _ in 0..<60 {
+///     state.advance(person, ahead, on: .Solid, 1.0 / 60)
+/// }
+///
+/// assert(state.velocity == Vector3(0, 0, -person.walkSpeed))
+/// ```
+///
+/// `advance` is plain arithmetic on this value and asks nothing of a world, so
+/// that a client can say ahead of the server how its own character moves, and
+/// come to the same.
+@component
+@derive(Equatable, Debug)
+public struct CharacterState: DefaultComponent {
+    public var mode: CharacterMoveMode = .Walking
+    public var ground: CharacterGround = .Air
+    public var isCrouching: Bool = false
+
+    /// How it moves over what it stands on.
+    public var velocity: Vector3 = .zero
+
+    /// How much of it is under water, from 0 to 1.
+    public var immersion: F32 = 0
+
+    // How long it can still jump though it left the ground, and how long a
+    // jump that was asked for is still wanted.
+    package var edgeLeft: F32 = 0
+    package var jumpLeft: F32 = 0
+    package var holdsJump: Bool = false
+
+    public init(mode: CharacterMoveMode = .Walking) {
+        self.mode = mode
+    }
+
+    public static var defaultValue: CharacterState => CharacterState()
+
+    /// Decides how it moves for the next so many seconds.
+    public mutating fn advance(_ movement: CharacterMovement, _ intent: MoveIntent, on ground: CharacterGround, _ seconds: F32) {
+        self.ground = ground
+        isCrouching = movement.crouchHeight > 0 && intent.isHeld(.Crouch)
+        choose(movement)
+        jump(movement, intent, seconds)
+        fall(movement, seconds)
+        steer(movement, intent, seconds)
+    }
+
+    /// How fast it goes if it goes as fast as it can.
+    public fn topSpeed(_ movement: CharacterMovement, _ intent: MoveIntent) -> F32 {
+        if mode == .Swimming {
+            return movement.swimSpeed
+        }
+
+        let speed = isCrouching ? movement.crouchSpeed : intent.isHeld(.Sprint) ? movement.sprintSpeed : movement.walkSpeed
+        return speed * wading(movement)
+    }
+
+    /// What water makes of its speed on foot, from 1 on land.
+    public fn wading(_ movement: CharacterMovement) -> F32 {
+        if movement.swimDepth <= 0 || immersion <= 0 {
+            return 1
+        }
+
+        let deep = (immersion / movement.swimDepth).minimum(1)
+        return 1 + (movement.wadeSpeed.clamped(to: 0...1) - 1) * deep
+    }
+
+    mutating fn choose(_ movement: CharacterMovement) {
+        if mode == .Flying {
+            return
+        }
+
+        let swims = immersion >= movement.swimDepth || mode == .Swimming && immersion > movement.wadeDepth
+        if movement.swimDepth > 0 && swims {
+            mode = .Swimming
+            return
+        }
+
+        // On its way up it has left the ground, though the ground is still near
+        // enough to be touched.
+        mode = ground == .Solid && velocity.y <= 0 ? .Walking : .Falling
+    }
+
+    mutating fn jump(_ movement: CharacterMovement, _ intent: MoveIntent, _ seconds: F32) {
+        let holds = intent.isHeld(.Jump)
+        // Only as the button goes down: one that is held jumps once.
+        if holds && !holdsJump {
+            jumpLeft = movement.jumpAheadTime
+        }
+
+        holdsJump = holds
+        edgeLeft = mode == .Walking ? movement.edgeTime : (edgeLeft - seconds).maximum(0)
+        jumpLeft = (jumpLeft - seconds).maximum(0)
+        if mode == .Flying || mode == .Swimming {
+            return
+        }
+
+        if jumpLeft > 0 && edgeLeft > 0 {
+            velocity.y = movement.jumpSpeed
+            mode = .Falling
+            edgeLeft = 0
+            jumpLeft = 0
+        } else if !holds && velocity.y > movement.jumpCutSpeed {
+            // Cut to a speed and not by a share of it, which would depend on how
+            // long a step is.
+            velocity.y = movement.jumpCutSpeed
+        }
+    }
+
+    mutating fn fall(_ movement: CharacterMovement, _ seconds: F32) {
+        match mode {
+            // The controller keeps it on the ground.
+            case .Walking => velocity.y = 0
+            case .Falling => velocity.y += movement.gravity * seconds
+            case .Flying  => { }
+            case .Swimming => {
+                // Water carries as much as is in it, and all of it at the depth
+                // it floats at.
+                let lift = 1 - immersion / movement.floatDepth.maximum(0.001)
+                velocity.y += movement.gravity * lift * seconds
+                velocity.y -= velocity.y * (movement.swimDrag * seconds).clamped(to: 0...1)
+            }
+        }
+    }
+
+    mutating fn steer(_ movement: CharacterMovement, _ intent: MoveIntent, _ seconds: F32) {
+        let speed = topSpeed(movement, intent)
+        if mode == .Flying {
+            velocity = Self.moved(velocity, to: Self.direction(intent) * speed, by: movement.acceleration * seconds)
+            return
+        }
+
+        let isSwimming = mode == .Swimming
+        let wanted = (isSwimming ? Self.direction(intent) : intent.worldDirection) * speed
+        let change = (isSwimming ? movement.swimAcceleration : mode == .Walking ? movement.acceleration : movement.airAcceleration) * seconds
+        let level = Self.moved(Vector3(velocity.x, 0, velocity.z), to: Vector3(wanted.x, 0, wanted.z), by: change)
+        // A swimmer that doesn't ask to go up or down is left to the water.
+        if isSwimming && wanted.y != 0 {
+            velocity.y += (wanted.y - velocity.y).clamped(to: -change...change)
+        }
+
+        velocity.x = level.x
+        velocity.z = level.z
+    }
+
+    // Where one that isn't held to the ground wants to go: ahead is where it
+    // looks, up and down too.
+    static fn direction(_ intent: MoveIntent) -> Vector3 {
+        let sideways = MoveIntent(direction: Vector2(intent.direction.x, 0), yaw: intent.yaw).worldDirection
+        let ahead = MoveIntent(direction: Vector2(0, intent.direction.y), yaw: intent.yaw).worldDirection * F32.cos(intent.pitch)
+        return sideways + ahead + Vector3(0, F32.sin(intent.pitch) * intent.direction.y, 0)
+    }
+
+    static fn moved(_ from: Vector3, to target: Vector3, by most: F32) -> Vector3 {
+        let way = target - from
+        let length = way.length
+        return length <= most ? target : from + way * (most / length)
+    }
+}

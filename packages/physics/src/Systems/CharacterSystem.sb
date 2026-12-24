@@ -1,0 +1,369 @@
+module Physics.Systems
+
+import Ecs
+import Engine
+import Engine.Players
+import Physics
+import Physics.Characters
+import Physics.Shapes
+import Sable.Math.Geometry
+
+@query(none: [CharacterBody.self])
+struct Unwalked {
+    let entity: Entity
+    let movement: CharacterMovement
+    let local: LocalTransform
+}
+
+@query
+struct Stated {
+    let state: CharacterState
+}
+
+@query
+struct Walked {
+    let entity: Entity
+    let body: CharacterBody
+}
+
+@query
+struct Strolling {
+    let entity: Entity
+    let body: CharacterBody
+    let movement: CharacterMovement
+    var state: CharacterState
+    var local: LocalTransform
+}
+
+@query
+struct Meaning {
+    let intent: MoveIntent
+}
+
+@query(all: [PhysicsTeleport.self])
+struct Sent {
+    let entity: Entity
+    let body: CharacterBody
+}
+
+@query
+struct Followed {
+    var smoothing: PhysicsInterpolation
+}
+
+// A character, and what was last said of it.
+final class Walker {
+    let entity: Entity
+    let controller: CharacterController
+
+    // As it was made.
+    var movement: CharacterMovement
+    let standing: ShapeId
+    let crouched: ShapeId?
+    var isLow: Bool = false
+    var position: Vector3
+    var rotation: Quaternion
+
+    init(_ entity: Entity, _ movement: CharacterMovement, _ local: LocalTransform, in world: PhysicsWorld) throws(PhysicsError) {
+        // The world keeps one of each size, for whoever is that big.
+        let standing = try Self.shape(movement.height, movement.radius, world.shapes)
+        let crouched = movement.crouchHeight > 0 ? try Self.shape(movement.crouchHeight, movement.radius, world.shapes) : none
+        var description = CharacterDescription(standing, at: local.position + Vector3(0, movement.height * 0.5, 0))
+        description.rotation = local.rotation
+        description.layer = movement.layer
+        description.maxSlope = movement.maxSlope
+        description.stepHeight = movement.stepHeight
+        controller = CharacterController(in: world, description)
+        self.entity = entity
+        self.movement = movement
+        self.standing = standing
+        self.crouched = crouched
+        position = local.position
+        rotation = local.rotation
+    }
+
+    static fn shape(_ height: F32, _ radius: F32, _ shapes: PhysicsShapes) throws(PhysicsError) -> ShapeId {
+        let half = height * 0.5 - radius
+        // One no higher than it is wide is a ball.
+        return half > 0.001 || !(height > 0) ? try shapes.capsule(halfHeight: half, radius: radius) : try shapes.sphere(height * 0.5)
+    }
+
+    // Whether it has to be made anew.
+    fn isOther(than movement: CharacterMovement) -> Bool => movement.height != self.movement.height || movement.crouchHeight != self.movement.crouchHeight || movement.radius != self.movement.radius || movement.layer != self.movement.layer
+
+    // From its feet to the middle of it.
+    var middle: Vector3 => Vector3(0, (isLow ? movement.crouchHeight : movement.height) * 0.5, 0)
+
+    // Only what the component says anew, so that who tunes the controller by
+    // hand is left alone.
+    fn tune(_ movement: CharacterMovement) {
+        if movement.maxSlope != self.movement.maxSlope {
+            controller.maxSlope = movement.maxSlope
+        }
+
+        if movement.stepHeight != self.movement.stepHeight {
+            controller.stepHeight = movement.stepHeight
+        }
+
+        self.movement = movement
+    }
+
+    // Says whether somebody put it elsewhere.
+    fn follow(_ local: LocalTransform) -> Bool {
+        if local.rotation != rotation {
+            controller.rotation = local.rotation
+            rotation = local.rotation
+        }
+
+        if local.position == position {
+            return false
+        }
+
+        controller.position = local.position + middle
+        position = local.position
+        return true
+    }
+
+    fn move(_ state: inout CharacterState, _ intent: MoveIntent, _ seconds: F32) {
+        state.advance(movement, intent, on: controller.ground, seconds)
+        stoop(&state)
+        // It goes with what it stands on.
+        let wanted = controller.alongSlopes(state.velocity + controller.groundVelocity)
+        controller.velocity = wanted
+        if movement.turnsWithAim {
+            controller.rotation = Quaternion(axis: .up, angle: intent.yaw)
+        }
+
+        let before = controller.position
+        controller.move(seconds)
+        // How far it got, and not how fast it was to go: else one that jumps at
+        // a ceiling would hang there until gravity is done with its speed.
+        let got = (controller.position - before) * (1 / seconds)
+        state.velocity = Vector3(Self.left(wanted.x, got.x), Self.left(wanted.y, got.y), Self.left(wanted.z, got.z)) - controller.groundVelocity
+        state.ground = controller.ground
+        position = controller.position - middle
+        rotation = controller.rotation
+    }
+
+    // What a wall left of a speed. Never more than was asked for, as a stair or
+    // a way out of a wall isn't speed.
+    static fn left(_ wanted: F32, _ got: F32) -> F32 => wanted > 0 ? got.maximum(0).minimum(wanted) : got.minimum(0).maximum(wanted)
+
+    // Crouches or stands up, with its feet where they are, if there is room.
+    fn stoop(_ state: inout CharacterState) {
+        let wants = state.isCrouching && crouched != none
+        if wants == isLow {
+            return
+        }
+
+        let before = middle
+        isLow = wants
+        if !controller.change(to: wants ? crouched ?? standing : standing, by: middle - before) {
+            isLow = !wants
+        }
+
+        state.isCrouching = isLow
+    }
+}
+
+/// Walks the entities that have a `CharacterMovement`, by what their
+/// `MoveIntent` asks for. It runs after the step, so that they meet the bodies
+/// where they are.
+///
+/// An entity's `LocalTransform` is at its feet. Writing it puts the character
+/// there. Characters have no parent: they walk in the world.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Engine.Players
+/// import Physics
+/// import Physics.Characters
+/// import Physics.Systems
+/// import Sable.Math.Geometry
+///
+/// let physics = PhysicsWorld()
+/// _ = physics.createBody(BodyDescription(try! physics.shapes.plane(), motion: .Static))
+/// let system = CharacterSystem(physics)
+/// var world = World()
+/// let person = world.create(LocalTransform(), CharacterMovement(), MoveIntent(direction: Vector2(0, 1)))
+/// for _ in 0..<61 {
+///     system.apply(in: &world, 1.0 / 60)
+/// }
+///
+/// assert(world.read(LocalTransform.self, of: person).position.z < -3.5)
+/// ```
+@system(.FixedUpdate, after: [PhysicsSystem.self])
+public final class CharacterSystem {
+    public let world: PhysicsWorld
+
+    /// How many characters it walks.
+    public private(set) var count: Int = 0
+
+    /// How many it couldn't make in the last step, as they have no height or
+    /// width, or a layer the world hasn't. It tries them again each step.
+    public private(set) var refusedCount: Int = 0
+
+    /// How many times a character was put elsewhere by its transform.
+    public private(set) var putCount: Int = 0
+
+    var walkers: Walker?[] = []
+    var free: Int[] = []
+
+    public init(_ world: PhysicsWorld) {
+        self.world = world
+    }
+
+    /// What walks for an entity, or `none` if nothing does yet.
+    public fn character(of entity: Entity, in world: World) -> CharacterController? {
+        guard world.isAlive(entity), let body = world.find(CharacterBody.self, of: entity) else {
+            return none
+        }
+
+        return walker(body, of: entity)?.controller
+    }
+
+    /// Does a step, for what has a world and no frame loop, or does some of
+    /// them again.
+    public fn apply(in world: inout World, _ seconds: F32) {
+        var commands = CommandBuffer()
+        step(world.query(Unwalked.self), world.query(Stated.self), world.query(Walked.self), world.query(Strolling.self), world.query(Meaning.self), world.query(Sent.self), world.query(Followed.self), &commands, seconds)
+        commands.playback(into: &world)
+        _ = world.advanceVersion()
+    }
+
+    fn update(_ unwalked: Query<Unwalked>, _ stated: Query<Stated>, _ walked: Query<Walked>, _ walking: Query<Strolling>, _ meaning: Query<Meaning>, _ sent: Query<Sent>, _ followed: Query<Followed>, _ commands: inout CommandBuffer, _ time: GameTime) {
+        step(unwalked, stated, walked, walking, meaning, sent, followed, &commands, time.deltaSeconds)
+    }
+
+    fn step(_ unwalked: Query<Unwalked>, _ stated: Query<Stated>, _ walked: Query<Walked>, _ walking: Query<Strolling>, _ meaning: Query<Meaning>, _ sent: Query<Sent>, _ followed: Query<Followed>, _ commands: inout CommandBuffer, _ seconds: F32) {
+        refusedCount = 0
+        release(walked, walking, &commands)
+        walk(walking, meaning, followed, seconds)
+        make(unwalked, stated, &commands)
+        // Writing the transform was enough.
+        var chunks = sent.chunks()
+        while let chunk = chunks.next() {
+            for entity in chunk.entities {
+                commands.remove(PhysicsTeleport.self, from: entity)
+            }
+        }
+    }
+
+    fn walker(_ body: CharacterBody, of entity: Entity) -> Walker? {
+        let place = body.place as Int
+        guard place < walkers.count, let walker = walkers[place], walker.entity == entity else {
+            return none
+        }
+
+        return walker
+    }
+
+    fn drop(_ place: Int) {
+        walkers[place] = none
+        free.append(place)
+        count -= 1
+    }
+
+    // Lets go of those that are no more, or lost what they need to walk.
+    fn release(_ walked: Query<Walked>, _ walking: Query<Strolling>, _ commands: inout CommandBuffer) {
+        if walked.entityCount == count && walking.entityCount == count {
+            return
+        }
+
+        for place in 0..<walkers.count {
+            if let walker = walkers[place], walking.place(of: walker.entity) == none {
+                drop(place)
+            }
+        }
+
+        var chunks = walked.chunks()
+        while let chunk = chunks.next() {
+            let bodies = chunk.values(CharacterBody.self)
+            for (index, entity) in chunk.entities.enumerated() where walker(bodies[index], of: entity) == none {
+                commands.remove(CharacterBody.self, from: entity)
+            }
+        }
+    }
+
+    fn make(_ unwalked: Query<Unwalked>, _ stated: Query<Stated>, _ commands: inout CommandBuffer) {
+        var chunks = unwalked.chunks()
+        while let chunk = chunks.next() {
+            let movements = chunk.values(CharacterMovement.self)
+            let locals = chunk.values(LocalTransform.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                guard world.layers.contains(movements[index].layer), let walker = try? Walker(entity, movements[index], locals[index], in: world) else {
+                    refusedCount += 1
+                    continue
+                }
+
+                let place = free.popLast() ?? walkers.count
+                if place == walkers.count {
+                    walkers.append(walker)
+                } else {
+                    walkers[place] = walker
+                }
+
+                count += 1
+                commands.add(CharacterBody(place), to: entity)
+                if stated.place(of: entity) == none {
+                    commands.add(CharacterState(), to: entity)
+                }
+            }
+        }
+    }
+
+    fn walk(_ walking: Query<Strolling>, _ meaning: Query<Meaning>, _ followed: Query<Followed>, _ seconds: F32) {
+        var chunks = walking.chunks()
+        while let chunk = chunks.next() {
+            let bodies = chunk.values(CharacterBody.self)
+            let movements = chunk.values(CharacterMovement.self)
+            let entities = chunk.entities
+            var states = chunk.mutableValues(CharacterState.self)
+            var locals = chunk.mutableValues(LocalTransform.self)
+            for index in 0..<chunk.count {
+                let entity = entities[index]
+                guard let walker = current(bodies[index], entity, movements[index], locals[index]) else {
+                    continue
+                }
+
+                walker.tune(movements[index])
+                if walker.follow(locals[index]) {
+                    putCount += 1
+                    if let place = followed.place(of: entity) {
+                        followed.write(PhysicsInterpolation(), at: place)
+                    }
+                }
+
+                let intent = meaning.place(of: entity).map { place in meaning.read(MoveIntent.self, at: place) } ?? MoveIntent()
+                var state = states[index]
+                walker.move(&state, intent, seconds)
+                states[index] = state
+                var local = locals[index]
+                local.position = walker.position
+                local.rotation = walker.rotation
+                locals[index] = local
+            }
+        }
+    }
+
+    // An entity's walker, made anew if it is to be built otherwise. If it can't
+    // be, it stays as it is.
+    fn current(_ body: CharacterBody, _ entity: Entity, _ movement: CharacterMovement, _ local: LocalTransform) -> Walker? {
+        guard let old = walker(body, of: entity) else {
+            return none
+        }
+
+        if !old.isOther(than: movement) {
+            return old
+        }
+
+        guard world.layers.contains(movement.layer), let other = try? Walker(entity, movement, local, in: world) else {
+            refusedCount += 1
+            return none
+        }
+
+        walkers[body.place as Int] = other
+        return other
+    }
+}

@@ -43,7 +43,9 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `global-illumination`, which keeps on surfaces how they light each other, gathers light at probes on the screen and has what is mirrored, on this side and on the device;
 `animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting, inverse kinematics, move sets and constraints, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer;
 `audio`, which so far has voices, buses, effects, spatial sound, streaming, events, music, their records, an ECS system and a mix that a tool can turn;
-`physics`, which so far has bodies, shapes, constraints, queries and events, simulated by Jolt Physics, whose source is in the package; and
+`physics`, bodies, shapes, constraints, queries and characters, simulated by
+Jolt Physics, whose source is in the package, with the systems that have
+entities be them; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).

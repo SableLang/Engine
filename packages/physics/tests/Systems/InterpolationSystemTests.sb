@@ -1,0 +1,161 @@
+module InterpolationSystemTests
+
+import Ecs
+import Engine
+import Engine.Players
+import Physics
+import Physics.Characters
+import Physics.Systems
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+
+let step: Duration = Duration.seconds(1) / 60
+
+fn loop(gravity: Vector3 = .zero) -> (EngineLoop, PhysicsWorld) {
+    var settings = PhysicsWorldSettings()
+    settings.gravity = gravity
+    let physics = PhysicsWorld(settings)
+    var loop = EngineLoop()
+    loop.addPhysics(physics)
+    return (loop, physics)
+}
+
+fn position(_ entity: Entity, _ world: World) -> Vector3 => world.read(LocalTransform.self, of: entity).position
+
+fn mover(_ world: inout World, _ physics: PhysicsWorld, _ motion: RigidBody = RigidBody()) -> Entity {
+    let entity = world.create(LocalTransform(), Collider(try! physics.shapes.box(0.5)), motion)
+    world.add(LinearVelocity(Vector3(6, 0, 0)), to: entity)
+    world.add(PhysicsInterpolation(), to: entity)
+    return entity
+}
+
+@test
+fn itIsDrawnBetweenTheLastTwoSteps() {
+    var (loop, physics) = loop()
+    let crate = mover(&loop.world, physics)
+    for _ in 0..<10 {
+        loop.frame(step)
+    }
+
+    loop.frame(step / 2)
+    expect(loop.lastFixedSteps == 0 && loop.time.stepAlpha > 0.45 && loop.time.stepAlpha < 0.55)
+    let state = loop.world.read(PhysicsInterpolation.self, of: crate)
+    expect(state.position.x - state.previousPosition.x > 0.09)
+    let middle = state.previousPosition.lerp(to: state.position, by: loop.time.stepAlpha)
+    expect(position(crate, loop.world).distance(to: middle) < 0.0001)
+    // What the frame drew is undone before the next asks.
+    loop.frame(step / 4)
+    expect(position(crate, loop.world).x > middle.x)
+    expect(loop.world.read(PhysicsInterpolation.self, of: crate).position == state.position)
+}
+
+@test
+fn whatIsDrawnDoesNotChangeWhatIsSimulated() {
+    fn run(_ smooth: Bool, _ frame: Duration, _ count: Int) -> Vector3 {
+        var (loop, physics) = loop()
+        let crate = mover(&loop.world, physics)
+        if !smooth {
+            loop.world.remove(PhysicsInterpolation.self, from: crate)
+        }
+
+        for _ in 0..<count {
+            loop.frame(frame)
+        }
+
+        return physics.position(of: loop.world.read(PhysicsBody.self, of: crate).handle)
+    }
+
+    let plain = run(false, step, 60)
+    expect(run(true, step, 60) == plain)
+    expect(run(true, step / 2, 120) == plain)
+}
+
+@test
+fn oneThatIsPutElsewhereIsDrawnThereAtOnce() {
+    var (loop, physics) = loop()
+    let crate = mover(&loop.world, physics)
+    for _ in 0..<10 {
+        loop.frame(step)
+    }
+
+    loop.world.modify(LocalTransform.self, of: crate) { $0.position = Vector3(100, 0, 0) }
+    // In a frame without a step too.
+    loop.frame(step / 2)
+    expect(position(crate, loop.world) == Vector3(100, 0, 0))
+    loop.frame(step / 2)
+    expect(position(crate, loop.world).x > 99.9)
+    loop.frame(step / 2)
+    expect(position(crate, loop.world).x > 99.9)
+}
+
+@test
+fn aSmoothedLiftGoesAsFarAsItIsMoved() {
+    var (loop, physics) = loop()
+    let lift = mover(&loop.world, physics, RigidBody(.Kinematic))
+    // Whatever was drawn, a system finds it where the last step had it.
+    loop.add(Pusher())
+    for _ in 0..<120 {
+        loop.frame(step / 2)
+    }
+
+    let body = loop.world.read(PhysicsBody.self, of: lift).handle
+    expect((physics.position(of: body).x - 6).abs() < 0.001)
+}
+
+@query(all: [PhysicsInterpolation.self])
+struct Shifted {
+    var local: LocalTransform
+}
+
+@system(.FixedUpdate, before: [PhysicsSystem.self])
+final class Pusher {
+    fn update(_ shifted: Query<Shifted>) {
+        shifted.forEach { local in local.position.x += 0.1 }
+    }
+}
+
+@test
+fn aSmoothedCharacterWalksAsFarAsAnother() {
+    fn run(_ smooth: Bool) -> F32 {
+        var (loop, physics) = loop(gravity: Vector3(0, -9.81, 0))
+        _ = loop.world.create(LocalTransform(), Collider(try! physics.shapes.plane()))
+        let person = loop.world.create(LocalTransform(), CharacterMovement(), MoveIntent(direction: Vector2(0, 1)))
+        if smooth {
+            loop.world.add(PhysicsInterpolation(), to: person)
+        }
+
+        for _ in 0..<240 {
+            loop.frame(step / 2)
+        }
+
+        // As the step had it, and not as it is drawn.
+        return smooth ? loop.world.read(PhysicsInterpolation.self, of: person).position.z : position(person, loop.world).z
+    }
+
+    expect(run(false) < -7 && run(true) == run(false))
+}
+
+@query(all: [RigidBody.self], changed: [LocalTransform.self])
+struct Written {
+    let local: LocalTransform
+}
+
+@test
+fn whatLiesStillIsNotWritten() {
+    var (loop, physics) = loop(gravity: Vector3(0, -9.81, 0))
+    _ = loop.world.create(LocalTransform(), Collider(try! physics.shapes.plane()))
+    _ = mover(&loop.world, physics)
+    for _ in 0..<400 {
+        loop.frame(step)
+    }
+
+    expect(physics.awakeCount == 0)
+    let version = loop.world.version
+    for _ in 0..<5 {
+        loop.frame(step)
+    }
+
+    var chunks = loop.world.query(Written.self, since: version).chunks()
+    expect(chunks.next() == none)
+}

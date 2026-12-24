@@ -879,6 +879,22 @@ void engine_physics_body_damping(World *world, uint32 id, float linear, float an
 
 void engine_physics_body_shape(World *world, uint32 id, const Shape *shape, uint32 updatesMass) { world->bodies().SetShape(BodyID(id), shape, updatesMass != 0, EActivation::Activate); }
 
+// 0 is what the shape weighs.
+void engine_physics_body_weigh(World *world, uint32 id, float mass) {
+    Body &body = *world->body(id);
+    if (body.IsStatic()) {
+        return;
+    }
+    MassProperties properties = body.GetShape()->GetMassProperties();
+    if (mass > 0) {
+        properties.ScaleToMass(mass);
+    }
+    MotionProperties &motion = *body.GetMotionProperties();
+    motion.SetMassProperties(motion.GetAllowedDOFs(), properties);
+}
+
+void engine_physics_body_layer(World *world, uint32 id, uint32 layer) { world->bodies().SetObjectLayer(BodyID(id), layerOf(layer, !world->body(id)->IsStatic())); }
+
 float engine_physics_body_mass(World *world, uint32 id) {
     const Body &body = *world->body(id);
     return body.IsDynamic() ? 1 / body.GetMotionProperties()->GetInverseMass() : 0;

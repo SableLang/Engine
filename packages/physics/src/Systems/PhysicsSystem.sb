@@ -1,0 +1,710 @@
+module Physics.Systems
+
+import Ecs
+import Engine
+import Physics
+import Sable.Math.Geometry
+
+@query(none: [PhysicsBody.self])
+struct Bodiless {
+    let entity: Entity
+    let collider: Collider
+    let local: LocalTransform
+}
+
+@query(none: [Collider.self])
+struct Stray {
+    let entity: Entity
+    let body: PhysicsBody
+}
+
+@query
+struct Bodied {
+    let entity: Entity
+    var body: PhysicsBody
+}
+
+@query(changed: [Collider.self, PhysicsBody.self])
+struct Retuned {
+    let entity: Entity
+    let body: PhysicsBody
+    let collider: Collider
+}
+
+// Apart, as one without a 'RigidBody' is changed too.
+@query(changed: [RigidBody.self])
+struct RetunedRigid {
+    let entity: Entity
+    let body: PhysicsBody
+    let collider: Collider
+    let rigid: RigidBody
+}
+
+@query
+struct Motioned {
+    let rigid: RigidBody
+}
+
+@query(changed: [LocalTransform.self])
+struct Moved {
+    let entity: Entity
+    let body: PhysicsBody
+    let local: LocalTransform
+}
+
+// What its parent took with it.
+@query(all: [Parent.self], changed: [WorldTransform.self])
+struct MovedPart {
+    let entity: Entity
+    let body: PhysicsBody
+    let local: LocalTransform
+    let world: WorldTransform
+}
+
+@query(changed: [LinearVelocity.self])
+struct Pushed {
+    let body: PhysicsBody
+    let velocity: LinearVelocity
+}
+
+@query(changed: [AngularVelocity.self])
+struct Spun {
+    let body: PhysicsBody
+    let velocity: AngularVelocity
+}
+
+@query(all: [PhysicsTeleport.self])
+struct Told {
+    let entity: Entity
+    let body: PhysicsBody
+}
+
+@query
+struct Moving {
+    let entity: Entity
+    let body: PhysicsBody
+    let rigid: RigidBody
+    var local: LocalTransform
+}
+
+@query
+struct Going {
+    var velocity: LinearVelocity
+}
+
+@query
+struct Turning {
+    var velocity: AngularVelocity
+}
+
+@query
+struct Smoothed {
+    var smoothing: PhysicsInterpolation
+}
+
+// What a body was made of, and what was last said of it.
+struct HeldBody {
+    var handle: BodyHandle = .nothing
+    var entity: Entity = .null
+
+    // As its transform had it: in the world for one that is static or driven,
+    // and below its parent for one that is free.
+    var position: Vector3 = .zero
+    var rotation: Quaternion = .identity
+    var linear: Vector3 = .zero
+    var angular: Vector3 = .zero
+    var collider: Collider = Collider(.nothing)
+    var rigid: RigidBody = RigidBody(.Static)
+    var isThere: Bool = false
+
+    // Whether a driven one was still on its way.
+    var isDriven: Bool = false
+}
+
+/// Has the entities of a world be bodies in a `PhysicsWorld`, and steps it.
+///
+/// What it does each step: a body is made for each entity with a `Collider`
+/// and a `LocalTransform`, and destroyed with either; what was changed of
+/// their components is changed of the bodies; the world is stepped; and what
+/// moved is written back.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Physics
+/// import Physics.Systems
+/// import Sable.Math.Geometry
+///
+/// let physics = PhysicsWorld()
+/// let system = PhysicsSystem(physics)
+/// var world = World()
+/// _ = world.create(LocalTransform(), Collider(try! physics.shapes.plane()))
+/// let crate = world.create(LocalTransform(position: Vector3(0, 3, 0)), Collider(try! physics.shapes.box(0.5)), RigidBody())
+/// for _ in 0..<120 {
+///     system.apply(in: &world, 1.0 / 60)
+/// }
+///
+/// assert((world.read(LocalTransform.self, of: crate).position.y - 0.5).abs() < 0.05)
+/// ```
+///
+/// What touched what is in the world's `contacts` and `triggers`, until the
+/// next step, for a system that runs after this one, and `entity(of:)` says
+/// who that was.
+@system(.FixedUpdate)
+public final class PhysicsSystem {
+    public let world: PhysicsWorld
+
+    /// How many bodies it has made that are still there.
+    public private(set) var bodyCount: Int = 0
+
+    /// How many colliders it couldn't make a body of in the last step: their
+    /// shape is none of the world's, or can't move and is to, or their layer is
+    /// none, or the world is full. It tries them again each step.
+    public private(set) var refusedCount: Int = 0
+
+    /// What there was too little of in the last step.
+    public private(set) var shortage: PhysicsShortage = .None
+
+    // By a body's place. One that was destroyed stays until its place is
+    // another's, so that what ended with it can be told whose it was.
+    var held: HeldBody[] = []
+
+    // The kinematic ones.
+    var driven: BodyHandle[] = []
+
+    // Kept, so that a step needs no memory.
+    var asked: BodyHandle[] = []
+    var states: BodyState[] = []
+    var entities: Entity[] = []
+    var descriptions: BodyDescription[] = []
+    var remade: Entity[] = []
+    var seen: U64 = 0
+
+    public init(_ world: PhysicsWorld) {
+        self.world = world
+    }
+
+    deinit {
+        world.destroyBodies(held.filter { $0.isThere }.map { $0.handle })
+    }
+
+    /// Whose body that is, or `Entity.null` if it was made elsewhere. Of one
+    /// that is gone too, until another has its place.
+    public fn entity(of body: BodyHandle) -> Entity {
+        if body.isNothing || body.place >= held.count || held[body.place].handle != body {
+            return .null
+        }
+
+        return held[body.place].entity
+    }
+
+    /// Does a step, for what has a world and no frame loop, or does some of
+    /// them again.
+    public fn apply(in world: inout World, _ seconds: F32) {
+        let last = seen
+        seen = world.version
+        var commands = CommandBuffer()
+        step(Placement(located: world.query(Located.self), hung: world.query(Hung.self)), seconds, world.query(Bodiless.self), world.query(Stray.self), world.query(Bodied.self), world.query(Retuned.self, since: last), world.query(RetunedRigid.self, since: last), world.query(Motioned.self), world.query(Moved.self, since: last), world.query(MovedPart.self, since: last), world.query(Pushed.self, since: last), world.query(Spun.self, since: last), world.query(Told.self), world.query(Moving.self), world.query(Going.self), world.query(Turning.self), world.query(Smoothed.self), &commands)
+        commands.playback(into: &world)
+        _ = world.advanceVersion()
+    }
+
+    fn update(_ located: Query<Located>, _ hung: Query<Hung>, _ bodiless: Query<Bodiless>, _ stray: Query<Stray>, _ bodied: Query<Bodied>, _ retuned: Query<Retuned>, _ retunedRigid: Query<RetunedRigid>, _ rigid: Query<Motioned>, _ moved: Query<Moved>, _ parts: Query<MovedPart>, _ pushed: Query<Pushed>, _ spun: Query<Spun>, _ told: Query<Told>, _ moving: Query<Moving>, _ going: Query<Going>, _ turning: Query<Turning>, _ smoothed: Query<Smoothed>, _ commands: inout CommandBuffer, _ time: GameTime) {
+        step(Placement(located: located, hung: hung), time.deltaSeconds, bodiless, stray, bodied, retuned, retunedRigid, rigid, moved, parts, pushed, spun, told, moving, going, turning, smoothed, &commands)
+    }
+
+    fn step(_ placement: Placement, _ seconds: F32, _ bodiless: Query<Bodiless>, _ stray: Query<Stray>, _ bodied: Query<Bodied>, _ retuned: Query<Retuned>, _ retunedRigid: Query<RetunedRigid>, _ rigid: Query<Motioned>, _ moved: Query<Moved>, _ parts: Query<MovedPart>, _ pushed: Query<Pushed>, _ spun: Query<Spun>, _ told: Query<Told>, _ moving: Query<Moving>, _ going: Query<Going>, _ turning: Query<Turning>, _ smoothed: Query<Smoothed>, _ commands: inout CommandBuffer) {
+        refusedCount = 0
+        release(stray, bodied, &commands, isMixed: retune(retuned, retunedRigid))
+        remake(bodied, &commands)
+        follow(moved, parts, placement, smoothed)
+        obey(told, placement, smoothed, &commands)
+        push(pushed, spun)
+        // Last, as what is made is already as its components say.
+        make(bodiless, rigid, going, turning, placement, &commands)
+        drive(placement, seconds)
+        shortage = world.step(seconds)
+        write(moving, placement)
+    }
+
+    // ---- What was made and taken ----
+
+    fn holds(_ body: BodyHandle, for entity: Entity) -> Bool => !body.isNothing && body.place < held.count && held[body.place].isThere && held[body.place].handle == body && held[body.place].entity == entity
+
+    fn keep(_ body: HeldBody) {
+        let place = body.handle.place
+        if held.count <= place {
+            held.append(repeating: HeldBody(), count: place + 1 - held.count)
+        }
+
+        held[place] = body
+        bodyCount += 1
+        if body.rigid.motion == .Kinematic {
+            driven.append(body.handle)
+        }
+    }
+
+    fn drop(_ body: BodyHandle) {
+        let place = body.place
+        world.destroyBody(body)
+        held[place].isThere = false
+        bodyCount -= 1
+        if held[place].rigid.motion == .Kinematic, let index = driven.firstIndex(of: body) {
+            driven.swapRemove(at: index)
+        }
+    }
+
+    // Destroys the bodies of what is no more, or no longer has a collider.
+    fn release(_ stray: Query<Stray>, _ bodied: Query<Bodied>, _ commands: inout CommandBuffer, isMixed: Bool) {
+        var strays = stray.chunks()
+        while let chunk = strays.next() {
+            let bodies = chunk.values(PhysicsBody.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                if holds(bodies[index].handle, for: entity) {
+                    drop(bodies[index].handle)
+                }
+
+                commands.remove(PhysicsBody.self, from: entity)
+            }
+        }
+
+        // Nobody says so when an entity is destroyed, but then there are more
+        // bodies than entities that have one.
+        if !isMixed && bodied.entityCount - stray.entityCount == bodyCount {
+            return
+        }
+
+        for body in held where body.isThere {
+            guard let place = bodied.place(of: body.entity), bodied.read(PhysicsBody.self, at: place).handle == body.handle else {
+                drop(body.handle)
+                continue
+            }
+        }
+
+        // One that was copied with its component has none of its own yet.
+        var chunks = bodied.chunks()
+        while let chunk = chunks.next() {
+            let bodies = chunk.values(PhysicsBody.self)
+            for (index, entity) in chunk.entities.enumerated() where !holds(bodies[index].handle, for: entity) {
+                commands.remove(PhysicsBody.self, from: entity)
+            }
+        }
+    }
+
+    fn canBe(_ collider: Collider, _ motion: BodyMotion) -> Bool => world.shapes.contains(collider.shape) && world.layers.contains(collider.layer) && (motion != .Dynamic || world.shapes.canBeDynamic(collider.shape))
+
+    static fn description(_ body: HeldBody) -> BodyDescription {
+        var description = BodyDescription(body.collider.shape, at: body.position, rotation: body.rotation, motion: body.rigid.motion)
+        description.layer = body.collider.layer
+        description.friction = body.collider.friction
+        description.restitution = body.collider.restitution
+        description.isSensor = body.collider.isSensor
+        description.isContinuous = body.rigid.isContinuous
+        description.mass = body.rigid.mass
+        description.gravityFactor = body.rigid.gravityFactor
+        description.linearDamping = body.rigid.linearDamping
+        description.angularDamping = body.rigid.angularDamping
+        description.freedom = body.rigid.freedom
+        description.allowsSleeping = body.rigid.allowsSleeping
+        description.linearVelocity = body.linear
+        description.angularVelocity = body.angular
+        return description
+    }
+
+    fn make(_ bodiless: Query<Bodiless>, _ rigid: Query<Motioned>, _ going: Query<Going>, _ turning: Query<Turning>, _ placement: Placement, _ commands: inout CommandBuffer) {
+        var made: HeldBody[] = []
+        var chunks = bodiless.chunks()
+        while let chunk = chunks.next() {
+            let colliders = chunk.values(Collider.self)
+            let locals = chunk.values(LocalTransform.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                var body = HeldBody()
+                body.entity = entity
+                body.collider = colliders[index]
+                if let place = rigid.place(of: entity) {
+                    body.rigid = rigid.read(RigidBody.self, at: place)
+                }
+
+                guard canBe(body.collider, body.rigid.motion) else {
+                    refusedCount += 1
+                    continue
+                }
+
+                (body.position, body.rotation) = Placement.world(locals[index], placement.above(entity))
+                if let place = going.place(of: entity) {
+                    body.linear = going.read(LinearVelocity.self, at: place).value
+                }
+
+                if let place = turning.place(of: entity) {
+                    body.angular = turning.read(AngularVelocity.self, at: place).value
+                }
+
+                descriptions.append(Self.description(body))
+                if body.rigid.motion == .Dynamic {
+                    body.position = locals[index].position
+                    body.rotation = locals[index].rotation
+                }
+
+                made.append(body)
+            }
+        }
+
+        if made.isEmpty {
+            return
+        }
+
+        let handles = world.createBodies(descriptions)
+        descriptions.removeAll(keepingCapacity: true)
+        refusedCount += made.count - handles.count
+        for (index, handle) in handles.enumerated() {
+            made[index].handle = handle
+            made[index].isThere = true
+            keep(made[index])
+            commands.add(PhysicsBody(handle), to: made[index].entity)
+        }
+    }
+
+    // ---- What was changed ----
+
+    // Says whether there was a body that isn't its entity's own.
+    fn retune(_ retuned: Query<Retuned>, _ retunedRigid: Query<RetunedRigid>) -> Bool {
+        var isMixed = false
+        var chunks = retuned.chunks()
+        while let chunk = chunks.next() {
+            isMixed = !retune(chunk) || isMixed
+        }
+
+        var others = retunedRigid.chunks()
+        while let chunk = others.next() {
+            isMixed = !retune(chunk) || isMixed
+        }
+
+        return isMixed
+    }
+
+    // Says whether each body was its entity's own.
+    fn retune(_ chunk: Chunk) -> Bool {
+        var isOwn = true
+        let bodies = chunk.values(PhysicsBody.self)
+        let colliders = chunk.values(Collider.self)
+        let hasRigid = chunk.signature.contains(RigidBody.self)
+        let rigids = hasRigid ? chunk.values(RigidBody.self) : []
+        for (index, entity) in chunk.entities.enumerated() {
+            let handle = bodies[index].handle
+            guard holds(handle, for: entity) else {
+                isOwn = false
+                continue
+            }
+
+            let rigid = hasRigid ? rigids[index] : RigidBody(.Static)
+            if held[handle.place].collider != colliders[index] || held[handle.place].rigid != rigid {
+                change(handle, colliders[index], rigid)
+            }
+        }
+
+        return isOwn
+    }
+
+    fn change(_ body: BodyHandle, _ collider: Collider, _ rigid: RigidBody) {
+        let before = held[body.place]
+        let wasStill = before.rigid.motion == .Static
+        // What a body is made with and keeps.
+        let isOther = collider.isSensor != before.collider.isSensor || rigid.freedom != before.rigid.freedom || rigid.allowsSleeping != before.rigid.allowsSleeping || wasStill != (rigid.motion == .Static)
+        if isOther || !canBe(collider, rigid.motion) {
+            remade.append(before.entity)
+            held[body.place].collider = collider
+            held[body.place].rigid = rigid
+            // It is counted and driven as what it was until then.
+            if before.rigid.motion == .Kinematic, let index = driven.firstIndex(of: body) {
+                driven.swapRemove(at: index)
+            }
+
+            return
+        }
+
+        if collider.shape != before.collider.shape {
+            world.setShape(collider.shape, of: body)
+        }
+
+        if collider.layer != before.collider.layer {
+            world.setLayer(collider.layer, of: body)
+        }
+
+        world.setFriction(collider.friction, of: body)
+        world.setRestitution(collider.restitution, of: body)
+        held[body.place].collider = collider
+        if rigid.motion != .Static {
+            world.setMotion(rigid.motion, of: body)
+            world.setContinuous(rigid.isContinuous, of: body)
+            world.setGravityFactor(rigid.gravityFactor, of: body)
+            world.setDamping(linear: rigid.linearDamping, angular: rigid.angularDamping, of: body)
+            if rigid.mass != before.rigid.mass || collider.shape != before.collider.shape {
+                world.setMass(rigid.mass, of: body)
+            }
+        }
+
+        held[body.place].rigid = rigid
+        if rigid.motion != before.rigid.motion {
+            if rigid.motion == .Kinematic {
+                driven.append(body)
+                held[body.place].isDriven = true
+            } else if let index = driven.firstIndex(of: body) {
+                driven.swapRemove(at: index)
+            }
+        }
+    }
+
+    // Makes other bodies of what needs them, where the old ones are.
+    fn remake(_ bodied: Query<Bodied>, _ commands: inout CommandBuffer) {
+        for entity in remade {
+            guard let place = bodied.place(of: entity) else {
+                continue
+            }
+
+            let old = bodied.read(PhysicsBody.self, at: place).handle
+            guard holds(old, for: entity) else {
+                continue
+            }
+
+            var body = held[old.place]
+            let state = world.state(of: old)
+            let (position, rotation) = (body.position, body.rotation)
+            body.position = state.position
+            body.rotation = state.rotation
+            body.linear = state.linearVelocity
+            body.angular = state.angularVelocity
+            // As what it was, it is no longer among the driven.
+            held[old.place].rigid.motion = .Static
+            drop(old)
+            guard canBe(body.collider, body.rigid.motion) else {
+                // It is tried again as one that never had a body.
+                refusedCount += 1
+                commands.remove(PhysicsBody.self, from: entity)
+                continue
+            }
+
+            body.handle = world.createBody(Self.description(body))
+            if body.rigid.motion == .Dynamic {
+                (body.position, body.rotation) = (position, rotation)
+            }
+
+            keep(body)
+            bodied.write(PhysicsBody(body.handle), at: place)
+        }
+
+        remade.removeAll(keepingCapacity: true)
+    }
+
+    // ---- What was moved ----
+
+    // Puts bodies where their transforms were put by somebody else.
+    fn follow(_ moved: Query<Moved>, _ parts: Query<MovedPart>, _ placement: Placement, _ smoothed: Query<Smoothed>) {
+        var chunks = moved.chunks()
+        while let chunk = chunks.next() {
+            follow(chunk, placement, smoothed)
+        }
+
+        var others = parts.chunks()
+        while let chunk = others.next() {
+            follow(chunk, placement, smoothed)
+        }
+    }
+
+    fn follow(_ chunk: Chunk, _ placement: Placement, _ smoothed: Query<Smoothed>) {
+        let bodies = chunk.values(PhysicsBody.self)
+        let locals = chunk.values(LocalTransform.self)
+        let entities = chunk.entities
+        let isHung = chunk.signature.contains(Parent.self)
+        for index in 0..<chunk.count {
+            let handle = bodies[index].handle
+            if !holds(handle, for: entities[index]) {
+                continue
+            }
+
+            let place = handle.place
+            let motion = held[place].rigid.motion
+            let local = locals[index]
+            // What a still part's transform says is not where it is.
+            let isWhereItWas = held[place].position == local.position && held[place].rotation == local.rotation
+            if motion == .Kinematic || isWhereItWas && !(isHung && motion == .Static) {
+                continue
+            }
+
+            let there = Placement.world(local, isHung ? placement.above(entities[index]) : none)
+            if motion != .Static || there.0 != held[place].position || there.1 != held[place].rotation {
+                put(handle, there, local, smoothed)
+            }
+        }
+    }
+
+    fn obey(_ told: Query<Told>, _ placement: Placement, _ smoothed: Query<Smoothed>, _ commands: inout CommandBuffer) {
+        var chunks = told.chunks()
+        while let chunk = chunks.next() {
+            let bodies = chunk.values(PhysicsBody.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                commands.remove(PhysicsTeleport.self, from: entity)
+                if holds(bodies[index].handle, for: entity), let local = placement.local(entity) {
+                    put(bodies[index].handle, Placement.world(local, placement.above(entity)), local, smoothed)
+                }
+            }
+        }
+    }
+
+    fn put(_ body: BodyHandle, _ there: (Vector3, Quaternion), _ local: LocalTransform, _ smoothed: Query<Smoothed>) {
+        world.place(body, at: there.0, rotation: there.1)
+        let isFree = held[body.place].rigid.motion == .Dynamic
+        held[body.place].position = isFree ? local.position : there.0
+        held[body.place].rotation = isFree ? local.rotation : there.1
+        if let place = smoothed.place(of: held[body.place].entity) {
+            smoothed.write(PhysicsInterpolation(), at: place)
+        }
+    }
+
+    // Gives bodies the speeds that somebody else wrote. A shove they were given
+    // since is not undone by one nobody wrote.
+    fn push(_ pushed: Query<Pushed>, _ spun: Query<Spun>) {
+        pushed.forEach { body, velocity in
+            let place = body.handle.place
+            if self.isFree(body.handle) && self.held[place].linear != velocity.value {
+                self.held[place].linear = velocity.value
+                self.world.setLinearVelocity(velocity.value, of: body.handle)
+            }
+        }
+
+        spun.forEach { body, velocity in
+            let place = body.handle.place
+            if self.isFree(body.handle) && self.held[place].angular != velocity.value {
+                self.held[place].angular = velocity.value
+                self.world.setAngularVelocity(velocity.value, of: body.handle)
+            }
+        }
+    }
+
+    fn isFree(_ body: BodyHandle) -> Bool => !body.isNothing && body.place < held.count && held[body.place].isThere && held[body.place].handle == body && held[body.place].rigid.motion == .Dynamic
+
+    // Sends the kinematic ones to where they are to be.
+    fn drive(_ placement: Placement, _ seconds: F32) {
+        for body in driven {
+            let last = held[body.place]
+            guard let local = placement.local(last.entity) else {
+                continue
+            }
+
+            let (position, rotation) = Placement.world(local, placement.above(last.entity))
+            let isMoved = position != last.position || rotation != last.rotation
+            // Once more after it arrived, which is what stops it.
+            if isMoved || last.isDriven {
+                world.drive(body, to: position, rotation: rotation, in: seconds)
+                held[body.place].position = position
+                held[body.place].rotation = rotation
+                held[body.place].isDriven = isMoved
+            }
+        }
+    }
+
+    // ---- What came of it ----
+
+    fn write(_ moving: Query<Moving>, _ placement: Placement) {
+        // One that fell asleep moved in the same step.
+        if world.awakeCount == 0 && world.slept.isEmpty {
+            return
+        }
+
+        var chunks = moving.chunks()
+        while let chunk = chunks.next() {
+            let bodies = chunk.values(PhysicsBody.self)
+            asked.removeAll(keepingCapacity: true)
+            for body in bodies {
+                // One that was copied has none of its own.
+                asked.append(world.contains(body.handle) ? body.handle : .nothing)
+            }
+
+            if asked.contains(.nothing) {
+                continue
+            }
+
+            world.read(asked, into: &states)
+            if chunk.signature.contains(Parent.self) {
+                writeHung(chunk.entities, moving, placement)
+            } else {
+                writeLoose(chunk)
+            }
+
+            writeSpeeds(chunk)
+        }
+    }
+
+    fn writeLoose(_ chunk: Chunk) {
+        var isMoved = false
+        for index in 0..<states.count {
+            let place = asked[index].place
+            if held[place].rigid.motion == .Dynamic && (held[place].position != states[index].position || held[place].rotation != states[index].rotation) {
+                isMoved = true
+                break
+            }
+        }
+
+        // A chunk where all lie still isn't marked as changed.
+        if !isMoved {
+            return
+        }
+
+        var locals = chunk.mutableValues(LocalTransform.self)
+        for index in 0..<states.count {
+            let place = asked[index].place
+            if held[place].rigid.motion != .Dynamic {
+                continue
+            }
+
+            let state = states[index]
+            held[place].position = state.position
+            held[place].rotation = state.rotation
+            var local = locals[index]
+            local.position = state.position
+            local.rotation = state.rotation
+            locals[index] = local
+        }
+    }
+
+    // One at a time, as their parents may be in the same chunk.
+    fn writeHung(_ entities: Entity[:], _ moving: Query<Moving>, _ placement: Placement) {
+        for (index, entity) in entities.enumerated() {
+            let body = asked[index].place
+            guard held[body].rigid.motion == .Dynamic, states[index].isAwake || world.slept.contains(asked[index]), let place = moving.place(of: entity) else {
+                continue
+            }
+
+            var local = moving.read(LocalTransform.self, at: place)
+            (local.position, local.rotation) = Placement.local(states[index].position, states[index].rotation, placement.above(entity))
+            held[body].position = local.position
+            held[body].rotation = local.rotation
+            moving.write(local, at: place)
+        }
+    }
+
+    fn writeSpeeds(_ chunk: Chunk) {
+        if chunk.signature.contains(LinearVelocity.self) && isOther({ self.held[$0].linear != $1.linearVelocity }) {
+            var values = chunk.mutableValues(LinearVelocity.self)
+            for index in 0..<states.count {
+                held[asked[index].place].linear = states[index].linearVelocity
+                values[index] = LinearVelocity(states[index].linearVelocity)
+            }
+        }
+
+        if chunk.signature.contains(AngularVelocity.self) && isOther({ self.held[$0].angular != $1.angularVelocity }) {
+            var values = chunk.mutableValues(AngularVelocity.self)
+            for index in 0..<states.count {
+                held[asked[index].place].angular = states[index].angularVelocity
+                values[index] = AngularVelocity(states[index].angularVelocity)
+            }
+        }
+    }
+
+    fn isOther(_ differs: (Int, BodyState) -> Bool) -> Bool {
+        for index in 0..<states.count where differs(asked[index].place, states[index]) {
+            return true
+        }
+
+        return false
+    }
+}

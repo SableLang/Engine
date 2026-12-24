@@ -1,0 +1,404 @@
+module PhysicsSystemTests
+
+import Ecs
+import Engine
+import Physics
+import Physics.Shapes
+import Physics.Systems
+import Sable.Math.Geometry
+import Sable.Testing
+
+let second: F32 = 1.0 / 60
+
+@query(all: [RigidBody.self], changed: [LocalTransform.self])
+struct Written {
+    let local: LocalTransform
+}
+
+@noncopy
+struct Rig {
+    var world: World = World()
+    let system: PhysicsSystem
+
+    init(gravity: Vector3 = Vector3(0, -9.81, 0)) {
+        var settings = PhysicsWorldSettings()
+        settings.gravity = gravity
+        system = PhysicsSystem(PhysicsWorld(settings))
+    }
+
+    var physics: PhysicsWorld => system.world
+    var shapes: PhysicsShapes => system.world.shapes
+
+    mutating fn ground() -> Entity => world.create(LocalTransform(position: Vector3(0, -1, 0)), Collider(try! shapes.box(Vector3(50, 1, 50))))
+
+    mutating fn crate(_ position: Vector3, _ body: RigidBody = RigidBody(), half: F32 = 0.5) -> Entity => world.create(LocalTransform(position: position), Collider(try! shapes.box(half)), body)
+
+    mutating fn run(_ steps: Int = 1) {
+        for _ in 0..<steps {
+            system.apply(in: &world, second)
+        }
+    }
+
+    mutating fn wasWritten(since version: U64) -> Bool {
+        var chunks = world.query(Written.self, since: version).chunks()
+        return chunks.next() != none
+    }
+
+    fn body(_ entity: Entity) -> BodyHandle => world.read(PhysicsBody.self, of: entity).handle
+    fn position(_ entity: Entity) -> Vector3 => world.read(LocalTransform.self, of: entity).position
+
+    mutating fn move(_ entity: Entity, to position: Vector3) {
+        world.modify(LocalTransform.self, of: entity) { $0.position = position }
+    }
+}
+
+fn near(_ value: Vector3, _ other: Vector3, _ by: F32 = 0.001) -> Bool => value.distance(to: other) <= by
+
+// ---- Made and destroyed ----
+
+@test
+fn aColliderAloneStandsStillAndWithARigidBodyItMoves() {
+    var rig = Rig()
+    let ground = rig.ground()
+    let crate = rig.crate(Vector3(0, 5, 0))
+    rig.run()
+    expect(rig.system.bodyCount == 2)
+    expect(rig.physics.motion(of: rig.body(ground)) == .Static)
+    expect(rig.physics.motion(of: rig.body(crate)) == .Dynamic)
+    expect(rig.system.entity(of: rig.body(crate)) == crate)
+    expect(rig.system.entity(of: .nothing).isNull)
+    rig.run(240)
+    expect(near(rig.position(crate), Vector3(0, 0.5, 0), 0.05))
+    expect(rig.position(ground) == Vector3(0, -1, 0))
+}
+
+@test
+fn theBodyGoesWithTheCollider() {
+    var rig = Rig()
+    let crate = rig.crate(.zero)
+    rig.run()
+    let body = rig.body(crate)
+    rig.world.remove(Collider.self, from: crate)
+    rig.run()
+    expect(!rig.world.has(PhysicsBody.self, on: crate))
+    expect(!rig.physics.contains(body) && rig.system.bodyCount == 0)
+    // And is made again with it.
+    rig.world.add(Collider(try! rig.shapes.sphere(1)), to: crate)
+    rig.run()
+    expect(rig.physics.contains(rig.body(crate)))
+}
+
+@test
+fn theBodyGoesWithTheEntity() {
+    var rig = Rig()
+    let crate = rig.crate(.zero)
+    let other = rig.crate(Vector3(5, 0, 0))
+    rig.run()
+    rig.world.destroy(crate)
+    // Another made in the same frame doesn't hide that one is gone.
+    let third = rig.crate(Vector3(9, 0, 0))
+    rig.run()
+    rig.run()
+    expect(rig.physics.bodyCount == 2 && rig.system.bodyCount == 2)
+    expect(rig.physics.contains(rig.body(other)) && rig.physics.contains(rig.body(third)))
+}
+
+@test
+fn aCopyOfAnEntityGetsABodyOfItsOwn() {
+    var rig = Rig(gravity: .zero)
+    let crate = rig.crate(.zero)
+    rig.run(2)
+    let copy = rig.crate(Vector3(5, 0, 0))
+    let body = rig.world.read(PhysicsBody.self, of: crate)
+    rig.world.add(body, to: copy)
+    rig.run(3)
+    expect(rig.system.bodyCount == 2 && rig.body(copy) != rig.body(crate))
+    expect(rig.position(copy) == Vector3(5, 0, 0) && rig.position(crate) == .zero)
+}
+
+@test
+fn whatCannotBeABodyIsLeftAndTriedAgain() {
+    var rig = Rig()
+    let crate = rig.world.create(LocalTransform(), Collider(.nothing), RigidBody())
+    let plane = rig.world.create(LocalTransform(), Collider(try! rig.shapes.plane()), RigidBody())
+    var far = Collider(try! rig.shapes.sphere(1))
+    far.layer = PhysicsLayer(9)
+    let odd = rig.world.create(LocalTransform(), far)
+    rig.run(2)
+    expect(rig.system.refusedCount == 3 && rig.system.bodyCount == 0)
+    let ball = try! rig.shapes.sphere(1)
+    rig.world.modify(Collider.self, of: crate) { $0.shape = ball }
+    rig.world.remove(RigidBody.self, from: plane)
+    rig.world.modify(Collider.self, of: odd) { $0.layer = .first }
+    rig.run()
+    expect(rig.system.refusedCount == 0 && rig.system.bodyCount == 3)
+    // And one that can be no longer is let go of.
+    rig.world.modify(Collider.self, of: crate) { $0.shape = .nothing }
+    rig.run(2)
+    expect(rig.system.refusedCount == 1 && rig.system.bodyCount == 2)
+}
+
+@test
+fn theBodiesGoWithTheSystem() {
+    let physics = PhysicsWorld()
+    let own = physics.createBody(BodyDescription(try! physics.shapes.sphere(1)))
+    var world = World()
+    _ = world.create(LocalTransform(), Collider(try! physics.shapes.sphere(1)))
+    do {
+        let system = PhysicsSystem(physics)
+        system.apply(in: &world, second)
+        expect(physics.bodyCount == 2 && system.entity(of: own).isNull)
+    }
+
+    expect(physics.bodies == [own])
+}
+
+// ---- Changed ----
+
+@test
+fn changingAColliderChangesTheBody() {
+    var rig = Rig()
+    let crate = rig.crate(Vector3(0, 5, 0))
+    rig.run()
+    let body = rig.body(crate)
+    let ball = try! rig.shapes.sphere(1)
+    rig.world.modify(Collider.self, of: crate) { $0.shape = ball }
+    rig.run()
+    expect(rig.body(crate) == body && rig.physics.shape(of: body) == ball)
+    rig.world.modify(Collider.self, of: crate) { $0.isSensor = true }
+    rig.run()
+    expect(!rig.physics.contains(body) && rig.physics.isSensor(rig.body(crate)))
+    expect(rig.system.bodyCount == 1)
+}
+
+@test
+fn changingALayerChangesWhatItMeets() {
+    var settings = PhysicsWorldSettings()
+    settings.layers = PhysicsLayers(["all", "ghosts"])
+    settings.layers.separate("all", "ghosts")
+    let system = PhysicsSystem(PhysicsWorld(settings))
+    var world = World()
+    _ = world.create(LocalTransform(), Collider(try! system.world.shapes.plane()))
+    let crate = world.create(LocalTransform(position: Vector3(0, 0.5, 0)), Collider(try! system.world.shapes.box(0.5)), RigidBody())
+    for _ in 0..<30 {
+        system.apply(in: &world, second)
+    }
+
+    expect(world.read(LocalTransform.self, of: crate).position.y > 0.4)
+    world.modify(Collider.self, of: crate) { $0.layer = PhysicsLayer(1) }
+    world.modify(RigidBody.self, of: crate) { $0.gravityFactor = 2 }
+    for _ in 0..<30 {
+        system.apply(in: &world, second)
+    }
+
+    expect(world.read(LocalTransform.self, of: crate).position.y < 0)
+}
+
+@test
+fn changingTheMassKeepsTheBodyAndItsWayOfMovingDoesNotAlways() {
+    var rig = Rig()
+    let crate = rig.crate(Vector3(0, 5, 0))
+    rig.run()
+    let body = rig.body(crate)
+    let weight = rig.physics.mass(of: body)
+    rig.world.modify(RigidBody.self, of: crate) { $0.mass = 42 }
+    rig.run()
+    expect(rig.body(crate) == body && (rig.physics.mass(of: body) - 42).abs() < 0.01)
+    rig.world.modify(RigidBody.self, of: crate) { $0.mass = 0 }
+    rig.run()
+    expect((rig.physics.mass(of: body) - weight).abs() < 0.01)
+
+    rig.world.modify(RigidBody.self, of: crate) { $0.motion = .Kinematic }
+    rig.run()
+    expect(rig.body(crate) == body && rig.physics.motion(of: body) == .Kinematic)
+    let held = rig.position(crate)
+    rig.run(10)
+    expect(rig.position(crate) == held)
+    rig.world.modify(RigidBody.self, of: crate) { $0.motion = .Dynamic }
+    rig.run(10)
+    expect(rig.position(crate).y < held.y)
+
+    let before = rig.position(crate)
+    rig.world.remove(RigidBody.self, from: crate)
+    rig.run()
+    expect(rig.physics.motion(of: rig.body(crate)) == .Static)
+    expect(near(rig.position(crate), before) && rig.system.bodyCount == 1)
+}
+
+// ---- Moved ----
+
+@test
+fn speedsGoBothWays() {
+    var rig = Rig(gravity: .zero)
+    let crate = rig.crate(.zero)
+    rig.world.add(LinearVelocity(Vector3(2, 0, 0)), to: crate)
+    rig.world.add(AngularVelocity(Vector3(0, 1, 0)), to: crate)
+    rig.run(60)
+    expect(near(rig.position(crate), Vector3(2, 0, 0), 0.01))
+    rig.world.set(LinearVelocity(Vector3(-2, 0, 0)), on: crate)
+    rig.world.set(AngularVelocity(), on: crate)
+    rig.run(60)
+    expect(near(rig.position(crate), .zero, 0.05))
+    expect(rig.physics.angularVelocity(of: rig.body(crate)) == .zero)
+    // A shove isn't undone by the component, but shows in it.
+    rig.physics.applyImpulse(Vector3(0, rig.physics.mass(of: rig.body(crate)) * 5, 0), to: rig.body(crate))
+    rig.run()
+    expect((rig.world.read(LinearVelocity.self, of: crate).value.y - 5).abs() < 0.01)
+}
+
+@test
+fn writingATransformPutsTheBodyThere() {
+    var rig = Rig(gravity: .zero)
+    let crate = rig.crate(.zero)
+    let wall = rig.world.create(LocalTransform(position: Vector3(0, 0, 9)), Collider(try! rig.shapes.box(1)))
+    rig.world.add(LinearVelocity(Vector3(1, 0, 0)), to: crate)
+    rig.run(5)
+    rig.move(crate, to: Vector3(100, 0, 0))
+    rig.move(wall, to: Vector3(0, 20, 0))
+    rig.run()
+    // It keeps its speed.
+    expect(near(rig.position(crate), Vector3(100 + second, 0, 0)))
+    expect(rig.physics.position(of: rig.body(wall)) == Vector3(0, 20, 0))
+    // One that sleeps too.
+    rig.physics.sleep(rig.body(crate))
+    rig.run()
+    rig.move(crate, to: Vector3(-50, 0, 0))
+    rig.run()
+    expect(near(rig.physics.position(of: rig.body(crate)), Vector3(-50, 0, 0), 0.1))
+}
+
+@test
+fn aKinematicBodyIsDrivenAndTakesAlongWhatIsOnIt() {
+    var rig = Rig()
+    let lift = rig.world.create(LocalTransform(), Collider(try! rig.shapes.box(Vector3(2, 0.5, 2))), RigidBody(.Kinematic))
+    let crate = rig.crate(Vector3(0, 1, 0))
+    rig.run(30)
+    for index in 1...60 {
+        rig.move(lift, to: Vector3(index as F32 * 0.02, 0, 0))
+        rig.run()
+    }
+
+    expect(near(rig.physics.position(of: rig.body(lift)), Vector3(1.2, 0, 0)))
+    expect(rig.position(crate).x > 0.8)
+    // It stops where it was sent.
+    rig.run(10)
+    expect(near(rig.physics.position(of: rig.body(lift)), Vector3(1.2, 0, 0)))
+    expect(rig.physics.linearVelocity(of: rig.body(lift)) == .zero)
+}
+
+@test
+fn aTeleportedOneArrivesWithNoSpeed() {
+    var rig = Rig(gravity: .zero)
+    let door = rig.crate(.zero, RigidBody(.Kinematic))
+    let crate = rig.crate(Vector3(5, 0, 0))
+    rig.run()
+    rig.world.add(PhysicsTeleport(), to: door)
+    rig.move(door, to: Vector3(10, 0, 0))
+    rig.run()
+    expect(rig.physics.position(of: rig.body(door)) == Vector3(10, 0, 0))
+    expect(rig.physics.linearVelocity(of: rig.body(door)) == .zero)
+    expect(!rig.world.has(PhysicsTeleport.self, on: door))
+    expect(rig.position(crate) == Vector3(5, 0, 0))
+}
+
+@test
+fn aSleepingCrateIsNotWritten() {
+    var rig = Rig()
+    _ = rig.ground()
+    _ = rig.crate(Vector3(0, 0.5, 0))
+    rig.run(300)
+    expect(rig.physics.awakeCount == 0)
+    let version = rig.world.version
+    rig.run(3)
+    expect(!rig.wasWritten(since: version))
+}
+
+// ---- Below others ----
+
+@test
+fn aPartIsWhereItsParentHasIt() {
+    var rig = Rig(gravity: .zero)
+    let house = Hierarchy.createTransform(LocalTransform(position: Vector3(10, 0, 0), rotation: Quaternion(axis: .up, angle: F32.pi / 2)), in: &rig.world)
+    let wall = rig.world.create(LocalTransform(position: Vector3(0, 0, 2)), Collider(try! rig.shapes.box(1)))
+    let crate = rig.crate(Vector3(0, 5, 0))
+    let door = rig.crate(Vector3(0, 0, -3), RigidBody(.Kinematic))
+    for part in [wall, crate, door] {
+        rig.world.add(WorldTransform(.identity), to: part)
+        Hierarchy.setParent(of: part, to: house, in: &rig.world)
+    }
+
+    let transforms = TransformSystem()
+    transforms.resolve(in: &rig.world)
+    rig.run()
+    expect(near(rig.physics.position(of: rig.body(wall)), Vector3(12, 0, 0)))
+    expect(near(rig.physics.position(of: rig.body(crate)), Vector3(10, 5, 0)))
+    expect(near(rig.physics.position(of: rig.body(door)), Vector3(7, 0, 0)))
+
+    // What moves by itself is written as its parent sees it.
+    rig.physics.setLinearVelocity(Vector3(1, 0, 0), of: rig.body(crate))
+    rig.run(60)
+    expect(near(rig.position(crate), Vector3(0, 5, 1), 0.02))
+
+    // And the still parts go with the house.
+    rig.move(house, to: Vector3(20, 0, 0))
+    transforms.resolve(in: &rig.world)
+    rig.run(2)
+    expect(near(rig.physics.position(of: rig.body(wall)), Vector3(22, 0, 0)))
+    expect(near(rig.physics.position(of: rig.body(door)), Vector3(17, 0, 0)))
+}
+
+// ---- What touches what ----
+
+@test
+fn whatTouchesWhatIsToldByItsEntities() {
+    var rig = Rig(gravity: .zero)
+    let gate = rig.world.create(LocalTransform(), Collider(try! rig.shapes.box(1), isSensor: true))
+    let wall = rig.world.create(LocalTransform(position: Vector3(6, 0, 0)), Collider(try! rig.shapes.box(Vector3(0.5, 5, 5))))
+    let mover = rig.crate(Vector3(-5, 0, 0), half: 0.25)
+    rig.world.add(LinearVelocity(Vector3(8, 0, 0)), to: mover)
+    var phases: ContactPhase[] = []
+    var isStopped = false
+    for _ in 0..<300 {
+        rig.run()
+        for trigger in rig.physics.triggers {
+            expect(rig.system.entity(of: trigger.sensor) == gate && rig.system.entity(of: trigger.other) == mover)
+            phases.append(trigger.phase)
+        }
+
+        for contact in rig.physics.contacts where contact.phase == .Began {
+            isStopped = isStopped || rig.system.entity(of: contact.other(than: rig.body(mover))) == wall
+        }
+    }
+
+    expect(phases == [.Began, .Ended] && isStopped)
+}
+
+@test
+fn whatWasDestroyedInASensorIsStillKnown() {
+    var rig = Rig(gravity: .zero)
+    _ = rig.world.create(LocalTransform(), Collider(try! rig.shapes.box(1), isSensor: true))
+    let crate = rig.crate(.zero)
+    rig.run(2)
+    rig.world.destroy(crate)
+    rig.run()
+    require(rig.physics.triggers.count == 1)
+    expect(rig.physics.triggers[0].phase == .Ended)
+    expect(rig.system.entity(of: rig.physics.triggers[0].other) == crate)
+}
+
+@test
+fn aStepDoneAgainComesToTheSame() {
+    fn run() -> Vector3 {
+        var rig = Rig()
+        _ = rig.ground()
+        var last: Entity = .null
+        for index in 0..<10 {
+            last = rig.crate(Vector3(index as F32 * 0.1, 1 + index as F32 * 1.1, 0))
+        }
+
+        rig.run(200)
+        return rig.position(last)
+    }
+
+    expect(run() == run())
+}
