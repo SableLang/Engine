@@ -1,0 +1,183 @@
+module GlobalIllumination.Frame
+
+import GlobalIllumination.Probes
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Shaders
+
+/// Has probes on what the screen shows look about themselves, and gives each
+/// pixel the light of those near it (`ScreenProbeAsset`).
+///
+/// Its rays go through what is in the slots `distanceField`, `surfaceCache` and
+/// `irradiance` of the renderer. It goes after the main pass, and after the
+/// pyramid of the nearest depths if there is one.
+public final class ScreenProbeRenderer: SceneRenderer {
+    let resources: RenderResources
+
+    public let asset: ScreenProbeAsset
+    public let view: RenderView
+    public let lighting: SceneLighting
+
+    /// Whether rays go elsewhere within their texels in each frame, so that
+    /// probes that keep what they had see more over time.
+    public var isShifting: Bool = true
+
+    let screen: ScreenBinding
+    let trace: ComputeRenderer
+    let resolve: ComputeRenderer
+    let filter: ComputeRenderer
+    let upsample: FullScreenRenderer
+
+    let light: HistoryTextures
+    let surfaces: HistoryTextures
+
+    // What the camera was in the last frame, and how many there were.
+    var before: Matrix4x4 = .identity
+    var turn: Int = 0
+
+    public init(_ resources: RenderResources, _ asset: ScreenProbeAsset, _ view: RenderView, _ lighting: SceneLighting) {
+        self.resources = resources
+        self.asset = asset
+        self.view = view
+        self.lighting = lighting
+        trace = ComputeRenderer(resources, "ScreenProbeTrace")
+        resolve = ComputeRenderer(resources, "ScreenProbeResolve")
+        filter = ComputeRenderer(resources, "ScreenProbeFilter")
+        upsample = FullScreenRenderer(resources, "ScreenProbeUpsample")
+        screen = ScreenBinding(trace, depth: asset.depth, normals: asset.normals, colour: asset.colour)
+        light = HistoryTextures(resources.device)
+        surfaces = HistoryTextures(resources.device)
+        super.init()
+        upsample.colourTargets = [asset.output]
+    }
+
+    override fn unnamed() -> String => "The probes on the screen"
+
+    /// Whether the last frame left something for this one.
+    public var hasHistory: Bool => light.hasHistory
+
+    /// Forgets what the probes saw.
+    public fn reset() {
+        light.reset()
+        surfaces.reset()
+    }
+
+    fn own(_ name: String) -> String => "\(description()).\(name)"
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        guard let camera = view.camera, let inverse = camera.viewProjection.inverted() else {
+            throw .BadNode(node: description(), kind: "ScreenProbes", reason: "the view '\(view.name)' has no camera")
+        }
+
+        if !resources.device.features.hasCompute {
+            degraded = "the device runs no compute"
+            return
+        }
+
+        let size = try frame.textureSize(asset.depth, for: self)
+        let layout = ScreenProbeLayout(size, tileSize: I32(asset.tileSize))
+        try makeTextures(frame, layout)
+        if trace.name.isEmpty {
+            nameNodes()
+        }
+
+        screen.set(camera, inverse, size, asset.screen, resources)
+        set(layout, inverse)
+        let nodes: SceneRenderer[] = [trace, resolve, filter, upsample]
+        for node in nodes where node.isEnabled {
+            try node.build(compositor, frame)
+            degraded = degraded ?? node.degraded
+        }
+
+        light.hasHistory = degraded == none
+        before = camera.viewProjection
+        turn += 1
+    }
+
+    // Three colours beside each other, and a place and where it looks.
+    fn makeTextures(_ frame: CompositorFrame, _ layout: ScreenProbeLayout) throws(FrameError) {
+        let usage = TextureUsage.Storage | .Sampled
+        try frame.make(own("Atlas"), layout.atlasSize, .Rgba16Float, usage, for: self)
+        try frame.make(own("Filtered"), Int2(layout.grid.x * 3, layout.grid.y), .Rgba32Float, usage, for: self)
+        for (history, name, parts) in [(light, "Light", 3), (surfaces, "Surfaces", 2)] {
+            let wanted = TextureDescription(format: .Rgba32Float, width: Int(layout.grid.x) * parts, height: Int(layout.grid.y), usage: usage | .CopySource, name: own(name))
+            try history.begin(frame, wanted, output: own(name), history: own("\(name).Before"), for: self)
+        }
+    }
+
+    // The nodes are named after this one, which has its name by now.
+    fn nameNodes() {
+        let nodes: SceneRenderer[] = [trace, resolve, filter, upsample]
+        for (node, name) in zip(nodes, ["Trace", "Resolve", "Filter", "Upsample"]) {
+            node.name = own(name)
+        }
+
+        trace.writes = [own("Atlas")]
+        trace.descriptors.bindings.append(ResourceBinding("atlas", .Resource(name: own("Atlas"))))
+        bind(resolve, [
+            ("depthBuffer", asset.depth), ("normalBuffer", asset.normals), ("atlas", own("Atlas")), ("lightHistory", own("Light.Before")), ("surfaceHistory", own("Surfaces.Before")),
+        ], [("light", own("Light")), ("surfaces", own("Surfaces"))])
+        bind(filter, [("light", own("Light")), ("surfaces", own("Surfaces"))], [("filtered", own("Filtered"))])
+        upsample.read("light", own(asset.filter > 0 ? "Filtered" : "Light"))
+        upsample.read("surfaces", own("Surfaces"))
+        upsample.read("depthBuffer", asset.depth)
+        upsample.read("normalBuffer", asset.normals)
+    }
+
+    fn bind(_ node: ComputeRenderer, _ reads: (String, String)[], _ writes: (String, String)[]) {
+        node.reads = reads.map { $0.1 }
+        node.writes = writes.map { $0.1 }
+        node.descriptors.bindings = reads.map { ResourceBinding($0.0, .Resource(name: $0.1)) }
+        node.descriptors.bindings.append(contentsOf: writes.map { ResourceBinding($0.0, .Resource(name: $0.1)) })
+    }
+
+    fn set(_ layout: ScreenProbeLayout, _ inverse: Matrix4x4) {
+        trace.groups = Int3(layout.grid.x, layout.grid.y, 1)
+        let across = (layout.grid + Int2(7, 7)) / 8
+        let groups = Int3(across.x, across.y, 1)
+        resolve.groups = groups
+        filter.groups = groups
+        filter.isEnabled = asset.filter > 0
+        for (shader, parameters) in [
+            (trace.shaderName, trace.parameters), (resolve.shaderName, resolve.parameters), (filter.shaderName, filter.parameters), (upsample.shaderName, upsample.parameters),
+        ] {
+            parameters.set(ParameterKey("\(shader).grid.size"), layout.size)
+            parameters.set(ParameterKey("\(shader).grid.count"), layout.grid)
+            parameters.set(ParameterKey("\(shader).grid.tileSize"), layout.tileSize)
+        }
+
+        // By two ratios whose multiples are never close to each other.
+        let step = F32(turn % 1024)
+        let shift = isShifting && asset.maxFrames > 1 ? Vector2(fraction(0.5 + step * 0.754878), fraction(0.5 + step * 0.569840)) : Vector2(0.5, 0.5)
+        TraceKeys(trace.shaderName).set(trace.parameters, asset.rays)
+        SkyKeys(trace.shaderName).set(trace.parameters, lighting)
+        trace.parameters.set(ProbeKeys.traceShift, shift)
+        resolve.parameters.set(ProbeKeys.resolveShift, shift)
+        resolve.parameters.set(ProbeKeys.resolveInverse, inverse)
+        resolve.parameters.set(ProbeKeys.previousViewProjection, before)
+        resolve.parameters.set(ProbeKeys.maxFrames, light.hasHistory ? F32(asset.maxFrames) : 1)
+        resolve.parameters.set(ProbeKeys.resolveTolerance, asset.tolerance)
+        filter.parameters.set(ProbeKeys.strength, asset.filter)
+        filter.parameters.set(ProbeKeys.filterTolerance, asset.tolerance)
+        upsample.parameters.set(ProbeKeys.upsampleInverse, inverse)
+        upsample.parameters.set(ProbeKeys.upsampleTolerance, asset.tolerance)
+    }
+
+    fn fraction(_ number: F32) -> F32 => number - number.floor()
+}
+
+enum ProbeKeys {
+    static let traceShift: ParameterKey<Vector2> = ParameterKey("ScreenProbeTrace.shift")
+    static let resolveShift: ParameterKey<Vector2> = ParameterKey("ScreenProbeResolve.shift")
+    static let resolveInverse: ParameterKey<Matrix4x4> = ParameterKey("ScreenProbeResolve.inverseViewProjection")
+    static let previousViewProjection: ParameterKey<Matrix4x4> = ParameterKey("ScreenProbeResolve.previousViewProjection")
+    static let maxFrames: ParameterKey<F32> = ParameterKey("ScreenProbeResolve.maxFrames")
+    static let resolveTolerance: ParameterKey<F32> = ParameterKey("ScreenProbeResolve.tolerance")
+    static let strength: ParameterKey<F32> = ParameterKey("ScreenProbeFilter.strength")
+    static let filterTolerance: ParameterKey<F32> = ParameterKey("ScreenProbeFilter.tolerance")
+    static let upsampleInverse: ParameterKey<Matrix4x4> = ParameterKey("ScreenProbeUpsample.inverseViewProjection")
+    static let upsampleTolerance: ParameterKey<F32> = ParameterKey("ScreenProbeUpsample.tolerance")
+}

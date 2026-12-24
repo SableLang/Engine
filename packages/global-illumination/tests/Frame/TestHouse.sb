@@ -1,0 +1,340 @@
+module TestHouse
+
+import DistanceFields
+import DistanceFields.Frame
+import Geometry.DistanceFields
+import Geometry.Testing
+import GlobalIllumination.Frame
+import GlobalIllumination.Surfaces
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+import TestShaders
+import Textures.Environment
+
+// Boxes with a colour each, that are drawn, that rays meet, and that keep light,
+// and frames of them by a document.
+public final class TestHouse {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+    public let lighting: SceneLighting = SceneLighting()
+    public let distances: DistanceFieldScene = DistanceFieldScene()
+    public let cards: SurfaceCacheScene = SurfaceCacheScene()
+    public let view: RenderView = RenderView("Camera")
+    public let builder: CompositorBuilder
+    public let compositor: GraphicsCompositor
+
+    let setup: RenderSetup
+    let graph: RenderGraph
+    let meshes: MeshRenderFeature
+    let materials: MaterialRenderFeature
+    let transforms: TransformRenderFeature
+
+    public static const side = 32
+
+    // How far each ray may go, and when it has met something: as those of the
+    // host by default, but from further off.
+    public static const rays = "{maxDistance: 30, maxSteps: 128, surfaceThreshold: 0.01, bias: 0.05}"
+
+    public static const field = "{kind: distance-fields/Field, name: Field, view: Camera, resolution: 48, finestExtent: 4}"
+
+    // What rays see, which has no light on surfaces.
+    public static const seen = "\(field), {kind: distance-fields/Probes, name: Probes}, {kind: global-illumination/Surfaces, name: Surfaces, stage: SurfaceCards, atlasSize: 0}"
+
+    public static fn surfaces(_ more: String = "") -> String => "{kind: global-illumination/Surfaces, name: Surfaces, stage: SurfaceCards, atlasSize: 128, rays: \(rays)\(more)}"
+
+    // What a document of these nodes says.
+    public static fn document(_ nodes: String[], textures: String = "") -> String {
+        return """
+            stages:
+              - {name: Opaque, draws: [Opaque], cull: None}
+              - {name: SurfaceCards, draws: [Opaque], cull: None, shader: SurfaceCardCapture, composesMaterials: true}
+            resources: [\(textures)]
+            game:
+              kind: Sequence
+              children: [\(nodes.joined(separator: ", "))]
+            """
+    }
+
+    public init(
+        _ document: String, on device: any GraphicsDevice = NullDevice(NullDeviceOptions(record: true)), hasShaders: Bool = true, screenProbes: Bool = true, reflections: Bool = true, hasCache: Bool = true
+    ) throws {
+        self.device = device
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        if hasShaders {
+            resources.effects.add(ShaderSources())
+        }
+
+        setup = try RenderSetup(device, [
+            LightsPackage(lighting), DistanceFieldsPackage(distances, lighting),
+            GlobalIlluminationPackage(lighting, surfaces: hasCache ? cards : none, screenProbes: screenProbes, reflections: reflections),
+        ], threads: 1)
+        meshes = setup.system.add(MeshRenderFeature(resources))
+        materials = MaterialRenderFeature(resources)
+        transforms = TransformRenderFeature(resources)
+        meshes.add(materials)
+        meshes.add(transforms)
+        transforms.enableRecords(PermutationKey("ForwardPlus.UseTransformRecords", default: false), materials)
+        builder = CompositorBuilder(setup, resources)
+        builder.views["Camera"] = view
+        view.camera = RenderCamera(position: Vector3(0, 3, 5), forward: Vector3(0, -0.5, -1).normalized(), aspectRatio: 1)
+        compositor = try builder.build(try GraphicsCompositorAsset.parse(document))
+        compositor.frameSize = Int2(repeating: I32(TestHouse.side))
+        graph = RenderGraph(device)
+    }
+
+    /// Adds a box, and gives the number its cards are known by.
+    @discardable
+    public fn add(_ centre: Vector3, half: Vector3, _ colour: Vector3, emissive: F32 = 0, texelsPerMetre: F32 = 8) throws -> Int {
+        let mesh = DistanceFieldShapes.box(half: half)
+        let baked = try MeshDistanceFieldBaker.bake(vertices: mesh.vertices, indices: mesh.indices, settings: DistanceFieldBuildSettings(resolution: 24))
+        _ = distances.add(DistanceFieldInstance(baked, position: centre))
+        var corners: SurfaceVertex[] = []
+        for axis in 0..<3 {
+            for sign in [-1, 1] as F32[] {
+                var normal = Vector3.zero
+                normal[axis] = sign
+                var (across, along) = (Vector3.zero, Vector3.zero)
+                across[(axis + 1) % 3] = 1
+                along[(axis + 2) % 3] = 1
+                for (x, y) in [(-1, -1), (1, -1), (1, 1), (-1, -1), (1, 1), (-1, 1)] as (F32, F32)[] {
+                    corners.append(SurfaceVertex(position: (normal + across * x + along * y) * half, normal: normal, tangent: Vector4(across.x, across.y, across.z, 1), texCoord: .zero))
+                }
+            }
+        }
+
+        let bytes = corners[0...].bytes
+        let buffer = try device.createBuffer(BufferDescription(size: bytes.count, usage: .Vertex, access: .HostUpload, name: "Box"))
+        try device.write(buffer, offset: 0, bytes)
+        let id = setup.system.objects.add(RenderObject(BoundingSphere(centre, half.length), stages: setup.system.stages(for: .Opaque), featureIndex: meshes.index))
+        meshes.draws[id.index] = MeshDraw(vertexBuffer: buffer, count: corners.count)
+        let features: (any MaterialFeature)[] = [MetalRoughnessFeature(baseColor: colour, roughness: 1), EmissiveFeature(intensity: emissive)]
+        materials.assign(id, MaterialCompiler.compile(MaterialDescriptor(features), indexesTextures: false).material!)
+        transforms.world[id.index] = Matrix4x4(translation: centre)
+        return cards.add([CubeFace.PositiveX, .NegativeX, .PositiveY, .NegativeY, .PositiveZ, .NegativeZ].map { facing in
+            card(facing, centre, half, texelsPerMetre)
+        })
+    }
+
+    // One for a side, a little larger than it.
+    fn card(_ facing: CubeFace, _ centre: Vector3, _ half: Vector3, _ texelsPerMetre: F32) -> SurfaceCard {
+        let depth = (facing as Int) / 2
+        let (across, along) = (half[(depth + 1) % 3], half[(depth + 2) % 3])
+        var size = half + Vector3(repeating: 0.05)
+        size[depth] = 0.1
+        return SurfaceCard(
+            facing, centre: centre + facing.forward * half[depth], halfSize: size,
+            resolution: Int2(I32((2 * across * texelsPerMetre).max(other: 1)), I32((2 * along * texelsPerMetre).max(other: 1))))
+    }
+
+    /// A floor whose top is at 0, and a box on it.
+    public fn furnish() throws {
+        try add(Vector3(0, -0.5, 0), half: Vector3(3, 0.5, 3), Vector3(0.8, 0.6, 0.4))
+        try add(Vector3(0.5, 0.75, 0), half: Vector3(0.75, 0.75, 0.75), Vector3(0.2, 0.7, 0.3))
+    }
+
+    /// Has the sun there, with this light.
+    public fn shine(from way: Vector3, _ light: Vector3) {
+        var sun = RenderLight(.Directional)
+        sun.direction = way.normalized() * -1
+        sun.colour = light
+        lighting.lights.lights = [sun]
+    }
+
+    /// Has a sky of this light, whose picture is of one colour.
+    public fn setSky(_ light: SphericalHarmonicsL2, mirrored: Vector3 = .zero) throws {
+        lighting.environment = try EnvironmentLight(device, CubeImage(size: 1, mirrored), samples: 1)
+        lighting.environment!.irradiance = light
+    }
+
+    /// The recorder then knows of this frame alone.
+    public fn submit(_ body: (any CommandList) throws -> Void) throws {
+        (device as? NullDevice)?.recorder?.clear()
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    public fn draw(_ frames: Int = 1) throws {
+        for _ in 0..<frames {
+            try submit { commands in
+                graph.reset()
+                compositor.collect()
+                let frame = try compositor.build(graph)
+                try frame.execute(commands)
+            }
+        }
+    }
+
+    public fn node<N: SceneRenderer>(_ name: String, _ type: N.Type) -> N => builder.node(name, type)!
+
+    public fn count(_ kind: RecordedCommandKind) -> Int => (device as! NullDevice).recorder!.ofKind(kind).count
+
+    public var degradations: String => compositor.degradations.map { "\($0.node): \($0.reason)" }.joined(separator: "; ")
+
+    // ---- Pictures --------------------------------------------------------
+
+    /// A picture that nodes read, or that they write and that is then copied.
+    public fn picture(_ name: String, _ pixel: ((Int, Int) -> Vector4)? = none, isStored: Bool = false) throws {
+        let side = TestHouse.side
+        let description = TextureDescription(
+            format: isStored ? .Rgba16Float : .Rgba32Float, width: side, height: side,
+            usage: isStored ? [.Storage, .Sampled, .CopySource] : [.ColourTarget, .Sampled, .CopySource, .CopyDestination], name: name)
+        let texture = try device.createTexture(description)
+        var made = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+        if let pixel {
+            let pixels = (0..<side * side).map { pixel($0 % side, $0 / side) }
+            let upload = try device.createBuffer(BufferDescription(size: pixels.count * 16, usage: .CopySource, access: .HostUpload, name: "Pixels"))
+            try device.write(upload, offset: 0, pixels[0...].bytes)
+            try submit { commands in
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .CopyDestination)]))
+                commands.copyBufferToTexture(upload, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(I32(side), I32(side), 1))
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .ShaderRead)]))
+            }
+
+            device.destroy(upload)
+            made.entry = .ShaderRead
+            made.exit = .ShaderRead
+        }
+
+        compositor.imports[name] = made
+    }
+
+    /// The first thing before the camera at each pixel, by rays through the
+    /// boxes: the pictures "Depth" and "Normals", with `roughness` in the alpha,
+    /// and "Colour", which is black.
+    @discardable
+    public fn see(roughness: F32 = 0) throws -> (depth: F32[], normals: Vector4[]) {
+        let camera = view.camera!
+        let inverse = camera.viewProjection.inverted()!
+        var depth: F32[] = []
+        var normals: Vector4[] = []
+        let side = TestHouse.side
+        for index in 0..<side * side {
+            let (u, v) = ((F32(index % side) + 0.5) / F32(side) * 2 - 1, 1 - (F32(index / side) + 0.5) / F32(side) * 2)
+            let near = inverse.transformPosition(Vector3(u, v, 1))
+            let way = (inverse.transformPosition(Vector3(u, v, 0.01)) - near).normalized()
+            if let (point, normal) = first(near, way) {
+                depth.append(camera.viewProjection.transformPosition(point).z)
+                normals.append(Vector4(normal.x, normal.y, normal.z, roughness))
+            } else {
+                depth.append(0)
+                normals.append(.zero)
+            }
+        }
+
+        try picture("Depth") { x, y in Vector4(depth[x + y * side], 0, 0, 0) }
+        try picture("Normals") { x, y in normals[x + y * side] }
+        try picture("Colour") { _, _ in .zero }
+        return (depth: depth, normals: normals)
+    }
+
+    fn first(_ from: Vector3, _ way: Vector3) -> (Vector3, Vector3)? {
+        var best: (F32, Vector3)? = none
+        for instance in distances.instances {
+            let box = instance.bounds
+            var (enter, leave, axis) = (-F32.infinity, F32.infinity, 0)
+            for one in 0..<3 {
+                let (a, b) = ((box.minimum[one] - from[one]) / way[one], (box.maximum[one] - from[one]) / way[one])
+                if a.min(other: b) > enter {
+                    (enter, axis) = (a.min(other: b), one)
+                }
+
+                leave = leave.min(other: a.max(other: b))
+            }
+
+            if enter > 0 && enter < leave && enter < (best?.0 ?? .infinity) {
+                var normal = Vector3.zero
+                normal[axis] = way[axis] > 0 ? -1 : 1
+                best = (enter, normal)
+            }
+        }
+
+        return best.map { (from + way * $0.0, $0.1) }
+    }
+
+    public fn pixels(_ name: String) throws -> Vector4[] {
+        let one = compositor.imports[name]!
+        return try read(one.texture, Int2(repeating: I32(TestHouse.side)), one.description.format, one.exit)
+    }
+
+    /// The texels of a texture, of a few formats.
+    public fn read(_ texture: TextureHandle, _ size: Int2, _ format: PixelFormat, _ state: ResourceState) throws -> Vector4[] {
+        let layout = format.copyLayout(width: Int(size.x), height: Int(size.y), depth: 1)
+        let buffer = try device.createBuffer(BufferDescription(size: layout.rowPitch * layout.rowsPerImage, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try submit { commands in
+            if state != .CopySource {
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: state, after: .CopySource)]))
+            }
+
+            commands.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(size.x, size.y, 1), to: buffer, destinationOffset: 0)
+            if state != .CopySource {
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopySource, after: state)]))
+            }
+        }
+
+        var bytes = U8[](repeating: 0, count: layout.rowPitch * layout.rowsPerImage)
+        try device.read(buffer, offset: 0, into: &bytes[0...])
+        device.destroy(buffer)
+        return (0..<Int(size.x) * Int(size.y)).map { index in
+            TestHouse.texel(bytes[0...], index / Int(size.x) * layout.rowPitch + index % Int(size.x) * layout.blockSize, format)
+        }
+    }
+
+    static fn texel(_ bytes: U8[:], _ at: Int, _ format: PixelFormat) -> Vector4 {
+        fn half(_ index: Int) -> F32 => bytes.readF16(at: at + index * 2, endian: .Little) as F32
+        fn single(_ index: Int) -> F32 => bytes.readF32(at: at + index * 4, endian: .Little)
+        return match format {
+            case .Rgba16Float  => Vector4(half(0), half(1), half(2), half(3))
+            case .Rgba32Float  => Vector4(single(0), single(1), single(2), single(3))
+            case .Depth32Float => Vector4(single(0), 0, 0, 0)
+            case .Rgba8UNorm   => Vector4(F32(bytes[at]), F32(bytes[at + 1]), F32(bytes[at + 2]), F32(bytes[at + 3])) / 255
+            case .Rgb10A2UNorm => Vector4(F32(bytes.readU32(at: at, endian: .Little) & 1023), F32(bytes.readU32(at: at, endian: .Little) >> 10 & 1023), F32(bytes.readU32(at: at, endian: .Little) >> 20 & 1023), 0) / 1023
+            default            => fatalError("no test reads \(format)")
+        }
+    }
+
+    // ---- As the host has it ----------------------------------------------
+
+    /// The field that the device goes through.
+    public var distanceField: GlobalDistanceField => node("Field", GlobalDistanceFieldRenderer.self).field
+
+    /// The cache of the host with what the device has on its cards, and no light;
+    /// and what the device has of light, by card and texel.
+    public fn copy() throws -> (cache: SurfaceCache, light: (Int, Int2) -> Vector4) {
+        let node = node("Surfaces", SurfaceCacheRenderer.self)
+        let size = node.texture.size
+        let (depths, normals, albedos, seen) = (
+            try read(node.texture.depthTexture, size, .Depth32Float, .ShaderRead), try read(node.texture.normalTexture, size, .Rgb10A2UNorm, .ShaderRead),
+            try read(node.texture.albedoTexture, size, .Rgba8UNorm, .ShaderRead), try read(node.texture.seenTexture, size, .Rgba16Float, .ShaderRead),
+        )
+        let cache = SurfaceCache(size, depthTolerance: 0.1)
+        var origins: Int2[] = []
+        for (card, origin) in node.placed {
+            let id = cache.add(card)!
+            origins.append(origin)
+            for texel in SurfaceCache.texels(of: card) {
+                let at = Int(origin.y + texel.y) * Int(size.x) + Int(origin.x + texel.x)
+                if depths[at].x > 0 {
+                    let normal = (normals[at].xyz * 2 - .one).normalized()
+                    cache.setSurface(id, texel, SurfaceTexel(albedo: albedos[at].xyz, normal: normal, depth: (1 - depths[at].x) * 2 * card.halfSize[card.axes.depth]))
+                }
+            }
+        }
+
+        return (cache: cache, light: { id, texel in seen[Int(origins[id].y + texel.y) * Int(size.x) + Int(origins[id].x + texel.x)] })
+    }
+}

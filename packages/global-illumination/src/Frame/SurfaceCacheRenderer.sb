@@ -1,0 +1,210 @@
+module GlobalIllumination.Frame
+
+import GlobalIllumination.Surfaces
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Rendering.Meshes
+import Sable.Collections
+import Sable.Math.Geometry
+import Shaders
+
+/// Keeps how the surfaces of a scene are lit, for rays that meet one
+/// (`SurfaceCacheAsset`): draws a few of its cards each frame, with the materials
+/// that are there, and lights some of their texels.
+///
+/// What stands still is drawn, and what moves is not: it would stay where it
+/// was. Rays that meet something with no card find no light on it.
+public final class SurfaceCacheRenderer: SceneRenderer {
+    let resources: RenderResources
+    let stage: RenderStage
+
+    public let asset: SurfaceCacheAsset
+    public let scene: SurfaceCacheScene
+    public let lighting: SceneLighting
+
+    public let texture: SurfaceCacheTexture
+
+    /// How many cards the last frame drew, and how many tiles it lit.
+    public private(set) var drawnCount: Int = 0
+    public private(set) var litTileCount: Int = 0
+
+    let fill: SurfaceCacheFill
+    var places: SurfaceCardPlaces
+    var version: Int = -1
+    var published: Int = 0
+
+    // The tiles of all cards that rays find, and whose turn it is.
+    var tiles: SurfaceTile[] = []
+    var cursor: Int = 0
+
+    // The cards of this frame, and a view for each, which are kept.
+    var drawing: Int[] = []
+    var views: RenderView[] = []
+
+    // The cards with something on them whose shader was not there yet, and how
+    // many shaders there were.
+    var unsure: Set<Int> = Set()
+    var effectCount: Int = 0
+
+    public init(_ resources: RenderResources, _ asset: SurfaceCacheAsset, _ stage: RenderStage, _ scene: SurfaceCacheScene, _ lighting: SceneLighting) throws(GraphicsError) {
+        self.resources = resources
+        self.asset = asset
+        self.stage = stage
+        self.scene = scene
+        self.lighting = lighting
+        // One without any still says so, in as little as there can be.
+        let size = Int2(repeating: I32(asset.atlasSize.max(other: 1)))
+        texture = try SurfaceCacheTexture(resources, size)
+        fill = SurfaceCacheFill(texture)
+        places = SurfaceCardPlaces(size)
+        super.init("The light on surfaces")
+    }
+
+    deinit {
+        for view in views {
+            resources.views.forget(view)
+        }
+    }
+
+    /// How many cards there are, and how many the atlas has no room for.
+    public var cardCount: Int => places.count
+    public var leftOutCount: Int => places.leftOutCount
+
+    /// How many cards rays find light on.
+    public var litCount: Int => places.lit.count
+
+    // Each card and where it is in the atlas.
+    package var placed: (card: SurfaceCard, origin: Int2)[] => places.places.compactMap { $0.map { (card: $0.card, origin: $0.origin) } }
+
+    public override fn collect(_ compositor: GraphicsCompositor) {
+        degraded = none
+        drawing = []
+        if asset.atlasSize == 0 {
+            return
+        }
+
+        let features = resources.device.features
+        if !features.hasCompute || !ShadowMapRenderer.drawsParts(features) {
+            degraded = features.hasCompute ? "the device clears no part of a texture" : "the device runs no compute"
+            return
+        }
+
+        if version != scene.version {
+            version = scene.version
+            places.update(scene)
+        }
+
+        if places.leftOutCount > 0 {
+            degraded = "the atlas has no room for \(places.leftOutCount) cards"
+        }
+
+        let effects = resources.effects.count
+        if effectCount != effects {
+            effectCount = effects
+            for key in unsure {
+                places.redraw(key)
+            }
+
+            unsure.removeAll()
+        }
+
+        drawing = places.waiting(atMost: asset.cardsPerFrame)
+        while views.count < drawing.count {
+            views.append(RenderView("\(description())[\(views.count)]"))
+        }
+
+        for (view, number) in zip(views, drawing) {
+            let card = places[number]
+            view.viewProjection = SurfaceCardView.projection(card)
+            view.position = SurfaceCardView.position(card)
+            compositor.use(view, stage)
+        }
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        drawnCount = 0
+        litTileCount = 0
+        if !resources.device.features.hasCompute {
+            return
+        }
+
+        if published != places.version {
+            published = places.version
+            do {
+                try texture.publish(places)
+            } catch {
+                throw .Device(node: description(), reason: error.message)
+            }
+
+            tiles = places.lit.flatMap { SurfaceTile.tiles(of: places[$0], I32($0)) }
+        }
+
+        if !drawing.isEmpty {
+            try frame.addPass(for: self, { pass in
+                // The textures are none of the graph's.
+                pass.sideEffect()
+            }, { graph in try self.draw(compositor.system, graph.commandList) })
+        }
+
+        let composition = compositor.system.composition
+        try frame.addPass(for: self, { pass in
+            pass.kind = .Compute
+            pass.sideEffect()
+        }, { graph in try self.light(graph.commandList, composition) })
+    }
+
+    fn draw(_ system: RenderSystem, _ commands: any CommandList) throws {
+        for one in texture.drawn {
+            one.turn(commands, .ColourTarget)
+        }
+
+        texture.depths.turn(commands, .DepthStencilWrite)
+        for (view, number) in zip(views, drawing) {
+            let (card, corner) = (places[number], places.origin(of: number))
+            let area = ScissorRect(x: Int(corner.x), y: Int(corner.y), width: Int(card.resolution.x), height: Int(card.resolution.y))
+            commands.beginRenderPass(RenderPassDescription(
+                colourAttachments: texture.drawn.map { ColourAttachment(view: $0.view, clearColour: .zero) }, depthStencil: DepthStencilAttachment(view: texture.depths.view),
+                name: description(), renderArea: area))
+            let context = RenderDrawContext(commands, resources)
+            context.output = texture.output
+            context.viewport = Viewport(x: corner.x as F32, y: corner.y as F32, width: card.resolution.x as F32, height: card.resolution.y as F32)
+            commands.setViewport(context.viewport)
+            commands.setScissor(area)
+            try system.record(view, stage, context)
+            commands.endRenderPass()
+            places.drew(number)
+            drawnCount += 1
+            if MeshRenderFeature.leavesOut(in: system, view, stage) {
+                unsure.insert(places.key(of: number))
+            }
+        }
+    }
+
+    // The new cards, all of each, those that were drawn again, and as many of the
+    // others as it is the turn of.
+    fn light(_ commands: any CommandList, _ composition: ShaderComposition) throws {
+        texture.open(commands)
+        let new = places.unlit
+        var changed = new
+        changed.append(contentsOf: drawing.filter { !new.contains($0) })
+        var list = changed.flatMap { SurfaceTile.tiles(of: places[$0], I32($0)) }
+        let count = asset.tilesPerFrame.min(other: tiles.count)
+        for index in 0..<count {
+            list.append(tiles[(cursor + index) % tiles.count])
+        }
+
+        if list.isEmpty {
+            return
+        }
+
+        if !(try fill.record(commands, places, list, asset.rayCount, asset.rays, lighting, composition)) {
+            degraded = "no surface is lit until the shaders for it are there, and the field that rays go through"
+            return
+        }
+
+        cursor = tiles.isEmpty ? 0 : (cursor + count) % tiles.count
+        litTileCount = list.count
+        places.light(new)
+    }
+}

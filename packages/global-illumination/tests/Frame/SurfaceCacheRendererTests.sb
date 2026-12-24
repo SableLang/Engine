@@ -1,0 +1,158 @@
+module SurfaceCacheRendererTests
+
+import DistanceFields
+import GlobalIllumination.Frame
+import GlobalIllumination.Surfaces
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Vulkan.Testing
+import Rendering.Lights
+import Sable.Math.Geometry
+import Sable.Testing
+import TestHouse
+import Textures.Environment
+
+let sun: Vector3 = Vector3(0.4, 1, 0.3)
+
+@test
+fn cardsAreDrawnAFewAtATimeAndThenLitInTurn() throws {
+    let house = try TestHouse(TestHouse.document([TestHouse.field, TestHouse.surfaces(", cardsPerFrame: 8, tilesPerFrame: 5")]))
+    try house.furnish()
+    let node = house.node("Surfaces", SurfaceCacheRenderer.self)
+    try house.draw()
+    expect(node.cardCount == 12 && node.drawnCount == 8 && node.litCount == 8 && house.degradations.isEmpty, "\(house.degradations)")
+    // For what is drawn all of it is lit, and nothing else was there.
+    expect(house.count(.BeginRenderPass) == 8 && node.litTileCount > 8)
+    expect(house.resources.scene.missing.isEmpty, "\(house.resources.scene.missing)")
+    try house.draw()
+    expect(node.drawnCount == 4 && node.litCount == 12)
+    try house.draw()
+    expect(node.drawnCount == 0 && node.litTileCount == 5 && house.count(.BeginRenderPass) == 0)
+    // Each of the three lights as many.
+    let groups = (house.device as! NullDevice).recorder!.ofKind(.Dispatch).map { $0.c }
+    expect(groups.suffix(3).allSatisfy { $0 == 5 }, "\(groups)")
+}
+
+@test
+fn whatChangesIsDrawnAgainAndWhatIsGoneIsForgotten() throws {
+    let house = try TestHouse(TestHouse.document([TestHouse.field, TestHouse.surfaces()]))
+    try house.furnish()
+    let node = house.node("Surfaces", SurfaceCacheRenderer.self)
+    try house.draw(3)
+    expect(node.drawnCount == 0)
+    house.cards.refresh(within: BoundingBox(Vector3(0, 1.4, -0.1), Vector3(0.1, 1.6, 0.1)))
+    try house.draw()
+    expect(node.drawnCount == 1 && node.litCount == 12)
+    house.cards.remove(1)
+    try house.draw()
+    expect(node.cardCount == 6 && node.litCount == 6)
+}
+
+@test
+fn aNodeSaysWhyThereIsNoLight() throws {
+    let document = TestHouse.document([TestHouse.field, TestHouse.surfaces()])
+    var features = NullDevice().features
+    features.hasCompute = false
+    let old = try TestHouse(document, on: NullDevice(NullDeviceOptions(record: true, features: features)))
+    try old.furnish()
+    try old.draw()
+    expect(old.node("Surfaces", SurfaceCacheRenderer.self).degraded == "the device runs no compute" && old.count(.BeginRenderPass) == 0)
+    let late = try TestHouse(document, hasShaders: false)
+    try late.furnish()
+    try late.draw()
+    let node = late.node("Surfaces", SurfaceCacheRenderer.self)
+    expect(require(node.degraded).contains("until the shaders") && node.litCount == 0 && late.count(.Dispatch) == 0)
+    let small = try TestHouse(document)
+    _ = small.cards.add([SurfaceCard(.PositiveX, centre: .zero, halfSize: .one, resolution: Int2(200, 200))])
+    try small.draw()
+    expect(require(small.node("Surfaces", SurfaceCacheRenderer.self).degraded).contains("no room for 1"))
+}
+
+@test
+fn anAtlasOfNothingIsNoWork() throws {
+    let house = try TestHouse(TestHouse.document([TestHouse.field, "{kind: global-illumination/Surfaces, name: Surfaces, stage: SurfaceCards, atlasSize: 0}"]))
+    try house.furnish()
+    try house.draw()
+    let node = house.node("Surfaces", SurfaceCacheRenderer.self)
+    expect(node.degraded == none && node.cardCount == 0 && house.count(.BeginRenderPass) == 0 && house.resources.scene.missing.isEmpty)
+}
+
+@test(tags: ["nightly"])
+fn cardsHaveWhatStandsThere() throws {
+    try VulkanTestDevice.run { device in
+        let house = try TestHouse(TestHouse.document([TestHouse.field, TestHouse.surfaces()]), on: device)
+        try house.furnish()
+        try house.draw(2)
+        expect(house.degradations.isEmpty, "\(house.degradations)")
+        let (cache, _) = try house.copy()
+        for id in 0..<12 {
+            let (card, _) = cache.cards[id]!
+            let colour = id < 6 ? Vector3(0.8, 0.6, 0.4) : Vector3(0.2, 0.7, 0.3)
+            for texel in SurfaceCache.texels(of: card) {
+                let there = require(cache.surface(id, texel), "\(card.facing) \(texel)")
+                // The side of the box goes through the middle of its card.
+                expectClose(there.depth, 0.1, within: 1e-3)
+                expect(there.normal.dot(card.facing.forward) > 0.999 && (there.albedo - colour).abs().maxComponent < 0.01, "\(card.facing) \(texel): \(there.normal) \(there.albedo)")
+            }
+        }
+    }
+}
+
+@test(tags: ["nightly"])
+fn theDeviceLightsSurfacesAsThisSideDoes() throws {
+    try VulkanTestDevice.run { device in
+        let house = try TestHouse(TestHouse.document([TestHouse.field, TestHouse.surfaces(", rayCount: 32, tilesPerFrame: 10000")]), on: device)
+        try house.furnish()
+        house.shine(from: sun, Vector3(3, 2, 1))
+        var light = SphericalHarmonicsL2()
+        light.coefficients[0] = Vector3(1, 2, 3)
+        light.coefficients[1] = Vector3(0.3, 0.2, 0.1)
+        try house.setSky(light)
+        // One frame to draw them, and three bounces of which the first finds no
+        // card yet.
+        try house.draw(4)
+        expect(house.degradations.isEmpty, "\(house.degradations)")
+        let (cache, seen) = try house.copy()
+        let radiosity = CardRadiosity(house.distanceField, rayCount: 32, maxDistance: 30, bias: 0.05) { direction in
+            let basis = SphericalHarmonicsL2.basis(direction)
+            return (0..<9).reduce(Vector3.zero) { $0 + light.coefficients[$1] * basis[$1] }.max(.zero)
+        }
+
+        radiosity.light(cache, towards: sun, irradiance: Vector3(3, 2, 1))
+        for _ in 0..<3 {
+            radiosity.gather(cache)
+        }
+
+        var (worst, sum, off, count) = (0 as F32, 0 as F32, 0, 0)
+        for id in 0..<12 {
+            for texel in SurfaceCache.texels(of: cache.cards[id]!.card) {
+                let apart = (seen(id, texel).xyz - cache.outgoing(id, texel)).abs().maxComponent
+                worst = worst.max(other: apart)
+                sum += apart
+                off += apart > 0.05 ? 1 : 0
+                count += 1
+            }
+        }
+
+        // A shadow's edge may be a texel further.
+        expect(sum / F32(count) < 0.01 && F32(off) < 0.01 * F32(count), "\(sum / F32(count)) \(worst) \(off) of \(count)")
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatShinesLightsWhatIsAboutIt() throws {
+    try VulkanTestDevice.run { device in
+        let house = try TestHouse(TestHouse.document([TestHouse.field, TestHouse.surfaces(", tilesPerFrame: 10000")]), on: device)
+        try house.add(Vector3(0, -0.5, 0), half: Vector3(3, 0.5, 3), .one)
+        try house.add(Vector3(0, 0.5, 0), half: Vector3(0.5, 0.5, 0.5), .zero, emissive: 4)
+        try house.draw(4)
+        let (cache, seen) = try house.copy()
+        for texel in SurfaceCache.texels(of: cache.cards[8]!.card) {
+            expect((seen(8, texel).xyz - Vector3(repeating: 4)).abs().maxComponent < 0.05, "\(seen(8, texel))")
+        }
+
+        // The floor is 48 texels wide, and the lamp in the middle of it.
+        let (near, far) = (seen(2, Int2(24, 32)).x, seen(2, Int2(1, 1)).x)
+        expect(near > 0.1 && near < 2 && far < near / 4, "\(near) \(far)")
+    }
+}

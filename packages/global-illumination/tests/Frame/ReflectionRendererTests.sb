@@ -1,0 +1,206 @@
+module ReflectionRendererTests
+
+import DistanceFields.Irradiance
+import GlobalIllumination.Frame
+import GlobalIllumination.Probes
+import GlobalIllumination.Reflections
+import GlobalIllumination.Surfaces
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Vulkan.Testing
+import Sable.Math.Geometry
+import Sable.Testing
+import TestHouse
+import Textures.Environment
+
+fn mirror(_ more: String = "") -> String {
+    return "{kind: global-illumination/Reflections, name: Reflections, view: Camera, depth: Depth, normals: Normals, colour: Colour, output: Mirrored, rays: \(TestHouse.rays)\(more)}"
+}
+
+fn house(_ nodes: String[], on device: any GraphicsDevice = NullDevice(NullDeviceOptions(record: true)), hasShaders: Bool = true) throws -> TestHouse {
+    let house = try TestHouse(TestHouse.document(nodes), on: device, hasShaders: hasShaders)
+    try house.furnish()
+    try house.see()
+    try house.picture("Mirrored", isStored: true)
+    return house
+}
+
+let lights: String = "{kind: lights/Clusters, name: Lights, view: Camera}"
+
+@test
+fn eightPixelsEachWayAreAWorkgroup() throws {
+    let house = try house([lights, TestHouse.seen, mirror()])
+    try house.draw()
+    expect(house.degradations.isEmpty, "\(house.degradations)")
+    let last = (house.device as! NullDevice).recorder!.ofKind(.Dispatch).last!
+    expect(last.a == 4 && last.b == 4 && last.c == 1)
+}
+
+@test
+fn whatIsMissingIsSaid() throws {
+    let late = try house([lights, TestHouse.seen, mirror()], hasShaders: false)
+    try late.draw()
+    expect(late.node("Reflections", ReflectionRenderer.self).degraded != none)
+    var features = NullDevice().features
+    features.hasCompute = false
+    let old = try house([TestHouse.field, mirror()], on: NullDevice(NullDeviceOptions(record: true, features: features)))
+    try old.draw()
+    expect(old.node("Reflections", ReflectionRenderer.self).degraded == "the device runs no compute")
+}
+
+@test
+fn raysFindNoLightOnSurfacesWhereNoneIsKept() throws {
+    var features = NullDevice().features
+    features.shaderDialects = .Wgsl
+    let house = try house([
+        lights, TestHouse.field, "{kind: distance-fields/Probes, name: Probes}", TestHouse.surfaces(), mirror(),
+    ], on: NullDevice(NullDeviceOptions(record: true, features: features)))
+    try house.draw()
+    expect(house.node("Surfaces", SurfaceCacheRenderer.self).degraded == "the device clears no part of a texture")
+    expect(house.resources.scene.missing.isEmpty, "\(house.resources.scene.missing)")
+}
+
+let above: Vector3 = Vector3(0.5, 0.75, 1)
+
+struct OneSky: ReflectionFallback {
+    fn missed(from _position: Vector3, along _direction: Vector3, roughness _roughness: F32) -> Vector3 => above
+}
+
+struct Dark: RadianceSource {
+    fn sky(_ _direction: Vector3) -> Vector3 => .zero
+    fn surface(_ _position: Vector3, normal _normal: Vector3, direction _direction: Vector3) -> Vector3 => .zero
+}
+
+@test(arguments: [0 as F32, 0.45, 0.8], tags: ["nightly"])
+fn surfacesMirrorWhatTheyDoOnThisSide(_ roughness: F32) throws {
+    try VulkanTestDevice.run { device in
+        let house = try house([lights, TestHouse.field, "{kind: distance-fields/Probes, name: Probes}", TestHouse.surfaces(", tilesPerFrame: 10000"), mirror(", screen: {stepCount: 0}")], on: device)
+        let (depth, normals) = try house.see(roughness: roughness)
+        try house.setSky(SphericalHarmonicsL2(), mirrored: above)
+        house.shine(from: Vector3(0.4, 1, 0.3), Vector3(3, 2, 1))
+        try house.draw(4)
+        expect(house.degradations.isEmpty, "\(house.degradations)")
+        let found = try house.pixels("Mirrored")
+        // The same light as the device has on surfaces.
+        let (cache, seen) = try house.copy()
+        for id in 0..<cache.cards.count {
+            for texel in SurfaceCache.texels(of: cache.cards[id]!.card) {
+                if let there = cache.surface(id, texel) {
+                    cache.setSurface(id, texel, SurfaceTexel(albedo: .zero, normal: there.normal, depth: there.depth, emissive: seen(id, texel).xyz))
+                }
+            }
+        }
+
+        let reflections = TracedReflections(
+            house.distanceField, SurfaceCacheRadiance(cache, or: Dark()), OneSky(), ReflectionSettings(maxDistance: 30, surfaceBias: 0.05))
+        let size = Int2(repeating: I32(TestHouse.side))
+        let screen = ReconstructedScreenSurface(size, house.view.camera!.viewProjection, depth: depth, normals: normals)
+        let eye = house.view.camera!.position
+        var (seenCount, off, lit) = (0, 0, 0)
+        for index in 0..<found.count {
+            guard let (position, normal) = screen.surface(Int2(I32(index % TestHouse.side), I32(index / TestHouse.side))) else {
+                expect(found[index] == .zero)
+                continue
+            }
+
+            let there = reflections.reflected(at: position, normal: normal, view: (position - eye).normalized(), roughness: roughness)
+            seenCount += 1
+            off += (found[index].xyz - there).abs().maxComponent > 0.02 ? 1 : 0
+            lit += (there - above).abs().maxComponent > 0.02 ? 1 : 0
+            expect(found[index].w == 1)
+        }
+
+        // A ray that goes by an edge may meet it on one side and not on the other.
+        expect(seenCount > 300 && F32(off) < 0.02 * F32(seenCount), "\(off) of \(seenCount)")
+        expect(roughness > 0.5 ? lit == 0 : lit > 20, "\(lit)")
+    }
+}
+
+// By equal steps, and through a pyramid of the depth, as rays on this side do.
+@test(arguments: [false, true], tags: ["nightly"])
+fn whatIsOnTheScreenIsMirroredFromThere(_ hasPyramid: Bool) throws {
+    try VulkanTestDevice.run { device in
+        var nodes = [lights, TestHouse.seen, mirror(", screen: {stepCount: 64, linearThickness: 0.5}")]
+        if hasPyramid {
+            nodes.insert("{kind: HiZ, name: Pyramid, depth: Depth, reduction: Nearest}", at: 2)
+        }
+
+        let house = try house(nodes, on: device)
+        let (depth, normals) = try house.see()
+        try house.setSky(SphericalHarmonicsL2(), mirrored: above)
+        // The box is red on the screen, and nowhere else has a colour.
+        try house.picture("Colour") { x, y in
+            let index = x + y * TestHouse.side
+            return normals[index].z > 0.5 ? Vector4(1, 0, 0, 1) : .zero
+        }
+
+        try house.draw(2)
+        expect(house.degradations.isEmpty && house.resources.pyramid(.Nearest).isBuilt == hasPyramid, "\(house.degradations)")
+        let found = try house.pixels("Mirrored")
+        let size = Int2(repeating: I32(TestHouse.side))
+        let projection = house.view.camera!.viewProjection
+        let screen = ReconstructedScreenSurface(size, projection, depth: depth, normals: normals)
+        let trace = ScreenSpaceTrace(ScreenDepthPyramid(size, depth), projection, ScreenTraceSettings(linearThickness: 0.5, isHierarchical: hasPyramid, stepCount: 64))
+        let eye = house.view.camera!.position
+        var (red, off, count) = (0, 0, 0)
+        for index in 0..<found.count {
+            guard let (position, normal) = screen.surface(Int2(I32(index % TestHouse.side), I32(index / TestHouse.side))), normal.y > 0.5 else {
+                continue
+            }
+
+            let way = (position - eye).normalized().reflected(normal: normal)
+            if let pixel = trace.hit(from: position + normal * 0.05, along: way, maxDistance: 30).pixel {
+                let isRed = normals[Int(pixel.y) * TestHouse.side + Int(pixel.x)].z > 0.5
+                red += isRed ? 1 : 0
+                off += (found[index].x == 1 && found[index].y == 0) == isRed ? 0 : 1
+                count += 1
+            }
+        }
+
+        // A ray by the edge of a pixel may have the one beside it.
+        expect(red > 50 && off * 20 <= count, "\(red) \(off) of \(count)")
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatIsRoughHasTheProbesOfTheWorldWhereThereAreAny() throws {
+    try VulkanTestDevice.run { device in
+        let house = try house([lights, TestHouse.seen, mirror(", screen: {stepCount: 0}")], on: device)
+        let (depth, normals) = try house.see(roughness: 1)
+        try house.setSky(SphericalHarmonicsL2(), mirrored: above)
+        // On the left of the room, with more light above.
+        let field = IrradianceField(bounds: BoundingBox(Vector3(-4, -2, -4), Vector3(0, 6, 4)), cells: Int3(2, 4, 4))
+        field.allocate()
+        for brick in field.bricks {
+            for index in 0..<64 {
+                var light = SphericalHarmonicsL1()
+                light.coefficients[0] = Vector3(4, 5, 6)
+                light.coefficients[2] = Vector3(1, 0.5, 2)
+                field[brick, index % 4, index / 4 % 4, index / 16] = IrradianceProbe(light)
+            }
+        }
+
+        field.syncBorders()
+        house.distances.irradiance = field
+        house.distances.isBaked = true
+        try house.draw(2)
+        expect(house.degradations.isEmpty, "\(house.degradations)")
+        let found = try house.pixels("Mirrored")
+        let reflections = TracedReflections(house.distanceField, Dark(), OneSky(), ReflectionSettings(maxDistance: 30, surfaceBias: 0.05), field: field)
+        let size = Int2(repeating: I32(TestHouse.side))
+        let screen = ReconstructedScreenSurface(size, house.view.camera!.viewProjection, depth: depth, normals: normals)
+        let eye = house.view.camera!.position
+        var (known, unknown, off) = (0, 0, 0)
+        for index in 0..<found.count {
+            if let (position, normal) = screen.surface(Int2(I32(index % TestHouse.side), I32(index / TestHouse.side))) {
+                let there = reflections.reflected(at: position, normal: normal, view: (position - eye).normalized(), roughness: 1)
+                off += (found[index].xyz - there).abs().maxComponent > 0.03 ? 1 : 0
+                known += position.x < -0.3 ? 1 : 0
+                unknown += position.x > 0.3 ? 1 : 0
+            }
+        }
+
+        // Only what is by the edge of the field may be a little otherwise.
+        expect(known > 50 && unknown > 50 && off * 50 < known + unknown, "\(off) of \(known) and \(unknown)")
+    }
+}

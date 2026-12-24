@@ -1,0 +1,248 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package GlobalIllumination
+
+import Shaders.Core
+
+// Rays through what a frame has drawn, by its depth: the shader half of `ScreenSpaceTrace`, for the probes on
+// the screen and for reflections.
+
+/// The picture that rays go through, and how.
+struct ScreenView {
+    var viewProjection: mat4
+
+    /// In pixels.
+    var size: int2
+
+    /// How many equal steps a ray has that goes by them; none for no ray at all.
+    var stepCount: int
+
+    /// How many levels there are, that of the depth itself with them; none for rays that go by equal steps.
+    var levelCount: int
+
+    /// How thick everything is: in the numbers of the depth, or in metres where that is not zero.
+    var thickness: float
+    var linearThickness: float
+}
+
+/// What stops a ray: `ScreenShell`.
+struct ScreenShell {
+    /// Where the ray begins: in pixels, its depth, and how far from the camera.
+    var from: float4
+
+    /// The pixel it begins in.
+    var pixel: int2
+
+    /// The depth is `offset + slope / distance`. A slope of zero has the thickness in the depth's numbers.
+    var offset: float
+    var slope: float
+
+    var thickness: float
+}
+
+struct ScreenMarch {
+    /// After how many cells that it skips a ray tries larger ones again.
+    const val Credit = 8
+
+    /// The pixel whose surface stops a ray, or less than nothing. The direction is one long. `pyramid` has the
+    /// nearest depth of each two by two texels, the first level half as large as the depth.
+    static func Hit(view: ScreenView, depth: Texture2D, pyramid: Texture2D, origin: float3, direction: float3, maxDistance: float): int2 {
+        if (view.stepCount <= 0) {
+            return int2(-1, -1)
+        }
+
+        val from = Project(view, origin)
+        val to = Project(view, origin + direction * maxDistance)
+        val shell = Shell(view, from, to)
+
+        // Between two points before the camera all is linear on the screen, and else there is no line to go
+        // along.
+        if (view.levelCount > 0 && from.w > 0f && to.w > 0f) {
+            return Skip(view, depth, pyramid, from, to, shell)
+        }
+
+        return Walk(view, depth, origin, direction * (maxDistance / float(view.stepCount)), shell)
+    }
+
+    /// In pixels, the depth, and how far from the camera; that is zero for what is behind it.
+    static func Project(view: ScreenView, position: float3): float4 {
+        val clip = view.viewProjection * float4(position, 1f)
+
+        if (clip.w <= 0.0001f) {
+            return float4(0f, 0f, 0f, 0f)
+        }
+
+        val place = clip.xyz / clip.w
+
+        return float4((place.x * 0.5f + 0.5f) * float(view.size.x), (0.5f - place.y * 0.5f) * float(view.size.y), place.z, clip.w)
+    }
+
+    static func Shell(view: ScreenView, from: float4, to: float4): ScreenShell {
+        var shell = ScreenShell(from, int2(-1, -1), 0f, 0f, view.thickness)
+
+        if (from.w > 0f) {
+            shell.pixel = int2(int(floor(from.x)), int(floor(from.y)))
+        }
+
+        if (view.linearThickness > 0f && from.w > 0f && to.w > 0f) {
+            val far = 1f / from.w - 1f / to.w
+
+            if (abs(far) > 0.000001f) {
+                val slope = (from.z - to.z) / far
+
+                if (slope > 0f) {
+                    shell.slope = slope
+                    shell.offset = from.z - slope / from.w
+                    shell.thickness = view.linearThickness
+                }
+            }
+        }
+
+        return shell
+    }
+
+    /// Whether what has a depth in a pixel stops a ray that goes there from one place to another.
+    static func Stops(shell: ScreenShell, pixel: int2, surface: float, here: float4, there: float4): bool {
+        if (surface <= 0f) {
+            return false
+        }
+
+        val started = pixel.x == shell.pixel.x && pixel.y == shell.pixel.y
+
+        if (shell.slope > 0f) {
+            val inverse = (surface - shell.offset) / shell.slope
+
+            if (inverse <= 0.000001f) {
+                return false
+            }
+
+            val distance = 1f / inverse
+
+            val isBehind = max(here.w, there.w) > distance && min(here.w, there.w) < distance + shell.thickness
+
+            return isBehind && (!started || shell.from.w < distance - shell.thickness)
+        }
+
+        val isBehind = min(here.z, there.z) < surface && max(here.z, there.z) > max(surface - shell.thickness, 0f)
+
+        return isBehind && (!started || shell.from.z > surface + shell.thickness)
+    }
+
+    /// By equal steps, from the middle of the first.
+    static func Walk(view: ScreenView, depth: Texture2D, origin: float3, step: float3, shell: ScreenShell): int2 {
+        for (index in 0 .. view.stepCount - 1) {
+            val place = Project(view, origin + step * (float(index) + 0.5f))
+
+            // Else it is too near for the camera, or too far.
+            if (place.w > 0f && place.z > 0f && place.z < 1f) {
+                val pixel = int2(int(floor(place.x)), int(floor(place.y)))
+
+                if (!Contains(view, pixel)) {
+                    return int2(-1, -1)
+                }
+
+                if (Stops(shell, pixel, depth.Load(int3(pixel.x, pixel.y, 0)).r, place, place)) {
+                    return pixel
+                }
+            }
+        }
+
+        return int2(-1, -1)
+    }
+
+    /// From cell to cell, each as large as there is nothing in the way in.
+    static func Skip(view: ScreenView, depth: Texture2D, pyramid: Texture2D, from: float4, to: float4, shell: ScreenShell): int2 {
+        val delta = to - from
+        val last = view.levelCount - 1
+        val budget = 16 * (view.size.x + view.size.y + view.levelCount) + 64
+
+        var along = 0f
+        var level = last
+        var ceiling = last
+        var skipped = 0
+
+        for (turn in 0 .. budget - 1) {
+            if (along >= 1f) {
+                break
+            }
+
+            val here = Between(from, to, along)
+            val pixel = int2(Entered(here.x, delta.x), Entered(here.y, delta.y))
+
+            if (!Contains(view, pixel)) {
+                break
+            }
+
+            val cell = int2(pixel.x >> level, pixel.y >> level)
+            val width = float(1 << level)
+            var exit = 1f
+
+            if (abs(delta.x) > 0.000001f) {
+                exit = min(exit, ((float(cell.x) + (delta.x > 0f ? 1f : 0f)) * width - from.x) / delta.x)
+            }
+
+            if (abs(delta.y) > 0.000001f) {
+                exit = min(exit, ((float(cell.y) + (delta.y > 0f ? 1f : 0f)) * width - from.y) / delta.y)
+            }
+
+            // On, by a little at least.
+            exit = max(exit, along + 0.00001f)
+
+            val there = Between(from, to, exit)
+            val nearest = Nearest(view, depth, pyramid, level, cell)
+
+            if (min(here.z, there.z) > nearest) {
+                along = exit
+                skipped = skipped + 1
+
+                if (skipped == Credit) {
+                    skipped = 0
+                    ceiling = min(ceiling + 1, last)
+                }
+
+                level = min(level + 1, ceiling)
+            } else {
+                if (level > 0) {
+                    level = level - 1
+                    ceiling = level
+                    skipped = 0
+                } else {
+                    if (Stops(shell, pixel, nearest, here, there)) {
+                        return pixel
+                    }
+
+                    along = exit
+                }
+            }
+        }
+
+        return int2(-1, -1)
+    }
+
+    /// How far from the camera is not linear on the screen, but one over it.
+    static func Between(from: float4, to: float4, along: float): float4 {
+        val place = lerp(from, to, along)
+
+        return float4(place.xyz, 1f / lerp(1f / from.w, 1f / to.w, along))
+    }
+
+    /// The pixel a ray goes into at a place, which on an edge is the next one by its way.
+    static func Entered(place: float, way: float): int => way < 0f ? int(ceil(place)) - 1 : int(floor(place))
+
+    static func Contains(view: ScreenView, pixel: int2): bool {
+        return pixel.x >= 0 && pixel.y >= 0 && pixel.x < view.size.x && pixel.y < view.size.y
+    }
+
+    static func Nearest(view: ScreenView, depth: Texture2D, pyramid: Texture2D, level: int, cell: int2): float {
+        if (level == 0) {
+            return depth.Load(int3(cell.x, cell.y, 0)).r
+        }
+
+        // What is left of an odd number of texels is in the last one.
+        val x = min(cell.x, max(view.size.x >> level, 1) - 1)
+        val y = min(cell.y, max(view.size.y >> level, 1) - 1)
+
+        return pyramid.Load(int3(x, y, level - 1)).r
+    }
+}

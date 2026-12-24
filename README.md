@@ -39,7 +39,7 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `virtual-shadows`, which gives the sun a shadow map of pages, drawn where the camera sees them and kept until something in them changes;
 `post-effects`, which has exposure, bloom, the curve to the screen with its grade, antialiasing (TAA, FXAA and SMAA), ambient occlusion, fog and lit air, depth of field, motion blur, flares, streaks, outlines and the lens's own faults, and volumes that change them by place;
 `distance-fields`, which has the distance field about the camera, and probes of light that rays through it fill, or pictures of the scene, with the occlusion and the light a frame has of them;
-`global-illumination`, which keeps on surfaces how they light each other, gathers light at probes on the screen and has what is mirrored, so far on this side alone; and
+`global-illumination`, which keeps on surfaces how they light each other, gathers light at probes on the screen and has what is mirrored, on this side and on the device; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).

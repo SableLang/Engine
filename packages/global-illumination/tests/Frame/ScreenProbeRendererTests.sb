@@ -1,0 +1,197 @@
+module ScreenProbeRendererTests
+
+import DistanceFields.Irradiance
+import GlobalIllumination.Frame
+import GlobalIllumination.Probes
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import TestHouse
+import Textures.Environment
+
+fn probes(_ more: String = "") -> String {
+    return "{kind: global-illumination/ScreenProbes, name: ScreenProbes, view: Camera, depth: Depth, normals: Normals, colour: Colour, output: Light, tileSize: 8, rays: \(TestHouse.rays)\(more)}"
+}
+
+fn house(_ nodes: String[], on device: any GraphicsDevice = NullDevice(NullDeviceOptions(record: true)), hasShaders: Bool = true) throws -> TestHouse {
+    let house = try TestHouse(TestHouse.document(nodes), on: device, hasShaders: hasShaders)
+    try house.furnish()
+    try house.see()
+    try house.picture("Light")
+    return house
+}
+
+@test
+fn aProbeIsAWorkgroupAndLaterEight() throws {
+    let house = try house([TestHouse.seen, probes()])
+    let node = house.node("ScreenProbes", ScreenProbeRenderer.self)
+    try house.draw()
+    expect(house.degradations.isEmpty && node.hasHistory, "\(house.degradations)")
+    let recorder = (house.device as! NullDevice).recorder!
+    expect(recorder.ofKind(.Dispatch).suffix(3).map { [$0.a, $0.b, $0.c] } == [[4, 4, 1], [1, 1, 1], [1, 1, 1]])
+    // Without the filter there is one less.
+    let plain = try ScreenProbeRendererTests.house([TestHouse.seen, probes(", filter: 0, maxFrames: 1")])
+    try plain.draw()
+    expect(plain.degradations.isEmpty && plain.count(.Dispatch) == house.count(.Dispatch) - 1)
+}
+
+@test
+fn whatIsMissingIsSaidAndLeavesNoPast() throws {
+    let late = try house([TestHouse.seen, probes()], hasShaders: false)
+    try late.draw()
+    let node = late.node("ScreenProbes", ScreenProbeRenderer.self)
+    expect(node.degraded != none && !node.hasHistory)
+    var features = NullDevice().features
+    features.hasCompute = false
+    let old = try house([TestHouse.seen, probes()], on: NullDevice(NullDeviceOptions(record: true, features: features)))
+    try old.draw()
+    expect(old.node("ScreenProbes", ScreenProbeRenderer.self).degraded == "the device runs no compute")
+}
+
+@test
+fn whatTheySawCanBeForgotten() throws {
+    let house = try house([TestHouse.seen, probes()])
+    let node = house.node("ScreenProbes", ScreenProbeRenderer.self)
+    try house.draw(2)
+    node.reset()
+    expect(!node.hasHistory)
+    try house.draw()
+    expect(node.hasHistory && house.degradations.isEmpty)
+}
+
+// The sky of the device, on this side.
+struct HarmonicSky: RadianceSource {
+    let light: SphericalHarmonicsL2
+
+    fn sky(_ direction: Vector3) -> Vector3 {
+        let basis = SphericalHarmonicsL2.basis(direction)
+        return (0..<9).reduce(Vector3.zero) { $0 + light.coefficients[$1] * basis[$1] }.max(.zero)
+    }
+
+    fn surface(_ position: Vector3, normal: Vector3, direction: Vector3) -> Vector3 => .zero
+}
+
+fn sky() -> SphericalHarmonicsL2 {
+    var light = SphericalHarmonicsL2()
+    light.coefficients[0] = Vector3(3, 4, 5)
+    light.coefficients[1] = Vector3(1, 0.5, 1.5)
+    light.coefficients[3] = Vector3(0.5, 1, 0.2)
+    return light
+}
+
+@test(tags: ["nightly"])
+fn pixelsHaveTheLightTheyHaveOnThisSide() throws {
+    try VulkanTestDevice.run { device in
+        let house = try house([TestHouse.seen, probes(", filter: 0, maxFrames: 1")], on: device)
+        let (depth, normals) = try house.see()
+        try house.setSky(sky())
+        try house.draw(2)
+        expect(house.degradations.isEmpty, "\(house.degradations)")
+        let found = try house.pixels("Light")
+        let size = Int2(repeating: I32(TestHouse.side))
+        let screen = ReconstructedScreenSurface(size, house.view.camera!.viewProjection, depth: depth, normals: normals)
+        let atlas = ScreenProbeAtlas(ScreenProbeLayout(size, tileSize: 8))
+        let settings = ScreenProbeGatherSettings(maxDistance: 30, surfaceBias: 0.05)
+        TracedScreenProbeGather(house.distanceField, HarmonicSky(light: sky()), settings).fill(atlas, screen)
+        var (seen, sum) = (0, 0 as F32)
+        for index in 0..<found.count {
+            let pixel = Int2(I32(index % TestHouse.side), I32(index / TestHouse.side))
+            guard let (position, normal) = screen.surface(pixel) else {
+                expect(found[index] == .zero)
+                continue
+            }
+
+            let there = atlas.reflected(pixel, at: position, normal: normal, tolerance: 0.05)
+            // The shares of a map's texels are not quite those of this side.
+            let apart = (found[index].xyz - there).abs().maxComponent / there.maxComponent.max(other: 0.1)
+            expect(found[index].w == 1 && apart < 0.05, "\(pixel): \(found[index]) and \(there)")
+            sum += apart
+            seen += 1
+        }
+
+        expect(seen > 300 && sum / F32(seen) < 0.02, "\(seen) \(sum / F32(seen))")
+    }
+}
+
+@test(tags: ["nightly"])
+fn framesAddUpToTheLightOfAll() throws {
+    try VulkanTestDevice.run { device in
+        // Many rays by many frames are as one frame is about right.
+        let house = try house([TestHouse.seen, probes(", filter: 0.5, maxFrames: 64")], on: device)
+        try house.setSky(sky())
+        try house.draw(2)
+        let first = try house.pixels("Light")
+        try house.draw(20)
+        let last = try house.pixels("Light")
+        try house.draw()
+        let next = try house.pixels("Light")
+        var (change, drift, count) = (0 as F32, 0 as F32, 0)
+        for index in 0..<first.count where first[index].w > 0 {
+            change += (next[index] - last[index]).abs().maxComponent
+            drift += (last[index] - first[index]).abs().maxComponent
+            count += 1
+        }
+
+        // It comes to rest, and not far from where it was.
+        expect(count > 300 && change / F32(count) < 0.02 && drift / F32(count) < 0.3, "\(change / F32(count)) \(drift / F32(count))")
+    }
+}
+
+// What a pixel has of the light of probes, as `ScreenProbeAtlas` has it of its
+// own.
+fn blended(_ light: SphericalHarmonicsL1[], _ atlas: ScreenProbeAtlas, _ pixel: Int2, _ position: Vector3, _ normal: Vector3) -> Vector3 {
+    var (fitting, all) = (SphericalHarmonicsL1(), SphericalHarmonicsL1())
+    var (share, whole) = (0 as F32, 0 as F32)
+    for (probe, weight) in atlas.layout.taps(pixel) where weight > 0 {
+        if let there = atlas.surface(of: probe) {
+            (all, whole) = (all + light[probe] * weight, whole + weight)
+            if (position - there.position).dot(there.normal).abs() <= 0.05 {
+                (fitting, share) = (fitting + light[probe] * weight, share + weight)
+            }
+        }
+    }
+
+    return share > 0 ? (fitting * (1 / share)).reflected(normal) : (all * (1 / whole)).reflected(normal)
+}
+
+@test(tags: ["nightly"])
+fn thePastAndTheNeighboursCountAsOnThisSide() throws {
+    try VulkanTestDevice.run { device in
+        let house = try house([TestHouse.seen, probes(", filter: 0.5, maxFrames: 4")], on: device)
+        house.node("ScreenProbes", ScreenProbeRenderer.self).isShifting = false
+        let size = Int2(repeating: I32(TestHouse.side))
+        let layout = ScreenProbeLayout(size, tileSize: 8)
+        let history = ScreenProbeHistory(layout, maxFrames: 4, tolerance: 0.05)
+        var worst: F32 = 0
+        // The camera goes by, under another sky each time, so that what is kept
+        // is seen.
+        for step in 0..<4 {
+            house.view.camera = RenderCamera(position: Vector3(0.6 * F32(step), 3, 5), forward: Vector3(0, -0.5, -1).normalized(), aspectRatio: 1)
+            let (depth, normals) = try house.see()
+            let light = sky() * F32(step * step + 1)
+            try house.setSky(light)
+            try house.draw()
+            expect(house.degradations.isEmpty, "\(house.degradations)")
+            let projection = house.view.camera!.viewProjection
+            let screen = ReconstructedScreenSurface(size, projection, depth: depth, normals: normals)
+            let atlas = ScreenProbeAtlas(layout)
+            TracedScreenProbeGather(house.distanceField, HarmonicSky(light: light), ScreenProbeGatherSettings(maxDistance: 30, surfaceBias: 0.05)).fill(atlas, screen)
+            history.add(atlas, projection)
+            let there = history.filtered(strength: 0.5)
+            let found = try house.pixels("Light")
+            for index in 0..<found.count {
+                let pixel = Int2(I32(index % TestHouse.side), I32(index / TestHouse.side))
+                if let (position, normal) = screen.surface(pixel), found[index].w > 0 {
+                    let wanted = blended(there, atlas, pixel, position, normal)
+                    let apart = (found[index].xyz - wanted).abs().maxComponent / wanted.maxComponent.max(other: 0.1)
+                    worst = worst.max(other: apart)
+                }
+            }
+        }
+
+        expect(history.reusedCount > 0 && worst < 0.05, "\(worst), \(history.reusedCount) kept and \(history.refusedCount) not")
+    }
+}

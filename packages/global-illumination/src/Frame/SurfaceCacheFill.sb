@@ -1,0 +1,132 @@
+module GlobalIllumination.Frame
+
+import DistanceFields
+import GlobalIllumination.Surfaces
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Shaders
+
+// Lights some texels of the cache: with the sun, and with what comes from
+// elsewhere, one bounce more each time.
+final class SurfaceCacheFill {
+    let texture: SurfaceCacheTexture
+
+    let tiles: UploadBuffer<SurfaceTile>
+    let cards: UploadBuffer<SurfaceCardRecord>
+    let given: ResourceParameters = ResourceParameters()
+    let parameters: ParameterCollection = ParameterCollection()
+    var composition: ShaderComposition = .empty
+    var steps: ComputeStep[] = []
+
+    static let shaders: String[] = ["SurfaceCacheLight", "SurfaceCacheGather", "SurfaceCachePublish"]
+
+    init(_ texture: SurfaceCacheTexture) {
+        self.texture = texture
+        tiles = UploadBuffer(texture.resources.device, "SurfaceCache.Tiles")
+        cards = UploadBuffer(texture.resources.device, "SurfaceCache.TileCards")
+    }
+
+    // False where a shader or something it reads is not there yet.
+    fn record(_ commands: any CommandList, _ places: SurfaceCardPlaces, _ list: SurfaceTile[], _ rayCount: Int, _ rays: FieldRays, _ lighting: SceneLighting, _ composition: ShaderComposition) throws -> Bool {
+        if !(try resolve(composition)) {
+            return false
+        }
+
+        for step in steps[..<2] {
+            commands.bindPipeline(step.pipeline)
+            if !(try step.bindScene(commands)) {
+                return false
+            }
+        }
+
+        try set(places, list, rayCount, rays, lighting)
+        for one in [texture.albedos, texture.normals, texture.emissives, texture.depths] {
+            one.turn(commands, .ShaderRead)
+        }
+
+        texture.direct.turn(commands, .ShaderWrite)
+        texture.gathered.turn(commands, .ShaderWrite)
+        for step in steps[..<2] {
+            commands.bindPipeline(step.pipeline)
+            _ = try step.bindScene(commands)
+            try step.dispatch(commands, parameters, given, jobs: list.count)
+        }
+
+        texture.direct.turn(commands, .ShaderRead)
+        texture.gathered.turn(commands, .ShaderRead)
+        texture.outgoing.turn(commands, .ShaderWrite)
+        commands.bindPipeline(steps[2].pipeline)
+        try steps[2].dispatch(commands, parameters, given, jobs: list.count)
+        texture.outgoing.turn(commands, .ShaderRead)
+        return true
+    }
+
+    fn set(_ places: SurfaceCardPlaces, _ list: SurfaceTile[], _ rayCount: Int, _ rays: FieldRays, _ lighting: SceneLighting) throws {
+        // Those that rays do not find yet are among them, so that the scene's
+        // list will not do.
+        tiles.begin()
+        _ = tiles.add(list[0...])
+        try tiles.upload()
+        cards.begin()
+        for number in 0..<places.places.count {
+            let place = places.places[number]
+            _ = cards.add(SurfaceCardRecord(place?.card ?? SurfaceCard(.PositiveX, centre: .zero, halfSize: .one, resolution: .one), origin: place?.origin ?? .zero))
+        }
+
+        try cards.upload()
+        for shader in SurfaceCacheFill.shaders {
+            given.set(ParameterKey("\(shader).tiles"), tiles.buffer, offset: tiles.offset, size: tiles.count * MemoryLayout<SurfaceTile>.stride)
+            given.set(ParameterKey("\(shader).cards"), cards.buffer, offset: cards.offset, size: cards.count * MemoryLayout<SurfaceCardRecord>.stride)
+            given.set(ParameterKey("\(shader).depths"), texture.depths.view)
+            given.set(ParameterKey("\(shader).normals"), texture.normals.view)
+            TraceKeys(shader).set(parameters, rays)
+        }
+
+        given.set(LightKeys.direct, texture.direct.view)
+        given.set(LightKeys.gathered, texture.gathered.view)
+        given.set(LightKeys.albedos, texture.albedos.view)
+        given.set(LightKeys.emissives, texture.emissives.view)
+        given.set(LightKeys.directSeen, texture.direct.view)
+        given.set(LightKeys.gatheredSeen, texture.gathered.view)
+        given.set(LightKeys.seen, texture.outgoing.view)
+        let sun = lighting.lights.sun
+        parameters.set(LightKeys.towardsSun, sun.map { $0.direction * -1 } ?? .unitY)
+        parameters.set(LightKeys.sunIrradiance, sun?.radiance ?? .zero)
+        parameters.set(LightKeys.rayCount, I32(rayCount))
+        SkyKeys("SurfaceCacheGather").set(parameters, lighting)
+    }
+
+    fn resolve(_ composition: ShaderComposition) throws(GraphicsError) -> Bool {
+        if !steps.isEmpty && self.composition == composition {
+            return true
+        }
+
+        var made: ComputeStep[] = []
+        for (index, shader) in SurfaceCacheFill.shaders.enumerated() {
+            guard let step = try ComputeStep.make(texture.resources, EffectKey(shader, composition: index < 2 ? composition : .empty)) else {
+                return false
+            }
+
+            made.append(step)
+        }
+
+        steps = made
+        self.composition = composition
+        return true
+    }
+}
+
+enum LightKeys {
+    static let direct: ParameterKey<TextureViewHandle> = ParameterKey("SurfaceCacheLight.direct")
+    static let gathered: ParameterKey<TextureViewHandle> = ParameterKey("SurfaceCacheGather.gathered")
+    static let albedos: ParameterKey<TextureViewHandle> = ParameterKey("SurfaceCachePublish.albedos")
+    static let emissives: ParameterKey<TextureViewHandle> = ParameterKey("SurfaceCachePublish.emissives")
+    static let directSeen: ParameterKey<TextureViewHandle> = ParameterKey("SurfaceCachePublish.direct")
+    static let gatheredSeen: ParameterKey<TextureViewHandle> = ParameterKey("SurfaceCachePublish.gathered")
+    static let seen: ParameterKey<TextureViewHandle> = ParameterKey("SurfaceCachePublish.seen")
+    static let towardsSun: ParameterKey<Vector3> = ParameterKey("SurfaceCacheLight.towardsSun")
+    static let sunIrradiance: ParameterKey<Vector3> = ParameterKey("SurfaceCacheLight.sunIrradiance")
+    static let rayCount: ParameterKey<I32> = ParameterKey("SurfaceCacheGather.rayCount")
+}

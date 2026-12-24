@@ -1,0 +1,128 @@
+module GlobalIllumination.Frame
+
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+
+/// Adds the light that surfaces send each other: kept on the surfaces, gathered
+/// at probes on the screen, and mirrored. Each is there for itself, and a program
+/// may leave out what it does not want: the shaders then have nothing of it.
+///
+/// It is listed after `DistanceFieldsPackage`, whose field its rays go through,
+/// and has the same lighting. Its nodes are `global-illumination/Surfaces`,
+/// `ScreenProbes` and `Reflections`, and its part of the standard frame goes by
+/// the section `global-illumination` (`GlobalIlluminationQuality`).
+///
+/// ```sable
+/// import DistanceFields.Frame
+/// import Platform.Graphics
+/// import Rendering
+/// import Rendering.Lights
+///
+/// fn renderer(_ device: any GraphicsDevice, _ lighting: SceneLighting, _ field: DistanceFieldScene, _ cards: SurfaceCacheScene) throws(FrameError) -> RenderSetup {
+///     return try RenderSetup(device, [
+///         LightsPackage(lighting), DistanceFieldsPackage(field, lighting), GlobalIlluminationPackage(lighting, surfaces: cards),
+///     ])
+/// }
+/// ```
+public struct GlobalIlluminationPackage: RenderPackage {
+    static const kind = "global-illumination"
+
+    /// The stage that draws cards.
+    public static let cardStage: String = "SurfaceCards"
+
+    public let lighting: SceneLighting
+
+    /// The cards of the world; none for no light on surfaces, so that rays which
+    /// meet one find it dark.
+    public let surfaces: SurfaceCacheScene?
+
+    public let screenProbes: Bool
+    public let reflections: Bool
+
+    public init(_ lighting: SceneLighting, surfaces: SurfaceCacheScene?, screenProbes: Bool = true, reflections: Bool = true) {
+        self.lighting = lighting
+        self.surfaces = surfaces
+        self.screenProbes = screenProbes
+        self.reflections = reflections
+    }
+
+    public var name: String => GlobalIlluminationPackage.kind
+
+    public fn register(in setup: RenderSetup) throws(FrameError) {
+        let lighting = lighting
+        if let surfaces {
+            try setup.compose("surfaceCache", "SurfaceCacheSource")
+            try setup.node("Surfaces", SurfaceCacheAsset.self) { asset, context in
+                if asset.atlasSize < 0 || asset.atlasSize > 8192 || asset.cardsPerFrame < 0 || asset.tilesPerFrame < 0 || asset.rayCount < 1 || !asset.rays.isValid {
+                    throw .BadNode(node: context.asset.name, kind: context.asset.kind, reason: "no light is kept by \(asset)")
+                }
+
+                let stage = try context.stage(asset.stage)
+                do {
+                    return try SurfaceCacheRenderer(context.resources, asset, stage, surfaces, lighting)
+                } catch {
+                    throw .Device(node: context.asset.name, reason: error.message)
+                }
+            }
+
+            setup.part(at: .Shadows) { frame in try GlobalIlluminationPackage.addSurfaces(to: frame) }
+        }
+
+        if screenProbes {
+            try setup.node("ScreenProbes", ScreenProbeAsset.self) { asset, context in
+                if asset.tileSize < 1 || asset.maxFrames < 1 || asset.tolerance < 0 || asset.filter < 0 || asset.filter > 1 || !asset.screen.isValid || !asset.rays.isValid {
+                    throw .BadNode(node: context.asset.name, kind: context.asset.kind, reason: "no probe looks about by \(asset)")
+                }
+
+                return ScreenProbeRenderer(context.resources, asset, try context.view(asset.view), lighting)
+            }
+        }
+
+        if reflections {
+            try setup.node("Reflections", ReflectionAsset.self) { asset, context in
+                if asset.roughness < 0 || asset.blend < 0 || !asset.screen.isValid || !asset.rays.isValid {
+                    throw .BadNode(node: context.asset.name, kind: context.asset.kind, reason: "nothing is mirrored by \(asset)")
+                }
+
+                return ReflectionRenderer(context.resources, asset, try context.view(asset.view))
+            }
+        }
+
+        let (probes, mirrors) = (screenProbes, reflections)
+        setup.part(at: .Lighting) { frame in try GlobalIlluminationPackage.addLighting(to: frame, probes, mirrors) }
+    }
+
+    static fn addSurfaces(to frame: StandardFrame) throws(FrameError) {
+        let quality = try frame.settings { GlobalIlluminationQuality.of($0) }
+        // What moves would leave its picture where it was.
+        frame.declare(RenderStageAsset(
+            name: cardStage, draws: SpelledFlags([.Opaque]), omits: SpelledFlags([.Moves]), cull: Spelled(.None), shader: "SurfaceCardCapture", composesMaterials: true))
+        try frame.add("Surfaces", "\(kind)/Surfaces", SurfaceCacheAsset(
+            stage: cardStage, atlasSize: quality.atlasSize, cardsPerFrame: quality.cardsPerFrame, tilesPerFrame: quality.tilesPerFrame, rayCount: quality.surfaceRayCount))
+    }
+
+    static fn addLighting(to frame: StandardFrame, _ probes: Bool, _ mirrors: Bool) throws(FrameError) {
+        let quality = try frame.settings { GlobalIlluminationQuality.of($0) }
+        if !frame.features.hasCompute {
+            return
+        }
+
+        if probes && quality.probeTileSize > 0 {
+            frame.declare(RenderResourceAsset(name: "SceneGathered", format: Spelled(.Rgba16Float), scale: frame.renderScale))
+            try frame.add("ScreenProbes", "\(kind)/ScreenProbes", ScreenProbeAsset(
+                depth: frame.needs(.Depth), normals: frame.needs(.Normals), colour: frame.colour, output: "SceneGathered", view: frame.view, tileSize: quality.probeTileSize))
+            // The probes of the world are what these see far away.
+            try frame.light(.Irradiance, "SceneGathered", over: "distance-fields")
+        }
+
+        if mirrors && quality.reflections {
+            frame.needs(.Specular)
+            frame.needs(.Nearest)
+            frame.declare(RenderResourceAsset(name: "SceneMirrored", format: Spelled(.Rgba16Float), usage: SpelledFlags([.Sampled, .Storage]), scale: frame.renderScale))
+            try frame.add("Reflections", "\(kind)/Reflections", ReflectionAsset(
+                depth: frame.needs(.Depth), normals: frame.needs(.Normals), colour: frame.colour, output: "SceneMirrored", view: frame.view, roughness: quality.reflectionRoughness))
+            try frame.light(.Reflections, "SceneMirrored")
+        }
+    }
+}

@@ -1,0 +1,127 @@
+module GlobalIllumination.Frame
+
+import GlobalIllumination.Surfaces
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+
+/// The light on surfaces, on the device: the atlas that cards are drawn into and
+/// lit in, and what the shader `SurfaceCacheSource` finds it by.
+///
+/// It has no card at first, and the shaders find it from the first frame on that
+/// `SurfaceCacheRenderer` is in.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Sable.Math.Geometry
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let cache = try! SurfaceCacheTexture(RenderResources(device, EffectSystem(EffectLoader(device))), Int2(256, 256))
+/// assert(cache.size == Int2(256, 256) && cache.seen.isValid)
+/// ```
+public final class SurfaceCacheTexture {
+    static const albedoFormat: PixelFormat = .Rgba8UNorm
+    static const normalFormat: PixelFormat = .Rgb10A2UNorm
+    static const emissiveFormat: PixelFormat = .Rg11B10Float
+    static const depthFormat: PixelFormat = .Depth32Float
+
+    // How far above or below what a card has a point may be, in metres.
+    static const depthTolerance: F32 = 0.1
+
+    let resources: RenderResources
+
+    public let size: Int2
+
+    // What is on the surfaces.
+    let albedos: AtlasTexture
+    let normals: AtlasTexture
+    let emissives: AtlasTexture
+    let depths: AtlasTexture
+
+    // The light that comes to them, and what goes from them with how deep they
+    // are.
+    let direct: AtlasTexture
+    let gathered: AtlasTexture
+    let outgoing: AtlasTexture
+
+    let cards: UploadBuffer<SurfaceCardRecord>
+    let cells: UploadBuffer<SurfaceCell>
+    let cellCards: UploadBuffer<I32>
+
+    public init(_ resources: RenderResources, _ size: Int2) throws(GraphicsError) {
+        precondition(size.x > 0 && size.y > 0, "an atlas has a size, and not \(size.x) by \(size.y)")
+        self.resources = resources
+        self.size = size
+        let device = resources.device
+        albedos = try AtlasTexture(device, size, SurfaceCacheTexture.albedoFormat, .ColourTarget, "SurfaceCache.Albedo")
+        normals = try AtlasTexture(device, size, SurfaceCacheTexture.normalFormat, .ColourTarget, "SurfaceCache.Normals")
+        emissives = try AtlasTexture(device, size, SurfaceCacheTexture.emissiveFormat, .ColourTarget, "SurfaceCache.Emissive")
+        depths = try AtlasTexture(device, size, SurfaceCacheTexture.depthFormat, .DepthStencilTarget, "SurfaceCache.Depth")
+        let usage: TextureUsage = device.features.hasCompute ? .Storage : .ColourTarget
+        direct = try AtlasTexture(device, size, .Rgba16Float, usage, "SurfaceCache.Direct")
+        gathered = try AtlasTexture(device, size, .Rgba16Float, usage, "SurfaceCache.Gathered")
+        outgoing = try AtlasTexture(device, size, .Rgba16Float, usage, "SurfaceCache.Outgoing")
+        cards = UploadBuffer(device, "SurfaceCache.Cards")
+        cells = UploadBuffer(device, "SurfaceCache.Cells")
+        cellCards = UploadBuffer(device, "SurfaceCache.CellCards")
+        try publish(SurfaceCardPlaces(size))
+    }
+
+    /// The light that goes from each texel, and how deep below its card it is.
+    public var seen: TextureViewHandle => outgoing.view
+
+    // For tests, which look into them.
+    package var depthTexture: TextureHandle => depths.texture
+    package var normalTexture: TextureHandle => normals.texture
+    package var albedoTexture: TextureHandle => albedos.texture
+    package var seenTexture: TextureHandle => outgoing.texture
+
+    // Has the shaders find the cards that are lit, from now on.
+    fn publish(_ places: SurfaceCardPlaces) throws(GraphicsError) {
+        let lit = places.lit
+        let grid = SurfaceCardGrid(lit.map { (card: I32($0), box: places[$0].bounds) })
+        let absent = SurfaceCardRecord(SurfaceCard(.PositiveX, centre: .zero, halfSize: .one, resolution: .one), origin: .zero)
+        var records = SurfaceCardRecord[](repeating: absent, count: (places.places.count).max(other: 1))
+        for number in 0..<places.places.count {
+            if let place = places.places[number] {
+                records[number] = SurfaceCardRecord(place.card, origin: place.origin)
+            }
+        }
+
+        // A buffer of nothing cannot be bound.
+        try send(cards, records)
+        try send(cells, grid.cells.isEmpty ? [SurfaceCell(first: 0, count: 0)] : grid.cells)
+        try send(cellCards, grid.cards.isEmpty ? [0] : grid.cards)
+        let scene = resources.scene
+        scene.resources.set(SurfaceCacheKeys.cards, cards.buffer, offset: cards.offset, size: cards.count * MemoryLayout<SurfaceCardRecord>.stride)
+        scene.resources.set(SurfaceCacheKeys.cells, cells.buffer, offset: cells.offset, size: cells.count * MemoryLayout<SurfaceCell>.stride)
+        scene.resources.set(SurfaceCacheKeys.cellCards, cellCards.buffer, offset: cellCards.offset, size: cellCards.count * MemoryLayout<I32>.stride)
+        scene.parameters.set(SurfaceCacheKeys.gridMinimum, grid.minimum)
+        scene.parameters.set(SurfaceCacheKeys.inverseCellSize, 1 / grid.cellSize)
+        scene.parameters.set(SurfaceCacheKeys.gridSize, grid.size)
+        scene.parameters.set(SurfaceCacheKeys.depthTolerance, SurfaceCacheTexture.depthTolerance)
+    }
+
+    fn send<T: PlainData>(_ buffer: UploadBuffer<T>, _ records: T[]) throws(GraphicsError) {
+        buffer.begin()
+        _ = buffer.add(records[0...])
+        try buffer.upload()
+    }
+
+    // Has shaders look into it, who find that no card has anything. Before, what
+    // it is in is nothing that one may read.
+    fn open(_ commands: any CommandList) {
+        if outgoing.state == .Undefined {
+            outgoing.turn(commands, .ShaderRead)
+            resources.scene.resources.set(SurfaceCacheKeys.seen, outgoing.view)
+        }
+    }
+
+    // The textures that a card is drawn into, and what they are cleared to.
+    var output: RenderOutput => RenderOutput([SurfaceCacheTexture.albedoFormat, SurfaceCacheTexture.normalFormat, SurfaceCacheTexture.emissiveFormat], depth: SurfaceCacheTexture.depthFormat)
+
+    var drawn: AtlasTexture[] => [albedos, normals, emissives]
+}
