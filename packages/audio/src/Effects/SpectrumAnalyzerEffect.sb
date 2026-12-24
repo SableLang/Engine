@@ -1,0 +1,107 @@
+module Audio.Effects
+
+import Audio.Signal
+import Platform.Audio
+import Sable.Math
+
+/// Tells how loud each frequency of a bus is: for a visualiser, or a tool. What
+/// goes through it stays as it is.
+///
+/// The callback only puts the samples aside. The rest is done by who asks.
+///
+/// ```sable
+/// let analyzer = SpectrumAnalyzerEffect(size: 512)
+/// assert(analyzer.bins == 257 && analyzer.read().allSatisfy { $0 == 0 })
+/// ```
+public final class SpectrumAnalyzerEffect: AudioEffect {
+    /// How much of what it was each stays, from one reading to the next.
+    public let smoothing: AudioKnob = AudioKnob("Smoothing", 0.6, in: (0 as F32)...0.999)
+
+    let ring: AudioRingBuffer
+    let window: F32[]
+    let rate: Atomic<Int> = Atomic(0)
+
+    // The callback's.
+    var mixed: F32[] = []
+
+    // The reader's: the last samples, the oldest first.
+    var recent: F32[]
+    var transform: RealFourierTransform
+    var spectrum: Complex<F32>[]
+    var levels: F32[]
+    var windowed: F32[]
+
+    /// One that looks at so many samples at a time, an even number.
+    public init(size: Int = 1024) {
+        transform = RealFourierTransform(count: size)
+        // A fifth of a second, and at least four times what it looks at.
+        ring = AudioRingBuffer(capacity: (4 * size).max(other: 9600))
+        window = (0..<size).map { (1 - .cos(2 * F32.pi * F32($0) / F32(size - 1))) / 2 }
+        recent = F32[](repeating: 0, count: size)
+        windowed = recent
+        spectrum = Complex<F32>[](repeating: .zero, count: size / 2 + 1)
+        levels = F32[](repeating: 0, count: size / 2 + 1)
+        super.init()
+    }
+
+    /// How many frequencies it tells apart.
+    public var bins: Int => levels.count
+
+    /// How many hertz lie between two.
+    public var binWidth: F32 => F32(rate.load(ordering: .Relaxed)) / F32(recent.count)
+
+    public override var knobs: AudioKnob[] => [smoothing]
+
+    /// How loud each frequency is now: 1 for a tone as loud as can be. Called
+    /// on one thread, and about as often as what is shown.
+    public fn read() -> F32[] {
+        var hasNew = false
+        while true {
+            // The newest samples take the oldest ones' place.
+            var fresh = F32[](repeating: 0, count: ring.count.min(other: recent.count))
+            let count = ring.read(&fresh)
+            if count == 0 {
+                break
+            }
+
+            hasNew = true
+            recent = recent[count...].toArray()
+            recent.append(contentsOf: fresh[0..<count])
+        }
+
+        if !hasNew {
+            return levels
+        }
+
+        for index in 0..<recent.count {
+            windowed[index] = recent[index] * window[index]
+        }
+
+        transform.forward(windowed, into: &spectrum)
+        let kept = smoothing.value
+        for bin in 0..<levels.count {
+            let scale = (bin == 0 || bin == levels.count - 1 ? 2 as F32 : 4) / F32(recent.count)
+            levels[bin] = levels[bin] * kept + spectrum[bin].magnitude * scale * (1 - kept)
+        }
+
+        return levels
+    }
+
+    public override fn prepare(_ format: AudioFormat, maxFrames: Int) {
+        rate.store(format.sampleRate, ordering: .Relaxed)
+        mixed = F32[](repeating: 0, count: maxFrames)
+    }
+
+    public override fn process(_ block: inout AudioBlock, key _key: AudioBlock?) {
+        for frame in 0..<block.frames {
+            var sum: F32 = 0
+            for channel in 0..<block.channels {
+                sum += block[channel, frame]
+            }
+
+            mixed[frame] = sum / F32(block.channels)
+        }
+
+        ring.write(mixed[0..<block.frames])
+    }
+}

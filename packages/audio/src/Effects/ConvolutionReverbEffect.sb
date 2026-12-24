@@ -1,0 +1,183 @@
+module Audio.Effects
+
+import Audio.Signal
+import Platform.Audio
+import Sable.Audio
+import Sable.Math
+
+/// A room that was recorded: what a click sounded like in it is played for
+/// every sample. Best on a bus of its own that others send to.
+///
+/// What it answers comes as many samples late as the device's block has, and at
+/// least 64.
+///
+/// ```sable
+/// import Sable.Audio
+///
+/// let cave = ConvolutionReverbEffect(AudioBuffer(samples: [1, 0, 0.5], channels: 1, sampleRate: 48000))
+/// (cave.wet.value, cave.dry.value) = (1, 0)
+/// assert(cave.latency == 0)
+/// ```
+public final class ConvolutionReverbEffect: AudioEffect {
+    /// How loud the room is.
+    public let wet: AudioKnob = AudioKnob("Wet", 0.3, in: 0...4)
+
+    /// How loud the sound itself is.
+    public let dry: AudioKnob = AudioKnob("Dry", 1, in: 0...4)
+
+    let response: AudioBuffer
+    var transform: RealFourierTransform = RealFourierTransform(count: 2)
+    var spectrum: Complex<F32>[] = []
+    var samples: F32[] = []
+
+    // The spectra of the parts of the response, and of the last parts of what
+    // came in, real and imaginary halves apart: `parts` for each channel.
+    var room: (real: F32[], imaginary: F32[]) = ([], [])
+    var heard: (real: F32[], imaginary: F32[]) = ([], [])
+    var sums: (real: F32[], imaginary: F32[]) = ([], [])
+    var channels: Int = 0
+    var responseChannels: Int = 1
+    var part: Int = 0
+    var newest: Int = 0
+
+    var input: AudioBlock = AudioBlock(channels: 1, capacity: 0)
+    var output: AudioBlock = AudioBlock(channels: 1, capacity: 0)
+    var overlap: AudioBlock = AudioBlock(channels: 1, capacity: 0)
+    var place: Int = 0
+
+    /// How many samples late the room answers.
+    public private(set) var latency: Int = 0
+
+    /// How many parts the response is in.
+    public private(set) var parts: Int = 0
+
+    /// One that sounds as a click did, on one channel for all, or on as many as
+    /// the device has. It may have any sample rate.
+    public init(_ response: AudioBuffer) {
+        precondition(response.frameCount > 0, "ConvolutionReverbEffect: a response with no samples")
+        self.response = response
+        super.init()
+    }
+
+    public override var knobs: AudioKnob[] => [wet, dry]
+
+    public override fn prepare(_ format: AudioFormat, maxFrames: Int) {
+        let played = response.sampleRate == format.sampleRate ? response : response.resampled(to: format.sampleRate)
+        channels = format.channels
+        responseChannels = played.channels == channels ? channels : 1
+        part = 64
+        while part < maxFrames {
+            part *= 2
+        }
+
+        latency = part
+        parts = (played.frameCount + part - 1) / part
+        transform = RealFourierTransform(count: 2 * part)
+        let bins = transform.bins
+        spectrum = Complex<F32>[](repeating: .zero, count: bins)
+        samples = F32[](repeating: 0, count: 2 * part)
+        room = (F32[](repeating: 0, count: responseChannels * parts * bins), F32[](repeating: 0, count: responseChannels * parts * bins))
+        heard = (F32[](repeating: 0, count: channels * parts * bins), F32[](repeating: 0, count: channels * parts * bins))
+        sums = (F32[](repeating: 0, count: bins), F32[](repeating: 0, count: bins))
+        for channel in 0..<responseChannels {
+            for index in 0..<parts {
+                for frame in 0..<part {
+                    let at = index * part + frame
+                    samples[frame] = at < played.frameCount ? played.samples[at * played.channels + channel] : 0
+                    samples[part + frame] = 0
+                }
+
+                transform.forward(samples, into: &spectrum)
+                let to = (channel * parts + index) * bins
+                for bin in 0..<bins {
+                    (room.real[to + bin], room.imaginary[to + bin]) = (spectrum[bin].real, spectrum[bin].imaginary)
+                }
+            }
+        }
+
+        input = AudioBlock(channels: channels, capacity: part)
+        output = AudioBlock(channels: channels, capacity: part)
+        overlap = AudioBlock(channels: channels, capacity: part)
+        reset()
+    }
+
+    public override fn process(_ block: inout AudioBlock, key _key: AudioBlock?) {
+        let (loud, itself) = (wet.value, dry.value)
+        for frame in 0..<block.frames {
+            for channel in 0..<channels {
+                let sample = block[channel, frame]
+                input[channel, place] = sample
+                block[channel, frame] = sample * itself + output[channel, place] * loud
+            }
+
+            place += 1
+            if place == part {
+                place = 0
+                newest = newest == 0 ? parts - 1 : newest - 1
+                for channel in 0..<channels {
+                    convolve(channel)
+                }
+            }
+        }
+    }
+
+    fn convolve(_ channel: Int) {
+        let bins = transform.bins
+        for frame in 0..<part {
+            samples[frame] = input[channel, frame]
+            samples[part + frame] = 0
+        }
+
+        transform.forward(samples, into: &spectrum)
+        let to = (channel * parts + newest) * bins
+        for bin in 0..<bins {
+            (heard.real[to + bin], heard.imaginary[to + bin]) = (spectrum[bin].real, spectrum[bin].imaginary)
+            (sums.real[bin], sums.imaginary[bin]) = (0, 0)
+        }
+
+        let from = responseChannels == channels ? channel * parts : 0
+        for index in 0..<parts {
+            add((from + index) * bins, (channel * parts + (newest + index) % parts) * bins, bins)
+        }
+
+        for bin in 0..<bins {
+            spectrum[bin] = Complex(sums.real[bin], sums.imaginary[bin])
+        }
+
+        transform.inverse(spectrum, into: &samples)
+        for frame in 0..<part {
+            output[channel, frame] = samples[frame] + overlap[channel, frame]
+            overlap[channel, frame] = samples[part + frame]
+        }
+    }
+
+    // Adds the product of two parts' spectra.
+    fn add(_ one: Int, _ other: Int, _ bins: Int) {
+        var bin = 0
+        while bin + 8 <= bins {
+            let (a, b): (SIMD<F32, 8>, SIMD<F32, 8>) = (.load(from: room.real, at: one + bin), .load(from: room.imaginary, at: one + bin))
+            let (c, d): (SIMD<F32, 8>, SIMD<F32, 8>) = (.load(from: heard.real, at: other + bin), .load(from: heard.imaginary, at: other + bin))
+            sums.real.store(SIMD<F32, 8>.load(from: sums.real, at: bin) + a * c - b * d, at: bin)
+            sums.imaginary.store(SIMD<F32, 8>.load(from: sums.imaginary, at: bin) + a * d + b * c, at: bin)
+            bin += 8
+        }
+
+        while bin < bins {
+            let (a, b, c, d) = (room.real[one + bin], room.imaginary[one + bin], heard.real[other + bin], heard.imaginary[other + bin])
+            sums.real[bin] += a * c - b * d
+            sums.imaginary[bin] += a * d + b * c
+            bin += 1
+        }
+    }
+
+    public override fn reset() {
+        for index in 0..<heard.real.count {
+            (heard.real[index], heard.imaginary[index]) = (0, 0)
+        }
+
+        input.clear()
+        output.clear()
+        overlap.clear()
+        (place, newest) = (0, 0)
+    }
+}

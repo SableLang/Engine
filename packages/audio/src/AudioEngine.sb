@@ -1,0 +1,443 @@
+module Audio
+
+import Audio.Effects
+import Audio.Signal
+import Audio.Spatial
+import Platform.Audio
+
+/// Plays the sounds of a game on a device.
+///
+/// All of it is called on one thread, the game's, and `update` once a frame.
+/// The mixing is done on the device's own thread, which this never makes wait.
+///
+/// ```sable
+/// import Platform.Audio
+/// import Platform.Audio.Null
+///
+/// let engine = try! AudioEngine.open([NullAudioBackend()])
+/// let shot = engine.play(AudioClip(F32[](repeating: 0.5, count: 4800), .mono48k), PlaybackSettings(gain: 0.8))
+/// engine.update(1 / 60)
+/// assert(engine.isPlaying(shot))
+/// engine.close()
+/// ```
+public final class AudioEngine {
+    let voices: Voice[]
+    let options: AudioEngineOptions
+    var controllers: (any AudioController)[] = []
+    var ranking: (index: Int, priority: Int, audibility: F32)[] = []
+    var dropped: Int = 0
+    var stolen: Int = 0
+
+    /// What it plays on.
+    public private(set) var device: any AudioDevice
+
+    /// Its buses.
+    public let mixer: AudioMixer
+
+    /// How it was doing at the last update.
+    public private(set) var statistics: AudioStatistics = AudioStatistics()
+
+    /// Who hears what is placed in the world.
+    public var listeners: AudioListenerSet {
+        didSet {
+            mixer.renderer.listeners.write(listeners)
+        }
+    }
+
+    /// One that plays on a device, which it closes in the end.
+    public init(_ device: any AudioDevice, _ options: AudioEngineOptions = AudioEngineOptions()) throws(AudioError) {
+        self.device = device
+        self.options = options
+        mixer = AudioMixer(voices: options.voices)
+        voices = mixer.renderer.voices
+        listeners = AudioListenerSet(AudioListener())
+        ranking.reserveCapacity(voices.count)
+        mixer.prepare(device.format, device.bufferFrames)
+        if options.limits {
+            limiter = LimiterEffect()
+            mixer.master.addEffect(limiter!)
+        }
+
+        if options.starts {
+            try start()
+        }
+    }
+
+    /// One on the first of some backends that has a device to give. With a paced
+    /// `NullAudioBackend` as the last, which plays to nobody, it always is one:
+    /// a game without sound is still a game. `device.info` says which it is.
+    public static fn open(_ backends: (any AudioBackend)[], _ options: AudioEngineOptions = AudioEngineOptions()) throws(AudioError) -> AudioEngine {
+        var why = AudioError.Unavailable("There is no audio backend")
+        for backend in backends where backend.isAvailable {
+            do {
+                return try AudioEngine(try backend.openDevice(options.device), options)
+            } catch {
+                why = error
+            }
+        }
+
+        throw why
+    }
+
+    /// The bus that all others lead to.
+    public var master: AudioBus => mixer.master
+
+    /// The limiter on it, if the options asked for one.
+    public private(set) var limiter: LimiterEffect? = none
+
+    /// How many sounds may play at once.
+    public var voiceCapacity: Int => options.voices
+
+    /// How many frames were ever mixed: what a sound's `startFrame` is counted
+    /// in.
+    public var renderedFrames: Int => mixer.renderer.renderedFrames.load(ordering: .Acquire)
+
+    /// Whether what is placed in the world is played for headphones, by a model
+    /// of a head. Only on two channels, and only for who wears them.
+    public var usesHeadphones: Bool {
+        get {
+            return mixer.renderer.hasHeadphones.load(ordering: .Relaxed)
+        }
+        set {
+            mixer.renderer.hasHeadphones.store(newValue, ordering: .Relaxed)
+        }
+    }
+
+    // ---- The device ----
+
+    /// Starts the device, if it isn't.
+    public fn start() throws(AudioError) {
+        if !device.isRunning {
+            try device.start(mixer.renderer)
+        }
+    }
+
+    /// Stops the device: nothing is heard, and everything keeps its place.
+    public fn suspend() {
+        device.stop()
+    }
+
+    /// Goes on on another device, with everything that plays: headphones that
+    /// were plugged in. The last one is closed.
+    public fn move(to other: any AudioDevice) throws(AudioError) {
+        let wasRunning = device.isRunning
+        device.stop()
+        device.dispose()
+        device = other
+        mixer.prepare(other.format, other.bufferFrames)
+        if wasRunning {
+            try start()
+        }
+    }
+
+    /// Stops everything, and closes the device.
+    public fn close() {
+        device.stop()
+        for voice in voices where voice.now != .Free {
+            voice.collect()
+        }
+
+        device.dispose()
+    }
+
+    // ---- Playing ----
+
+    /// Plays a clip.
+    @discardable
+    public fn play(_ clip: AudioClip, _ settings: PlaybackSettings = PlaybackSettings()) -> VoiceHandle {
+        return play(ClipSampleProvider(clip, loop: settings.loops ? 0..<clip.frames : none), settings)
+    }
+
+    /// Plays anything else. If all voices are taken, it takes that of the least
+    /// important sound, and of those the least loud, which goes to silence over
+    /// a block. If all of them are more important, it isn't played, and what is
+    /// given back is no handle.
+    @discardable
+    public fn play(_ source: any AudioSampleProvider, _ settings: PlaybackSettings = PlaybackSettings()) -> VoiceHandle {
+        guard let index = claim(settings.priority) else {
+            dropped += 1
+            source.close()
+            return .nothing
+        }
+
+        var control = VoiceControl()
+        control.bus = settings.bus?.index ?? 0
+        control.sendBus = settings.sendBus?.index ?? -1
+        control.sendLevel = settings.sendLevel.maximum(0)
+        control.gain = settings.gain
+        control.pitch = settings.pitch
+        control.pan = settings.pan
+        control.startFrame = settings.startFrame
+        if let spatial = settings.spatial {
+            control.isSpatial = true
+            control.spatial = spatial
+        }
+
+        voices[index].play(source, control, priority: settings.priority, paused: settings.startsPaused, on: mixer.format)
+        return VoiceHandle(index, voices[index].generation)
+    }
+
+    // A free voice, and one less that plays if there are too many.
+    fn claim(_ priority: Int) -> Int? {
+        var (free, playing) = (none as Int?, 0)
+        var victim: (index: Int, priority: Int, audibility: F32)? = none
+        for (index, voice) in voices.enumerated() {
+            if voice.now == .Finished {
+                voice.collect()
+            }
+
+            match voice.now {
+                case .Free => {
+                    free = free ?? index
+                }
+                case .Stopping => { }
+                default => {
+                    playing += 1
+                    if voice.priority <= priority {
+                        let audibility = voice.audibility
+                        if victim == none || voice.priority < victim!.priority || voice.priority == victim!.priority && audibility < victim!.audibility {
+                            victim = (index, voice.priority, audibility)
+                        }
+                    }
+                }
+            }
+        }
+
+        if playing < options.voices || free == none {
+            return free
+        }
+
+        guard let gone = victim else {
+            return none
+        }
+
+        // Its handle is of nothing from now on.
+        voices[gone.index].generation += 1
+        silence(voices[gone.index])
+        stolen += 1
+        return free
+    }
+
+    fn silence(_ voice: Voice) {
+        // With no device there is nobody to take it to silence.
+        if voice.stop() && !device.isRunning {
+            voice.state.store(VoiceState.Finished as U8)
+        }
+    }
+
+    fn voice(_ handle: VoiceHandle) -> Voice? {
+        if !handle.isValid || handle.index >= voices.count || voices[handle.index].generation != handle.generation {
+            return none
+        }
+
+        return voices[handle.index]
+    }
+
+    /// What becomes of a sound: `Free` once it is over.
+    public fn state(of handle: VoiceHandle) -> VoiceState => voice(handle)?.now ?? .Free
+
+    /// Whether a sound is not over yet: also while it is paused.
+    public fn isPlaying(_ handle: VoiceHandle) -> Bool => state(of: handle).isAlive
+
+    /// Takes a sound to silence over a block, and ends it.
+    public fn stop(_ handle: VoiceHandle) {
+        if let voice = voice(handle) {
+            silence(voice)
+        }
+    }
+
+    /// Stops everything.
+    public fn stopAll() {
+        for voice in voices {
+            silence(voice)
+        }
+    }
+
+    /// Takes a sound to silence over a block, and has it wait there.
+    public fn pause(_ handle: VoiceHandle) {
+        voice(handle)?.go(.Playing, .Paused)
+    }
+
+    /// Goes on with a paused sound.
+    public fn resume(_ handle: VoiceHandle) {
+        voice(handle)?.go(.Paused, .Playing)
+    }
+
+    // ---- Changing what plays ----
+
+    /// Sets how loud a sound is, which ends a fade of it.
+    public fn setGain(_ handle: VoiceHandle, _ gain: F32) {
+        if let voice = voice(handle) {
+            voice.fade = none
+            voice.change { $0.gain = gain }
+        }
+    }
+
+    /// How loud a sound is set to be.
+    public fn gain(of handle: VoiceHandle) -> F32 => voice(handle)?.control.gain ?? 0
+
+    /// Sets how many times as fast a sound plays.
+    public fn setPitch(_ handle: VoiceHandle, _ pitch: F32) {
+        voice(handle)?.change { $0.pitch = pitch }
+    }
+
+    /// How many times as fast a sound is set to play.
+    public fn pitch(of handle: VoiceHandle) -> F32 => voice(handle)?.control.pitch ?? 0
+
+    /// Sets how far left or right a sound is that is nowhere in the world.
+    public fn setPan(_ handle: VoiceHandle, _ pan: F32) {
+        voice(handle)?.change { $0.pan = pan }
+    }
+
+    /// Moves a sound in the world.
+    public fn setSpatial(_ handle: VoiceHandle, _ spatial: SpatialSettings) {
+        voice(handle)?.change { $0.spatial = spatial }
+    }
+
+    /// Sends some of a sound to a second bus, or to none.
+    public fn setSend(_ handle: VoiceHandle, to bus: AudioBus?, level: F32) {
+        voice(handle)?.change {
+            $0.sendBus = bus?.index ?? -1
+            $0.sendLevel = level.maximum(0)
+        }
+    }
+
+    /// How much of a sound goes to its second bus.
+    public fn sendLevel(of handle: VoiceHandle) -> F32 {
+        guard let voice = voice(handle), voice.control.sendBus >= 0 else {
+            return 0
+        }
+
+        return voice.control.sendLevel
+    }
+
+    /// Takes a sound's gain somewhere over so many seconds of updates.
+    public fn fade(_ handle: VoiceHandle, to gain: F32, over seconds: F32, _ curve: AudioFadeCurve = .Decibel) {
+        fade(handle, gain, seconds, curve, stops: false)
+    }
+
+    /// Takes a sound to silence over so many seconds of updates, and stops it.
+    public fn fadeOut(_ handle: VoiceHandle, over seconds: F32, _ curve: AudioFadeCurve = .Decibel) {
+        fade(handle, 0, seconds, curve, stops: true)
+    }
+
+    fn fade(_ handle: VoiceHandle, _ gain: F32, _ seconds: F32, _ curve: AudioFadeCurve, stops: Bool) {
+        guard let voice = voice(handle) else {
+            return
+        }
+
+        if seconds > 0 {
+            voice.fade = Fade(from: voice.control.gain, to: gain, seconds: seconds, curve: curve, stops: stops)
+            return
+        }
+
+        setGain(handle, gain)
+        if stops {
+            stop(handle)
+        }
+    }
+
+    /// Whether a sound's gain is on its way.
+    public fn isFading(_ handle: VoiceHandle) -> Bool => voice(handle)?.fade != none
+
+    // ---- Asking about what plays ----
+
+    /// How loud a sound is, all that is known of it counted: by this the voices
+    /// are ranked.
+    public fn audibility(of handle: VoiceHandle) -> F32 => voice(handle)?.audibility ?? 0
+
+    /// What the place of a sound did to it in the last block.
+    public fn spatial(of handle: VoiceHandle) -> SpatialResult? {
+        guard let voice = voice(handle), voice.control.isSpatial else {
+            return none
+        }
+
+        return voice.report.spatial
+    }
+
+    /// How many frames of its source a sound has played.
+    public fn played(_ handle: VoiceHandle) -> Int => voice(handle)?.report.played ?? 0
+
+    // ---- Once a frame ----
+
+    /// Has something be moved on with every update, after what was added before
+    /// it.
+    public fn add(_ controller: any AudioController) {
+        controllers.append(controller)
+    }
+
+    /// Has it be moved on no more.
+    public fn remove(_ controller: any AudioController) {
+        controllers.removeAll { ($0 as AnyObject) === (controller as AnyObject) }
+    }
+
+    /// Moves everything on by so many seconds: fades, what was added, and which
+    /// voices are heard.
+    public fn update(_ seconds: F32) {
+        for bus in mixer.buses {
+            bus.step(seconds)
+        }
+
+        for voice in voices {
+            guard var fade = voice.fade else {
+                continue
+            }
+
+            let gain = fade.step(seconds)
+            voice.change { $0.gain = gain }
+            voice.fade = fade.isOver ? none : fade
+            if fade.isOver && fade.stops {
+                silence(voice)
+            }
+        }
+
+        for controller in controllers {
+            controller.update(self, seconds: seconds)
+        }
+
+        var active = 0
+        for voice in voices {
+            let state = voice.now
+            if state == .Finished {
+                voice.collect()
+            }
+
+            active += state == .Playing || state == .Paused ? 1 : 0
+        }
+
+        var now = AudioStatistics()
+        now.virtualVoices = rank()
+        now.activeVoices = active
+        now.droppedSounds = dropped
+        now.stolenVoices = stolen
+        now.peak = master.peak
+        now.load = mixer.renderer.load.value
+        now.underruns = device.underruns
+        now.renderedFrames = renderedFrames
+        statistics = now
+    }
+
+    // Has only the loudest be heard, and says how many aren't.
+    fn rank() -> Int {
+        let most = options.audibleVoices
+        if most <= 0 || most >= options.voices {
+            return 0
+        }
+
+        ranking.removeAll(keepingCapacity: true)
+        for (index, voice) in voices.enumerated() where voice.now == .Playing {
+            ranking.append((index, voice.priority, voice.audibility))
+        }
+
+        ranking.sort { $0.priority != $1.priority ? $0.priority > $1.priority : $0.audibility > $1.audibility }
+        for (place, ranked) in ranking.enumerated() {
+            let voice = voices[ranked.index]
+            let isVirtual = place >= most
+            if voice.control.isVirtual != isVirtual {
+                voice.change { $0.isVirtual = isVirtual }
+            }
+        }
+
+        return (ranking.count - most).max(other: 0)
+    }
+}

@@ -1,0 +1,122 @@
+module Audio.Effects
+
+import Audio.Signal
+import Platform.Audio
+import Sable.Math
+
+/// Lets nothing be louder than a ceiling. It hears each sample a little before
+/// it plays it, and is down by then, without a step that would be heard: what
+/// is played is that much later.
+///
+/// ```sable
+/// let limiter = LimiterEffect(lookAhead: 0.001)
+/// limiter.ceiling.value = -1
+/// assert(limiter.reduction == 0)
+/// ```
+public final class LimiterEffect: AudioEffect {
+    /// The loudest it gets, in decibels.
+    public let ceiling: AudioKnob = AudioKnob("CeilingDb", -0.3, in: -60...0)
+
+    /// How many seconds it takes to let go.
+    public let release: AudioKnob = AudioKnob("ReleaseSeconds", 0.1, in: 0...10)
+
+    let lookAhead: F32
+    let meter: AudioKnob = AudioKnob("Reduction", 0)
+    var lines: DelayLine[] = []
+    var sampleRate: Int = 48000
+
+    // The least gain any of the last samples needs: those that may still be
+    // it, in order, by when they came.
+    var needs: F32[] = []
+    var times: Int[] = []
+    var first: Int = 0
+    var last: Int = 0
+    var time: Int = 0
+    var gain: F32 = 1
+
+    // The last gains, whose average is what is played: by the time a sample is,
+    // all of them are low enough for it.
+    var gains: F32[] = []
+    var sum: F64 = 0
+
+    /// How many samples late what it plays is.
+    public private(set) var latency: Int = 0
+
+    /// One that hears so many seconds ahead.
+    public init(lookAhead: F32 = 0.002) {
+        self.lookAhead = lookAhead
+        super.init()
+    }
+
+    /// How far it turned the last block down at most, in decibels.
+    public var reduction: F32 => meter.value
+
+    public override var knobs: AudioKnob[] => [ceiling, release]
+
+    public override fn prepare(_ format: AudioFormat, maxFrames _maxFrames: Int) {
+        sampleRate = format.sampleRate
+        let window = Int(lookAhead.maximum(0) * F32(sampleRate)).max(other: 1)
+        latency = window - 1
+        lines = (0..<format.channels).map { _ in DelayLine(window) }
+        needs = F32[](repeating: 1, count: window + 1)
+        times = Int[](repeating: 0, count: window + 1)
+        gains = F32[](repeating: 1, count: window)
+        reset()
+    }
+
+    public override fn process(_ block: inout AudioBlock, key _key: AudioBlock?) {
+        let most = Decibels.gain(of: ceiling.value)
+        let rise = Smoothing.keeping(release.value, sampleRate)
+        let window = gains.count
+        var least: F32 = 1
+        for frame in 0..<block.frames {
+            let loudest = block.loudest(frame)
+            let held = lowest(loudest > most ? most / loudest : 1, window)
+            gain = held < gain ? held : held + (gain - held) * rise
+            let place = time % window
+            sum += F64(gain) - F64(gains[place])
+            gains[place] = gain
+            // No more than there is, whatever the sums rounded to.
+            let now = F32(sum / F64(window)).minimum(1)
+            least = least.minimum(now)
+            for channel in 0..<block.channels {
+                lines[channel].push(block[channel, frame])
+                block[channel, frame] = (lines[channel].read(window - 1) * now).clamped(to: -most...most)
+            }
+
+            time += 1
+        }
+
+        meter.value = Decibels.of(gain: least)
+    }
+
+    // The least of the last samples' needs, this one's too. Each is put in and
+    // taken out once.
+    fn lowest(_ need: F32, _ window: Int) -> F32 {
+        while last > first && needs[(last - 1) % needs.count] >= need {
+            last -= 1
+        }
+
+        needs[last % needs.count] = need
+        times[last % needs.count] = time
+        last += 1
+        while times[first % needs.count] <= time - window {
+            first += 1
+        }
+
+        return needs[first % needs.count]
+    }
+
+    public override fn reset() {
+        for channel in 0..<lines.count {
+            lines[channel].clear()
+        }
+
+        for index in 0..<gains.count {
+            gains[index] = 1
+        }
+
+        (first, last, time, gain, sum) = (0, 0, 0, 1, F64(gains.count))
+        meter.value = 0
+    }
+}

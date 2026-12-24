@@ -1,0 +1,209 @@
+module Audio
+
+import Audio.Effects
+import Audio.Signal
+import Platform.Audio
+
+/// A group of sounds that is mixed together, and then turned as one: music,
+/// speech, everything in a room. What it plays goes to its parent, and in the
+/// end to the master.
+///
+/// Its gain may be turned at any time, and goes there over a block, so that it
+/// doesn't click.
+///
+/// ```sable
+/// let mixer = AudioMixer()
+/// let music = try! mixer.createBus("Music")
+/// music.gain.value = 0.5
+/// assert(music.parent === mixer.master && mixer.bus("Music") === music)
+/// ```
+public final class AudioBus {
+    unowned let mixer: AudioMixer
+
+    /// Its place among the mixer's.
+    public let index: Int
+
+    public let name: String
+
+    /// The bus that what it plays goes to: none for the master.
+    @sideways
+    public let parent: AudioBus?
+
+    /// How loud it is.
+    public let gain: AudioKnob = AudioKnob("Gain", 1)
+
+    /// What the mixer's parameters make of its gain, apart from what the game
+    /// has set.
+    public let parameterGain: AudioKnob = AudioKnob("ParameterGain", 1)
+
+    /// What it does to what goes through it, in turn.
+    public private(set) var effects: AudioEffect[] = []
+
+    /// Where else it goes.
+    public private(set) var sends: AudioSend[] = []
+
+    /// The bus its effects listen to instead of its own sound, if any.
+    @sideways
+    public private(set) var key: AudioBus? = none
+
+    let muted: Atomic<Bool> = Atomic(false)
+    let resets: Atomic<Bool> = Atomic(false)
+    let loudest: AudioKnob = AudioKnob("Peak", 0)
+    var fade: Fade? = none
+
+    // The callback's.
+    var block: AudioBlock = AudioBlock(channels: 1, capacity: 0)
+    var last: F32? = none
+
+    init(_ mixer: AudioMixer, _ index: Int, _ name: String, _ parent: AudioBus?) {
+        self.mixer = mixer
+        self.index = index
+        self.name = name
+        self.parent = parent
+    }
+
+    /// Whether it is silent. What it plays goes on all the same.
+    public var isMuted: Bool {
+        get {
+            return muted.load(ordering: .Relaxed)
+        }
+        set {
+            muted.store(newValue, ordering: .Relaxed)
+        }
+    }
+
+    /// The furthest its samples went from silence in the last block.
+    public var peak: F32 => loudest.value
+
+    // ---- Its place in the mix ----
+
+    /// Adds an effect after those it has.
+    public fn addEffect(_ unit: AudioEffect) {
+        if mixer.format.isValid {
+            unit.prepare(mixer.format, maxFrames: mixer.maxFrames)
+        }
+
+        effects.append(unit)
+        mixer.publish()
+    }
+
+    /// Takes one off. False if it isn't there.
+    @discardable
+    public fn removeEffect(_ unit: AudioEffect) -> Bool {
+        guard let index = effects.firstIndex(where: { $0 === unit }) else {
+            return false
+        }
+
+        effects.remove(at: index)
+        mixer.publish()
+        return true
+    }
+
+    /// Makes its effects forget what went through them: a reverb's last sounds,
+    /// after a jump to another place.
+    public fn resetEffects() {
+        resets.store(true, ordering: .Release)
+    }
+
+    /// Sends what it plays to another bus too. Not to one that already leads
+    /// here: that would have no end.
+    @discardable
+    public fn addSend(_ target: AudioBus, level: F32 = 1, preFader: Bool = false) throws(AudioError) -> AudioSend {
+        if mixer.leads(from: target, to: self) {
+            throw .Refused("A send from '\(name)' to '\(target.name)' would go round in a circle")
+        }
+
+        let send = AudioSend(target, level: level, isPreFader: preFader)
+        sends.append(send)
+        mixer.publish()
+        return send
+    }
+
+    /// Takes one off. False if it isn't there.
+    @discardable
+    public fn removeSend(_ send: AudioSend) -> Bool {
+        guard let index = sends.firstIndex(where: { $0 === send }) else {
+            return false
+        }
+
+        sends.remove(at: index)
+        mixer.publish()
+        return true
+    }
+
+    /// Has its effects listen to another bus: music's compressor to speech, so
+    /// that it makes way. Not to one that this one leads to.
+    public fn setKey(_ bus: AudioBus?) throws(AudioError) {
+        if let bus, mixer.leads(from: self, to: bus) {
+            throw .Refused("'\(name)' can't listen to '\(bus.name)', which is mixed after it")
+        }
+
+        key = bus
+        mixer.publish()
+    }
+
+    // ---- Fading ----
+
+    /// Takes its gain somewhere over so many seconds of `AudioEngine.update`.
+    public fn fade(to target: F32, over seconds: F32, _ curve: AudioFadeCurve = .Decibel) {
+        fade = none
+        if seconds <= 0 {
+            gain.value = target
+        } else {
+            fade = Fade(from: gain.value, to: target, seconds: seconds, curve: curve)
+        }
+    }
+
+    /// Whether its gain is on its way.
+    public var isFading: Bool => fade != none
+
+    /// Leaves its gain where it is.
+    public fn cancelFade() {
+        fade = none
+    }
+
+    fn step(_ seconds: F32) {
+        guard var moving = fade else {
+            return
+        }
+
+        gain.value = moving.step(seconds)
+        fade = moving.isOver ? none : moving
+    }
+
+    // ---- The callback's ----
+
+    fn prepare(_ format: AudioFormat, _ maxFrames: Int) {
+        block = AudioBlock(channels: format.channels, capacity: maxFrames)
+        last = none
+        for unit in effects {
+            unit.prepare(format, maxFrames: maxFrames)
+        }
+    }
+
+    // Does all to its sound that is to be done, once all that goes to it has.
+    fn finish(_ step: MixPlan.Step) {
+        if resets.load(ordering: .Relaxed) && resets.exchange(false, ordering: .Acquire) {
+            for unit in step.effects {
+                unit.reset()
+            }
+        }
+
+        for unit in step.effects where unit.isEnabled {
+            unit.process(&block, key: step.key?.block)
+        }
+
+        let to = isMuted ? 0 : gain.value * parameterGain.value
+        let from = last ?? to
+        last = to
+        for send in step.sends {
+            // Before the bus's own gain is on it.
+            let loud = send.level.value * send.parameterLevel.value * (send.isPreFader ? 1 : to)
+            send.target.block.add(block, from: send.last ?? loud, to: loud)
+            send.last = loud
+        }
+
+        block.scale(from: from, to: to)
+        loudest.value = block.peak
+    }
+}

@@ -1,0 +1,154 @@
+module Audio
+
+import Audio.Signal
+import Audio.Spatial
+import Platform.Audio
+import Sable.Time
+
+// What the device calls: mixes the voices into the buses, and the buses into
+// what is heard. It takes no memory and no lock, and frees nothing: what the
+// game lets go of, the game frees, once this has gone on to something newer.
+final class MixRenderer: AudioRenderSource {
+    let voices: Voice[]
+    let plans: Handoff<MixPlan>
+    let listeners: Handoff<AudioListenerSet> = Handoff(AudioListenerSet(AudioListener()))
+    let hasHeadphones: Atomic<Bool> = Atomic(false)
+    let renderedFrames: Atomic<Int> = Atomic(0)
+    let activeVoices: Atomic<Int> = Atomic(0)
+    let load: AudioKnob = AudioKnob("Load", 0)
+
+    var format: AudioFormat = AudioFormat(sampleRate: 0, channels: 0)
+    var maxFrames: Int = 0
+    var speakers: SpeakerRing = SpeakerRing(channels: 2)
+
+    // What one voice sounds like, before it is mixed in.
+    var scratch: AudioBlock = AudioBlock(channels: 1, capacity: 0)
+    var heard: AudioBlock = AudioBlock(channels: 1, capacity: 0)
+    var reading: F32[] = F32[](repeating: 0, count: VoicePlayback.readFrames * AudioFormat.maxChannels)
+    var ears: AudioListenerSet = AudioListenerSet(AudioListener())
+    var usesHead: Bool = false
+
+    init(_ voices: Voice[], _ plan: MixPlan) {
+        self.voices = voices
+        plans = Handoff(plan)
+    }
+
+    // While nothing is rendered.
+    fn prepare(_ format: AudioFormat, maxFrames: Int) {
+        if format == self.format && maxFrames == self.maxFrames {
+            return
+        }
+
+        self.format = format
+        self.maxFrames = maxFrames
+        speakers = SpeakerRing(channels: format.channels)
+        scratch = AudioBlock(channels: AudioFormat.maxChannels, capacity: maxFrames)
+        heard = AudioBlock(channels: 2, capacity: maxFrames)
+        plans.take()
+        for bus in plans.value.buses {
+            bus.prepare(format, maxFrames)
+        }
+
+        for voice in voices {
+            voice.playback.prepare(format)
+        }
+    }
+
+    fn render(_ destination: inout F32[:], frameCount: Int) {
+        let began = Instant.now()
+        plans.take()
+        listeners.take()
+        ears = listeners.value
+        usesHead = format.channels == 2 && hasHeadphones.load(ordering: .Relaxed)
+        let plan = plans.value
+        var done = 0
+        while done < frameCount {
+            let frames = maxFrames.min(other: frameCount - done)
+            mix(plan, frames)
+            write(plan, &destination[done * format.channels..<(done + frames) * format.channels], frames)
+            renderedFrames.add(frames, ordering: .Release)
+            done += frames
+        }
+
+        let took = (Instant.now() - began).totalNanoseconds
+        load.value = F32(F64(took) * F64(format.sampleRate) / (F64(frameCount) * 1e9))
+    }
+
+    fn mix(_ plan: MixPlan, _ frames: Int) {
+        for bus in plan.buses {
+            bus.block.frames = frames
+            bus.block.clear()
+        }
+
+        let at = renderedFrames.load(ordering: .Relaxed)
+        var active = 0
+        for voice in voices {
+            let state = voice.now
+            if !state.isAlive {
+                continue
+            }
+
+            active += 1
+            voice.controls.take()
+            let control = voice.controls.value
+            // One whose bus is newer than the plan waits for the next.
+            if control.bus >= plan.buses.count {
+                continue
+            }
+
+            let sound = voice.playback.render(voice, state, self, at: at, frames)
+            add(sound, to: plan.buses[control.bus], loud: 1, before: 1)
+            if control.sendBus >= 0 && control.sendBus < plan.buses.count {
+                add(sound, to: plan.buses[control.sendBus], loud: control.sendLevel, before: voice.playback.sent ?? control.sendLevel)
+                voice.playback.sent = control.sendLevel
+            }
+
+            if sound.isOver {
+                // The game takes it back, and lets go of its source.
+                voice.state.store(VoiceState.Finished as U8, ordering: .Release)
+            }
+        }
+
+        activeVoices.store(active, ordering: .Relaxed)
+        for step in plan.steps {
+            step.bus.finish(step)
+            if let parent = step.bus.parent {
+                parent.block.add(step.bus.block, from: 1, to: 1)
+            }
+        }
+    }
+
+    fn add(_ sound: VoiceSound, to bus: AudioBus, loud: F32, before: F32) {
+        if sound.channels == 0 {
+            return
+        }
+
+        for channel in 0..<format.channels {
+            let from = sound.channels == 1 ? 0 : channel
+            if from < sound.channels {
+                let (first, last) = (sound.from[channel] * before, sound.to[channel] * loud)
+                let to = bus.block.start(channel) + sound.offset
+                if sound.inWorld {
+                    Samples.add(heard.samples, heard.start(from), to: &bus.block.samples, to, sound.frames, from: first, to: last)
+                } else {
+                    Samples.add(scratch.samples, scratch.start(from), to: &bus.block.samples, to, sound.frames, from: first, to: last)
+                }
+            }
+        }
+    }
+
+    // What the master plays, a sample of each channel in turn. None goes
+    // further than there is, which a device might take for the other end: the
+    // limiter is what keeps it from getting there.
+    fn write(_ plan: MixPlan, _ destination: inout F32[:], _ frames: Int) {
+        let master = plan.buses[0]
+        let channels = format.channels
+        for channel in 0..<channels {
+            let from = master.block.start(channel)
+            for index in 0..<frames {
+                let sample = master.block.samples[from + index]
+                destination[index * channels + channel] = sample.isNaN ? 0 : sample.clamped(to: -1...1)
+            }
+        }
+    }
+}

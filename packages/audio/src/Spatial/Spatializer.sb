@@ -1,0 +1,137 @@
+module Audio.Spatial
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Works out what the place of a sound does to it.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let far = Spatializer.evaluate(SpatialSettings(at: Vector3(4, 0, 0)), for: AudioListener(), on: SpeakerRing(channels: 2))
+/// assert(far.attenuation == 0.25 && far.gains[1] > far.gains[0])
+/// ```
+public enum Spatializer {
+    /// What one listener hears.
+    public static fn evaluate(_ source: SpatialSettings, for listener: AudioListener, on speakers: SpeakerRing) -> SpatialResult {
+        let toSource = source.position - listener.position
+        let distance = toSource.length
+        var result = SpatialResult()
+        result.distance = distance
+        result.attenuation = attenuation(source, distance)
+        result.cone = cone(source, toSource, distance)
+        result.doppler = doppler(listener, source, toSource, distance)
+        result.lowPass = absorption(source, distance)
+        result.speed = source.velocity.length
+        // Within its nearest distance a sound is all around, and doesn't jump
+        // from one side to the other as a listener walks through it.
+        var spread: F32 = 1
+        if distance > nothing {
+            let (azimuth, elevation) = bearing(listener, toSource / distance)
+            (result.azimuth, result.elevation) = (azimuth, elevation)
+            let near = source.minDistance > 0 ? 1 - distance / source.minDistance : 0
+            spread = source.spread.maximum(near).clamped(to: 0...1)
+        }
+
+        result.gains = speakers.pan(azimuth: result.azimuth, elevation: result.elevation, spread: spread) * (result.loudness * listener.gain)
+        return result
+    }
+
+    /// What several listeners hear who share the loudspeakers: from between
+    /// where it is to each, and as loud as to the one that hears it best. All
+    /// else is that one's. Two players by a generator don't hear it twice as
+    /// loud.
+    public static fn evaluate(_ source: SpatialSettings, for listeners: AudioListenerSet, on speakers: SpeakerRing) -> SpatialResult {
+        if listeners.count == 0 {
+            return evaluate(source, for: AudioListener(), on: speakers)
+        }
+
+        var best = SpatialResult()
+        var (gains, loudest, total) = (SIMD<F32, 8>.zero, -1 as F32, 0 as F32)
+        for index in 0..<listeners.count {
+            let listener = listeners[index]
+            let weight = listeners.weight(index)
+            let result = evaluate(source, for: listener, on: speakers)
+            let heard = result.loudness * listener.gain * weight
+            if heard > loudest {
+                loudest = heard
+                best = result
+            }
+
+            total += heard
+            gains += result.gains * weight
+        }
+
+        best.gains = total > 0 ? gains * (loudest / total) : .zero
+        return best
+    }
+
+    // Less than this is no distance.
+    static const nothing: F32 = 0.000001
+
+    static fn attenuation(_ source: SpatialSettings, _ distance: F32) -> F32 {
+        let nearest = source.minDistance.maximum(nothing)
+        let furthest = source.maxDistance.maximum(nearest)
+        let rolloff = source.rolloff.maximum(0)
+        let away = distance.clamped(to: nearest...furthest)
+        return match source.attenuation {
+            case .None        => 1
+            case .Linear      => (1 - rolloff * (away - nearest) / (furthest - nearest).maximum(nothing)).clamped(to: 0...1)
+            case .Inverse     => nearest / (nearest + rolloff * (away - nearest))
+            case .Exponential => .pow(away / nearest, -rolloff)
+        }
+    }
+
+    static fn cone(_ source: SpatialSettings, _ toSource: Vector3, _ distance: F32) -> F32 {
+        let inner = source.coneInner.clamped(to: 0...360)
+        let outer = source.coneOuter.clamped(to: inner...360)
+        if inner >= 360 || distance <= nothing {
+            return 1
+        }
+
+        let off = -direction(source.coneDirection, .forward).dot(toSource) / distance
+        // Twice the angle from its middle, as cones are given from side to side.
+        let angle = 2 * F32.acos(off.clamped(to: -1...1)) * 180 / F32.pi
+        if angle <= inner {
+            return 1
+        }
+
+        return angle >= outer ? source.coneOuterGain : 1 + (source.coneOuterGain - 1) * (angle - inner) / (outer - inner)
+    }
+
+    static fn doppler(_ listener: AudioListener, _ source: SpatialSettings, _ toSource: Vector3, _ distance: F32) -> F32 {
+        let factor = source.doppler
+        if factor <= 0 || distance <= nothing {
+            return 1
+        }
+
+        // By the formula of OpenAL and the web, both slower than sound.
+        let sound = source.speedOfSound.maximum(nothing)
+        let most = sound / factor * 0.99
+        let away = -listener.velocity.dot(toSource) / distance
+        let nearer = -source.velocity.dot(toSource) / distance
+        return (sound - factor * away.clamped(to: -most...most)) / (sound - factor * nearer.clamped(to: -most...most))
+    }
+
+    // From all that can be heard, down to what is left at the furthest: by
+    // octaves, as that is how it is heard.
+    static fn absorption(_ source: SpatialSettings, _ distance: F32) -> F32 {
+        let nearest = source.minDistance.maximum(nothing)
+        let gone = ((distance - nearest) / (source.maxDistance - nearest).maximum(nothing)).clamped(to: 0...1) * source.airAbsorption.clamped(to: 0...1)
+        return gone <= 0 ? 0 : 20000 * F32.pow(source.airCutoff.clamped(to: 20...20000) / 20000, gone)
+    }
+
+    // Which way a direction is around the listener, and how far above.
+    static fn bearing(_ listener: AudioListener, _ to: Vector3) -> (F32, F32) {
+        let forward = direction(listener.forward, .forward)
+        let right = direction(forward.cross(direction(listener.up, .up)), .right)
+        let up = right.cross(forward)
+        let degrees = 180 / F32.pi
+        return (F32.atan2(to.dot(right), to.dot(forward)) * degrees, F32.asin(to.dot(up).clamped(to: -1...1)) * degrees)
+    }
+
+    static fn direction(_ vector: Vector3, _ otherwise: Vector3) -> Vector3 {
+        let length = vector.length
+        return length > nothing ? vector / length : otherwise
+    }
+}

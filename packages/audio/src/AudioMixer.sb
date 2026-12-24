@@ -1,0 +1,126 @@
+module Audio
+
+import Audio.Signal
+import Platform.Audio
+
+/// The buses of a game, and what goes from which to which.
+///
+/// Buses are made and changed on the game's thread, at any time: the callback
+/// is given each change whole, between two blocks.
+///
+/// Sable's own library has an `AudioMixer` too, for a program that plays a few
+/// sounds: it has no buses, effects or world, and everything on one thread. A
+/// file that imports both says `Audio.AudioMixer`.
+///
+/// ```sable
+/// let mixer = AudioMixer()
+/// let world = try! mixer.createBus("World")
+/// let rain = try! mixer.createBus("Rain", in: world)
+/// assert(mixer.buses.count == 3 && rain.parent === world)
+/// ```
+public final class AudioMixer {
+    /// Every bus, the master first.
+    public private(set) var buses: AudioBus[] = []
+
+    /// What the device plays, or an invalid one before there is a device.
+    public private(set) var format: AudioFormat = AudioFormat(sampleRate: 0, channels: 0)
+
+    /// How many frames a block has at most.
+    public private(set) var maxFrames: Int = 0
+
+    let renderer: MixRenderer
+
+    /// One of so many voices.
+    public init(voices: Int = 64) {
+        precondition(voices > 0, "AudioMixer: \(voices) voices")
+        // As many more, for those that are on their way to silence.
+        renderer = MixRenderer((0..<2 * voices).map { _ in Voice() }, MixPlan([], []))
+        buses.append(AudioBus(self, 0, "Master", none))
+        publish()
+    }
+
+    /// The one that all others lead to.
+    public var master: AudioBus => buses[0]
+
+    /// The bus of a name.
+    public fn bus(_ name: String) -> AudioBus? => buses.first { $0.name == name }
+
+    /// Makes a bus, that goes to another or to the master.
+    @discardable
+    public fn createBus(_ name: String, in parent: AudioBus? = none) throws(AudioError) -> AudioBus {
+        if bus(name) != none {
+            throw .Refused("There is a bus '\(name)' already")
+        }
+
+        let made = AudioBus(self, buses.count, name, parent ?? master)
+        if format.isValid {
+            made.prepare(format, maxFrames)
+        }
+
+        buses.append(made)
+        publish()
+        return made
+    }
+
+    // While nothing is rendered.
+    fn prepare(_ format: AudioFormat, _ maxFrames: Int) {
+        self.format = format
+        self.maxFrames = maxFrames
+        renderer.prepare(format, maxFrames: maxFrames)
+    }
+
+    // Whether what one bus plays gets to another, by any way.
+    fn leads(from: AudioBus, to: AudioBus) -> Bool {
+        var seen = Bool[](repeating: false, count: buses.count)
+        var left = [from.index]
+        while let next = left.popLast() {
+            if next == to.index {
+                return true
+            }
+
+            if !seen[next] {
+                seen[next] = true
+                left.append(contentsOf: after(buses[next]))
+            }
+        }
+
+        return false
+    }
+
+    // The buses that can't be mixed before one is.
+    fn after(_ bus: AudioBus) -> Int[] {
+        var after = bus.sends.map { $0.target.index }
+        if let parent = bus.parent {
+            after.append(parent.index)
+        }
+
+        after.append(contentsOf: buses.filter { $0.key === bus }.map { $0.index })
+        return after
+    }
+
+    // Gives the callback the buses as they are now.
+    fn publish() {
+        let after = buses.map { after($0) }
+        var before = Int[](repeating: 0, count: buses.count)
+        for list in after {
+            for bus in list {
+                before[bus] += 1
+            }
+        }
+
+        var ready = (0..<buses.count).filter { before[$0] == 0 }
+        var steps: MixPlan.Step[] = []
+        while let index = ready.popLast() {
+            let bus = buses[index]
+            steps.append(MixPlan.Step { bus: bus, effects: bus.effects, sends: bus.sends, key: bus.key })
+            for next in after[index] {
+                before[next] -= 1
+                if before[next] == 0 {
+                    ready.append(next)
+                }
+            }
+        }
+
+        renderer.plans.write(MixPlan(steps, buses))
+    }
+}

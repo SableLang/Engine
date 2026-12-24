@@ -1,0 +1,223 @@
+module Audio.Effects
+
+import Audio.Signal
+import Platform.Audio
+import Sable.Math
+
+/// Measures how loud a bus is, as `LoudnessReading` says. What goes through it
+/// stays as it is.
+///
+/// ```sable
+/// let meter = LoudnessMeterEffect()
+/// assert(meter.reading.samplePeak == 0)
+/// ```
+public final class LoudnessMeterEffect: AudioEffect {
+    // A block is four hops of a tenth of a second, and the short term is of
+    // thirty blocks. Loudness for the range is counted in tenths, from -70 to 5.
+    static const hops: Int = 4
+    static const blocks: Int = 30
+    static const buckets: Int = 751
+
+    let measuresTruePeak: Bool
+    let readings: Handoff<LoudnessReading> = Handoff(LoudnessReading())
+    var now: LoudnessReading = LoudnessReading()
+    var shelf: BiquadCoefficients = .identity
+    var high: BiquadCoefficients = .identity
+    var shelves: BiquadState[] = []
+    var highs: BiquadState[] = []
+    var weights: F32[] = []
+    var meter: TruePeakMeter = TruePeakMeter(channels: 1)
+    var hopFrames: Int = 4800
+    var filled: Int = 0
+    var sums: F64[] = F64[](repeating: 0, count: LoudnessMeterEffect.hops)
+    var hopCount: Int = 0
+    var recent: F64[] = F64[](repeating: 0, count: LoudnessMeterEffect.blocks)
+    var blockCount: Int = 0
+    var counts: Int[] = Int[](repeating: 0, count: LoudnessMeterEffect.buckets)
+
+    // The blocks that are no silence, in the buckets of how loud each was: by
+    // them the quiet ones are left out in the end, whenever they came.
+    var gated: Int[] = Int[](repeating: 0, count: LoudnessMeterEffect.buckets)
+    var gatedSums: F64[] = F64[](repeating: 0, count: LoudnessMeterEffect.buckets)
+    var rangeSum: F64 = 0
+    var rangeCount: Int = 0
+
+    /// One that measures the true peak too, which takes most of the work, or
+    /// doesn't.
+    public init(truePeak: Bool = true) {
+        measuresTruePeak = truePeak
+        super.init()
+    }
+
+    /// What was measured up to the last block. Read on one thread.
+    public var reading: LoudnessReading {
+        get {
+            readings.take()
+            return readings.value
+        }
+    }
+
+    public override fn prepare(_ format: AudioFormat, maxFrames _maxFrames: Int) {
+        weights = (0..<format.channels).map { channel in
+            // What is behind counts for more, and the low channel not at all.
+            guard let speaker = format.layout?.speakers[channel] else {
+                return 1
+            }
+
+            guard let angle = format.layout!.angle(of: speaker) else {
+                return 0
+            }
+
+            return angle.abs() > 90 ? 1.41 : 1
+        }
+
+        meter = TruePeakMeter(channels: format.channels)
+        hopFrames = (format.sampleRate / 10).max(other: 1)
+        // The two filters of BS.1770: what a head does, and what an ear leaves
+        // out below.
+        let rate = F64(format.sampleRate)
+        let k = F64.tan(F64.pi * 1681.9744509555319 / rate)
+        let (top, middle) = (F64.pow(10, 3.99984385397 / 20), F64.pow(.pow(10, 3.99984385397 / 20), 0.4996667741545416))
+        let q = 0.7071752369554193
+        shelf = BiquadCoefficients(
+            F32(top + middle * k / q + k * k), F32(2 * (k * k - top)), F32(top - middle * k / q + k * k),
+            F32(1 + k / q + k * k), F32(2 * (k * k - 1)), F32(1 - k / q + k * k))
+        let (l, r) = (F64.tan(F64.pi * 38.13547087613982 / rate), 0.5003270373253953)
+        let below = 1 + l / r + l * l
+        high = BiquadCoefficients(1, -2, 1, 1, F32(2 * (l * l - 1) / below), F32((1 - l / r + l * l) / below))
+        shelves = BiquadState[](repeating: BiquadState(), count: format.channels)
+        highs = shelves
+        reset()
+    }
+
+    public override fn process(_ block: inout AudioBlock, key _key: AudioBlock?) {
+        for frame in 0..<block.frames {
+            var sum: F32 = 0
+            for channel in 0..<block.channels {
+                let sample = block[channel, frame]
+                now.samplePeak = now.samplePeak.maximum(sample.abs())
+                if measuresTruePeak {
+                    meter.push(sample, channel)
+                }
+
+                if weights[channel] > 0 {
+                    let heard = highs[channel].process(shelves[channel].process(sample, shelf), high)
+                    sum += weights[channel] * heard * heard
+                }
+            }
+
+            sums[hopCount % LoudnessMeterEffect.hops] += F64(sum)
+            filled += 1
+            if filled == hopFrames {
+                filled = 0
+                hopCount += 1
+                if hopCount >= LoudnessMeterEffect.hops {
+                    finish()
+                }
+
+                sums[hopCount % LoudnessMeterEffect.hops] = 0
+            }
+        }
+
+        now.truePeak = measuresTruePeak ? meter.peak : 0
+        readings.write(now)
+    }
+
+    fn finish() {
+        var sum: F64 = 0
+        for index in 0..<sums.count {
+            sum += sums[index]
+        }
+
+        let mean = sum / F64(hopFrames * LoudnessMeterEffect.hops)
+        now.momentary = LoudnessMeterEffect.loudness(mean)
+        recent[blockCount % LoudnessMeterEffect.blocks] = mean
+        blockCount += 1
+        let count = blockCount.min(other: LoudnessMeterEffect.blocks)
+        var lately: F64 = 0
+        for index in 0..<count {
+            lately += recent[index]
+        }
+
+        now.shortTerm = LoudnessMeterEffect.loudness(lately / F64(count))
+        if blockCount >= LoudnessMeterEffect.blocks && now.shortTerm > -70 {
+            observe(now.shortTerm)
+        }
+
+        if now.momentary > -70 {
+            let bucket = LoudnessMeterEffect.bucket(now.momentary)
+            gated[bucket] += 1
+            gatedSums[bucket] += mean
+            now.integrated = integrated()
+        }
+    }
+
+    // What is more than ten below the rest is left out, by what the rest is in
+    // the end. (Vixen's goes by what it was as each came.)
+    fn integrated() -> F32 {
+        let threshold = LoudnessMeterEffect.loudness(LoudnessMeterEffect.mean(gatedSums, gated, from: 0)) - 10
+        return LoudnessMeterEffect.loudness(LoudnessMeterEffect.mean(gatedSums, gated, from: LoudnessMeterEffect.bucket(threshold)))
+    }
+
+    static fn mean(_ sums: F64[:], _ counts: Int[:], from first: Int) -> F64 {
+        var (sum, count) = (0 as F64, 0)
+        for index in first..<sums.count {
+            sum += sums[index]
+            count += counts[index]
+        }
+
+        return count == 0 ? 0 : sum / F64(count)
+    }
+
+    // EBU Tech 3342: between the quietest tenth and the loudest twentieth, of
+    // all that is not twenty below the rest.
+    fn observe(_ loudness: F32) {
+        counts[LoudnessMeterEffect.bucket(loudness)] += 1
+        rangeCount += 1
+        rangeSum += F64.pow(10, F64(loudness) / 10)
+        let first = LoudnessMeterEffect.bucket(F32(10 * F64.log10(rangeSum / F64(rangeCount))) - 20)
+        var total = 0
+        for index in first..<counts.count {
+            total += counts[index]
+        }
+
+        now.range = percentile(first, total, 0.95) - percentile(first, total, 0.1)
+    }
+
+    fn percentile(_ first: Int, _ total: Int, _ part: F64) -> F32 {
+        let wanted = Int(F64(total) * part)
+        var seen = 0
+        for index in first..<counts.count {
+            seen += counts[index]
+            if seen > wanted {
+                return F32(index) / 10 - 70
+            }
+        }
+
+        return 5
+    }
+
+    static fn bucket(_ loudness: F32) -> Int => Int(((loudness + 70) * 10).clamped(to: (0 as F32)...F32(LoudnessMeterEffect.buckets - 1)))
+
+    static fn loudness(_ mean: F64) -> F32 => mean > 0 ? F32(10 * F64.log10(mean) - 0.691) : -F32.infinity
+
+    /// Begins anew.
+    public override fn reset() {
+        for channel in 0..<shelves.count {
+            (shelves[channel], highs[channel]) = (BiquadState(), BiquadState())
+        }
+
+        for index in 0..<sums.count {
+            sums[index] = 0
+        }
+
+        for index in 0..<counts.count {
+            (counts[index], gated[index], gatedSums[index]) = (0, 0, 0)
+        }
+
+        (filled, hopCount, blockCount, rangeSum, rangeCount) = (0, 0, 0, 0, 0)
+        meter.reset()
+        now = LoudnessReading()
+        readings.write(now)
+    }
+}

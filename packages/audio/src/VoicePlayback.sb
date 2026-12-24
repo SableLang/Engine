@@ -1,0 +1,359 @@
+module Audio
+
+import Audio.Signal
+import Audio.Spatial
+import Platform.Audio
+import Sable.Math
+
+// Where a voice is in its source, and what it remembers. The callback's while
+// the voice plays.
+final class VoicePlayback {
+    // How many frames are asked of a source at once. Not many more than a
+    // block, or a live one would be asked for what it hasn't yet.
+    static const readFrames: Int = 256
+    static const capacity: Int = SincTable.taps + readFrames
+
+    // The tap that a sound is at, with as many before it as are heard and more.
+    static const centre: Int = SincTable.taps / 2 - 1
+    static const slowest: F64 = 1 / 64
+    static const fastest: F64 = 64
+
+    let table: SincTable = .shared
+
+    // The source's frames around where it is, each channel's in a row.
+    var held: F32[] = []
+    var start: Int = 0
+    var filled: Int = 0
+    var fraction: F64 = 0
+
+    // Where in `held` the source ended, once it has.
+    var end: Int? = none
+
+    // The voice's: kept while it plays.
+    var source: (any AudioSampleProvider)? = none
+    var channels: Int = 1
+    var rate: F64 = 1
+    var output: AudioFormat = .stereo48k
+
+    // How loud each of the source's channels is on the left and on the right,
+    // for one with more than two that is played on two.
+    var left: SIMD<F32, 8> = .zero
+    var right: SIMD<F32, 8> = .zero
+
+    // How loud each channel was at the end of the last block, once one was
+    // played.
+    var gains: SIMD<F32, 8>? = none
+    var played: Int = 0
+
+    // How much of it went to its own send.
+    var sent: F32? = none
+
+    var low: VoiceFilter = VoiceFilter(.LowPass)
+    var high: VoiceFilter = VoiceFilter(.HighPass)
+    var air: VoiceFilter = VoiceFilter(.LowPass)
+    var head: HeadModel? = none
+
+    init() { }
+
+    // ---- The game's, while the voice is free ----
+
+    fn begin(_ source: any AudioSampleProvider, on output: AudioFormat) {
+        self.source = source
+        let format = source.format
+        channels = format.channels
+        rate = F64(format.sampleRate)
+        if held.count < channels * VoicePlayback.capacity {
+            held = F32[](repeating: 0, count: channels * VoicePlayback.capacity)
+        } else {
+            Samples.clear(&held)
+        }
+
+        // Before it began there was silence.
+        (start, filled, fraction, end) = (0, VoicePlayback.centre, 0, none)
+        sent = none
+        played = 0
+        low.reset()
+        high.reset()
+        air.reset()
+        (left, right) = VoicePlayback.folded(format)
+        prepare(output)
+        head?.reset()
+    }
+
+    fn prepare(_ output: AudioFormat) {
+        if self.output != output || (head == none && output.channels == 2) {
+            head = output.channels == 2 ? HeadModel(sampleRate: output.sampleRate) : none
+        }
+
+        self.output = output
+        gains = none
+    }
+
+    // By ITU-R BS.775: what is in the middle or to the sides is on both, less
+    // loud.
+    static fn folded(_ format: AudioFormat) -> (SIMD<F32, 8>, SIMD<F32, 8>) {
+        var (left, right) = (SIMD<F32, 8>.zero, SIMD<F32, 8>.zero)
+        guard let layout = format.layout, format.channels > 2 else {
+            return (left, right)
+        }
+
+        let less: F32 = 0.70710678
+        for (channel, speaker) in layout.speakers.enumerated() {
+            let (toLeft, toRight): (F32, F32) = match speaker {
+                case .FrontLeft   => (1, 0)
+                case .FrontRight  => (0, 1)
+                case .FrontCentre => (less, less)
+                case .BackLeft    => (less, 0)
+                case .SideLeft    => (less, 0)
+                case .BackRight   => (0, less)
+                case .SideRight   => (0, less)
+                default           => (0, 0)
+            }
+
+            (left[channel], right[channel]) = (toLeft, toRight)
+        }
+
+        return (left, right)
+    }
+
+    // ---- The callback's ----
+
+    // Plays so many frames of a block into the first channels of the scratch.
+    fn render(_ voice: Voice, _ state: VoiceState, _ from: MixRenderer, at frame: Int, _ frames: Int) -> VoiceSound {
+        let control = voice.controls.value
+        let quiet = gains == none || gains! == .zero
+        if state != .Playing && quiet {
+            // It keeps its place from here, or there is nothing to take down.
+            return VoiceSound(isOver: state == .Stopping)
+        }
+
+        let wait = control.startFrame - frame
+        if wait >= frames {
+            return VoiceSound(isOver: false)
+        }
+
+        let offset = wait.max(other: 0)
+        let count = frames - offset
+        var target = SIMD<F32, 8>.zero
+        var ratio = rate / F64(output.sampleRate) * F64(control.pitch * control.parameterPitch).clamped(to: VoicePlayback.slowest...VoicePlayback.fastest)
+        var place = SpatialResult()
+        if control.isSpatial {
+            place = Spatializer.evaluate(control.spatial, for: from.ears, on: from.speakers)
+            ratio *= F64(place.doppler)
+            target = place.gains
+        }
+
+        ratio = ratio.isFinite ? ratio.clamped(to: VoicePlayback.slowest...VoicePlayback.fastest) : 1
+        // How many channels it is brought down to, and how many it is played on.
+        let inWorld = control.isSpatial && from.usesHead
+        let folded = control.isSpatial || channels == 1 || output.channels == 1 ? 1 : channels == output.channels ? channels : 2
+        let sounding = inWorld ? 2 : folded
+        if inWorld {
+            // The head says where it is, and the speakers only how loud.
+            target = SIMD(repeating: (target * target).reduceAdd().squareRoot())
+        } else if !control.isSpatial {
+            target = VoicePlayback.balance(control.pan, mono: sounding == 1, of: output.channels, playing: sounding)
+        }
+
+        target = target * (control.gain * control.parameterGain)
+        if state != .Playing || control.isVirtual {
+            target = .zero
+        }
+
+        let first = gains ?? target
+        gains = target
+        let silent = first == .zero && target == .zero
+        let made = play(from, count, ratio, silent: silent)
+        if !silent {
+            low.process(&from.scratch, channels, count, at: control.lowPass, output.sampleRate)
+            high.process(&from.scratch, channels, count, at: control.highPass, output.sampleRate)
+            fold(&from.scratch, count, to: folded)
+            if control.isSpatial {
+                air.process(&from.scratch, 1, count, at: place.lowPass, output.sampleRate)
+                if inWorld {
+                    head!.process(from.scratch.samples, count: count, azimuth: place.azimuth, elevation: place.elevation, into: &from.heard)
+                }
+            }
+        }
+
+        var report = VoiceReport()
+        report.spatial = place
+        report.played = played
+        voice.reports.write(report)
+        return VoiceSound(isOver: state == .Stopping || made < count, inWorld: inWorld, channels: silent ? 0 : sounding, offset: offset, frames: count, from: first, to: target)
+    }
+
+    // One channel is panned, with as much power everywhere, and more are only
+    // balanced: in the middle they are as they were made.
+    static fn balance(_ pan: F32, mono: Bool, of channels: Int, playing: Int) -> SIMD<F32, 8> {
+        let side = pan.clamped(to: -1...1)
+        var gains = SIMD<F32, 8>.zero
+        if mono {
+            let angle = (side + 1) * F32.pi / 4
+            gains[0] = channels == 1 ? 1 : .cos(angle)
+            gains[1] = channels == 1 ? 0 : .sin(angle)
+            return gains
+        }
+
+        for channel in 0..<playing {
+            gains[channel] = 1
+        }
+
+        gains[0] = (1 - side).minimum(1)
+        gains[1] = (1 + side).minimum(1)
+        return gains
+    }
+
+    // Writes the next frames of the source as fast as it is played, each
+    // channel in the scratch's own, and says how many there were.
+    fn play(_ from: MixRenderer, _ count: Int, _ ratio: F64, silent: Bool) -> Int {
+        let centre = VoicePlayback.centre
+        let capacity = VoicePlayback.capacity
+        if silent {
+            // It only goes on.
+            let moved = fraction + ratio * F64(count)
+            start += Int(moved)
+            fraction = moved - F64(Int(moved))
+            fill(from)
+            played += Int(moved)
+            return isOver ? 0 : count
+        }
+
+        let band = table.band(for: ratio)
+        var made = 0
+        while made < count {
+            fill(from)
+            if isOver {
+                break
+            }
+
+            if ratio == 1 && fraction == 0 {
+                // As it is, to the bit.
+                let run = (count - made).min(other: filled - SincTable.taps - start + 1).min(other: (end ?? filled) - start - centre)
+                for channel in 0..<channels {
+                    let (first, to) = (channel * capacity + start + centre, from.scratch.start(channel) + made)
+                    for index in 0..<run {
+                        from.scratch.samples[to + index] = held[first + index]
+                    }
+                }
+
+                made += run
+                start += run
+                played += run
+                continue
+            }
+
+            while made < count && start + SincTable.taps <= filled && !isOver {
+                let filter = table.start(band, fraction)
+                for channel in 0..<channels {
+                    from.scratch.samples[from.scratch.start(channel) + made] = Samples.dot(table.filters, filter, held, channel * capacity + start, SincTable.taps)
+                }
+
+                fraction += ratio
+                let whole = Int(fraction)
+                fraction -= F64(whole)
+                start += whole
+                played += whole
+                made += 1
+            }
+        }
+
+        for channel in 0..<channels {
+            for index in made..<count {
+                from.scratch.samples[from.scratch.start(channel) + index] = 0
+            }
+        }
+
+        return made
+    }
+
+    var isOver: Bool {
+        get {
+            if let last = end {
+                return start + VoicePlayback.centre >= last
+            }
+
+            return false
+        }
+    }
+
+    // Reads until there is all that is needed where it is, or it is over.
+    fn fill(_ from: MixRenderer) {
+        let capacity = VoicePlayback.capacity
+        while start + SincTable.taps > filled && !isOver {
+            // What it is past goes, and what is left moves to the front.
+            let gone = start.min(other: filled)
+            let kept = filled - gone
+            for channel in 0..<channels {
+                for index in 0..<kept {
+                    held[channel * capacity + index] = held[channel * capacity + gone + index]
+                }
+            }
+
+            start -= gone
+            filled = kept
+            if let last = end {
+                // After the end there is silence.
+                end = last - gone
+                for channel in 0..<channels {
+                    for index in filled..<capacity {
+                        held[channel * capacity + index] = 0
+                    }
+                }
+
+                filled = capacity
+                continue
+            }
+
+            read(from, VoicePlayback.readFrames.min(other: capacity - filled))
+        }
+    }
+
+    fn read(_ from: MixRenderer, _ frames: Int) {
+        let given = source!.read(&from.reading, frames: frames)
+        if given <= 0 {
+            end = filled
+            return
+        }
+
+        for channel in 0..<channels {
+            let to = channel * VoicePlayback.capacity + filled
+            for index in 0..<given {
+                held[to + index] = from.reading[index * channels + channel]
+            }
+        }
+
+        filled += given
+    }
+
+    // Brings the source's channels down to so many.
+    fn fold(_ scratch: inout AudioBlock, _ count: Int, to wanted: Int) {
+        if wanted == channels {
+            return
+        }
+
+        if wanted == 2 {
+            for index in 0..<count {
+                var (toLeft, toRight) = (0 as F32, 0 as F32)
+                for channel in 0..<channels {
+                    let sample = scratch[channel, index]
+                    toLeft += sample * left[channel]
+                    toRight += sample * right[channel]
+                }
+
+                scratch[0, index] = toLeft
+                scratch[1, index] = toRight
+            }
+
+            return
+        }
+
+        let share = 1 / F32(channels)
+        for channel in 0..<channels {
+            for index in 0..<count {
+                let sample = scratch[channel, index] * share
+                scratch[0, index] = channel == 0 ? sample : scratch[0, index] + sample
+            }
+        }
+    }
+}

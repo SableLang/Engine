@@ -1,0 +1,214 @@
+module Audio.Effects
+
+import Audio.Signal
+import Platform.Audio
+import Sable.Math
+
+/// Makes a sound higher or lower and no shorter or longer, by moving each of
+/// its tones: also for music, where `PitchShiftEffect` warbles. It takes more
+/// work, and is `latency` samples late.
+///
+/// ```sable
+/// let higher = PitchVocoderEffect(semitones: 5, size: 1024)
+/// assert(higher.semitones.value == 5)
+/// ```
+public final class PitchVocoderEffect: AudioEffect {
+    // How many windows are over each sample.
+    static const overlap: Int = 4
+
+    /// How much higher.
+    public let semitones: AudioKnob
+
+    /// How many times as loud a moment has to be as the one before to be an
+    /// attack, which keeps its edge. 0 for never.
+    public let transients: AudioKnob = AudioKnob("TransientSensitivity", 2, in: 0...100)
+
+    /// How much of it is so, from none to all.
+    public let mix: AudioKnob = AudioKnob("Mix", 1, in: 0...1)
+
+    let size: Int
+    let hop: Int
+    let window: F32[]
+    var transform: RealFourierTransform
+    var spectrum: Complex<F32>[]
+    var samples: F32[]
+    var loudness: F32[]
+    var moved: Complex<F32>[]
+
+    // Of each channel, one after another.
+    var input: F32[] = []
+    var output: F32[] = []
+    var before: Complex<F32>[] = []
+    var turned: F32[] = []
+    var energy: F32[] = []
+    var place: Int = 0
+
+    /// One that looks at so many samples at a time: more for low tones, and
+    /// fewer for quick ones.
+    public init(semitones: F32 = 0, size wanted: Int = 2048) {
+        self.semitones = AudioKnob("Semitones", semitones, in: -24...24)
+        var size = 256
+        while size < wanted && size < 8192 {
+            size *= 2
+        }
+
+        self.size = size
+        hop = size / PitchVocoderEffect.overlap
+        window = (0..<size).map { (1 - .cos(2 * F32.pi * F32($0) / F32(size))) / 2 }
+        transform = RealFourierTransform(count: size)
+        spectrum = Complex<F32>[](repeating: .zero, count: size / 2 + 1)
+        samples = F32[](repeating: 0, count: size)
+        loudness = F32[](repeating: 0, count: size / 2 + 1)
+        moved = Complex<F32>[](repeating: .zero, count: size / 2 + 1)
+        super.init()
+    }
+
+    /// How many samples late what it plays is.
+    public var latency: Int => size
+
+    public override var knobs: AudioKnob[] => [semitones, transients, mix]
+
+    public override fn prepare(_ format: AudioFormat, maxFrames _maxFrames: Int) {
+        let bins = transform.bins
+        input = F32[](repeating: 0, count: format.channels * size)
+        output = F32[](repeating: 0, count: format.channels * size)
+        before = Complex<F32>[](repeating: .zero, count: format.channels * bins)
+        turned = F32[](repeating: 0, count: format.channels * bins)
+        energy = F32[](repeating: 0, count: format.channels)
+        place = 0
+    }
+
+    public override fn process(_ block: inout AudioBlock, key _key: AudioBlock?) {
+        let (higher, shifted) = (F32.pow(2, semitones.value / 12), mix.value)
+        for frame in 0..<block.frames {
+            for channel in 0..<block.channels {
+                let at = channel * size + place
+                let sample = block[channel, frame]
+                // As late as the rest, or both would be heard one after the
+                // other.
+                let late = input[at]
+                input[at] = sample
+                block[channel, frame] = late + (output[at] - late) * shifted
+                output[at] = 0
+            }
+
+            place = place + 1 == size ? 0 : place + 1
+            if place % hop == 0 {
+                for channel in 0..<block.channels {
+                    move(channel, higher)
+                }
+            }
+        }
+    }
+
+    // Takes the last samples apart into tones, moves each, and puts them
+    // together again. A tone is a peak and what is around it, which moves with
+    // it: so its bins stay as they were to each other, and it as loud. (Vixen's
+    // moves each bin alone, which halves some tones.)
+    fn move(_ channel: Int, _ higher: F32) {
+        let bins = transform.bins
+        let (first, own) = (channel * size, channel * bins)
+        for index in 0..<size {
+            samples[index] = input[first + (place + index) % size] * window[index]
+        }
+
+        transform.forward(samples, into: &spectrum)
+        var sum: F32 = 0
+        for bin in 0..<bins {
+            loudness[bin] = spectrum[bin].magnitude
+            sum += loudness[bin]
+            moved[bin] = .zero
+        }
+
+        let isAttack = transients.value > 0 && energy[channel] > 0.000001 && sum > energy[channel] * transients.value
+        energy[channel] = sum
+        var start = 0
+        var peak = nextPeak(0)
+        while peak < bins {
+            let next = nextPeak(peak + 1)
+            var end = bins
+            if next < bins {
+                // Up to where it is least loud between them.
+                end = peak + 1
+                for bin in peak + 1...next where loudness[bin] < loudness[end] {
+                    end = bin
+                }
+            }
+
+            shift(peak, start..<end, own, higher, isAttack)
+            (start, peak) = (end, next)
+        }
+
+        for bin in 0..<bins {
+            before[own + bin] = spectrum[bin]
+        }
+
+        (moved[0], moved[bins - 1]) = (Complex(moved[0].real, 0), Complex(moved[bins - 1].real, 0))
+        transform.inverse(moved, into: &samples)
+        // Windowed twice, four times over: one and a half as loud.
+        for index in 0..<size {
+            output[first + (place + index) % size] += samples[index] * window[index] / 1.5
+        }
+    }
+
+    // The first bin from one on that is louder than two on either side, or how
+    // many there are.
+    fn nextPeak(_ from: Int) -> Int {
+        let bins = loudness.count
+        for bin in from..<bins.max(other: from) {
+            let loud = loudness[bin]
+            if loud > 0 && (bin < 1 || loud > loudness[bin - 1]) && (bin < 2 || loud > loudness[bin - 2])
+                && (bin + 1 >= bins || loud >= loudness[bin + 1]) && (bin + 2 >= bins || loud >= loudness[bin + 2]) {
+                return bin
+            }
+        }
+
+        return bins
+    }
+
+    // How far a peak's phase went since the last time says where between two
+    // bins it is. It goes over whole bins, and is turned by the rest, so that it
+    // is where it should be in the middle of the window.
+    fn shift(_ peak: Int, _ around: Range<Int>, _ own: Int, _ higher: F32, _ isAttack: Bool) {
+        let turn = 2 * F32.pi
+        let each = turn / F32(PitchVocoderEffect.overlap)
+        let (now, last) = (spectrum[peak], before[own + peak])
+        let went = F32.atan2(now.imaginary * last.real - now.real * last.imaginary, now.real * last.real + now.imaginary * last.imaginary)
+        let off = went - F32(peak % PitchVocoderEffect.overlap) * each
+        let far = (F32(peak) + (off - turn * (off / turn).rounded()) / each) * (higher - 1)
+        let whole = far.rounded()
+        var angle: F32 = 0
+        if !isAttack {
+            angle = turned[own + peak] + far * each
+            angle -= turn * (angle / turn).rounded()
+        }
+
+        let rest = angle + F32.pi * (far - whole)
+        let (cosine, sine) = (F32.cos(rest), F32.sin(rest))
+        for bin in around {
+            turned[own + bin] = angle
+            let to = bin + Int(whole)
+            if to >= 0 && to < moved.count {
+                let (real, imaginary) = (spectrum[bin].real, spectrum[bin].imaginary)
+                let was = moved[to]
+                moved[to] = Complex(was.real + real * cosine - imaginary * sine, was.imaginary + real * sine + imaginary * cosine)
+            }
+        }
+    }
+
+    public override fn reset() {
+        for index in 0..<input.count {
+            (input[index], output[index]) = (0, 0)
+        }
+
+        for index in 0..<before.count {
+            (before[index], turned[index]) = (.zero, 0)
+        }
+
+        for channel in 0..<energy.count {
+            energy[channel] = 0
+        }
+
+        place = 0
+    }
+}

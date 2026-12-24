@@ -1,0 +1,174 @@
+module AudioBusTests
+
+import Audio
+import Audio.Effects
+import Audio.Signal
+import AudioTestData
+import Platform.Audio
+import Sable.Testing
+
+// Turns down, by what it listens to if it listens to something.
+final class Turn: AudioEffect {
+    let by: AudioKnob = AudioKnob("By", 0.5)
+    var prepared: Int = 0
+    var resets: Int = 0
+    var heard: F32 = 0
+
+    public override var knobs: AudioKnob[] => [by]
+
+    public override fn prepare(_ _format: AudioFormat, maxFrames: Int) {
+        prepared = maxFrames
+    }
+
+    public override fn process(_ block: inout AudioBlock, key: AudioBlock?) {
+        heard = key?.peak ?? -1
+        for index in 0..<block.frames {
+            block.samples[index] *= by.value
+        }
+    }
+
+    public override fn reset() {
+        resets += 1
+    }
+}
+
+@test
+fn aMutedOneIsSilentAndGoesOn() throws {
+    let rig = try Rig()
+    let music = try rig.engine.mixer.createBus("Music")
+    music.isMuted = true
+    let voice = rig.engine.play(ramp(48000), PlaybackSettings(bus: music))
+    expect(peak(rig.render(64)) == 0 && rig.engine.isPlaying(voice))
+    music.isMuted = false
+    // It comes back over a block.
+    expect(rig.render(64)[0] == 0 && rig.render(1)[0] == 128 * step)
+}
+
+@test
+fn effectsAreInTurn() throws {
+    let rig = try Rig()
+    let bus = try rig.engine.mixer.createBus("Bus")
+    let (one, other) = (Turn(), Turn())
+    bus.addEffect(one)
+    bus.addEffect(other)
+    one.knob("By")!.value = 0.25
+    rig.engine.play(steady(), PlaybackSettings(bus: bus))
+    rig.render(64)
+    expect(one.prepared == 64 && bus.peak == 0.125 && one.heard == -1 && one.knob("Of") == none)
+    other.isEnabled = false
+    rig.render(64)
+    expect(bus.peak == 0.25)
+    bus.resetEffects()
+    rig.render(128)
+    expect(one.resets == 1 && other.resets == 1)
+    expect(bus.removeEffect(one) && !bus.removeEffect(one) && bus.effects.count == 1)
+    rig.render(64)
+    expect(bus.peak == 1)
+}
+
+@test
+fn aSendIsACopy() throws {
+    let rig = try Rig()
+    let (music, hall) = (try rig.engine.mixer.createBus("Music"), try rig.engine.mixer.createBus("Hall"))
+    let send = try music.addSend(hall, level: 0.5)
+    rig.engine.play(steady(0.4), PlaybackSettings(bus: music))
+    rig.render(64)
+    expect(near(music.peak, 0.4) && near(hall.peak, 0.2) && near(rig.engine.master.peak, 0.6))
+    send.parameterLevel.value = 0.5
+    rig.render(128)
+    expect(near(hall.peak, 0.1))
+    expect(music.removeSend(send) && !music.removeSend(send))
+    rig.render(64)
+    expect(hall.peak == 0)
+}
+
+@test
+fn oneBeforeTheFaderDoesNotFollowIt() throws {
+    let rig = try Rig()
+    let mixer = rig.engine.mixer
+    let (music, after, before) = (try mixer.createBus("Music"), try mixer.createBus("After"), try mixer.createBus("Before"))
+    try music.addSend(after)
+    try music.addSend(before, preFader: true)
+    music.gain.value = 0.25
+    rig.engine.play(steady(0.8), PlaybackSettings(bus: music))
+    rig.render(64)
+    expect(near(music.peak, 0.2) && near(after.peak, 0.2) && near(before.peak, 0.8))
+}
+
+@test
+fn nothingGoesRoundInACircle() throws {
+    let mixer = AudioMixer()
+    let (a, b) = (try mixer.createBus("A"), try mixer.createBus("B"))
+    let child = try mixer.createBus("Child", in: a)
+    try b.addSend(a)
+    for target in [a, b, child] {
+        expectThrows(AudioError.self) { try a.addSend(target) }
+    }
+
+    // Nor by way of what it listens to, which Vixen's allows.
+    expectThrows(AudioError.self) { try b.setKey(mixer.master) }
+    expectThrows(AudioError.self) { try b.setKey(a) }
+    try child.setKey(b)
+    let c = try mixer.createBus("C")
+    try b.setKey(c)
+    expectThrows(AudioError.self) { try child.addSend(c) }
+    expectThrows(AudioError.self) { try a.addSend(b) }
+    try b.setKey(none)
+    try child.addSend(c)
+}
+
+@test
+fn itsEffectsMayListenToAnother() throws {
+    let rig = try Rig()
+    let (music, speech) = (try rig.engine.mixer.createBus("Music"), try rig.engine.mixer.createBus("Speech"))
+    let turn = Turn()
+    music.addEffect(turn)
+    try music.setKey(speech)
+    rig.engine.play(steady(0.7), PlaybackSettings(bus: speech))
+    rig.render(64)
+    expect(turn.heard == 0.7 && music.key === speech)
+}
+
+@test
+fn aFadeTakesAllThatGoesThroughIt() throws {
+    let rig = try Rig()
+    let music = try rig.engine.mixer.createBus("Music")
+    rig.engine.play(steady(0.8), PlaybackSettings(bus: music))
+    music.fade(to: 0, over: 0.5, .Linear)
+    rig.engine.update(0.25)
+    rig.render(64)
+    expect(near(music.peak, 0.4) && music.isFading)
+    // Another goes on from there.
+    music.fade(to: 1, over: 0.5, .Linear)
+    rig.engine.update(0.25)
+    expect(near(music.gain.value, 0.75))
+    rig.engine.update(0.25)
+    expect(music.gain.value == 1 && !music.isFading)
+    music.fade(to: 0, over: 1)
+    music.cancelFade()
+    rig.engine.update(1)
+    expect(music.gain.value == 1)
+    music.fade(to: 0.5, over: 0)
+    expect(music.gain.value == 0.5 && !music.isFading)
+}
+
+// ---- What a voice sends of its own ----
+
+@test
+fn aVoiceSendsSomeOfItself() throws {
+    let rig = try Rig()
+    let (sounds, hall) = (try rig.engine.mixer.createBus("Sounds"), try rig.engine.mixer.createBus("Hall"))
+    var settings = PlaybackSettings(bus: sounds, gain: 0.5)
+    settings.sendBus = hall
+    settings.sendLevel = 0.5
+    let voice = rig.engine.play(steady(), settings)
+    rig.engine.play(steady(0.25), PlaybackSettings(bus: sounds))
+    rig.render(64)
+    expect(near(sounds.peak, 0.75) && near(hall.peak, 0.25) && rig.engine.sendLevel(of: voice) == 0.5)
+    rig.engine.setSend(voice, to: hall, level: 1)
+    rig.render(128)
+    expect(near(hall.peak, 0.5))
+    rig.engine.setSend(voice, to: none, level: 1)
+    rig.render(64)
+    expect(hall.peak == 0 && rig.engine.sendLevel(of: voice) == 0)
+}

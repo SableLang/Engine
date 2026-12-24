@@ -1,0 +1,157 @@
+module Audio.Effects
+
+import Audio.Signal
+import Platform.Audio
+
+/// A room: many echoes, close together, that die away. Best on a bus of its
+/// own that others send to.
+///
+/// It is Jezar's Freeverb: eight combs side by side, and four all-passes after
+/// one another.
+///
+/// ```sable
+/// let hall = ReverbEffect()
+/// (hall.roomSize.value, hall.wet.value, hall.dry.value) = (0.9, 1, 0)
+/// assert(hall.damping.value == 0.5)
+/// ```
+public final class ReverbEffect: AudioEffect {
+    static let combs: Int[] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+    static let passes: Int[] = [556, 441, 341, 225]
+
+    /// How long it lasts, from 0 to 1.
+    public let roomSize: AudioKnob = AudioKnob("RoomSize", 0.5, in: 0...1)
+
+    /// How much sooner its high tones die away.
+    public let damping: AudioKnob = AudioKnob("Damping", 0.5, in: 0...1)
+
+    /// How loud the room is.
+    public let wet: AudioKnob = AudioKnob("Wet", 0.3, in: 0...4)
+
+    /// How loud the sound itself is.
+    public let dry: AudioKnob = AudioKnob("Dry", 1, in: 0...4)
+
+    /// How different both sides are.
+    public let width: AudioKnob = AudioKnob("Width", 1, in: 0...1)
+
+    /// How long after a sound the room answers, in seconds.
+    public let preDelay: AudioKnob = AudioKnob("PreDelaySeconds", 0, in: (0 as F32)...0.25)
+
+    // Of each channel, all of them in a row.
+    var lines: F32[] = []
+    var starts: Int[] = []
+    var places: Int[] = []
+    var dulled: F32[] = []
+    var before: DelayLine = DelayLine(1)
+    var input: F32[] = []
+    var tails: AudioBlock = AudioBlock(channels: 1, capacity: 0)
+    var low: Int? = none
+    var sampleRate: Int = 48000
+
+    public override var knobs: AudioKnob[] => [roomSize, damping, wet, dry, width, preDelay]
+
+    public override fn prepare(_ format: AudioFormat, maxFrames: Int) {
+        sampleRate = format.sampleRate
+        low = format.layout?.channel(of: .LowFrequency)
+        starts = [0]
+        for channel in 0..<format.channels {
+            for length in [ReverbEffect.combs, ReverbEffect.passes].flatMap({ $0 }) {
+                let samples = Int((F64(length + 23 * channel) * F64(sampleRate) / 44100).rounded()).max(other: 1)
+                starts.append(starts.last! + samples)
+            }
+        }
+
+        lines = F32[](repeating: 0, count: starts.last!)
+        places = Int[](repeating: 0, count: starts.count - 1)
+        dulled = F32[](repeating: 0, count: starts.count - 1)
+        before = DelayLine(Int(preDelay.range.upperBound * F32(sampleRate)) + 1)
+        input = F32[](repeating: 0, count: maxFrames)
+        tails = AudioBlock(channels: format.channels, capacity: maxFrames)
+    }
+
+    public override fn process(_ block: inout AudioBlock, key _key: AudioBlock?) {
+        let frames = block.frames
+        let again = roomSize.value * 0.28 + 0.7
+        let kept = damping.value * 0.4
+        let late = Int(preDelay.value * F32(sampleRate))
+        for frame in 0..<frames {
+            var sum: F32 = 0
+            for channel in 0..<block.channels {
+                sum += block[channel, frame]
+            }
+
+            before.push(sum * 0.015)
+            input[frame] = before.read(late)
+        }
+
+        tails.frames = frames
+        tails.clear()
+        let each = ReverbEffect.combs.count + ReverbEffect.passes.count
+        for channel in 0..<block.channels where channel != low {
+            for index in 0..<ReverbEffect.combs.count {
+                comb(channel * each + index, channel, frames, again, kept)
+            }
+
+            for index in ReverbEffect.combs.count..<each {
+                pass(channel * each + index, channel, frames)
+            }
+        }
+
+        let (loud, itself) = (wet.value, dry.value)
+        let isStereo = block.channels == 2
+        let own = isStereo ? loud * (width.value / 2 + 0.5) : loud
+        let other = isStereo ? loud * (1 - width.value) / 2 : 0
+        for frame in 0..<frames {
+            for channel in 0..<block.channels {
+                let crossed = isStereo ? tails[1 - channel, frame] * other : 0
+                block[channel, frame] = block[channel, frame] * itself + tails[channel, frame] * own + crossed
+            }
+        }
+    }
+
+    // Echoes at one distance, over and over, each duller.
+    fn comb(_ line: Int, _ channel: Int, _ frames: Int, _ again: F32, _ kept: F32) {
+        let (first, end) = (starts[line], starts[line + 1])
+        var (place, dull) = (first + places[line], dulled[line])
+        for frame in 0..<frames {
+            let echo = lines[place]
+            dull = echo + (dull - echo) * kept
+            // Too little to hear would only slow the arithmetic down.
+            if dull.abs() < 1e-20 {
+                dull = 0
+            }
+
+            lines[place] = input[frame] + dull * again
+            tails[channel, frame] += echo
+            place = place + 1 == end ? first : place + 1
+        }
+
+        (places[line], dulled[line]) = (place - first, dull)
+    }
+
+    // Smears what it is given over time, as loud at every frequency.
+    fn pass(_ line: Int, _ channel: Int, _ frames: Int) {
+        let (first, end) = (starts[line], starts[line + 1])
+        var place = first + places[line]
+        for frame in 0..<frames {
+            let echo = lines[place]
+            let sample = tails[channel, frame]
+            tails[channel, frame] = echo - sample
+            lines[place] = sample + echo * 0.5
+            place = place + 1 == end ? first : place + 1
+        }
+
+        places[line] = place - first
+    }
+
+    public override fn reset() {
+        for index in 0..<lines.count {
+            lines[index] = 0
+        }
+
+        for index in 0..<places.count {
+            (places[index], dulled[index]) = (0, 0)
+        }
+
+        before.clear()
+    }
+}

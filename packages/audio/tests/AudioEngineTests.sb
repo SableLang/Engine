@@ -1,0 +1,493 @@
+module AudioEngineTests
+
+import Audio
+import Audio.Spatial
+import AudioTestData
+import Platform.Audio
+import Platform.Audio.Null
+import Sable.Math.Geometry
+import Sable.Testing
+
+// ---- What is heard ----
+
+@test
+fn oneChannelIsAsLoudOnBothSides() throws {
+    let rig = try Rig(channels: 2)
+    rig.engine.play(steady())
+    let heard = rig.render(16)
+    expect(heard.allSatisfy { near($0, middle) })
+}
+
+@test
+fn twoChannelsAreAsTheyWereMade() throws {
+    let rig = try Rig(channels: 2)
+    let voice = rig.engine.play(AudioClip((0..<9600).map { $0 % 2 == 0 ? 0.5 as F32 : -0.25 }, .stereo48k))
+    let heard = rig.render(16)
+    expect(heard[0] == 0.5 && heard[1] == -0.25)
+    rig.engine.setPan(voice, 1)
+    rig.render(64)
+    let right = rig.render(64)
+    expect(right[0] == 0 && right[1] == -0.25)
+}
+
+@test
+fn moreThanTwoAreBroughtDownToTwo() throws {
+    // Only the middle one of 5.1 plays, and then only the low one.
+    let rig = try Rig(channels: 2)
+    let surround = AudioFormat(sampleRate: 48000, channels: 6)
+    rig.engine.play(AudioClip((0..<6000).map { $0 % 6 == 2 ? 0.5 as F32 : 0 }, surround))
+    let heard = rig.render(16)
+    expect(near(heard[0], 0.5 * middle) && near(heard[1], 0.5 * middle))
+    rig.engine.stopAll()
+    rig.render(64)
+    rig.engine.play(AudioClip((0..<6000).map { $0 % 6 == 3 ? 0.5 as F32 : 0 }, surround))
+    expect(peak(rig.render(16)) == 0)
+}
+
+@test
+fn twoChannelsOnSixAreTheFrontPair() throws {
+    let rig = try Rig(channels: 6)
+    rig.engine.play(steady(0.5, channels: 2))
+    expect(rig.render(1) == [0.5, 0.5, 0, 0, 0, 0])
+}
+
+@test
+fn itStopsAtTheEndOfWhatThereIs() throws {
+    let rig = try Rig()
+    for _ in 0..<6 {
+        rig.engine.play(steady())
+    }
+
+    expect(rig.render(16).allSatisfy { $0 == 1 })
+    expect(rig.engine.master.peak == 6)
+}
+
+@test
+fn whatIsNoNumberIsSilence() throws {
+    let rig = try Rig()
+    rig.engine.play(steady(.nan))
+    expect(rig.render(16).allSatisfy { $0 == 0 })
+}
+
+// ---- Where it is ----
+
+@test
+fn itEndsWithItsClip() throws {
+    let rig = try Rig()
+    let voice = rig.engine.play(steady(frames: 32))
+    expect(rig.engine.isPlaying(voice))
+    let heard = rig.render(64)
+    expect(heard[31] == 1 && heard[32] == 0)
+    rig.engine.update(0)
+    expect(!rig.engine.isPlaying(voice) && rig.engine.state(of: voice) == .Free)
+}
+
+@test
+fn oneThatLoopsDoesNot() throws {
+    let rig = try Rig()
+    var settings = PlaybackSettings()
+    settings.loops = true
+    let voice = rig.engine.play(steady(frames: 32), settings)
+    expect(rig.render(256).allSatisfy { $0 == 1 })
+    rig.engine.update(0)
+    expect(rig.engine.isPlaying(voice) && rig.engine.played(voice) == 256)
+}
+
+@test
+fn atItsOwnRateItIsAsItIsToTheBit() throws {
+    let rig = try Rig()
+    rig.engine.play(ramp(4096))
+    let heard = rig.render(700)
+    for index in 0..<700 {
+        require(heard[index] == F32(index) * step)
+    }
+}
+
+@test
+fn atHalfTheRateItTakesTwiceAsLong() throws {
+    let rig = try Rig()
+    rig.engine.play(ramp(512, 24000))
+    let heard = rig.render(256)
+    for index in 40..<128 {
+        expect(near(heard[index * 2], F32(index) * step, 0.0001) && near(heard[index * 2 + 1], (F32(index) + 0.5) * step, 0.0001))
+    }
+}
+
+@test(arguments: [2 as F32, 0.5, 1.37, 7.9])
+fn pitchIsHowFastItGoes(_ pitch: F32) throws {
+    let rig = try Rig()
+    let voice = rig.engine.play(ramp(4096), PlaybackSettings(gain: 0.25, pitch: pitch))
+    let heard = rig.render(256)
+    expect(near(heard[255] - heard[127], 128 * pitch * step * 0.25, 0.0005), "\(heard[255] - heard[127])")
+    expect((rig.engine.played(voice) - Int(256 * pitch)).abs() <= 1)
+}
+
+@test
+fn whatCannotBeHeardFasterIsGone() throws {
+    let rig = try Rig()
+    // 9 kHz at three times the speed is 27, which would fold back to 21.
+    rig.engine.play(tone(9000), PlaybackSettings(pitch: 3))
+    rig.render(2048)
+    expect(peak(rig.render(4096)) < 0.05)
+    let slow = try Rig()
+    slow.engine.play(tone(4000, 48000, 0.8), PlaybackSettings(pitch: 0.5))
+    slow.render(512)
+    expect(near(peak(slow.render(4096)), 0.8, 0.01))
+}
+
+@test
+fn oneShorterThanAWindowIsHeard() throws {
+    let rig = try Rig()
+    let voice = rig.engine.play(steady(frames: 4), PlaybackSettings(pitch: 0.999))
+    expect(peak(rig.render(64)) > 0.9)
+    rig.engine.update(0)
+    expect(!rig.engine.isPlaying(voice))
+}
+
+@test
+fn itBeginsAtItsFrame() throws {
+    let rig = try Rig()
+    rig.render(100)
+    var settings = PlaybackSettings()
+    settings.startFrame = rig.engine.renderedFrames + 90
+    rig.engine.play(steady(), settings)
+    let heard = rig.render(128)
+    expect(heard[89] == 0 && heard[90] == 1)
+}
+
+// ---- Changing it ----
+
+@test
+fn stoppingGoesToSilenceOverABlock() throws {
+    let rig = try Rig(block: 16)
+    let voice = rig.engine.play(steady())
+    rig.render(16)
+    rig.engine.stop(voice)
+    let last = rig.render(16)
+    expect(last[0] == 1 && last[8] == 0.5 && last[15] < 0.1 && peak(rig.render(16)) == 0)
+    rig.engine.update(0)
+    expect(!rig.engine.isPlaying(voice))
+}
+
+// Vixen's is silent at once, which clicks.
+@test
+fn pausingKeepsItsPlace() throws {
+    let rig = try Rig(block: 8)
+    let voice = rig.engine.play(ramp(4800))
+    rig.render(8)
+    rig.engine.pause(voice)
+    expect(rig.render(8)[1] > 0 && peak(rig.render(80)) == 0 && rig.engine.state(of: voice) == .Paused)
+    rig.engine.resume(voice)
+    let back = rig.render(8)
+    expect(back[0] == 0 && back[7] > back[3])
+    expect(near(rig.render(8)[0], 24 * step, 0.00001))
+}
+
+@test
+fn oneThatWaitsBeginsWithAllOfIt() throws {
+    let rig = try Rig()
+    var settings = PlaybackSettings()
+    settings.startsPaused = true
+    let voice = rig.engine.play(steady(), settings)
+    expect(peak(rig.render(64)) == 0)
+    rig.engine.resume(voice)
+    expect(rig.render(64)[0] == 1)
+}
+
+@test
+fn aGainGoesThereOverABlock() throws {
+    let rig = try Rig()
+    let voice = rig.engine.play(steady())
+    rig.render(64)
+    rig.engine.setGain(voice, 0.5)
+    let heard = rig.render(64)
+    expect(heard[0] == 1 && near(heard[32], 0.75) && rig.render(1)[0] == 0.5 && rig.engine.gain(of: voice) == 0.5)
+    rig.engine.setPitch(voice, 2)
+    expect(rig.engine.pitch(of: voice) == 2)
+}
+
+@test
+fn anOldHandleTouchesNothing() throws {
+    let rig = try Rig(voices: 1)
+    let first = rig.engine.play(steady(frames: 16))
+    rig.render(64)
+    let second = rig.engine.play(steady())
+    expect(first != second)
+    rig.engine.stop(first)
+    rig.engine.setGain(first, 0)
+    rig.render(128)
+    expect(rig.engine.isPlaying(second) && rig.engine.gain(of: second) == 1 && rig.engine.gain(of: first) == 0)
+    expect(!rig.engine.isPlaying(.nothing))
+}
+
+// ---- Fades ----
+
+@test
+fn aFadeTakesTheTimeItIsGiven() throws {
+    let rig = try Rig()
+    let voice = rig.engine.play(steady())
+    rig.engine.fade(voice, to: 0.25, over: 1, .Linear)
+    rig.engine.update(0.5)
+    expect(near(rig.engine.gain(of: voice), 0.625) && rig.engine.isFading(voice))
+    rig.engine.update(0)
+    expect(near(rig.engine.gain(of: voice), 0.625))
+    rig.engine.update(0.5)
+    expect(rig.engine.gain(of: voice) == 0.25 && !rig.engine.isFading(voice))
+    rig.engine.fade(voice, to: 0.5, over: 0)
+    expect(rig.engine.gain(of: voice) == 0.5 && !rig.engine.isFading(voice))
+}
+
+@test
+fn fadingOutEndsIt() throws {
+    let rig = try Rig()
+    let (slow, now) = (rig.engine.play(steady()), rig.engine.play(steady()))
+    rig.engine.fadeOut(slow, over: 0.5)
+    rig.engine.fadeOut(now, over: 0)
+    rig.engine.update(0.25)
+    rig.render(128)
+    expect(rig.engine.isPlaying(slow) && !rig.engine.isPlaying(now))
+    rig.engine.update(0.25)
+    rig.render(128)
+    expect(!rig.engine.isPlaying(slow))
+}
+
+@test
+fn aFadeEndsWithItsVoice() throws {
+    let rig = try Rig(voices: 1)
+    let first = rig.engine.play(steady())
+    rig.engine.fade(first, to: 0, over: 1)
+    let second = rig.engine.play(steady(), PlaybackSettings(gain: 0.8))
+    rig.render(128)
+    rig.engine.update(0.5)
+    expect(!rig.engine.isFading(first) && rig.engine.gain(of: second) == 0.8)
+}
+
+// ---- Too many ----
+
+fn important(_ priority: Int, _ gain: F32 = 1) -> PlaybackSettings {
+    var settings = PlaybackSettings(gain: gain)
+    settings.priority = priority
+    return settings
+}
+
+@test
+fn oneTooManyTakesTheLeastLoudsPlace() throws {
+    let rig = try Rig(voices: 3)
+    let voices = [0.9 as F32, 0.05, 0.5].map { rig.engine.play(steady(), PlaybackSettings(gain: $0)) }
+    rig.render(64)
+    let new = rig.engine.play(ramp(48000))
+    // At once, and from its own beginning, over the last of the other.
+    expect(voices.map { rig.engine.isPlaying($0) } == [true, false, true] && rig.engine.isPlaying(new))
+    rig.render(256)
+    rig.engine.update(0)
+    let now = rig.engine.statistics
+    expect(now.activeVoices == 3 && now.stolenVoices == 1 && now.droppedSounds == 0 && rig.engine.played(new) == 256)
+}
+
+@test
+fn oneFarAwayGoesBeforeOneNear() throws {
+    let rig = try Rig(voices: 2)
+    let voices = [-1 as F32, -300].map { distance in
+        var settings = PlaybackSettings()
+        settings.spatial = SpatialSettings(at: Vector3(0, 0, distance))
+        return rig.engine.play(steady(), settings)
+    }
+
+    rig.render(64)
+    rig.engine.play(steady())
+    expect(voices.map { rig.engine.isPlaying($0) } == [true, false])
+    expect(near(rig.engine.audibility(of: voices[0]), 1) && near(rig.engine.spatial(of: voices[0])!.distance, 1))
+}
+
+@test
+fn whatIsImportantStays() throws {
+    let rig = try Rig(voices: 2)
+    let quiet = rig.engine.play(steady(), important(10, 0.01))
+    let loud = rig.engine.play(steady(), important(5))
+    expect(!rig.engine.play(steady(), important(0)).isValid)
+    let other = rig.engine.play(steady(), important(5))
+    expect(rig.engine.isPlaying(quiet) && !rig.engine.isPlaying(loud) && rig.engine.isPlaying(other))
+    rig.engine.update(0)
+    expect(rig.engine.statistics.droppedSounds == 1 && rig.engine.statistics.stolenVoices == 1)
+}
+
+@test
+fn aPausedOneMayBeTakenToo() throws {
+    let rig = try Rig(voices: 1)
+    let held = rig.engine.play(steady())
+    rig.engine.pause(held)
+    let new = rig.engine.play(steady())
+    rig.render(256)
+    rig.engine.update(0)
+    expect(!rig.engine.isPlaying(held) && rig.engine.isPlaying(new))
+}
+
+@test
+fn takingOverAndOverLeavesAsManyAsThereWere() throws {
+    let rig = try Rig(voices: 4)
+    for index in 0..<40 {
+        rig.engine.play(steady(0.2), PlaybackSettings(gain: 0.1 + F32(index % 5) * 0.1))
+        rig.render(32)
+        rig.engine.update(0)
+    }
+
+    expect(rig.engine.statistics.activeVoices == 4 && rig.engine.statistics.stolenVoices == 36)
+}
+
+// ---- Those that aren't heard ----
+
+@test
+fn onlyTheLoudestAreHeard() throws {
+    let rig = try Rig(audible: 1)
+    let loud = rig.engine.play(steady())
+    let quiet = rig.engine.play(steady(), PlaybackSettings(gain: 0.05))
+    rig.engine.update(0)
+    rig.render(256)
+    expect(rig.engine.statistics.virtualVoices == 1 && rig.engine.isPlaying(loud) && rig.engine.isPlaying(quiet))
+    expect(rig.render(1)[0] == 1)
+}
+
+@test
+fn priorityCountsBeforeLoudness() throws {
+    let rig = try Rig(audible: 1)
+    rig.engine.play(steady())
+    rig.engine.play(steady(), important(10, 0.05))
+    rig.engine.update(0)
+    rig.render(256)
+    expect(near(rig.render(1)[0], 0.05))
+}
+
+@test
+fn oneComesBackWhereItWouldHaveBeen() throws {
+    let rig = try Rig(audible: 1)
+    let heard = rig.engine.play(steady(0))
+    let unheard = rig.engine.play(ramp(48000), PlaybackSettings(gain: 0.001))
+    rig.engine.update(0)
+    rig.render(640)
+    rig.engine.setGain(heard, 0.001)
+    rig.engine.setGain(unheard, 1)
+    rig.engine.update(0)
+    let back = rig.render(64)
+    // Over a block, and not at once.
+    expect(back[0].abs() < 0.001 && back[63] > 0.6)
+    expect(near(rig.render(1)[0], 704 * step))
+}
+
+@test
+fn oneThatIsNotHeardEndsToo() throws {
+    let rig = try Rig(audible: 1)
+    rig.engine.play(steady())
+    let brief = rig.engine.play(steady(frames: 128), PlaybackSettings(gain: 0.001))
+    rig.engine.update(0)
+    rig.render(512)
+    rig.engine.update(0)
+    expect(!rig.engine.isPlaying(brief))
+}
+
+@test
+fn aPausedOneIsNotCounted() throws {
+    let rig = try Rig(audible: 1)
+    var settings = PlaybackSettings()
+    settings.startsPaused = true
+    let held = rig.engine.play(steady(), settings)
+    rig.engine.play(steady(), PlaybackSettings(gain: 0.05))
+    rig.engine.update(0)
+    rig.render(128)
+    expect(rig.engine.statistics.virtualVoices == 0 && rig.engine.state(of: held) == .Paused && near(rig.render(1)[0], 0.05))
+}
+
+// ---- The device ----
+
+final class Closing: AudioSampleProvider {
+    var closed: Int = 0
+    public var format: AudioFormat => .mono48k
+    public fn read(_ _destination: inout F32[:], frames _frames: Int) -> Int => 0
+
+    public fn close() {
+        closed += 1
+    }
+}
+
+@test
+fn aSourceIsClosedOnceItIsDone() throws {
+    let rig = try Rig(voices: 1)
+    let sources = (0..<3).map { _ in Closing() }
+    rig.engine.play(sources[0], important(1))
+    rig.engine.play(sources[1])
+    expect(sources.map { $0.closed } == [0, 1, 0])
+    rig.render(64)
+    expect(sources[0].closed == 0)
+    rig.engine.update(0)
+    rig.engine.play(sources[2])
+    rig.engine.close()
+    expect(sources.map { $0.closed } == [1, 1, 1] && !rig.device.isRunning)
+}
+
+@test
+fn itStartsOnceAndIsSuspended() throws {
+    let rig = try Rig()
+    try rig.engine.start()
+    let voice = rig.engine.play(steady())
+    rig.engine.suspend()
+    expect(!rig.device.isRunning && rig.engine.isPlaying(voice))
+    // With no device a sound ends at once.
+    rig.engine.stop(voice)
+    rig.engine.update(0)
+    expect(!rig.engine.isPlaying(voice))
+}
+
+@test
+fn itGoesOnOnAnotherDevice() throws {
+    let rig = try Rig(channels: 2)
+    rig.engine.play(ramp(48000))
+    rig.render(100)
+    let other = try NullAudioBackend().openDevice(AudioDeviceOptions(format: .mono48k, bufferFrames: 128)) as! NullAudioDevice
+    try rig.engine.move(to: other)
+    var room = F32[](repeating: 0, count: 4)
+    other.render(&room)
+    expect(room[0] == 100 * step && !rig.device.isRunning && rig.engine.device.format == .mono48k)
+}
+
+final class Absent: AudioBackend {
+    public var name: String => "Absent"
+    public var isAvailable: Bool => true
+    public fn enumerateDevices() -> AudioDeviceInfo[] => []
+
+    public fn openDevice(_ _options: AudioDeviceOptions) throws(AudioError) -> any AudioDevice {
+        throw .Unavailable("Nothing is plugged in")
+    }
+}
+
+@test
+fn withoutADeviceItPlaysToNobody() throws {
+    let engine = try AudioEngine.open([Absent(), NullAudioBackend()])
+    expect(engine.device is NullAudioDevice && engine.voiceCapacity == 64)
+    let why = expectThrows(AudioError.self) { _ = try AudioEngine.open([Absent()]) }
+    expect(why?.message == "Nothing is plugged in")
+}
+
+// The callback must never wait: no memory, and so no lock of the allocator.
+@test
+fn renderingTakesNoMemory() throws {
+    let rig = try Rig(channels: 2, block: 480, voices: 32, audible: 8)
+    rig.engine.usesHeadphones = true
+    let hall = try rig.engine.mixer.createBus("Hall")
+    for index in 0..<30 {
+        var settings = PlaybackSettings(bus: index % 2 == 0 ? hall : none, gain: 0.1, pitch: 1 + F32(index % 3) * 0.3)
+        settings.sendBus = hall
+        settings.sendLevel = 0.5
+        settings.loops = index % 5 != 0
+        if index % 2 == 0 {
+            settings.spatial = SpatialSettings(at: Vector3(F32(index), 0, -3))
+            settings.spatial!.airAbsorption = 1
+        }
+
+        rig.engine.play(tone(400, 960), settings)
+    }
+
+    var room = F32[](repeating: 0, count: 960)
+    for _ in 0..<4 {
+        rig.engine.update(0.01)
+        expect(allocations { rig.device.render(&room) } == 0)
+    }
+}
