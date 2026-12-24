@@ -1,0 +1,274 @@
+module WorldRendering
+
+import Assets
+import Engine
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Shaders
+import Textures
+
+/// Draws a world: all that is between the entities of a game and a frame,
+/// made and joined.
+///
+/// It has what the renderer itself has: meshes, their materials, levels of
+/// detail and blend shapes, the lights and their shadows. What else a program
+/// draws are the packages it lists. It is given a loop, whose world it follows
+/// (`register`), the assets that components name (`mount`), a frame's document
+/// (`load`), and where the picture goes (`imports`); and then it is asked for a
+/// frame after each of the loop's. No frame waits for a mesh, a texture or a
+/// shader: each is fetched on another thread, and what needs it is drawn once
+/// it is there.
+///
+/// ```sable
+/// import Engine
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let renderer = try! WorldRenderer(device, EffectSystem(EffectLoader(device)), vertexCapacity: 4096, indexCapacity: 4096)
+/// var loop = EngineLoop()
+/// loop.add(TransformSystem())
+/// renderer.register(in: &loop)
+/// try! renderer.load(try! GraphicsCompositorAsset.parse("game: { kind: StandardFrame }"))
+/// loop.frame(.milliseconds(16))
+/// assert(renderer.frameCount == 0 && renderer.meshes.degraded == none)
+/// ```
+public final class WorldRenderer {
+    /// What a frame's document calls the view of the world's first camera.
+    public static let viewName: String = "Camera"
+
+    // What draws a scene samples its materials' textures with.
+    static let materialSampler: ParameterKey<SamplerHandle> = ParameterKey("\(SceneConstants.shader).materialSampler")
+
+    let graph: RenderGraph
+    let missing: UploadedTexture
+    let fetcher: EffectFetcher
+
+    /// The renderer, of the packages it was made with.
+    public let setup: RenderSetup
+
+    /// What is shared of the device.
+    public let resources: RenderResources
+
+    /// What makes a frame of a document. More views are given to it before
+    /// `load`: a mirror's, another player's.
+    public let builder: CompositorBuilder
+
+    public let meshes: MeshRenderFeature
+    public let transforms: TransformRenderFeature
+    public let materials: MaterialRenderFeature
+    public let motion: MotionVectorRenderFeature
+    public let lods: LodRenderFeature = LodRenderFeature()
+    public let morphs: MorphRenderFeature
+
+    /// What is drawn with that names no material, or one that cannot be loaded.
+    /// Set before anything is drawn.
+    public var material: Material? = none {
+        didSet {
+            extraction.material = material
+            materialSource?.fallback = material
+        }
+    }
+
+    /// What lights the scene; what the world has no component for, as its
+    /// environment, is set here.
+    public let lighting: SceneLighting = SceneLighting()
+
+    /// What the world's first camera sees.
+    public let view: RenderView = RenderView(WorldRenderer.viewName)
+
+    /// The systems that follow a world, for what they say of it.
+    public let cameras: CameraExtractionSystem
+    public let extraction: MeshExtractionSystem
+    public let lights: LightExtractionSystem
+    public let levels: LodExtractionSystem
+    public let weights: MorphWeightSystem
+
+    /// Where the meshes, materials and textures come from, once assets were
+    /// mounted.
+    public private(set) var meshSource: AssetMeshSource? = none
+    public private(set) var materialSource: AssetMaterialSource? = none
+
+    /// What says how large each texture is seen, where they are streamed.
+    public private(set) var demand: TextureDemand? = none
+
+    /// The frame that is drawn, once a document was loaded.
+    public private(set) var compositor: GraphicsCompositor? = none
+
+    /// The program's textures that a frame uses, by the names the document has
+    /// for them: where the picture goes among them. Given anew whenever they
+    /// change, as those of a window do.
+    public var imports: [String: ImportedTexture] = [:]
+
+    /// How many frames were drawn.
+    public private(set) var frameCount: Int = 0
+
+    /// A renderer of the device with these packages, beside its own. The
+    /// capacities are of all the meshes that are drawn at a time. `threads` is as
+    /// `RenderSystem`'s.
+    public init(
+        _ device: any GraphicsDevice, _ effects: EffectSystem, _ packages: (any RenderPackage)[] = [], vertexCapacity: Int = 1 << 20, indexCapacity: Int = 1 << 21, threads: Int = 0
+    ) throws {
+        resources = RenderResources(device, effects)
+        var all: (any RenderPackage)[] = [LightsPackage(lighting)]
+        all.append(contentsOf: packages)
+        setup = try RenderSetup(device, all, threads: threads)
+        builder = CompositorBuilder(setup, resources)
+        builder.views[WorldRenderer.viewName] = view
+        graph = RenderGraph(device)
+        fetcher = EffectFetcher(effects)
+
+        missing = try UploadedTexture(device, WorldRenderer.checker(), "MissingTexture")
+        try resources.indexTextures(fallback: missing.view)
+        // Whoever looks along a floor sees its textures from the side.
+        var smooth = SamplerDescription.linearRepeat
+        smooth.anisotropy = 16
+        smooth.name = "Materials"
+        resources.scene.resources.set(WorldRenderer.materialSampler, try resources.samplers.getOrCreate(smooth))
+
+        let geometry = try GeometryBuffer(device, vertexStride: MemoryLayout<SurfaceVertex>.stride, vertexCapacity: vertexCapacity, indexCapacity: indexCapacity)
+        meshes = setup.system.add(MeshRenderFeature(resources))
+        materials = MaterialRenderFeature(resources)
+        transforms = TransformRenderFeature(resources)
+        motion = MotionVectorRenderFeature(transforms)
+        morphs = MorphRenderFeature(resources, geometry)
+        meshes.add(materials)
+        meshes.add(transforms)
+        meshes.add(motion)
+        meshes.add(lods)
+        meshes.add(morphs)
+        materials.enableRecords(PermutationKey("ForwardPlus.UseMaterialRecords", default: false))
+        transforms.enableRecords(PermutationKey("ForwardPlus.UseTransformRecords", default: false), materials)
+
+        cameras = CameraExtractionSystem(view)
+        extraction = MeshExtractionSystem(setup.system, meshes, GeometryResidency(geometry))
+        lights = LightExtractionSystem(lighting)
+        levels = LodExtractionSystem(lods, extraction.drawn)
+        weights = MorphWeightSystem(morphs, extraction.drawn)
+        material = MaterialCompiler.compile(MaterialDescriptor(), indexesTextures: resources.textures != none).material
+        extraction.material = material
+    }
+
+    deinit {
+        graph.disposePool()
+    }
+
+    public var system: RenderSystem => setup.system
+
+    /// How many pixels what is drawn to has.
+    public var frameSize: Int2 = Int2(1, 1) {
+        didSet {
+            cameras.aspectRatio = (frameSize.x as F32) / (frameSize.y.max(other: 1) as F32)
+            compositor?.resize(frameSize) { resources.device.waitIdle() }
+        }
+    }
+
+    /// Follows the world of a loop, which has a `TransformSystem`.
+    public fn register(in loop: inout EngineLoop) {
+        loop.add(cameras)
+        loop.add(extraction)
+        loop.add(lights)
+        loop.add(levels)
+        loop.add(weights)
+    }
+
+    /// Draws what components name out of these assets. What was drawn of others
+    /// is let go of, and drawn anew.
+    public fn mount(_ assets: AssetManager, textures quality: TextureStreamingQuality = TextureStreamingQuality()) {
+        extraction.renew()
+        let textures = resources.textures == none ? none : AssetTextureSource(resources.device, assets, quality: quality)
+        let painter = AssetMaterialSource(assets, textures)
+        painter.fallback = material
+        let source = AssetMeshSource(assets)
+        extraction.meshSource = source
+        extraction.materialSource = painter
+        meshSource = source
+        materialSource = painter
+        demand = textures != none && quality.budget != none ? TextureDemand(system, meshes, materials, painter) : none
+    }
+
+    /// Makes the frame of a document. One that cannot be made is an error, and
+    /// the frame there was is drawn further.
+    public fn load(_ document: GraphicsCompositorAsset) throws(FrameError) {
+        let made = try builder.build(document)
+        made.frameSize = frameSize
+        compositor = made
+    }
+
+    /// Records a frame of the world as the loop's last frame left it, between
+    /// the device's own `beginFrame` and `endFrame`. False where no document was
+    /// loaded.
+    @discardable
+    public fn draw(_ commands: any CommandList) throws -> Bool {
+        guard let compositor else {
+            return false
+        }
+
+        resources.beginFrame()
+        fetcher.update()
+        if let demand {
+            demand.screenHeight = Int(frameSize.y)
+            demand.update()
+        }
+
+        try missing.upload(commands)
+        materialSource?.update(commands)
+        extraction.residency.buffer.flush(commands)
+        try morphs.record(commands)
+
+        compositor.imports = imports
+        graph.reset()
+        let frame = try compositor.build(graph)
+        try frame.execute(commands)
+        frameCount += 1
+        return true
+    }
+
+    /// Waits for all that is being loaded, for a loading screen: draw a frame
+    /// and wait, until `isLoading` is false. What is asked for only once
+    /// something else is there takes a frame more.
+    public fn finishLoading() async {
+        await meshSource?.finishLoading()
+        await materialSource?.finishLoading()
+        await materialSource?.textures?.finishReading()
+        await fetcher.finish()
+    }
+
+    /// Whether anything that the last frame needed was not there.
+    public var isLoading: Bool {
+        get {
+            if extraction.waitingCount > 0 || resources.effects.pendingCount > 0 || fetcher.isBusy {
+                return true
+            }
+
+            guard let materialSource else {
+                return false
+            }
+
+            return materialSource.loadingCount > 0 || materialSource.textures.map { $0.isLoading } == true
+        }
+    }
+
+    // What is drawn where a material has no texture: no one takes it for one.
+    static fn checker() -> TextureData {
+        var picture = TextureData(.Rgba8UNorm, width: 8, height: 8, levelCount: 1)
+        picture.modify(level: 0) { bytes in
+            for texel in 0..<64 {
+                let isLit = (texel % 8 / 4) == (texel / 32)
+                let at = bytes.startIndex + texel * 4
+                bytes[at] = isLit ? 255 : 0
+                bytes[at + 1] = 0
+                bytes[at + 2] = isLit ? 255 : 0
+                bytes[at + 3] = 255
+            }
+        }
+
+        return picture
+    }
+}

@@ -1,0 +1,254 @@
+module WorldRendererTests
+
+import Assets
+import Content
+import Ecs
+import Engine
+import Models
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestContent
+import TestShaders
+import TestWorlds
+import Textures
+import WorldRendering
+
+let rock: AssetReference = reference(1)
+let granite: AssetReference = reference(2)
+let bark: AssetReference = reference(3)
+
+fn content() -> TestContent {
+    let content = TestContent()
+    content.add(slab(3), rock)
+    content.add(barked(bark), granite)
+    content.texture(64, bark)
+    return content
+}
+
+final class Game {
+    let device: NullDevice
+    let renderer: WorldRenderer
+    var loop: EngineLoop = EngineLoop(threads: 1)
+
+    init(_ document: String? = "game: { kind: StandardFrame, name: Frame, quality: Low }", _ packages: (any RenderPackage)[] = [], sources: (any EffectSource)[] = [], size: Int = 64) throws {
+        device = NullDevice(NullDeviceOptions(record: true))
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: sources), packages, vertexCapacity: 4096, indexCapacity: 8192, threads: 1)
+        loop.add(TransformSystem())
+        renderer.register(in: &loop)
+        renderer.frameSize = Int2(I32(size), I32(size))
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: size, height: size, usage: TextureUsage.ColourTarget | .Sampled, name: "Window")
+        let texture = try device.createTexture(description)
+        renderer.imports["SceneColour"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description)
+        if let document {
+            try renderer.load(try GraphicsCompositorAsset.parse(document))
+        }
+    }
+
+    @discardable
+    fn frame() throws -> Bool {
+        loop.frame(.milliseconds(16))
+        device.recorder!.clear()
+        device.beginFrame()
+        let list = device.beginCommandList()
+        let drew = try renderer.draw(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        return drew
+    }
+
+    // As behind a loading screen. A frame that never has all fails.
+    fn load() async throws {
+        for _ in 0..<20 {
+            try frame()
+            if !renderer.isLoading {
+                return
+            }
+
+            await renderer.finishLoading()
+        }
+
+        expect(false, "it loads for ever")
+    }
+
+    fn add(_ mesh: MeshRenderable, at position: Vector3 = .zero) -> Entity {
+        let made = Hierarchy.createTransform(LocalTransform(position: position), in: &loop.world)
+        loop.world.add(mesh, to: made)
+        return made
+    }
+
+    fn material(_ entity: Entity) -> Material? => renderer.extraction.drawn.object(of: entity).flatMap { renderer.materials.material(of: $0) }
+
+    // How often something is drawn, by the pass it is in.
+    fn draws() -> [String: Int] {
+        var pass = ""
+        var found: [String: Int] = [:]
+        for command in device.recorder!.all {
+            if command.kind == .BeginRenderPass {
+                pass = command.text ?? ""
+            } else if command.kind == .DrawIndexed {
+                found[pass] = found[pass, default: 0] + 1
+            }
+        }
+
+        return found
+    }
+}
+
+// The whole way: from files to a lit and shadowed frame, with no package that
+// is optional.
+@test
+fn aSceneLoadedFromAssetsIsDrawn() async throws {
+    let game = try Game(sources: [ShaderSources()])
+    game.renderer.mount(content().open())
+    let eye = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 0, 5)), in: &game.loop.world)
+    game.loop.world.add(Camera(), to: eye)
+    let lamp = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 3, 2)), in: &game.loop.world)
+    game.loop.world.add(Light(.Point), to: lamp)
+    let stone = game.add(MeshRenderable(rock, material: granite))
+    try await game.load()
+    try game.frame()
+    let effects = game.renderer.resources.effects
+    expect(effects.misses.isEmpty, "\(effects.misses.map { $0.description() }) \(effects.misses.map { effects.failure(for: $0) })")
+    expect(game.renderer.meshes.degraded == none, "\(game.renderer.meshes.degraded ?? "")")
+    expect(game.renderer.resources.scene.missing.isEmpty, "\(game.renderer.resources.scene.missing)")
+    expect(game.renderer.compositor!.degradations.isEmpty)
+    expect(game.draws()["Main"] == 1, "\(game.draws())")
+    expect(game.renderer.lighting.lights.lights.count == 1)
+    expect(game.material(stone)?.textures["baseColorMap"]?.isValid == true)
+    expect(game.renderer.materialSource!.failures.isEmpty && game.renderer.meshSource!.failures.isEmpty)
+}
+
+@test
+fn withoutADocumentNothingIsDrawn() throws {
+    let game = try Game(none)
+    expect(!(try game.frame()))
+    expect(game.renderer.frameCount == 0 && game.device.recorder!.ofKind(.BeginRenderPass).isEmpty)
+    try game.renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame }"))
+    expect(try game.frame())
+    expect(game.renderer.frameCount == 1)
+}
+
+@test
+fn aDocumentThatIsWrongLeavesTheFrameThereWas() throws {
+    let game = try Game()
+    let before = game.renderer.compositor
+    expectThrows(FrameError.self) { try game.renderer.load(try GraphicsCompositorAsset.parse("game: { kind: Nothing, name: Frame }")) }
+    expect(game.renderer.compositor === before)
+    expect(try game.frame())
+}
+
+@test
+fn withoutAssetsWhatNamesThemWaits() throws {
+    let game = try Game()
+    let stone = game.add(MeshRenderable(rock))
+    try game.frame()
+    expect(game.renderer.extraction.waitingCount == 1 && game.renderer.isLoading)
+    expect(game.renderer.extraction.drawn.object(of: stone) == none)
+}
+
+@test
+fn assetsMayBeMountedOnceTheWorldIsThere() async throws {
+    let game = try Game()
+    let stones = [game.add(MeshRenderable(rock, material: granite)), game.add(MeshRenderable(rock, material: granite), at: Vector3(4, 0, 0))]
+    try game.frame()
+    game.renderer.mount(content().open())
+    try await game.load()
+    expect(stones.allSatisfy { game.renderer.extraction.drawn.object(of: $0) != none })
+    expect(game.renderer.extraction.residency.claimCount(of: .Asset(rock)) == 2)
+    expect(game.material(stones[0]) === game.material(stones[1]))
+}
+
+@test
+fn otherAssetsAreDrawnInPlaceOfThoseThereWere() async throws {
+    let game = try Game()
+    game.renderer.mount(content().open())
+    let stone = game.add(MeshRenderable(rock, material: granite))
+    try await game.load()
+    let first = require(game.material(stone))
+    expect(first.textures["baseColorMap"]?.isValid == true)
+    game.renderer.mount(content().open())
+    // Its texture goes with those it was loaded of.
+    expect(first.textures["baseColorMap"] == none)
+    try await game.load()
+    let second = require(game.material(stone))
+    expect(second !== first && second.textures["baseColorMap"]?.isValid == true)
+    expect(game.renderer.extraction.residency.claimCount(of: .Asset(rock)) == 1)
+}
+
+@test(arguments: [false, true])
+fn whatHasAMaterialThatIsNotThereHasTheFallback(_ mountsFirst: Bool) async throws {
+    let game = try Game()
+    if mountsFirst {
+        game.renderer.mount(content().open())
+    }
+
+    let plain = MaterialCompiler.compile(MaterialDescriptor(), indexesTextures: true).material!
+    game.renderer.material = plain
+    if !mountsFirst {
+        game.renderer.mount(content().open())
+    }
+
+    let lost = game.add(MeshRenderable(rock, material: reference(9)))
+    try await game.load()
+    expect(game.material(lost) === plain)
+    expect(game.renderer.materialSource!.failures[reference(9)] != none && game.renderer.extraction.waitingCount == 0)
+}
+
+@test
+fn texturesAreStreamedWhereThereIsABudget() async throws {
+    let game = try Game()
+    game.renderer.mount(content().open())
+    expect(game.renderer.demand == none)
+    var quality = TextureStreamingQuality()
+    quality.poolMegabytes = 1
+    game.renderer.mount(content().open(), textures: quality)
+    expect(game.renderer.demand != none)
+    try await game.load()
+    expect(game.renderer.demand!.screenHeight == 64)
+}
+
+@test
+fn anotherSizeIsAnotherShapeOfTheView() throws {
+    let game = try Game()
+    try game.frame()
+    game.renderer.frameSize = Int2(1280, 720)
+    expect(game.renderer.cameras.aspectRatio == 1280.0 / 720)
+    expect(game.renderer.compositor!.frameSize == Int2(1280, 720))
+    // A window that is folded away has no height.
+    game.renderer.frameSize = Int2(1280, 0)
+    expect(game.renderer.cameras.aspectRatio == 1280)
+}
+
+@test
+fn aTextureThatGoesGivesItsPlaceBack() throws {
+    let game = try Game()
+    let table = require(game.renderer.resources.textures)
+    let texture = try game.device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled))
+    let (first, second) = (try game.device.createTextureView(texture), try game.device.createTextureView(texture))
+    let place = try table.add(first)
+    try table.remove(first)
+    for _ in 0..<4 {
+        try game.frame()
+    }
+
+    expect(try table.add(second) == place)
+}
+
+struct Glow: RenderPackage {
+    var name: String => "glow"
+
+    fn register(in setup: RenderSetup) throws(FrameError) { }
+}
+
+@test
+fn itHasThePackagesItIsGivenBesideItsOwn() throws {
+    let game = try Game(none, [Glow()])
+    expect(game.renderer.setup.packages.map { $0.name } == ["lights", "glow"])
+}

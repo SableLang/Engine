@@ -34,9 +34,9 @@ as decided in [#2](https://github.com/SableLang/Engine/issues/2); a package is
 made when its issue starts. So far there are `ecs`; `content`; `assets`; `input`;
 `models`; `textures`; `shaders`; `renderer`, which has its core, the compositor, the standard frame,
 meshes and materials, and lights with their shadows; `engine`, which has the frame loop, behaviours and coroutines,
-transforms, scenes and what a camera is; `world-renderer`, which gives the renderer what of a world is drawn and lit; and
-`engine-pins`, which is not for programs: it pins the four repositories above
-and tries each with a test. None is published (`publish: false` in each
+transforms, scenes and what a camera is; `world-renderer`, which draws a world: its components, its assets, and the frame made of them; and
+two that are not for programs: `engine-pins`, which pins the four repositories above
+and tries each with a test, and `test-shaders`, which compiles the core shaders for tests. None is published (`publish: false` in each
 `package.sb`).
 
 - **The core never needs a feature.** A feature built on another one says so.
