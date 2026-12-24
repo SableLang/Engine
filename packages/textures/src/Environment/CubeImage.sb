@@ -1,0 +1,189 @@
+module Textures.Environment
+
+import Platform.Graphics
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Textures
+
+/// The six faces of a sky, as light: numbers without an upper end that are not
+/// in the curve of a screen.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// var sky = CubeImage(size: 8)
+/// sky.fill(.PositiveY, Vector3(1, 2, 4))
+/// assert(sky.sample(Vector3(0, 1, 0)) == Vector3(1, 2, 4))
+/// ```
+@derive(Equatable)
+public struct CubeImage: Sendable {
+    /// How many texels a face has on a side.
+    public let size: Int
+
+    /// The faces one after another, each its rows.
+    public private(set) var texels: Vector3[]
+
+    /// One that is all the same.
+    public init(size: Int, _ light: Vector3 = .zero) {
+        precondition(size > 0, "a face has texels")
+        self.size = size
+        texels = Vector3[](repeating: light, count: 6 * size * size)
+    }
+
+    /// A level of a texture, which is a cube map of 16 or 32 bit numbers.
+    public init(_ texture: TextureData, level: Int = 0) {
+        precondition(texture.faceCount == 6 && texture.width == texture.height && texture.depth == 1, "a sky has six square faces")
+        precondition(texture.layerCount == 1, "this is a sky of one layer")
+        precondition(texture.format == .Rgba16Float || texture.format == .Rgba32Float, "\(texture.format) does not hold light, which has no upper end: Rgba16Float and Rgba32Float do")
+        let bytes = texture.level(level)
+        let isHalf = texture.format == .Rgba16Float
+        size = texture.levels[level].width
+        texels = (0..<6 * size * size).map { at in
+            if isHalf {
+                return Vector3(
+                    bytes.readF16(at: at * 8, endian: .Little) as F32, bytes.readF16(at: at * 8 + 2, endian: .Little) as F32, bytes.readF16(at: at * 8 + 4, endian: .Little) as F32)
+            }
+
+            return Vector3(bytes.readF32(at: at * 16, endian: .Little), bytes.readF32(at: at * 16 + 4, endian: .Little), bytes.readF32(at: at * 16 + 8, endian: .Little))
+        }
+    }
+
+    /// A picture once round the horizon and from straight up to straight down,
+    /// as skies are kept: +X is in its middle, and +Z a quarter to the right.
+    /// With no `size` a face has a quarter of its texels.
+    public init(panorama: FloatImage, size: Int? = none) {
+        precondition(panorama.channels >= 3, "light has three channels")
+        let side = size ?? (panorama.width / 4).max(other: 1)
+        self.init(size: side)
+        // As many readings a texel as the panorama has there.
+        let count = ((panorama.width + side * 4 - 1) / (side * 4)).max(other: 1)
+        parallelModify { face, x, y in
+            var total = Vector3.zero
+            for i in 0..<count * count {
+                let u = CubeImage.place(x * count + i % count, side * count)
+                let v = CubeImage.place(y * count + i / count, side * count)
+                total += CubeImage.read(panorama, face.direction(u, v))
+            }
+
+            return total / ((count * count) as F32)
+        }
+    }
+
+    // Between four texels: round the horizon, and not past straight up.
+    static fn read(_ panorama: FloatImage, _ direction: Vector3) -> Vector3 {
+        let x = (F32.atan2(y: direction.z, x: direction.x) / (2 * F32.pi) + 0.5) * (panorama.width as F32) - 0.5
+        let y = (F32.acos(direction.y.clamped(to: -1...1)) / F32.pi * (panorama.height as F32) - 0.5).max(other: 0).min(other: (panorama.height - 1) as F32)
+        let (left, top) = (x.rounded(.Down), y.rounded(.Down))
+        fn texel(_ across: Int, _ down: Int) -> Vector3 {
+            let column = (left as Int + across + panorama.width) % panorama.width
+            let row = (top as Int + down).min(other: panorama.height - 1)
+            return Vector3(panorama[column, row, 0], panorama[column, row, 1], panorama[column, row, 2])
+        }
+
+        return texel(0, 0).lerp(to: texel(1, 0), by: x - left).lerp(to: texel(0, 1).lerp(to: texel(1, 1), by: x - left), by: y - top)
+    }
+
+    public subscript(face: CubeFace, x: Int, y: Int) -> Vector3 {
+        get => texels[((face as Int) * size + y) * size + x]
+        set {
+            texels[((face as Int) * size + y) * size + x] = newValue
+        }
+    }
+
+    /// Makes a face all the same.
+    public mutating fn fill(_ face: CubeFace, _ light: Vector3) {
+        for at in 0..<size * size {
+            texels[(face as Int) * size * size + at] = light
+        }
+    }
+
+    /// Finds every texel anew, several at a time.
+    package mutating fn parallelModify(_ make: @Sendable (CubeFace, Int, Int) -> Vector3) {
+        let side = size
+        texels.parallelModifyChunks(of: side) { row in
+            let number = row.startIndex / side
+            for x in 0..<side {
+                row[x] = make(CubeFace.all[number / side], x, number % side)
+            }
+        }
+    }
+
+    // Where the middle of a texel is, from -1 to 1.
+    static fn place(_ index: Int, _ size: Int) -> F32 => ((2 * index + 1 - size) as F32) / (size as F32)
+
+    /// Where the middle of a texel is seen, one long. One past an edge is
+    /// seen on the face beside it.
+    public fn direction(_ face: CubeFace, x: Int, y: Int) -> Vector3 => face.direction(CubeImage.place(x, size), CubeImage.place(y, size))
+
+    /// The light in a direction, between four texels. At an edge they are of
+    /// two faces, as they are on a device.
+    public fn sample(_ direction: Vector3) -> Vector3 {
+        let (face, u, v) = CubeFace.at(direction)
+        return sample(face, u, v)
+    }
+
+    @inline(always)
+    package fn sample(_ face: CubeFace, _ u: F32, _ v: F32) -> Vector3 {
+        let half = (size as F32) * 0.5
+        let (x, y) = ((u + 1) * half - 0.5, (v + 1) * half - 0.5)
+        // Never less than -1, so that one more is a whole number cut off.
+        let (left, top) = ((x + 1) as Int - 1, (y + 1) as Int - 1)
+        let (across, down) = (x - (left as F32), y - (top as F32))
+        if left >= 0 && top >= 0 && left + 1 < size && top + 1 < size {
+            let at = ((face as Int) * size + top) * size + left
+            let upper = texels[at] * (1 - across) + texels[at + 1] * across
+            return upper * (1 - down) + (texels[at + size] * (1 - across) + texels[at + size + 1] * across) * down
+        }
+
+        let upper = beside(face, left, top) * (1 - across) + beside(face, left + 1, top) * across
+        return upper * (1 - down) + (beside(face, left, top + 1) * (1 - across) + beside(face, left + 1, top + 1) * across) * down
+    }
+
+    // A texel that may be one past an edge.
+    fn beside(_ face: CubeFace, _ x: Int, _ y: Int) -> Vector3 {
+        if (0..<size).contains(x) && (0..<size).contains(y) {
+            return self[face, x, y]
+        }
+
+        let (other, u, v) = CubeFace.at(direction(face, x: x, y: y))
+        fn index(_ place: F32) -> Int => ((place + 1) * 0.5 * (size as F32)).max(other: 0).min(other: (size - 1) as F32) as Int
+        return self[other, index(u), index(v)]
+    }
+
+    /// The same sky with half as many texels on a side, or one.
+    public fn halved() -> CubeImage {
+        var made = CubeImage(size: (size / 2).max(other: 1))
+        made.parallelModify { face, x, y in
+            let (right, bottom) = ((2 * x + 1).min(other: size - 1), (2 * y + 1).min(other: size - 1))
+            let sum = self[face, 2 * x, 2 * y] + self[face, right, 2 * y] + self[face, 2 * x, bottom] + self[face, right, bottom]
+            return sum * 0.25
+        }
+
+        return made
+    }
+
+    /// A texture of it, of 16 or 32 bit numbers.
+    public fn texture(_ format: PixelFormat = .Rgba16Float) -> TextureData {
+        var made = TextureData(format, width: size, height: size, levelCount: 1, faceCount: 6)
+        write(to: &made, level: 0)
+        return made
+    }
+
+    package fn write(to texture: inout TextureData, level: Int) {
+        precondition(texture.format == .Rgba16Float || texture.format == .Rgba32Float, "\(texture.format) does not hold light, which has no upper end: Rgba16Float and Rgba32Float do")
+        let isHalf = texture.format == .Rgba16Float
+        texture.modify(level: level) { bytes in
+            for (at, texel) in texels.enumerated() {
+                for channel in 0..<4 {
+                    let value = channel == 3 ? 1 : texel[channel]
+                    if isHalf {
+                        bytes.writeF16(value as F16, at: (at * 4 + channel) * 2, endian: .Little)
+                    } else {
+                        bytes.writeF32(value, at: (at * 4 + channel) * 4, endian: .Little)
+                    }
+                }
+            }
+        }
+    }
+}

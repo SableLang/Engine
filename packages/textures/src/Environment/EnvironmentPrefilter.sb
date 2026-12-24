@@ -1,0 +1,113 @@
+module Textures.Environment
+
+import Sable.Math
+import Sable.Math.Geometry
+import Textures
+
+/// Finds what is seen of a sky in surfaces that are less than smooth: the
+/// first of the two halves the shader's `Ibl` has reflections in, of which
+/// `BrdfLut` is the other.
+///
+/// Each level is of one roughness, from a mirror to one that shows no picture
+/// any more. It is as if the sky was seen from straight above the surface, so a
+/// reflection that comes in low is as round as any other.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Sable.Math.Geometry
+///
+/// let sky = CubeImage(size: 16, Vector3(1, 2, 3)).texture()
+/// let seen = EnvironmentPrefilter.specular(sky, levelCount: 4)
+/// assert(seen.levelCount == 4 && seen.format == .Rgba16Float)
+/// ```
+public enum EnvironmentPrefilter {
+    /// The roughness a level is of. The shader's `Ibl.SpecularLod` is the way
+    /// back.
+    public static fn roughness(ofLevel level: Int, of levelCount: Int) -> F32 => levelCount <= 1 ? 0 : (level as F32) / ((levelCount - 1) as F32)
+
+    /// A direction that light is seen from, around z.
+    struct Sample {
+        let direction: Vector3
+        let weight: F32
+
+        // How much smaller the sky is that has what this stands for in a texel.
+        let level: F32
+    }
+
+    /// The sky's texture with a level for each roughness, or all levels it can
+    /// have. The first is the sky itself.
+    ///
+    /// Each texel is of `samples` directions. One stands for as much of the sky
+    /// as there are few of them near it, and is read from a sky as much
+    /// smaller: so a sun of one texel is neither missed nor seen by a few
+    /// texels alone (Křivánek and Colbert, GPU Gems 3, chapter 20).
+    public static fn specular(_ sky: TextureData, levelCount: Int = 0, samples: Int = 128) -> TextureData {
+        precondition(samples > 0, "a texel is of directions")
+        let whole = CubeImage(sky)
+        var made = TextureData(sky.format, width: sky.width, height: sky.height, levelCount: levelCount, faceCount: 6)
+        made.write(sky.level(0), level: 0)
+        if made.levelCount == 1 {
+            return made
+        }
+
+        var pyramid = [whole]
+        while pyramid[pyramid.count - 1].size > 1 {
+            pyramid.append(pyramid[pyramid.count - 1].halved())
+        }
+
+        let smaller = pyramid
+        for level in 1..<made.levelCount {
+            let directions = directions(roughness(ofLevel: level, of: made.levelCount), samples, whole.size, smaller.count)
+            var image = CubeImage(size: made.levels[level].width)
+            let empty = image
+            image.parallelModify { face, x, y in seen(smaller, directions, from: empty.direction(face, x: x, y: y)) }
+            image.write(to: &made, level: level)
+        }
+
+        return made
+    }
+
+    // They are the same for every texel, but for where z is.
+    static fn directions(_ roughness: F32, _ count: Int, _ size: Int, _ levels: Int) -> Sample[] {
+        let alpha = roughness * roughness
+        let texel = 4 * F32.pi / ((6 * size * size) as F32)
+        var made: Sample[] = []
+        for i in 0..<count {
+            let half = GgxSampling.half(GgxSampling.point(i, of: count), alpha: alpha)
+            let light = Vector3(2 * half.z * half.x, 2 * half.z * half.y, 2 * half.z * half.z - 1)
+            if light.z <= 0 {
+                continue
+            }
+
+            // The mirrors that face so, for the light they send: a quarter.
+            let density = GgxSampling.density(half.z, alpha: alpha) * 0.25
+            let share = 1 / ((count as F32) * density.max(other: 1e-6))
+            let level = (0.5 * F32.log2(share / texel) + 1).max(other: 0).min(other: (levels - 1) as F32)
+            made.append(Sample(direction: light, weight: light.z, level: level))
+        }
+
+        return made
+    }
+
+    static fn seen(_ smaller: CubeImage[], _ samples: Sample[], from normal: Vector3) -> Vector3 {
+        let up: Vector3 = normal.z.abs() < 0.999 ? .unitZ : .unitX
+        let across = up.cross(normal).normalized()
+        let along = normal.cross(across)
+        var (total, weight) = (Vector3.zero, 0 as F32)
+        for sample in samples {
+            let direction = across * sample.direction.x + along * sample.direction.y + normal * sample.direction.z
+            let (face, u, v) = CubeFace.at(direction)
+            let below = sample.level as Int
+            let part = sample.level - (below as F32)
+            var light = smaller[below].sample(face, u, v)
+            if part > 0 {
+                light = light * (1 - part) + smaller[below + 1].sample(face, u, v) * part
+            }
+
+            total += light * sample.weight
+            weight += sample.weight
+        }
+
+        return weight > 0 ? total / weight : smaller[0].sample(normal)
+    }
+}

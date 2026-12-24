@@ -1,0 +1,188 @@
+module Textures
+
+/// Fills what is between the parts of a picture that a mesh shows, so that a
+/// smaller level, or a reading between texels, does not have what was there.
+///
+/// ```sable
+/// var image = FloatImage(width: 3, height: 1, channels: 1, samples: [8, 0, 0])
+/// let grown = ImagePadding.pad(&image, covered: [true, false, false], .Infinite)
+/// assert(grown == 2 && image.samples == [8, 8, 8])
+/// ```
+public enum ImagePadding {
+    /// Fills the texels that are not covered, and says into how many the
+    /// covered ones grew: by a texel to each side `distance` times.
+    ///
+    /// A texel is the mean of those beside it that were there before, so which
+    /// part comes first makes no difference. Of `.Colour`, a channel past
+    /// `background` is 0. Where nothing is covered nothing changes.
+    public static fn pad(_ image: inout FloatImage, covered: Bool[], _ mode: PaddingMode, distance: Int = 0, background: F32[] = []) -> Int {
+        precondition(covered.count == image.width * image.height, "\(covered.count) texels are said to be covered or not, and the picture has \(image.width * image.height)")
+        precondition(distance >= 0, "a part grows by a distance")
+        if mode == .None || !covered.contains(true) {
+            return 0
+        }
+
+        var filled = covered
+        let grown = grow(&image, &filled, mode == .Infinite ? .max : distance)
+        match mode {
+            case .Transparent => fill(&image, filled, [])
+            case .Colour      => fill(&image, filled, background)
+            case .Diffusion   => diffuse(&image, filled)
+            case _            => { }
+        }
+
+        return grown
+    }
+
+    // The texels to the left, the right, above and below, or -1.
+    static fn beside(_ at: Int, _ width: Int, _ height: Int) -> Int[4] {
+        let (x, y) = (at % width, at / width)
+        return [x > 0 ? at - 1 : -1, x + 1 < width ? at + 1 : -1, y > 0 ? at - width : -1, y + 1 < height ? at + width : -1]
+    }
+
+    // Only the texels at the edge of what is filled are looked at, so however
+    // far it grows the picture is gone through once.
+    static fn grow(_ image: inout FloatImage, _ filled: inout Bool[], _ rounds: Int) -> Int {
+        let (width, height, channels) = (image.width, image.height, image.channels)
+        var isQueued = Bool[](repeating: false, count: filled.count)
+        var edge: Int[] = []
+        for at in 0..<filled.count {
+            let near = beside(at, width, height)
+            for i in 0..<4 {
+                if !filled[at] && !isQueued[at] && near[i] >= 0 && filled[near[i]] {
+                    isQueued[at] = true
+                    edge.append(at)
+                }
+            }
+        }
+
+        var (total, round) = (0, 0)
+        while round < rounds && !edge.isEmpty {
+            // All of a round are found before any of them counts as filled.
+            for at in edge {
+                let near = beside(at, width, height)
+                for channel in 0..<channels {
+                    var (sum, count) = (0 as F32, 0 as F32)
+                    for i in 0..<4 {
+                        if near[i] >= 0 && filled[near[i]] {
+                            sum += image.samples[near[i] * channels + channel]
+                            count += 1
+                        }
+                    }
+
+                    image.samples[at * channels + channel] = sum / count
+                }
+            }
+
+            for at in edge {
+                filled[at] = true
+            }
+
+            var next: Int[] = []
+            for at in edge {
+                let near = beside(at, width, height)
+                for i in 0..<4 {
+                    if near[i] >= 0 && !filled[near[i]] && !isQueued[near[i]] {
+                        isQueued[near[i]] = true
+                        next.append(near[i])
+                    }
+                }
+            }
+
+            total += edge.count
+            edge = next
+            round += 1
+        }
+
+        return total
+    }
+
+    static fn fill(_ image: inout FloatImage, _ filled: Bool[], _ background: F32[]) {
+        for at in 0..<filled.count {
+            if !filled[at] {
+                for channel in 0..<image.channels {
+                    image.samples[at * image.channels + channel] = channel < background.count ? background[channel] : 0
+                }
+            }
+        }
+    }
+
+    // A picture and how much of each texel is there.
+    struct Weighted {
+        var image: FloatImage
+        var weights: F32[]
+    }
+
+    // Smaller and smaller pictures of what is there, down to one texel; then
+    // back up, where what a texel has not is from the smaller one.
+    static fn diffuse(_ image: inout FloatImage, _ filled: Bool[]) {
+        let channels = image.channels
+        var first = Weighted(image: image, weights: filled.map { $0 ? 1 as F32 : 0 })
+        fill(&first.image, filled, [])
+        var levels = [first]
+        while levels[levels.count - 1].weights.count > 1 {
+            levels.append(halved(levels[levels.count - 1]))
+        }
+
+        for level in (0..<levels.count - 1).reversed() {
+            let smaller = levels[level + 1].image
+            for at in 0..<levels[level].weights.count {
+                let weight = levels[level].weights[at]
+                if weight >= 1 {
+                    continue
+                }
+
+                let width = levels[level].image.width
+                let across = Place(at % width, smaller.width)
+                let down = Place(at / width, smaller.height)
+                for channel in 0..<channels {
+                    let upper = mixed(smaller[across.first, down.first, channel], smaller[across.second, down.first, channel], across.part)
+                    let lower = mixed(smaller[across.first, down.second, channel], smaller[across.second, down.second, channel], across.part)
+                    let pulled = mixed(upper, lower, down.part)
+                    levels[level].image.samples[at * channels + channel] = levels[level].image.samples[at * channels + channel] * weight + pulled * (1 - weight)
+                }
+            }
+        }
+
+        image = levels[0].image
+    }
+
+    static fn mixed(_ a: F32, _ b: F32, _ part: F32) -> F32 => a + (b - a) * part
+
+    // Which two texels of a picture half as large a texel is between.
+    struct Place {
+        let first: Int
+        let second: Int
+        let part: F32
+
+        init(_ at: Int, _ size: Int) {
+            let place = (((at as F32) + 0.5) / 2 - 0.5).max(other: 0).min(other: (size - 1) as F32)
+            first = place as Int
+            second = (first + 1).min(other: size - 1)
+            part = place - (first as F32)
+        }
+    }
+
+    static fn halved(_ from: Weighted) -> Weighted {
+        let (width, channels) = (from.image.width, from.image.channels)
+        var made = FloatImage(width: (width + 1) / 2, height: (from.image.height + 1) / 2, channels: channels)
+        var weights = F32[](repeating: 0, count: made.width * made.height)
+        for at in 0..<from.weights.count {
+            let to = at / width / 2 * made.width + at % width / 2
+            weights[to] += from.weights[at]
+            for channel in 0..<channels {
+                made.samples[to * channels + channel] += from.image.samples[at * channels + channel] * from.weights[at]
+            }
+        }
+
+        for at in 0..<weights.count {
+            for channel in 0..<channels {
+                made.samples[at * channels + channel] = weights[at] > 0 ? made.samples[at * channels + channel] / weights[at] : 0
+            }
+
+            weights[at] = weights[at].min(other: 1)
+        }
+
+        return Weighted(image: made, weights: weights)
+    }
+}
