@@ -1,0 +1,241 @@
+module Animation.Authoring
+
+import Animation
+import Animation.Constraints
+import Animation.Shapes
+import Sable.Math.Geometry
+
+/// Plays a marked up clip on all that it has to stand, and says of each goal
+/// how it did: a clip that is fine on the body it was made on may have the hand
+/// in the air on a smaller one.
+///
+/// ```sable
+/// import Animation
+/// import Animation.Constraints
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let bound = Transform(translation: Vector3(0, -1, 0)).matrix
+/// let skeleton = try! Skeleton(SkeletonData(joints: [
+///     SkeletonJoint(name: "Shoulder"),
+///     SkeletonJoint(name: "Elbow", parent: 0, inverseBindPose: bound),
+///     SkeletonJoint(name: "Wrist", parent: 1, inverseBindPose: bound * bound),
+/// ]))
+/// let reach = ConstraintTagRecord("hand", .Position(PositionGoal()), on: "Wrist", from: "Shoulder", to: .World(Transform(translation: Vector3(1.5, 0.5, 0))))
+/// var plan = HarnessPlan(AnimationClipContent(name: "Reach", constraints: [reach]), on: skeleton)
+/// plan.variations = [ScaleVariation([0.7, 1])]
+/// let verdict = VariationHarness.run(plan).judged(by: HarnessThresholds(residual: 0.01))
+/// assert(verdict.failed.count == 1 && verdict.failed[0].isOutOfReach)
+/// ```
+public enum VariationHarness {
+    /// Tries the clip in each configuration.
+    public static fn run(_ plan: HarnessPlan) -> VariationReport {
+        let cases = VariationHarness.cases(plan.variations)
+        let goals = plan.clip.constraints.map { $0.name.isEmpty ? $0.effector : $0.name }
+        let samples = plan.samples.max(other: 2)
+        var cells: HarnessCell[] = []
+        for row in 0..<cases.count {
+            cells.append(contentsOf: measure(plan, cases[row], row, goals, samples))
+        }
+
+        return VariationReport(cases, goals, cells, samples: samples)
+    }
+
+    /// What a configuration of a report was tried on: to look at it.
+    public static fn subject(_ plan: HarnessPlan, _ one: HarnessCase) -> HarnessSubject {
+        var subject = HarnessSubject(plan.skeleton, plan.shapes)
+        for (axis, variation) in plan.variations.enumerated() {
+            variation.apply(one.choices[axis], to: &subject)
+        }
+
+        return subject
+    }
+
+    // The last varies fastest: a report has those of a body together.
+    static fn cases(_ variations: (any Variation)[]) -> HarnessCase[] {
+        var all: Int[][] = [[]]
+        for variation in variations {
+            var next: Int[][] = []
+            for choices in all {
+                for index in 0..<variation.count {
+                    var more = choices
+                    more.append(index)
+                    next.append(more)
+                }
+            }
+
+            all = next
+        }
+
+        return all.map { choices in
+            let labels = choices.enumerated().map { variations[$0.offset].label($0.element) }
+            return HarnessCase(labels.isEmpty ? "as authored" : labels.joined(separator: ", "), choices: choices)
+        }
+    }
+
+    static fn measure(_ plan: HarnessPlan, _ one: HarnessCase, _ row: Int, _ goals: String[], _ samples: Int) -> HarnessCell[] {
+        let subject = VariationHarness.subject(plan, one)
+        let skeleton = subject.skeleton
+        // A goal on a joint that this body does not have has no place, and
+        // takes none of the others'. (Vixen's reports the next one's for it.)
+        var (tags, columns): (ConstraintTag[], Int[]) = ([], [])
+        for (column, record) in plan.clip.constraints.enumerated() {
+            if let tag = record.tag(for: skeleton, plan.priorities) {
+                tags.append(tag)
+                columns.append(column)
+            }
+        }
+
+        let clip = AnimationClip(plan.clip.data, for: skeleton)
+        let track = ConstraintTrack(tags)
+        let stack = ConstraintStack(skeleton, arbiter: plan.arbiter, solver: plan.solver)
+        stack.shapes = subject.shapes.map { ProxyShapes($0) }
+        for (slot, place) in subject.slots {
+            stack.bindings.bind(slot, to: TransformBinding(place))
+        }
+
+        let playing = ConstraintTagBuffer()
+        stack.tags = playing
+        var pose = skeleton.bindPose
+        var model = pose
+        var walks = columns.map { _ in GoalWalk() }
+        // One that lasts no time is a pose, and is held.
+        let step = clip.duration > 0 ? clip.duration / F32(samples) : 1.0 / 60
+        // First through it for all to come in, which is not what is measured:
+        // several times, of a clip that is shorter than that takes.
+        let slowest = tags.map { $0.goal.terms.easeIn }.max() ?? 0
+        let warm = Int((slowest / (step * F32(samples))).ceiling().maximum(1).minimum(100)) * samples
+        for sample in 0..<warm + samples {
+            let phase = F32(sample % samples) / F32(samples)
+            pose = skeleton.bindPose
+            clip.sample(at: phase * clip.duration, into: &pose)
+            playing.clear()
+            playing.collect(track, phase: phase, weight: 1)
+            stack.solve(&pose, &model, seconds: step)
+            if sample < warm {
+                continue
+            }
+
+            skeleton.computeModelSpace(pose, into: &model)
+            stack.shapes?.poseChanged()
+            for index in 0..<walks.count {
+                let goal = track.tags[index].goal
+                let residual = stack.residual(track, index)
+                walks[index].add(
+                    residual, at: phase, model[goal.chain.effector].translation, depth: depth(goal, stack, model),
+                    isOutOfReach: residual.hasRun && isStretched(goal, residual, skeleton, model), isAtLimit: residual.hasRun && isAtLimit(goal, skeleton, pose))
+            }
+        }
+
+        var cells = goals.map { HarnessCell(row: row, $0) }
+        for index in 0..<walks.count {
+            walks[index].reduce(step, into: &cells[columns[index]])
+        }
+
+        return cells
+    }
+
+    // How far in the shape that it is on a goal's point is.
+    static fn depth(_ goal: ConstraintGoal, _ stack: ConstraintStack, _ model: Transform[:]) -> F32 {
+        guard let shapes = stack.shapes, let shape = goal.touchedShape, case .Position(let position) = goal.demand else {
+            return 0
+        }
+
+        guard let posed = shape.pose(shapes, model) else {
+            return 0
+        }
+
+        let offset = posed.project(model[goal.chain.effector].transformPosition(position.effectorOffset)).offset
+        // Its y is outwards. (Vixen's looks at x, which is along the surface,
+        // and finds nothing.)
+        return (-offset.y * posed.transform.scale.y).maximum(0)
+    }
+
+    static fn isStretched(_ goal: ConstraintGoal, _ residual: ConstraintResidual, _ skeleton: Skeleton, _ model: Transform[:]) -> Bool {
+        let chain = goal.chain
+        if chain.isSingle || residual.magnitude.abs() <= 0.001 || !skeleton.isJoint(chain.effector, within: chain.first) {
+            return false
+        }
+
+        var (length, joint) = (0 as F32, chain.effector)
+        while joint != chain.first {
+            let parent = skeleton.parents[joint]
+            length += model[joint].translation.distance(to: model[parent].translation)
+            joint = parent
+        }
+
+        return length - model[chain.effector].translation.distance(to: model[chain.first].translation) <= 0.001
+    }
+
+    static fn isAtLimit(_ goal: ConstraintGoal, _ skeleton: Skeleton, _ pose: Transform[:]) -> Bool {
+        if !skeleton.hasLimits {
+            return false
+        }
+
+        var joint = goal.chain.effector
+        while joint >= goal.chain.first && joint >= 0 {
+            // A little further than it is, which one at its end does not go.
+            let bind = skeleton.bindPose[joint].rotation
+            let turn = (bind.conjugate * pose[joint].rotation).normalized()
+            if turn.angle > 0.001 {
+                let sign: F32 = turn.w < 0 ? -1 : 1
+                let further = bind * turn * Quaternion(axis: (turn.xyz * sign).normalized(), angle: 0.001)
+                if skeleton.limit(of: joint).clamped(further, bind: bind) != none {
+                    return true
+                }
+            }
+
+            joint = skeleton.parents[joint]
+        }
+
+        return false
+    }
+}
+
+// What a goal did over a clip.
+struct GoalWalk {
+    var applied: F32[] = []
+    var missed: F32[] = []
+    var phases: F32[] = []
+    var places: Vector3[] = []
+    var deepest: F32 = 0
+    var isOutOfReach: Bool = false
+    var isAtLimit: Bool = false
+
+    mutating fn add(_ residual: ConstraintResidual, at phase: F32, _ place: Vector3, depth: F32, isOutOfReach: Bool, isAtLimit: Bool) {
+        applied.append(residual.applied)
+        missed.append(residual.magnitude.abs())
+        phases.append(phase)
+        places.append(place)
+        deepest = residual.hasRun ? deepest.maximum(depth) : deepest
+        self.isOutOfReach = self.isOutOfReach || isOutOfReach
+        self.isAtLimit = self.isAtLimit || isAtLimit
+    }
+
+    fn reduce(_ step: F32, into cell: inout HarnessCell) {
+        let most = applied.max() ?? 0
+        if most <= 0 {
+            return
+        }
+
+        cell.hasRun = true
+        cell.penetration = deepest
+        cell.isOutOfReach = isOutOfReach
+        cell.isAtLimit = isAtLimit
+        for sample in 0..<applied.count {
+            // While it comes in or shares, it is off because it was told to be.
+            if applied[sample] >= most * 0.95 && missed[sample] > cell.residual {
+                cell.residual = missed[sample]
+                cell.phase = phases[sample]
+            }
+
+            // Of three places in a row, where the goal has to do with any.
+            // (Vixen's takes a hand that moves already for one that was at rest
+            // before the first.)
+            if sample >= 2 && (applied[sample] > 0 || applied[sample - 1] > 0 || applied[sample - 2] > 0) {
+                let change = places[sample] - places[sample - 1] * 2 + places[sample - 2]
+                cell.acceleration = cell.acceleration.maximum(change.length / (step * step))
+            }
+        }
+    }
+}

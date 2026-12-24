@@ -41,7 +41,7 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `distance-fields`, which has the distance field about the camera, and probes of light that rays through it fill, or pictures of the scene, with the occlusion and the light a frame has of them;
 `ray-tracing`, which has rays traced by the hardware in place of the distance field, where the device can;
 `global-illumination`, which keeps on surfaces how they light each other, gathers light at probes on the screen and has what is mirrored, on this side and on the device;
-`animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting and inverse kinematics, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer; and
+`animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting, inverse kinematics, move sets and constraints, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).
@@ -84,7 +84,7 @@ which CI fails on a package or a dependency that is not allowed.
 
 | Package | What it is | May depend on | Issues |
 |---|---|---|---|
-| `animation` | clips, state machines, blending, IK: poses only | `ecs`, `engine`, `content`, `models` | [#31](https://github.com/SableLang/Engine/issues/31), [#32](https://github.com/SableLang/Engine/issues/32) |
+| `animation` | clips, state machines, blending, IK, move sets, constraints: poses only | `ecs`, `engine`, `content`, `models` | [#31](https://github.com/SableLang/Engine/issues/31), [#32](https://github.com/SableLang/Engine/issues/32) |
 | `physics` | rigid bodies and characters, on Jolt | `ecs`, `engine`, `content` | [#33](https://github.com/SableLang/Engine/issues/33) |
 | `audio` | the mixer, effects, spatial sound, music | `ecs`, `engine`, `content`; Platform | [#34](https://github.com/SableLang/Engine/issues/34) |
 | `navigation` | paths, crowds and tile caches | `ecs`, `engine`, `content`; Geometry | [#36](https://github.com/SableLang/Engine/issues/36) |

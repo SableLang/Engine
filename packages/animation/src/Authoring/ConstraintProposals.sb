@@ -1,0 +1,121 @@
+module Animation.Authoring
+
+import Animation
+import Animation.Constraints
+import Animation.Shapes
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Finds where a clip has a hand resting on the body: goals to offer to who
+/// marks the clip up.
+///
+/// ```sable
+/// import Animation
+/// import Animation.Shapes
+/// import Models
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips"), SkeletonJoint(name: "Hand", parent: 0)]))
+/// let shapes = try! ProxyShapeSet("Body", [ProxyShape("hip", .Sphere, .sphere(0.01), joint: 0)])
+/// let still = AnimationClip(AnimationClipData(name: "Still", duration: 1), for: skeleton)
+/// let found = ConstraintProposals.find(in: still, shapes, [ProposalEffector(1, from: 1)])
+/// assert(found.count == 1 && found[0].tag.effector == "Hand")
+/// ```
+public enum ConstraintProposals {
+    /// The goals, the surest first. The clip is looked at so many times.
+    public static fn find(in clip: AnimationClip, _ shapes: ProxyShapeSet, _ effectors: ProposalEffector[], _ settings: ProposalSettings = ProposalSettings(), samples: Int = 60) -> ConstraintProposal[] {
+        let skeleton = clip.skeleton
+        var pairs: Contact[] = []
+        for effector in effectors {
+            if effector.joint < 0 || effector.joint >= skeleton.jointCount {
+                continue
+            }
+
+            for shape in 0..<shapes.count {
+                // What hangs from the hand itself is always near it.
+                if !skeleton.isJoint(shapes[shape].joint, within: effector.joint) {
+                    pairs.append(Contact(effector, shape))
+                }
+            }
+        }
+
+        let posed = ProxyShapes(shapes)
+        var pose = skeleton.bindPose
+        var model = pose
+        var found: ConstraintProposal[] = []
+        let last = samples.max(other: 2) - 1
+        for sample in 0...last + 1 {
+            if sample <= last {
+                clip.sample(at: F32(sample) / F32(last) * clip.duration, into: &pose)
+                skeleton.computeModelSpace(pose, into: &model)
+                posed.beginFrame()
+            }
+
+            for index in 0..<pairs.count {
+                let effector = pairs[index].effector
+                if sample <= last, let shape = posed.pose(at: pairs[index].shape, model) {
+                    let here = model[effector.joint].transformPosition(effector.offset)
+                    let (point, offset) = shape.project(here)
+                    let gap = offset * shape.transform.scale
+                    if gap.length <= settings.distance {
+                        pairs[index].touches.append((sample: sample, here: here, point: point, gap: gap))
+                        continue
+                    }
+                }
+
+                if let proposal = pairs[index].proposal(skeleton, shapes[pairs[index].shape], settings, last: last) {
+                    found.append(proposal)
+                }
+
+                pairs[index].touches.removeAll(keepingCapacity: true)
+            }
+        }
+
+        return found.sorted { $0.confidence > $1.confidence }
+    }
+}
+
+// A joint and a shape, and how long they have touched now.
+struct Contact {
+    let effector: ProposalEffector
+    let shape: Int
+    var touches: (sample: Int, here: Vector3, point: SurfacePoint, gap: Vector3)[] = []
+
+    init(_ effector: ProposalEffector, _ shape: Int) {
+        self.effector = effector
+        self.shape = shape
+    }
+
+    fn proposal(_ skeleton: Skeleton, _ shape: ProxyShape, _ settings: ProposalSettings, last: Int) -> ConstraintProposal? {
+        guard let first = touches.first, let end = touches.last else {
+            return none
+        }
+
+        let (begin, finish) = (F32(first.sample) / F32(last), F32(end.sample) / F32(last))
+        let span = finish - begin
+        if span < settings.leastSpan {
+            return none
+        }
+
+        // Where it was halfway through, which is a place it did touch. (Vixen's
+        // is between the first and the last, which are on two sides of the seam
+        // for a hand on the back.)
+        let middle = touches[touches.count / 2]
+        var surface = SurfaceRecord(.Point(middle.point), on: "\(shape.name.toString())")
+        surface.gap = Vector3(0, middle.gap.y, 0)
+        surface.scale = .Model
+        let name = skeleton.names[effector.joint]
+        var tag = ConstraintTagRecord("\(name) on \(shape.name.toString())", .Position(PositionGoal(effectorOffset: effector.offset)), on: name, from: effector.first < 0 ? "" : skeleton.names[effector.first], to: .Surface(surface))
+        tag.begin = begin
+        tag.end = finish
+        // One that snaps on is the first thing an author would have to mend.
+        tag.easeIn = span * 0.1
+        tag.easeOut = span * 0.1
+
+        let closest = touches.map { $0.gap.length }.min() ?? 0
+        let drift = touches.map { $0.here.distance(to: first.here) }.max() ?? 0
+        let near = 1 - saturate(closest / settings.distance.maximum(0.0001))
+        let still = 1 - saturate(drift / settings.slack.maximum(0.0001))
+        let long = saturate(span / (settings.leastSpan * 4).maximum(0.0001))
+        return ConstraintProposal(tag, on: shape.name, closest: closest, drift: drift, confidence: (near * 0.5 + 0.5) * (still * 0.5 + 0.5) * long)
+    }
+}

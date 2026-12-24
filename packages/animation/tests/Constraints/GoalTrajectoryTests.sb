@@ -1,0 +1,146 @@
+module GoalTrajectoryTests
+
+import Animation
+import Animation.Constraints
+import Animation.Shapes
+import ConstraintRigs
+import Engine
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize.Json
+import Sable.Testing
+import TestRigs
+
+// An arm beside a rail of some length.
+final class Rail {
+    let skeleton: Skeleton
+    let shapes: ProxyShapeSet
+    let model: Transform[]
+
+    init(_ radius: F32, _ halfHeight: F32) {
+        skeleton = rig("Rail", [
+            Joint("Root", -1, .zero), Joint("Shoulder", 0, Vector3(0, 1.4, 0)), Joint("Elbow", 1, Vector3(0, -0.45, 0)),
+            Joint("Wrist", 2, Vector3(0, -0.45, 0)), Joint("Mount", 0, Vector3(0.4, 1, 0)),
+        ])
+        shapes = try! ProxyShapeSet("Rail", [ProxyShape("rail", .Capsule, .capsule(radius: radius, halfHeight: halfHeight), joint: 4)])
+        model = SkeletonPose(skeleton).modelSpace()
+    }
+
+    fn context(_ phase: F32) -> ConstraintContext => ConstraintContext(skeleton, ConstraintBindings(), shapes: ProxyShapes(shapes), phase: phase)
+
+    fn resolved(_ frame: TrajectoryFrame, _ phase: F32) -> Vector3 => require(frame.resolve(context(phase), model[0...])).translation
+
+    var pose: ProxyShapePose => require(ProxyShapes(shapes).pose(at: 0, model[0...]))
+}
+
+let onRail: SurfaceFrame = SurfaceFrame(.on("rail", .side))
+
+// Down the rail, a centimetre off it and a little more halfway.
+fn slide() -> TrajectorySample[] => (0...120).map { index in
+    let phase = F32(index) / 120
+    return TrajectorySample(at: phase, gap: Vector3(0, 0.01 + 0.004 * F32.sin(phase * .pi), 0), point: SurfacePoint(u: 0.25, v: 0.15 + 0.7 * phase))
+}
+
+@test
+fn itIsSampledByPhaseAndStaysAtItsEnds() {
+    let path = GoalTrajectory([TrajectorySample(at: 0.2), TrajectorySample(at: 0.6, gap: Vector3(4, 0, 0), rotation: Quaternion(axis: .up, angle: 1))])
+    expect(path.sample(at: 0).gap == .zero && path.sample(at: 1).gap == Vector3(4, 0, 0))
+    close(path.sample(at: 0.4).gap, Vector3(2, 0, 0))
+    expect((path.sample(at: 0.4).rotation.angle - 0.5).abs() < 0.0001 && path.sample(at: 0.4).point == none)
+    expect(GoalTrajectory([]).sample(at: 0.5) == TrajectorySample(at: 0.5))
+}
+
+@test
+fn whatTheKeysBesideItSayIsLeftOut() {
+    let line = (0...40).map { TrajectorySample(at: F32($0) / 40, gap: Vector3(F32($0) / 20, 0, 0)) }
+    let (path, report) = GoalTrajectory.reduced(line, within: TrajectoryTolerance(gap: 0.0001))
+    expect(report.keysBefore == 41 && report.keysAfter == 2 && report.channelsAfter == 1)
+    for sample in line {
+        close(path.sample(at: sample.phase).gap, sample.gap, 0.0002)
+    }
+
+    expect(GoalTrajectory.reduced((0...20).map { TrajectorySample(at: F32($0) / 20, gap: .unitX) }).trajectory.keyCount == 1)
+}
+
+@test
+fn overTheSeamItGoesTheShortWay() {
+    let across = (0...40).map { index in
+        let u = 0.9 + F32(index) / 200
+        return TrajectorySample(at: F32(index) / 40, point: SurfacePoint(u: u >= 1 ? u - 1 : u))
+    }
+
+    let (path, report) = GoalTrajectory.reduced(across)
+    expect(report.keysAfter <= 4)
+    var last = path.sample(at: 0).point!
+    for step in 1...40 {
+        let here = path.sample(at: F32(step) / 40).point!
+        let moved = here.u - last.u < -0.5 ? here.u - last.u + 1 : here.u - last.u
+        expect(moved > -0.0001 && moved < 0.1)
+        last = here
+    }
+
+    expect((last.u - 0.1).abs() < 0.0001)
+}
+
+// Vixen's leaves out the middle one of three faces, and mixes two.
+@test
+fn fromOneFaceOfABoxToAnotherThereIsNoBetween() {
+    let faces = [2, 3, 4].enumerated().map { TrajectorySample(at: F32($0.offset) / 2, point: SurfacePoint(face: $0.element, u: 0.5, v: 0.5)) }
+    let path = GoalTrajectory.reduced(faces).trajectory
+    expect([0 as F32, 0.4, 0.5, 0.9, 1].map { path.sample(at: $0).point!.face } == [2, 2, 3, 3, 4])
+    // And across a box's face there is no seam.
+    let wide = SurfacePoint(face: 2, u: 0.1).lerp(to: SurfacePoint(face: 2, u: 0.9), by: 0.5)
+    expect((wide.u - 0.5).abs() < 0.0001)
+}
+
+@test
+fn aSlideIsTheSameOnAnotherRail() {
+    let (path, report) = GoalTrajectory.reduced(slide(), within: TrajectoryTolerance(gap: 0.002, point: 0.001))
+    expect(report.ratio < 0.4)
+    let (captured, frame) = (TrajectoryFrame(GoalTrajectory(slide()), from: onRail), TrajectoryFrame(path, from: onRail))
+    let (rail, other) = (Rail(0.05, 0.6), Rail(0.12, 1.1))
+    for sample in slide() {
+        close(rail.resolved(frame, sample.phase), rail.resolved(captured, sample.phase), 0.004)
+        let (point, gap) = other.pose.project(other.resolved(frame, sample.phase))
+        expect((point.v - path.sample(at: sample.phase).point!.v).abs() < 0.005 && (gap.y - 0.012).abs() < 0.005)
+    }
+
+    fn run(_ rail: Rail) -> F32 => rail.resolved(frame, 0).distance(to: rail.resolved(frame, 1))
+    expect(run(other) > run(rail) * 1.5)
+}
+
+@test
+fn offAnythingElseItIsAGapThatMoves() {
+    let path = GoalTrajectory([TrajectorySample(at: 0), TrajectorySample(at: 1, gap: .unitY)])
+    let rail = Rail(0.05, 0.6)
+    close(rail.resolved(TrajectoryFrame(path, from: WorldFrame(Vector3(2, 0, 0))), 1), Vector3(2, 1, 0))
+    close(rail.resolved(TrajectoryFrame(path), 0.5), Vector3(0, 0.5, 0))
+}
+
+@test
+fn whereTheRailIsGoneSoIsThePath() {
+    let rail = Rail(0.05, 0.6)
+    let gone = TrajectoryFrame(GoalTrajectory(slide()), from: SurfaceFrame(.on("gone", .side)))
+    expect(gone.resolve(rail.context(0.5), rail.model[0...]) == none)
+}
+
+// Each goal by the phase of its own clip.
+@test
+fn aClipsGoalGoesByTheClip() {
+    let rail = Rail(0.05, 0.6)
+    var record = ConstraintTagRecord("slide", .Position(PositionGoal()), on: "Wrist", from: "Shoulder", to: .Surface(SurfaceRecord(.Point(.side), on: "rail")))
+    record.trajectory = GoalTrajectory.reduced(slide()).trajectory
+    expect(try! Json.decode(ConstraintTagRecord.self, from: try! Json.encode(record)) == record)
+    let tag = require(record.tag(for: rail.skeleton))
+    expect(tag.goal.touchedShape == .Named(Symbol("rail")))
+    let (staged, tags) = (Staged(rail.skeleton), ConstraintTagBuffer())
+    staged.stack.shapes = ProxyShapes(rail.shapes)
+    staged.stack.tags = tags
+    for phase in [0.1 as F32, 0.5, 0.9] {
+        tags.clear()
+        tags.collect(ConstraintTrack([tag]), phase: phase, weight: 1)
+        staged.settle(frames: 30)
+        let point = rail.pose.project(staged.at(3)).point
+        expect((point.v - (0.15 + 0.7 * phase)).abs() < 0.02)
+    }
+}
