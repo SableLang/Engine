@@ -1,0 +1,137 @@
+module GlobalIllumination.Probes
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Rays through what a frame has drawn, by its depth. It has what moves and
+/// bends, and leaves, which a distance field may not, and nothing that was not
+/// seen: that a ray meets nothing here says nothing of the world.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// // A wall at z = -5.
+/// let depth = ScreenDepthPyramid(Int2(8, 8), F32[](repeating: 0.5, count: 64))
+/// let trace = ScreenSpaceTrace(depth, .orthographic(width: 4, height: 4, near: 1, far: 9))
+/// assert(trace.hit(from: Vector3(0, 0, -2), along: Vector3(0, 0, -1), maxDistance: 8).pixel == Int2(4, 4))
+/// assert(trace.hit(from: Vector3(0, 0, -2), along: Vector3(0, 0, 1), maxDistance: 8).pixel == none)
+/// ```
+public struct ScreenSpaceTrace: Sendable {
+    public let settings: ScreenTraceSettings
+
+    let pyramid: ScreenDepthPyramid
+    let projection: ScreenProjection
+
+    // After how many cells that it skips a ray tries larger ones again, having
+    // met one that it could not. Else one along a surface would go up and down a
+    // level for every pixel.
+    static const credit = 8
+
+    /// `viewProjection` is that of the camera which drew the depth.
+    public init(_ depth: ScreenDepthPyramid, _ viewProjection: Matrix4x4, _ settings: ScreenTraceSettings = ScreenTraceSettings()) {
+        precondition(settings.isValid, "a frame cannot be gone through by \(settings)")
+        self.settings = settings
+        pyramid = depth
+        projection = ScreenProjection(viewProjection: viewProjection, size: depth.size)
+    }
+
+    /// The pixel whose surface stops a ray, or none, and how many depths were
+    /// looked at for it. The direction is one long.
+    public fn hit(from origin: Vector3, along direction: Vector3, maxDistance: F32) -> (pixel: Int2?, sampleCount: Int) {
+        let from = projection.project(origin)
+        let to = projection.project(origin + direction * maxDistance)
+        let shell = ScreenShell(settings, from, to)
+        // Between two points before the camera all is linear on the screen, and
+        // else there is no line to go along.
+        if settings.isHierarchical, let from, let to {
+            return skip(from, to, shell)
+        }
+
+        return walk(origin, direction * (maxDistance / F32(settings.stepCount)), shell)
+    }
+
+    // By equal steps, from the middle of the first, so that the surface it
+    // begins on is not looked at.
+    fn walk(_ origin: Vector3, _ step: Vector3, _ shell: ScreenShell) -> (pixel: Int2?, sampleCount: Int) {
+        var count = 0
+        for index in 0..<settings.stepCount {
+            guard let place = projection.project(origin + step * (F32(index) + 0.5)), place.z > 0 && place.z < 1 else {
+                // Too near for the camera, or too far.
+                continue
+            }
+
+            guard let pixel = projection.pixel(place) else {
+                break
+            }
+
+            count += 1
+            if shell.stops(pixel, pyramid.nearest(0, pixel), place, place) {
+                return (pixel: pixel, sampleCount: count)
+            }
+        }
+
+        return (pixel: none, sampleCount: count)
+    }
+
+    // From cell to cell, each as large as there is nothing in the way in.
+    fn skip(_ from: Vector4, _ to: Vector4, _ shell: ScreenShell) -> (pixel: Int2?, sampleCount: Int) {
+        let size = projection.size
+        let last = pyramid.levelCount - 1
+        let (delta, inverseFrom, inverseTo) = (to - from, 1 / from.w, 1 / to.w)
+
+        // How far from the camera is not linear on the screen, but one over it.
+        fn place(_ along: F32) -> Vector4 {
+            let there = from + delta * along
+            return Vector4(there.xyz, 1 / (inverseFrom + (inverseTo - inverseFrom) * along))
+        }
+
+        var along: F32 = 0
+        var (level, ceiling, skipped, count) = (last, last, 0, 0)
+        // A ray crosses no more than this, and none is to go on forever.
+        var budget = 16 * (Int(size.x) + Int(size.y) + pyramid.levelCount) + 64
+        while along < 1 && budget > 0 {
+            budget -= 1
+            let here = place(along)
+            let pixel = Int2(ScreenSpaceTrace.entered(here.x, delta.x), ScreenSpaceTrace.entered(here.y, delta.y))
+            guard pixel.x >= 0 && pixel.y >= 0 && pixel.x < size.x && pixel.y < size.y else {
+                break
+            }
+
+            let cell = Int2(pixel.x >> level, pixel.y >> level)
+            let width = 1 << level as I32
+            var exit: F32 = 1
+            for axis in 0..<2 where delta[axis].abs() > 0.000001 {
+                let edge = F32((cell[axis] + (delta[axis] > 0 ? 1 : 0)) * width)
+                exit = exit.min(other: (edge - from[axis]) / delta[axis])
+            }
+
+            // On, by a little at least.
+            exit = exit.max(other: along + 0.00001)
+            let there = place(exit)
+            let nearest = pyramid.nearest(level, cell)
+            count += 1
+            if here.z.min(other: there.z) > nearest {
+                along = exit
+                skipped += 1
+                if skipped == ScreenSpaceTrace.credit {
+                    (skipped, ceiling) = (0, (ceiling + 1).min(other: last))
+                }
+
+                level = (level + 1).min(other: ceiling)
+            } else if level > 0 {
+                level -= 1
+                (skipped, ceiling) = (0, level)
+            } else if shell.stops(pixel, nearest, here, there) {
+                return (pixel: pixel, sampleCount: count)
+            } else {
+                along = exit
+            }
+        }
+
+        return (pixel: none, sampleCount: count)
+    }
+
+    // The column or row that a ray comes into. It is mostly right between two,
+    // and then it is not the one it comes from.
+    static fn entered(_ place: F32, _ delta: F32) -> I32 => delta < 0 ? I32(place.rounded(.Up)) - 1 : I32(place.rounded(.Down))
+}

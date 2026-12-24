@@ -1,0 +1,135 @@
+module GlobalIllumination.Probes
+
+import Sable.Math
+import Sable.Math.Geometry
+import Textures.Environment
+
+/// What the probes of a screen saw in the frames before this one.
+///
+/// Sixty-four rays are few, and what they find goes up and down from frame to
+/// frame; the mean of many frames does not. A probe looks for its past where its
+/// surface was on the screen then, and has none when another surface was there.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let camera = Matrix4x4.orthographic(width: 4, height: 4, near: 1, far: 9)
+/// let atlas = ScreenProbeAtlas(ScreenProbeLayout(Int2(16, 16)))
+/// atlas.place(0, at: Vector3(0, 0, -5), normal: .unitZ)
+/// atlas.fill(0) { _ in .one }
+/// atlas.resolve()
+/// let history = ScreenProbeHistory(atlas.layout)
+/// history.add(atlas, camera)
+/// history.add(atlas, camera)
+/// assert(history.weight(0) == 2 && history.reusedCount == 1)
+/// ```
+public final class ScreenProbeHistory {
+    public let layout: ScreenProbeLayout
+
+    /// How many frames count at most, the older ones for less and less. More
+    /// are calmer, and later to show that a light went out.
+    public let maxFrames: Int
+
+    /// How far before or behind what was there a surface may be and still be the
+    /// same, in metres.
+    public let tolerance: F32
+
+    /// How many probes had a past in the last frame, and how many found another
+    /// surface there.
+    public private(set) var reusedCount: Int = 0
+    public private(set) var refusedCount: Int = 0
+
+    var projection: ScreenProjection
+    var kept: Kept[]
+    var made: Kept[]
+
+    public init(_ layout: ScreenProbeLayout, maxFrames: Int = 16, tolerance: F32 = 0.05) {
+        precondition(maxFrames > 0 && tolerance >= 0, "no past is of \(maxFrames) frames, within \(tolerance)")
+        self.layout = layout
+        self.maxFrames = maxFrames
+        self.tolerance = tolerance
+        projection = ScreenProjection(viewProjection: .identity, size: layout.size)
+        kept = Kept[](repeating: Kept(), count: layout.probeCount)
+        made = kept
+    }
+
+    /// The light of a tile's probe, with its past.
+    public fn resolved(_ probe: Int) -> SphericalHarmonicsL1 => kept[probe].light
+
+    /// How many frames are in that; 0 for a probe on nothing.
+    public fn weight(_ probe: Int) -> F32 => kept[probe].weight
+
+    /// Adds a frame whose probes are resolved, and the camera it was seen by.
+    public fn add(_ atlas: ScreenProbeAtlas, _ viewProjection: Matrix4x4) {
+        precondition(atlas.layout == layout, "what was seen on another screen is not the past of this one")
+        reusedCount = 0
+        refusedCount = 0
+        for probe in 0..<layout.probeCount {
+            guard let (position, normal) = atlas.surface(of: probe) else {
+                made[probe] = Kept()
+                continue
+            }
+
+            var now = Kept(light: atlas.resolved(probe), position: position, normal: normal, weight: 1)
+            if let before = past(position) {
+                if ScreenProbeAtlas.offset(position, from: (position: before.position, normal: before.normal)) <= tolerance {
+                    let weight = before.weight.min(other: F32(maxFrames - 1))
+                    now.light = now.light.lerp(to: before.light, by: weight / (weight + 1))
+                    now.weight = weight + 1
+                    reusedCount += 1
+                } else {
+                    refusedCount += 1
+                }
+            }
+
+            made[probe] = now
+        }
+
+        Memory.swap(&kept, &made)
+        projection = ScreenProjection(viewProjection: viewProjection, size: layout.size)
+    }
+
+    /// The light of all tiles' probes, each with `strength` times that of the
+    /// four beside it that stand before or behind it by no more than
+    /// `tolerance`. It is for the eye and not kept, for what is blurred again in
+    /// each frame would end up even.
+    public fn filtered(strength: F32 = 0.5) -> SphericalHarmonicsL1[] {
+        precondition(strength >= 0 && strength <= 1, "a neighbour does not count \(strength) times")
+        let width = Int(layout.grid.x)
+        return (0..<layout.probeCount).map { probe in
+            let here = kept[probe]
+            if here.weight == 0 {
+                return here.light
+            }
+
+            let column = probe % width
+            var (light, total) = (here.light, 1 as F32)
+            for (isThere, beside) in [(column > 0, probe - 1), (column < width - 1, probe + 1), (probe >= width, probe - width), (probe + width < layout.probeCount, probe + width)] where isThere {
+                let there = kept[beside]
+                if there.weight > 0 && ScreenProbeAtlas.offset(there.position, from: (position: here.position, normal: here.normal)) <= tolerance {
+                    light = light + there.light * strength
+                    total += strength
+                }
+            }
+
+            return light * (1 / total)
+        }
+    }
+
+    // What the probe saw that stood where a surface was.
+    fn past(_ position: Vector3) -> Kept? {
+        guard let place = projection.project(position), place.z > 0 && place.z < 1, let pixel = projection.pixel(place) else {
+            return none
+        }
+
+        let before = kept[layout.probe(pixel / layout.tileSize)]
+        return before.weight > 0 ? before : none
+    }
+
+    struct Kept {
+        var light: SphericalHarmonicsL1 = SphericalHarmonicsL1()
+        var position: Vector3 = .zero
+        var normal: Vector3 = .zero
+        var weight: F32 = 0
+    }
+}

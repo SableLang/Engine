@@ -1,0 +1,179 @@
+module GlobalIllumination.Probes
+
+import Sable.Math.Geometry
+import Textures.Environment
+
+/// What the probes on a screen see, and the light that they give to its pixels.
+///
+/// A probe whose pixel shows the sky stands on nothing and has no say. Were it
+/// black, all pixels about it would be darker.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let atlas = ScreenProbeAtlas(ScreenProbeLayout(Int2(32, 16)))
+/// atlas.place(0, at: .zero, normal: .unitY)
+/// atlas.fill(0) { direction in direction.y > 0 ? .one : .zero }
+/// atlas.resolve()
+/// let lit = atlas.reflected(Int2(20, 0), normal: .unitY)
+/// assert(lit.x > 0.9 && atlas.surface(of: 1) == none)
+/// ```
+public final class ScreenProbeAtlas {
+    public let layout: ScreenProbeLayout
+
+    /// How many extra probes there are. They have the numbers after those of
+    /// the tiles' (`layout.probeCount`).
+    public private(set) var extraCount: Int = 0
+
+    // By probe, and the pictures one after another.
+    var surfaces: (position: Vector3, normal: Vector3)?[]
+    var resolved: SphericalHarmonicsL1[]
+    var texels: Vector3[]
+    var extraPixels: Int2[] = []
+
+    // By texel of a picture.
+    let directions: Vector3[]
+    let shares: F32[]
+
+    public init(_ layout: ScreenProbeLayout) {
+        self.layout = layout
+        let count = layout.probeCount + layout.extraCapacity
+        let side = Int(layout.mapResolution)
+        surfaces = (position: Vector3, normal: Vector3)?[](repeating: none, count: count)
+        resolved = SphericalHarmonicsL1[](repeating: SphericalHarmonicsL1(), count: count)
+        texels = Vector3[](repeating: .zero, count: count * side * side)
+        directions = (0..<side * side).map { OctahedralMap.direction(Int2(I32($0 % side), I32($0 / side)), of: side) }
+        shares = OctahedralMap.solidAngles(side)
+    }
+
+    /// The light that a probe sees at a texel of its picture.
+    public subscript(probe: Int, texel: Int2) -> Vector3 {
+        get {
+            return texels[place(probe, texel)]
+        }
+        set {
+            texels[place(probe, texel)] = newValue
+        }
+    }
+
+    /// Fills the picture of a probe by the direction of each texel.
+    public fn fill(_ probe: Int, _ light: (Vector3) -> Vector3) {
+        let first = place(probe, .zero)
+        for (index, direction) in directions.enumerated() {
+            texels[first + index] = light(direction)
+        }
+    }
+
+    /// Has a tile's probe stand on a surface.
+    public fn place(_ probe: Int, at position: Vector3, normal: Vector3) {
+        precondition(probe >= 0 && probe < layout.probeCount, "\(probe) is the probe of no tile")
+        surfaces[probe] = (position: position, normal: normal)
+    }
+
+    /// Has a tile's probe stand on nothing, and see nothing.
+    public fn clear(_ probe: Int) {
+        surfaces[probe] = none
+        resolved[probe] = SphericalHarmonicsL1()
+        fill(probe) { _ in .zero }
+    }
+
+    /// Adds a probe on a pixel, and gives its number; none when there is no
+    /// place for another, as that is a budget.
+    public fn addExtra(on pixel: Int2, at position: Vector3, normal: Vector3) -> Int? {
+        if extraCount == layout.extraCapacity {
+            return none
+        }
+
+        let probe = layout.probeCount + extraCount
+        extraCount += 1
+        extraPixels.append(pixel)
+        surfaces[probe] = (position: position, normal: normal)
+        return probe
+    }
+
+    public fn removeExtras() {
+        for probe in layout.probeCount..<layout.probeCount + extraCount {
+            clear(probe)
+        }
+
+        extraCount = 0
+        extraPixels.removeAll()
+    }
+
+    /// The pixel a probe stands on.
+    public fn pixel(of probe: Int) -> Int2 => probe < layout.probeCount ? layout.pixel(of: probe) : extraPixels[probe - layout.probeCount]
+
+    /// What a probe stands on, or none.
+    public fn surface(of probe: Int) -> (position: Vector3, normal: Vector3)? => surfaces[probe]
+
+    /// Makes of each picture what is asked for of it: the light on a surface, by
+    /// where that looks.
+    public fn resolve() {
+        for probe in 0..<layout.probeCount + extraCount {
+            var light = SphericalHarmonicsL1()
+            if surfaces[probe] != none {
+                let first = place(probe, .zero)
+                for (index, direction) in directions.enumerated() {
+                    light.add(texels[first + index] * shares[index], from: direction)
+                }
+            }
+
+            resolved[probe] = light
+        }
+    }
+
+    /// What `resolve` made of a probe's picture.
+    public fn resolved(_ probe: Int) -> SphericalHarmonicsL1 => resolved[probe]
+
+    /// The light that a white surface at a pixel sends on, by the four probes
+    /// about it that stand on something; zero where none does.
+    public fn reflected(_ pixel: Int2, normal: Vector3) -> Vector3 => blended(pixel) { _ in true }?.reflected(normal) ?? .zero
+
+    /// The same where it is known what the pixel shows. A probe that stands
+    /// further than `tolerance` before or behind that has another surface, and
+    /// what it sees is not for this one. If all four do, the nearest extra probe
+    /// is asked that does not, and if there is none, the four all the same.
+    public fn reflected(_ pixel: Int2, at position: Vector3, normal: Vector3, tolerance: F32) -> Vector3 {
+        fn fits(_ probe: Int) -> Bool => ScreenProbeAtlas.offset(position, from: surfaces[probe]!) <= tolerance
+        if let light = blended(pixel, where: fits) {
+            return light.reflected(normal)
+        }
+
+        var nearest: Int? = none
+        var least = I64.max
+        for index in 0..<extraCount where fits(layout.probeCount + index) {
+            let away = extraPixels[index] - pixel
+            let distance = (away * away).x as I64 + (away * away).y as I64
+            if distance < least {
+                (nearest, least) = (layout.probeCount + index, distance)
+            }
+        }
+
+        if let probe = nearest {
+            return resolved[probe].reflected(normal)
+        }
+
+        return reflected(pixel, normal: normal)
+    }
+
+    fn blended(_ pixel: Int2, where counts: (Int) -> Bool) -> SphericalHarmonicsL1? {
+        var light = SphericalHarmonicsL1()
+        var total: F32 = 0
+        for (probe, weight) in layout.taps(pixel) where weight > 0 && surfaces[probe] != none && counts(probe) {
+            light = light + resolved[probe] * weight
+            total += weight
+        }
+
+        return total > 0 ? light * (1 / total) : none
+    }
+
+    // How far a point is before or behind a surface that goes on without end.
+    package static fn offset(_ point: Vector3, from surface: (position: Vector3, normal: Vector3)) -> F32 => (point - surface.position).dot(surface.normal).abs()
+
+    fn place(_ probe: Int, _ texel: Int2) -> Int {
+        let side = layout.mapResolution
+        precondition(probe >= 0 && probe < layout.probeCount + extraCount, "there is no probe \(probe)")
+        precondition(texel.x >= 0 && texel.y >= 0 && texel.x < side && texel.y < side, "a picture of \(side) texels a side has no \(texel.x), \(texel.y)")
+        return (probe * Int(side) + Int(texel.y)) * Int(side) + Int(texel.x)
+    }
+}

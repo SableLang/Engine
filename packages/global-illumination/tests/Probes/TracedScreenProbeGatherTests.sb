@@ -1,0 +1,217 @@
+module TracedScreenProbeGatherTests
+
+import DistanceFields
+import DistanceFields.Irradiance
+import Geometry.DistanceFields
+import GlobalIllumination.Probes
+import GlobalIllumination.Surfaces
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestWorlds
+
+fn atlas(_ side: I32) -> ScreenProbeAtlas => ScreenProbeAtlas(ScreenProbeLayout(Int2(side, side)))
+
+@test
+fn anEvenSkyIsWhatItWas() {
+    let atlas = atlas(48)
+    expect(TracedScreenProbeGather(Nothing(), Sky(0.75)).fill(atlas, FloorView(48)) == 9)
+    for pixel in [Int2(0, 0), Int2(17, 30), Int2(47, 5)] {
+        for normal in [.unitY, Vector3(1, 0.5, -0.25).normalized()] {
+            expect(atlas.reflected(pixel, normal: normal).nearEqual(Vector3(repeating: 0.75), tolerance: 0.001))
+        }
+    }
+}
+
+@test
+fn aSkyThatIsBrighterAboveHasItsFormula() {
+    let atlas = atlas(32)
+    TracedScreenProbeGather(Nothing(), Sky(0.6, tilt: 0.3)).fill(atlas, FloorView(32))
+    let light = atlas.resolved(3)
+    expectClose(light.reflected(.unitY).x, 0.8, within: 0.012)
+    expectClose(light.reflected(-Vector3.unitY).x, 0.4, within: 0.012)
+    expectClose(light.reflected(.unitX).x, 0.6, within: 0.012)
+}
+
+@test
+fn onAFloorAllOfTheSkyIsAbove() {
+    let atlas = atlas(32)
+    TracedScreenProbeGather(Floor(), Sky(0.75)).fill(atlas, FloorView(32))
+    expectClose(atlas.reflected(Int2(16, 16), normal: .unitY).x, 0.75, within: 0.015)
+}
+
+@test
+fn itIsDarkTowardsWhatIsInTheWay() {
+    let atlas = atlas(16)
+    expect(TracedScreenProbeGather(Ball(), Sky(0.75)).fill(atlas, 0, at: Vector3(2, 0, 0), normal: .unitX))
+    atlas.resolve()
+    let (away, towards) = (atlas.resolved(0).reflected(.unitX).x, atlas.resolved(0).reflected(-Vector3.unitX).x)
+    expect(towards < away && away <= 0.75 * 1.25, "\(towards) \(away)")
+}
+
+@test
+fn atTheEndOfARayIsTheIrradianceField() {
+    let field = IrradianceField(bounds: BoundingBox(Vector3(repeating: -8), Vector3(repeating: 8)), cells: Int3(2, 2, 2))
+    field.allocate()
+    let filler = TracedIrradianceFiller(Nothing(), Sky(0.4))
+    filler.fill(field)
+    field.syncBorders()
+    fn light(_ distance: F32) -> F32 {
+        let atlas = atlas(16)
+        TracedScreenProbeGather(Nothing(), Sky(0.9), ScreenProbeGatherSettings(maxDistance: distance), farField: field).fill(atlas, FloorView(32))
+        return atlas.reflected(Int2(8, 8), normal: .unitY).x
+    }
+
+    expectClose(light(4), 0.4, within: 0.005)
+    // Beyond it there is the sky.
+    expectClose(light(50), 0.9, within: 0.001)
+}
+
+struct AllSky: ScreenSurface {
+    fn surface(_ pixel: Int2) -> (position: Vector3, normal: Vector3)? => none
+}
+
+@test
+fn noProbeStandsOnTheSkyOrInAWall() {
+    let atlas = atlas(16)
+    expect(TracedScreenProbeGather(Nothing(), Sky(0.75)).fill(atlas, AllSky()) == 0)
+    expect(atlas.surface(of: 0) == none && atlas.reflected(Int2(8, 8), normal: .unitY) == .zero)
+    expect(!TracedScreenProbeGather(Ball(), Sky(0.75)).fill(atlas, 0, at: .zero, normal: .unitY))
+    expect(atlas.surface(of: 0) == none)
+}
+
+// ---- Extra probes --------------------------------------------------------
+
+@test
+fn aLedgeBetweenProbesHasItsOwn() {
+    let gather = TracedScreenProbeGather(Nothing(), Sky(0.75), ScreenProbeGatherSettings(extraTolerance: 0.1))
+    let atlas = ScreenProbeAtlas(ScreenProbeLayout(Int2(64, 32), extraRows: 2))
+    let view = FloorView(0, ledge: 28...35)
+    gather.fill(atlas, view)
+    // Of two columns of corners, and of each four.
+    expect(atlas.extraCount == 8)
+    for probe in 8..<16 {
+        expect(atlas.pixel(of: probe).x >= 28 && atlas.pixel(of: probe).x <= 35 && atlas.surface(of: probe)?.position.y == 1)
+        expectClose(atlas.resolved(probe).reflected(.unitY).x, 0.75, within: 0.001)
+    }
+
+    // They are placed anew each time, and no more than there is place for.
+    gather.fill(atlas, FloorView(0))
+    expect(atlas.extraCount == 0)
+    let small = ScreenProbeAtlas(ScreenProbeLayout(Int2(64, 32), extraRows: 1))
+    gather.fill(small, view)
+    expect(small.extraCount == 4)
+}
+
+@test
+fn noExtraProbeIsInAWall() {
+    let atlas = ScreenProbeAtlas(ScreenProbeLayout(Int2(64, 32), extraRows: 2))
+    // All below 3 m, and so the ledge too.
+    let gather = TracedScreenProbeGather(Ball(Vector3(0, -1000, 0), radius: 1003), Sky(1), ScreenProbeGatherSettings(extraTolerance: 0.1))
+    gather.fill(atlas, FloorView(0, ledge: 28...35))
+    expect(atlas.extraCount == 0)
+}
+
+// ---- By what the frame has -----------------------------------------------
+
+// A wall that only the frame has, and of which colour it is there.
+fn before(_ colour: Vector3?, isHierarchical: Bool = true) -> ScreenProbeAtlas {
+    var screen: ScreenRadiance? = none
+    if let colour {
+        let depth = ScreenDepthPyramid(Int2(32, 32), F32[](repeating: 0.5, count: 1024))
+        screen = ScreenRadiance(ScreenSpaceTrace(depth, camera, ScreenTraceSettings(isHierarchical: isHierarchical))) { _ in colour }
+    }
+
+    let atlas = atlas(32)
+    TracedScreenProbeGather(Nothing(), Sky(1), ScreenProbeGatherSettings(maxDistance: 8), screen: screen).fill(atlas, 0, at: Vector3(0, 0, -2), normal: .unitZ)
+    return atlas
+}
+
+@test(arguments: [true, false])
+fn theFrameIsAskedFirst(_ isHierarchical: Bool) {
+    let colour = Vector3(0.25, 0.5, 0.75)
+    let atlas = before(colour, isHierarchical: isHierarchical)
+    expect(atlas[0, OctahedralMap.texel(Vector3(0, 0, -1), of: 8)] == colour)
+    expect(atlas[0, OctahedralMap.texel(.unitZ, of: 8)] == .one)
+}
+
+@test
+fn aWallAsBrightAsTheSkyChangesNothing() {
+    let (without, bright, dark) = (before(none), before(.one), before(.zero))
+    var stopped = 0
+    for i in 0..<64 {
+        let texel = Int2(I32(i % 8), I32(i / 8))
+        expect(without[0, texel] == bright[0, texel])
+        stopped += dark[0, texel] == .zero ? 1 : 0
+    }
+
+    // The other rays are off the screen before they are at the wall.
+    expect(stopped == 4)
+}
+
+// ---- Against many rays ---------------------------------------------------
+
+// What a floor gets there, by rays that are more where it counts more.
+fn exact(_ geometry: some DistanceField, _ light: Sky, _ position: Vector3) -> F32 {
+    let count = 4096
+    var sum: F32 = 0
+    for i in 0..<count {
+        let (share, turn) = ((F32(i) + 0.5) / F32(count), F32((F64(i) * 2.399963229728653).remainder(dividingBy: 2 * F64.pi)))
+        let direction = Vector3(share.squareRoot() * F32.cos(turn), (1 - share).squareRoot(), share.squareRoot() * F32.sin(turn))
+        let hit = DistanceFieldTracer.trace(geometry, from: position + Vector3(0, 0.01, 0), along: direction, DistanceFieldTraceSettings(maxDistance: 100))
+        sum += hit.isHit ? 0 : light.sky(direction).x
+    }
+
+    return sum / F32(count)
+}
+
+fn worst(_ geometry: some DistanceField) -> F32 {
+    let (atlas, sky, view) = (atlas(64), Sky(0.6, tilt: 0.3), FloorView(64))
+    TracedScreenProbeGather(geometry, sky).fill(atlas, view)
+    var worst: F32 = 0
+    for probe in 0..<16 {
+        let pixel = atlas.layout.pixel(of: probe)
+        let truth = exact(geometry, sky, view.surface(pixel)!.position)
+        worst = worst.max(other: (atlas.reflected(pixel, normal: .unitY).x - truth).abs() / truth)
+    }
+
+    return worst
+}
+
+@test
+fn anOpenFloorIsAsManyRaysSay() {
+    expect(worst(Nothing()) < 0.01)
+}
+
+@test
+fn aBallOverTheFloorIsWithinATenth() {
+    // Its shadow is a cone, which four colours do not have.
+    let worst = worst(Ball(Vector3(0, 1, 0), radius: 0.6))
+    expect(worst < 0.1, "\(worst)")
+}
+
+@test
+fn aProbeInABoxHasTheBounces() {
+    // With what the walls send each other it is brighter than with the lamp alone.
+    fn light(_ turns: Int) -> F32 {
+        let cache = cornell(resolution: 8)
+        let radiosity = CardRadiosity(Box(), rayCount: 64, sky: { _ in .zero })
+        for _ in 0..<turns {
+            radiosity.gather(cache)
+        }
+
+        let atlas = atlas(16)
+        TracedScreenProbeGather(Box(), SurfaceCacheRadiance(cache, or: Sky(0))).fill(atlas, 0, at: Vector3(1, 0, 1), normal: .unitY)
+        atlas.resolve()
+        return atlas.resolved(0).reflected(.unitY).x
+    }
+
+    let (first, all) = (light(0), light(8))
+    expect(first > 0.1 && all > first * 1.2, "\(first) \(all)")
+}
+
+@test(traps: "no light is gathered by")
+fn aRayLooksSomewhere() {
+    _ = TracedScreenProbeGather(Nothing(), Sky(1), ScreenProbeGatherSettings(maxDistance: 0))
+}

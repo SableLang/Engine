@@ -1,0 +1,144 @@
+module GlobalIllumination.Probes
+
+import DistanceFields
+import DistanceFields.Irradiance
+import Geometry.DistanceFields
+import Sable.Collections
+import Sable.Math.Geometry
+import Textures.Environment
+
+/// Fills the probes of a screen by rays, one through the middle of each texel:
+/// what the shader that does it (`ScreenProbeTrace.rvn`) is held to.
+///
+/// ```sable
+/// import DistanceFields.Irradiance
+/// import Geometry.DistanceFields
+/// import Sable.Math.Geometry
+///
+/// struct Floor: DistanceField, ScreenSurface {
+///     fn sample(_ position: Vector3) -> F32 => position.y
+///     fn sampleGradient(_ position: Vector3) -> Vector3 => .unitY
+///     fn surface(_ pixel: Int2) -> (position: Vector3, normal: Vector3)? => (position: Vector3(F32(pixel.x), 0, F32(pixel.y)), normal: .unitY)
+/// }
+///
+/// struct Overcast: RadianceSource {
+///     fn sky(_ direction: Vector3) -> Vector3 => .one
+///     fn surface(_ position: Vector3, normal: Vector3, direction: Vector3) -> Vector3 => .zero
+/// }
+///
+/// let atlas = ScreenProbeAtlas(ScreenProbeLayout(Int2(32, 32)))
+/// assert(TracedScreenProbeGather(Floor(), Overcast()).fill(atlas, Floor()) == 4)
+/// assert((atlas.reflected(.zero, normal: .unitY).x - 1).abs() < 0.02)
+/// ```
+public struct TracedScreenProbeGather<Geometry: DistanceField, Light: RadianceSource> {
+    public let settings: ScreenProbeGatherSettings
+
+    let geometry: Geometry
+    let light: Light
+    let screen: ScreenRadiance?
+    let farField: IrradianceField?
+
+    /// `screen` is asked before the field is. `farField` has the light at the end
+    /// of rays that met nothing, as far as it knows it; the rest is the sky.
+    public init(_ geometry: Geometry, _ light: Light, _ settings: ScreenProbeGatherSettings = ScreenProbeGatherSettings(), screen: ScreenRadiance? = none, farField: IrradianceField? = none) {
+        precondition(settings.isValid, "no light is gathered by \(settings)")
+        self.settings = settings
+        self.geometry = geometry
+        self.light = light
+        self.screen = screen
+        self.farField = farField
+    }
+
+    /// Fills all probes, adds those that are missing, and resolves them. Tells
+    /// how many of the tiles' stand on something.
+    @discardable
+    public fn fill(_ atlas: ScreenProbeAtlas, _ surface: some ScreenSurface) -> Int {
+        atlas.removeExtras()
+        var count = 0
+        for probe in 0..<atlas.layout.probeCount {
+            if let (position, normal) = surface.surface(atlas.layout.pixel(of: probe)) {
+                count += fill(atlas, probe, at: position, normal: normal) ? 1 : 0
+            } else {
+                atlas.clear(probe)
+            }
+        }
+
+        if settings.extraTolerance > 0 {
+            addExtras(atlas, surface)
+        }
+
+        atlas.resolve()
+        return count
+    }
+
+    /// Fills one probe of a tile, which is to stand there. One that is in
+    /// something stands on nothing.
+    @discardable
+    public fn fill(_ atlas: ScreenProbeAtlas, _ probe: Int, at position: Vector3, normal: Vector3) -> Bool {
+        let origin = position + normal * settings.surfaceBias
+        if geometry.sample(origin) < 0 {
+            atlas.clear(probe)
+            return false
+        }
+
+        atlas.place(probe, at: position, normal: normal)
+        atlas.fill(probe) { arriving(origin, $0) }
+        return true
+    }
+
+    // The corners of a tile are the furthest from all probes, so that what these
+    // do not have shows there first.
+    fn addExtras(_ atlas: ScreenProbeAtlas, _ surface: some ScreenSurface) {
+        let layout = atlas.layout
+        var known = Set<Int2>()
+        for y in 0..<Int(layout.grid.y) {
+            for x in 0..<Int(layout.grid.x) {
+                let first = Int2(I32(x), I32(y)) * layout.tileSize
+                let last = (first + Int2(repeating: layout.tileSize)).min(layout.size) - .one
+                for pixel in [first, Int2(last.x, first.y), Int2(first.x, last.y), last] {
+                    guard known.insert(pixel), let (position, normal) = surface.surface(pixel) else {
+                        continue
+                    }
+
+                    var isCovered = false
+                    for (probe, weight) in layout.taps(pixel) where weight > 0 {
+                        if let there = atlas.surface(of: probe) {
+                            isCovered = isCovered || ScreenProbeAtlas.offset(position, from: there) <= settings.extraTolerance
+                        }
+                    }
+
+                    let origin = position + normal * settings.surfaceBias
+                    if isCovered || geometry.sample(origin) < 0 {
+                        continue
+                    }
+
+                    guard let probe = atlas.addExtra(on: pixel, at: position, normal: normal) else {
+                        return
+                    }
+
+                    atlas.fill(probe) { arriving(origin, $0) }
+                }
+            }
+        }
+    }
+
+    // What a ray sees.
+    fn arriving(_ origin: Vector3, _ direction: Vector3) -> Vector3 {
+        if let light = screen?.radiance(from: origin, along: direction, maxDistance: settings.maxDistance) {
+            return light
+        }
+
+        let hit = DistanceFieldTracer.trace(geometry, from: origin, along: direction, DistanceFieldTraceSettings(maxDistance: settings.maxDistance))
+        if hit.isHit {
+            return light.surface(hit.position, normal: hit.normal, direction: direction)
+        }
+
+        let sky = light.sky(direction)
+        guard let there = farField?.sample(origin + direction * settings.maxDistance) else {
+            return sky
+        }
+
+        // In place of the sky and not beside it: its probes have seen that.
+        return sky.lerp(to: there.radiance.radiance(direction), by: there.validity.clamped(to: 0...1))
+    }
+}

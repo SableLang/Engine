@@ -1,0 +1,175 @@
+module ScreenProbeHistoryTests
+
+import GlobalIllumination.Probes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestWorlds
+
+let layout = ScreenProbeLayout(Int2(64, 64))
+
+// Where a tile's probe is that the camera sees, at a z.
+fn place(_ probe: Int, _ z: F32) -> Vector3 {
+    let pixel = layout.pixel(of: probe)
+    return Vector3((F32(pixel.x) + 0.5) / 16 - 2, 2 - (F32(pixel.y) + 0.5) / 16, z)
+}
+
+// All probes on a plane, and what each sees, by its column and row. The camera
+// is `pan` tiles to the left of where it was.
+fn seen(at z: F32 = -5, pan: F32 = 0, _ light: (Int, Int) -> F32) -> ScreenProbeAtlas {
+    let atlas = ScreenProbeAtlas(layout)
+    for probe in 0..<16 {
+        let level = light(probe % 4, probe / 4)
+        atlas.place(probe, at: place(probe, z) - Vector3(pan, 0, 0), normal: .unitZ)
+        atlas.fill(probe) { _ in Vector3(repeating: level) }
+    }
+
+    atlas.resolve()
+    return atlas
+}
+
+fn level(_ history: ScreenProbeHistory, _ probe: Int) -> F32 => history.resolved(probe).reflected(.unitZ).x
+
+@test
+fn whatStaysIsKept() {
+    // By rows and columns, so that no flipped look back would do.
+    let history = ScreenProbeHistory(layout)
+    for _ in 0..<5 {
+        history.add(seen { x, y in F32(x + y * 4) }, camera)
+    }
+
+    for probe in 0..<16 {
+        expectClose(level(history, probe), F32(probe), within: 0.0001)
+    }
+
+    expect(history.weight(5) == 5 && history.reusedCount == 16 && history.refusedCount == 0)
+}
+
+@test
+fn whatChangesIsTheMean() {
+    let history = ScreenProbeHistory(layout)
+    for _ in 0..<3 {
+        history.add(seen { _, _ in 1 }, camera)
+    }
+
+    history.add(seen { _, _ in 0 }, camera)
+    expectClose(level(history, 5), 0.75, within: 0.0001)
+    history.add(seen { _, _ in 0 }, camera)
+    expectClose(level(history, 5), 0.6, within: 0.0001)
+}
+
+@test
+fn oldFramesCountForLess() {
+    let history = ScreenProbeHistory(layout, maxFrames: 4)
+    for _ in 0..<10 {
+        history.add(seen { _, _ in 1 }, camera)
+    }
+
+    expect(history.weight(5) == 4)
+    history.add(seen { _, _ in 0 }, camera)
+    expectClose(level(history, 5), 0.75, within: 0.0001)
+}
+
+@test
+fn anotherSurfaceHasNoPast() {
+    let history = ScreenProbeHistory(layout)
+    for _ in 0..<3 {
+        history.add(seen { _, _ in 1 }, camera)
+    }
+
+    let atlas = seen { _, _ in 0 }
+    atlas.place(5, at: place(5, -4), normal: .unitZ)
+    atlas.clear(9)
+    history.add(atlas, camera)
+    expect(history.refusedCount == 1 && level(history, 5) == 0 && history.weight(5) == 1)
+    expectClose(level(history, 6), 0.75, within: 0.0001)
+    expect(history.weight(9) == 0 && level(history, 9) == 0)
+    // And one that stood on nothing has none to give.
+    history.add(seen { _, _ in 1 }, camera)
+    expect(history.weight(9) == 1 && history.reusedCount == 14)
+}
+
+@test
+fn afterACutNothingIsLeft() {
+    let history = ScreenProbeHistory(layout)
+    for _ in 0..<5 {
+        history.add(seen { _, _ in 1 }, camera)
+    }
+
+    history.add(seen(at: -3, pan: 0.25) { _, _ in 0.1 }, Matrix4x4(translation: Vector3(0.25, 0, 0)) * camera)
+    for probe in 0..<16 {
+        expect(history.weight(probe) == 1)
+        expectClose(level(history, probe), 0.1, within: 0.0001)
+    }
+}
+
+@test
+fn aPanSmearsNothing() {
+    // A tile a frame, and each column of the world has its own light.
+    let history = ScreenProbeHistory(layout)
+    for frame in 0..<4 {
+        history.add(seen(pan: F32(frame)) { x, _ in F32(x - frame + 10) }, Matrix4x4(translation: Vector3(F32(frame), 0, 0)) * camera)
+    }
+
+    for probe in 0..<16 {
+        expectClose(level(history, probe), F32(probe % 4 + 7), within: 0.0001)
+        // What came in last has been seen once.
+        expect(history.weight(probe) == F32(probe % 4 + 1))
+    }
+}
+
+// ---- The blur ------------------------------------------------------------
+
+@test
+fn anEvenLightStaysAsItIs() {
+    let history = ScreenProbeHistory(layout)
+    history.add(seen { _, _ in 0.6 }, camera)
+    for light in history.filtered() {
+        expectClose(light.reflected(.unitZ).x, 0.6, within: 0.0001)
+    }
+}
+
+@test
+fn oneBrightProbeIsShared() {
+    let history = ScreenProbeHistory(layout)
+    history.add(seen { x, y in x == 1 && y == 1 ? 1 : 0 }, camera)
+    let light = history.filtered(strength: 0.5).map { $0.reflected(.unitZ).x }
+    expectClose(light[5], 1.0 as F32 / 3, within: 0.0001)
+    for beside in [1, 4, 6, 9] {
+        // Those at the edge have three beside them.
+        expectClose(light[beside], beside == 1 || beside == 4 ? 0.2 : 0.5 / 3, within: 0.0001)
+    }
+
+    expect(light[7] == 0 && light[10] == 0)
+}
+
+@test
+fn nothingIsSharedOverAnEdge() {
+    let atlas = seen { x, _ in x <= 1 ? 1 : 0 }
+    for probe in 0..<16 where probe % 4 >= 2 {
+        atlas.place(probe, at: place(probe, -4), normal: .unitZ)
+    }
+
+    atlas.clear(3)
+    atlas.resolve()
+    let history = ScreenProbeHistory(layout)
+    history.add(atlas, camera)
+    let light = history.filtered().map { $0.reflected(.unitZ).x }
+    expect(light[6] == 0 && light[3] == 0)
+    expectClose(light[5], 1, within: 0.0001)
+}
+
+@test(traps: "is not the past of this one")
+fn thePastIsOfTheSameScreen() {
+    ScreenProbeHistory(ScreenProbeLayout(Int2(32, 32))).add(seen { _, _ in 1 }, camera)
+}
+
+@test(traps: "no past is of 0 frames")
+fn thePastHasFrames() {
+    _ = ScreenProbeHistory(layout, maxFrames: 0)
+}
+
+@test(traps: "does not count 2")
+fn aNeighbourCountsForNoMoreThanItself() {
+    _ = ScreenProbeHistory(layout).filtered(strength: 2)
+}
