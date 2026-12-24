@@ -94,10 +94,7 @@ fn theCurveComesAfterTheExposureAndTheGrade() throws {
             let node = TonemapRenderer(frame.resources, asset, frame.post)
             try frame.draw(node)
             expect(node.degraded == none)
-            let pixel = try frame.pixels("Screen")[100]
-            // What is no format of sRGB is encoded by the shader.
-            fn linear(_ value: F32) -> F32 => value <= 0.04045 ? value / 12.92 : .pow((value + 0.055) / 1.055, 2.4)
-            return Vector4(linear(pixel.x), linear(pixel.y), linear(pixel.z), 1)
+            return try frame.pixels("Screen")[100]
         }
 
         fn expectColour(_ found: Vector4, _ expected: Vector4, _ name: String) {
@@ -150,6 +147,208 @@ fn aBrightRegionComesDownAndADarkOneUp() throws {
         expectClose(row[56], -4 * 0.6, within: 0.02)
         // No halo: the last of the bright side is as the rest of it.
         expectClose(row[24], row[8], within: 0.1)
+        device.waitIdle()
+    }
+}
+
+// ---- Edges -----------------------------------------------------------------
+
+fn resolving(_ frame: ImageFrame, motion: Vector2 = .zero, depth: F32 = 0.5) throws -> TemporalAntialiasingRenderer {
+    try frame.image("Motion") { _, _ in Vector4(motion.x, motion.y, 0, 0) }
+    try frame.image("Depth") { _, _ in Vector4(depth, 0, 0, 0) }
+    let asset = TemporalAntialiasingAsset(source: "Scene", motion: "Motion", depth: "Depth", output: "Resolved", feedback: 0.95)
+    return TemporalAntialiasingRenderer(frame.resources, asset, frame.post, frame.view)
+}
+
+@test(tags: ["nightly"])
+fn framesSeenFromSeveralPlacesMakeAnEdgeSmooth() throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        // An edge at 32.25, and what each frame sees of it by its jitter.
+        try frame.image("Scene") { _, _ in grey(1000) }
+        let node = try resolving(frame)
+        for i in 0..<96 {
+            let offset = (((i * 5) % 8) as F32) / 8 - 0.4375
+            frame.view.advance()
+            frame.view.camera!.jitter = Vector2(2 * offset / 64, 0)
+            // What the jitter does is in the motion vectors, as they are drawn.
+            let moved = (frame.view.previousJitter.x - frame.view.jitter.x) * 0.5
+            try frame.image("Motion") { _, _ in Vector4(moved, 0, 0, 0) }
+            try frame.image("Scene") { x, _ in grey((x as F32) + 0.5 - offset < 32.25 ? 1000 : 500) }
+            try frame.draw(node)
+        }
+
+        let row = try frame.pixels(read: node.resolved)[(16 * 64)..<(17 * 64)].map { $0.x }
+        expect(row[28] > 995 && row[36] < 505 && row[31] > 940, "\(row[28..<37])")
+        // A quarter of it is covered: neither side of it, and nearer the dark.
+        expect(row[32] > 550 && row[32] < 720, "\(row[28..<37])")
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatMovedIsTakenAlongAndLeavesNothingBehind() throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        fn draw(at place: Int, _ node: TemporalAntialiasingRenderer? = none) throws -> TemporalAntialiasingRenderer {
+            // Fine stripes on it, which only following it keeps.
+            try frame.image("Scene") { x, _ in grey(x >= place && x < place + 16 ? (x - place) % 4 < 2 ? 4000 : 2000 : 100) }
+            let node = try node ?? resolving(frame, motion: Vector2(-4.0 / 64, 0))
+            try frame.draw(node)
+            return node
+        }
+
+        let node = try draw(at: 8)
+        for i in 1..<8 {
+            _ = try draw(at: 8 + 4 * i, node)
+        }
+
+        let row = try frame.pixels(read: node.resolved)[(16 * 64)..<(17 * 64)].map { $0.x }
+        for x in 0..<34 {
+            expectClose(row[x], 100, within: 5)
+        }
+
+        expect(row[40] > 3900 && row[42] < 2100, "\(row[36..<52])")
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn theSkyFollowsTheCamera() throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        // Nothing drawn, the camera turned: by where it was the stripe is found,
+        // though there are no motion vectors.
+        frame.view.camera = RenderCamera(forward: Vector3(0, 0, -1), aspectRatio: 2)
+        try frame.image("Scene") { x, _ in grey(x < 32 ? 1000 : 500) }
+        let node = try resolving(frame, depth: 0)
+        try frame.draw(node)
+        frame.view.advance()
+        frame.view.camera = RenderCamera(forward: Vector3(0.2, 0, -1).normalized(), aspectRatio: 2)
+        // Where the middle went.
+        let middle = frame.view.reprojection.inverted()!.transformPosition(Vector3(0, 0, 0)).x
+        let edge = 32 + middle * 32
+        expect(edge < 28)
+        try frame.image("Scene") { x, _ in grey((x as F32) + 0.5 < edge ? 1000 : 500) }
+        try frame.draw(node)
+        let row = try frame.pixels(read: node.resolved)[(16 * 64)..<(17 * 64)].map { $0.x }
+        for x in 0..<64 where ((x as F32) + 0.5 - edge).abs() > 2 {
+            expectClose(row[x], (x as F32) + 0.5 < edge ? 1000 : 500, within: 10)
+        }
+
+        device.waitIdle()
+    }
+}
+
+// How far a slanted edge is from the shares of the pixels it covers.
+fn roughness(_ pixels: Vector4[], _ covered: (Int, Int) -> F32) -> F32 {
+    var sum: F32 = 0
+    for y in 4..<28 {
+        for x in 4..<60 {
+            sum += (pixels[y * 64 + x].x - (0.1 + 0.8 * covered(x, y))).abs()
+        }
+    }
+
+    return sum
+}
+
+@test(tags: ["nightly"])
+fn theStepsOfAnEdgeAreSmoothed() throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        // One up in seven.
+        fn covered(_ x: Int, _ y: Int) -> F32 {
+            var inside = 0
+            for i in 0..<64 {
+                let (px, py) = ((x as F32) + ((i % 8) as F32 + 0.5) / 8, (y as F32) + ((i / 8) as F32 + 0.5) / 8)
+                inside += py < 12 + px / 7 ? 1 : 0
+            }
+
+            return (inside as F32) / 64
+        }
+
+        try frame.image("Graded") { x, y in grey((y as F32) + 0.5 < 12 + ((x as F32) + 0.5) / 7 ? 0.9 : 0.1) }
+        try frame.target("Screen")
+        let jagged = roughness((0..<64 * 32).map { i in grey(((i / 64) as F32) + 0.5 < 12 + (((i % 64) as F32) + 0.5) / 7 ? 0.9 : 0.1) }, covered)
+        let smaa = SmaaRenderer(frame.resources, SmaaAsset(source: "Graded", output: "Screen"))
+        try frame.draw(smaa)
+        let shaped = roughness(try frame.pixels("Screen"), covered)
+        let fxaa = FxaaRenderer(frame.resources, FxaaAsset(source: "Graded", output: "Screen"))
+        try frame.draw(fxaa)
+        let blurred = roughness(try frame.pixels("Screen"), covered)
+        expect(shaped < jagged * 0.3 && blurred < jagged * 0.85 && shaped < blurred, "\(jagged) \(blurred) \(shaped)")
+        // What is flat stays.
+        try frame.image("Graded") { _, _ in grey(0.4) }
+        for node in [smaa, fxaa, SharpenRenderer(frame.resources, SharpenAsset(source: "Graded", output: "Screen"))] as SceneRenderer[] {
+            try frame.draw(node)
+            expect(try frame.pixels("Screen").allSatisfy { ($0.x - 0.4).abs() < 0.001 })
+        }
+
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aSharpenedEdgeHasMoreContrast() throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        try frame.image("Graded") { x, _ in grey(x < 31 ? 0.3 : x == 31 ? 0.4 : x == 32 ? 0.6 : 0.7) }
+        try frame.target("Screen")
+        try frame.draw(SharpenRenderer(frame.resources, SharpenAsset(source: "Graded", output: "Screen", sharpness: 1)))
+        let row = try frame.pixels("Screen")[(16 * 64)..<(17 * 64)].map { $0.x }
+        expect(row[32] - row[31] > 0.22 && row[8] > 0.299 && row[8] < 0.301 && row[31] >= 0 && row[32] <= 1, "\(row[29..<35])")
+        device.waitIdle()
+    }
+}
+
+// ---- Creases ---------------------------------------------------------------
+
+@test(arguments: [false, true], tags: ["nightly"])
+fn aCornerSeesLessOfTheSkyThanAWall(_ hasBentNormal: Bool) throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device, size: Int2(128, 64))
+        let camera = RenderCamera(forward: Vector3(0, 0, -1), aspectRatio: 2)
+        frame.view.camera = camera
+        let inverse = camera.projection.inverted()!
+        // A wall five metres away, and from the middle on another that comes
+        // from it to the camera, seen along: a corner at the middle.
+        fn seen(_ x: Int, _ y: Int) -> (depth: F32, normal: Vector3) {
+            let ndc = Vector3((x as F32) / 64 + 1.0 / 128 - 1, 1 - (y as F32) / 32 - 1.0 / 64, 0.5)
+            let ray = inverse.transformPosition(ndc)
+            let far = ray * (-5 / ray.z)
+            // Where x is half of 5 + z.
+            let slant = ray * (2.5 / (ray.x - ray.z / 2))
+            let onSlant = ray.x > 0 && slant.z > far.z
+            let point = onSlant ? slant : far
+            return (depth: camera.projection.transformPosition(point).z, normal: onSlant ? Vector3(-1, 0, 0.5).normalized() : Vector3(0, 0, 1))
+        }
+
+        try frame.image("Depth") { x, y in Vector4(seen(x, y).depth, 0, 0, 0) }
+        try frame.image("Normals") { x, y in Vector4(seen(x, y).normal, 0) }
+        try frame.target("Creases")
+        let asset = AmbientOcclusionAsset(depth: "Depth", normals: "Normals", output: "Creases", view: "Camera", hasBentNormal: hasBentNormal, radius: 1.5)
+        let node = AmbientOcclusionRenderer(frame.resources, asset, frame.view)
+        try frame.draw(node)
+        expect(node.degraded == none)
+        let pixels = try frame.pixels("Creases")
+        let sky = { (x: Int) in
+            // Over some rows, for each pixel looks other ways.
+            var sum: F32 = 0
+            for y in 24..<40 {
+                let pixel = pixels[y * 128 + x]
+                sum += hasBentNormal ? pixel.w : pixel.x
+            }
+
+            return sum / 16
+        }
+
+        expect(sky(20) > 0.97 && sky(63) < 0.82 && sky(63) < sky(60) && sky(60) < sky(50), "\([20, 50, 60, 62, 63, 64, 66, 70, 76].map { sky($0) })")
+        if hasBentNormal {
+            // Away from the other wall, which is to the right.
+            let bent = pixels[32 * 128 + 62].xyz * 2 - Vector3.one
+            expect(bent.x < -0.1 && bent.z > 0.5, "\(bent)")
+        }
+
         device.waitIdle()
     }
 }

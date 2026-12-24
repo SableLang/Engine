@@ -16,9 +16,10 @@ import Renderer.Screen
 // sample per pixel, and FXAA only redistributes it. That is why it softens texture as well as edges, and
 // why TAA is the default.
 //
-// This is the quality-3 variant: a luminance-range test, a subpixel-aliasing term, and an edge search.
-// The full FXAA 3.11 edge walk is longer and needs an unbounded loop; the fixed search below is bounded,
-// which matters more on a GPU than the last few percent of edge quality.
+// This is FXAA 3.11's quality path: the range test, the direction of the edge by a second derivative,
+// the walk to both of its ends in twelve steps that lengthen, and the subpixel term. What the walk is
+// for is long shallow edges, the ones that are seen: without it every pixel beside an edge gets the
+// same blur, and the steps stay.
 
 shader Fxaa {
     /// Whether to include the subpixel-aliasing term, which softens single-pixel features.
@@ -46,57 +47,120 @@ shader Fxaa {
         return Fullscreen.Position(vertexIndex)
     }
 
+    /// How far the search along an edge goes, in steps that get longer: 26 texels each way.
+    const val SearchSteps = 12
+
     [FragmentShader]
     [Semantic("SV_Target")]
     func Fragment(): float4 {
-        val centre = source.Sample(sourceSampler, uv).rgb
-        val lumaCentre = Fullscreen.Luminance(centre)
-
-        val lumaUp = Luma(0f, -texelSize.y)
-        val lumaDown = Luma(0f, texelSize.y)
-        val lumaLeft = Luma(-texelSize.x, 0f)
-        val lumaRight = Luma(texelSize.x, 0f)
+        val centre = source.SampleLevel(sourceSampler, uv, 0f).rgb
+        val lumaCentre = Seen(centre)
+        val lumaUp = Luma(0f, -1f)
+        val lumaDown = Luma(0f, 1f)
+        val lumaLeft = Luma(-1f, 0f)
+        val lumaRight = Luma(1f, 0f)
 
         val lumaMin = min(lumaCentre, min(min(lumaUp, lumaDown), min(lumaLeft, lumaRight)))
         val lumaMax = max(lumaCentre, max(max(lumaUp, lumaDown), max(lumaLeft, lumaRight)))
         val range = lumaMax - lumaMin
 
-        // Not an edge: leave the pixel exactly as it was. Blending here is what makes a bad FXAA
-        // implementation blur the whole image.
+        // The early out is most of the image, and most of the cost of the pass.
         if (range < max(edgeThresholdMin, lumaMax * edgeThreshold)) {
             return float4(centre, 1f)
         }
 
-        // Which way the edge runs, from the second derivative in each direction.
-        val horizontal = abs(lumaLeft + lumaRight - 2f * lumaCentre)
-        val vertical = abs(lumaUp + lumaDown - 2f * lumaCentre)
-        val isHorizontal = horizontal >= vertical
+        val upLeft = Luma(-1f, -1f)
+        val upRight = Luma(1f, -1f)
+        val downLeft = Luma(-1f, 1f)
+        val downRight = Luma(1f, 1f)
 
-        // Step toward the higher-contrast side, which is where the edge actually is.
-        val gradient1 = isHorizontal ? lumaLeft - lumaCentre : lumaUp - lumaCentre
-        val gradient2 = isHorizontal ? lumaRight - lumaCentre : lumaDown - lumaCentre
+        // Which way the edge runs: across it the brightness bends, along it it does not.
+        val acrossY = abs(upLeft + downLeft - 2f * lumaLeft) + 2f * abs(lumaUp + lumaDown - 2f * lumaCentre)
+        val acrossX = abs(upLeft + upRight - 2f * lumaUp) + 2f * abs(lumaLeft + lumaRight - 2f * lumaCentre)
+        val bendY = acrossY + abs(upRight + downRight - 2f * lumaRight)
+        val bendX = acrossX + abs(downLeft + downRight - 2f * lumaDown)
+        val runsAlongX = bendY >= bendX
 
-        var step = isHorizontal ? -texelSize.x : -texelSize.y
-        if (abs(gradient2) >= abs(gradient1)) {
-            step = -step
+        // On which side of the pixel it is.
+        val before = runsAlongX ? lumaUp : lumaLeft
+        val after = runsAlongX ? lumaDown : lumaRight
+        val isBefore = abs(before - lumaCentre) >= abs(after - lumaCentre)
+        val steepest = max(abs(before - lumaCentre), abs(after - lumaCentre)) * 0.25f
+        val middle = ((isBefore ? before : after) + lumaCentre) * 0.5f
+        val side = isBefore ? -1f : 1f
+        val across = runsAlongX ? float2(0f, side * texelSize.y) : float2(side * texelSize.x, 0f)
+        val along = runsAlongX ? float2(texelSize.x, 0f) : float2(0f, texelSize.y)
+
+        // Between the two rows of pixels, where a bilinear tap is the mean of both, the brightness stays
+        // what it is until the edge steps up or down. How far that is each way says how much of this
+        // pixel the edge that was drawn covers.
+        val on = uv + across * 0.5f
+        var backwards = 0f
+        var forwards = 0f
+        var endBackwards = 0f
+        var endForwards = 0f
+        var isBackwardsDone = false
+        var isForwardsDone = false
+
+        for (i in 0 .. SearchSteps - 1) {
+            val stride = Stride(i)
+
+            if (!isBackwardsDone) {
+                backwards += stride
+                endBackwards = Seen(source.SampleLevel(sourceSampler, on - along * backwards, 0f).rgb) - middle
+                isBackwardsDone = abs(endBackwards) >= steepest
+            }
+
+            if (!isForwardsDone) {
+                forwards += stride
+                endForwards = Seen(source.SampleLevel(sourceSampler, on + along * forwards, 0f).rgb) - middle
+                isForwardsDone = abs(endForwards) >= steepest
+            }
+
+            if (isBackwardsDone && isForwardsDone) {
+                break
+            }
         }
 
-        var blend = 0.5f
+        // Only what is on the side that the nearer end steps to.
+        val end = backwards < forwards ? endBackwards : endForwards
+        val isCovered = (end < 0f) != (lumaCentre < middle)
+        var blend = isCovered ? 0.5f - min(backwards, forwards) / (backwards + forwards) : 0f
 
         if (Subpixel) {
-            // The subpixel term: how much this pixel differs from its neighbourhood average, which is
-            // high for a single-pixel feature that no edge blend can fix and that softening helps.
-            val average = (lumaUp + lumaDown + lumaLeft + lumaRight) * 0.25f
-            val subpixel = saturate(abs(average - lumaCentre) / max(range, Const.Epsilon))
-            blend = max(blend * subpixelQuality, subpixel * subpixelQuality)
+            // A speck is no edge, and is found by standing out of all that is about it.
+            val sides = lumaUp + lumaDown + lumaLeft + lumaRight
+            val average = (sides * 2f + upLeft + upRight + downLeft + downRight) / 12f
+            val speck = saturate(abs(average - lumaCentre) / max(range, Const.Epsilon))
+            val smoothed = speck * speck * (3f - 2f * speck)
+            blend = max(blend, smoothed * smoothed * subpixelQuality)
         }
 
-        val offset = isHorizontal ? float2(step, 0f) : float2(0f, step)
-        val blended = source.Sample(sourceSampler, uv + offset * blend).rgb
-        return float4(blended, 1f)
+        return float4(source.SampleLevel(sourceSampler, uv + across * blend, 0f).rgb, 1f)
     }
 
-    func Luma(offsetX: float, offsetY: float): float {
-        return Fullscreen.Luminance(source.Sample(sourceSampler, uv + float2(offsetX, offsetY)).rgb)
+    func Stride(step: int): float {
+        if (step < 5) {
+            return 1f
+        }
+
+        if (step == 5) {
+            return 1.5f
+        }
+
+        if (step < 10) {
+            return 2f
+        }
+
+        return step == 10 ? 4f : 8f
     }
+
+    /// Of the texel so far away.
+    func Luma(offsetX: float, offsetY: float): float {
+        return Seen(source.SampleLevel(sourceSampler, uv + float2(offsetX, offsetY) * texelSize, 0f).rgb)
+    }
+
+    /// How bright it looks and not how much light it is, which the thresholds are of: the source is
+    /// linear, and an edge in the dark would be under any of them.
+    func Seen(color: float3): float => sqrt(max(Fullscreen.Luminance(color), 0f))
 }

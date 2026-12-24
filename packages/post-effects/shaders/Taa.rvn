@@ -45,6 +45,14 @@ shader Taa {
     /// How many standard deviations the clip box spans.
     var varianceGamma: float = 1.25f
 
+    /// What of each motion vector is the jitter's of the two frames and not the surface's, in UV. The
+    /// history is not jittered: what followed it would wobble by up to a pixel, which is a blur.
+    var jitterMotion: float2 = float2(0f, 0f)
+
+    /// This frame's clip space to the last one's, unjittered. Where nothing was drawn there is no motion
+    /// vector, and the sky would smear with every turn of the camera.
+    var reprojection: mat4
+
     stream var uv: float2
 
     [VertexShader]
@@ -58,31 +66,18 @@ shader Taa {
     [Semantic("SV_Target")]
     func Fragment(): float4 {
         val currentColor = ColorSpaces.RgbToYCoCg(current.Sample(linearSampler, uv).rgb)
-
-        // The motion vector is stored as the offset from this frame to the previous one, so following
-        // it lands on the same surface point in the history.
-        val motion = motionVectors.Sample(pointSampler, uv).xy
-        val historyUv = uv + motion
+        val historyUv = uv + Motion()
 
         // Off-screen history is no history: blending the clamped border pixel is what produces the
         // streaks along the screen edge that TAA is notorious for.
-        if (!Fullscreen.InBounds(historyUv)) {
+        if (feedback <= 0f || !Fullscreen.InBounds(historyUv)) {
             return float4(ColorSpaces.YCoCgToRgb(currentColor), 1f)
         }
 
-        var historyColor = ColorSpaces.RgbToYCoCg(history.Sample(linearSampler, historyUv).rgb)
-        historyColor = Constrain(historyColor, currentColor)
-
-        val blended = lerp(currentColor, historyColor, saturate(feedback))
-        return float4(ColorSpaces.YCoCgToRgb(blended), 1f)
-    }
-
-    /// Constrains the history to what the current neighbourhood could plausibly contain.
-    func Constrain(historyColor: float3, currentColor: float3): float3 {
         var moment1 = float3(0f)
         var moment2 = float3(0f)
-        var minimum = float3(1000f)
-        var maximum = float3(-1000f)
+        var minimum = currentColor
+        var maximum = currentColor
 
         for (y in -1 .. 1) {
             for (x in -1 .. 1) {
@@ -96,14 +91,85 @@ shader Taa {
             }
         }
 
-        if (!VarianceClipping) {
-            return clamp(historyColor, minimum, maximum)
+        val mean = moment1 / 9f
+
+        if (VarianceClipping) {
+            val variance = max(moment2 / 9f - mean * mean, float3(0f))
+            val deviation = sqrt(variance) * varianceGamma
+            minimum = mean - deviation
+            maximum = mean + deviation
         }
 
-        val mean = moment1 / 9f
-        val variance = max(moment2 / 9f - mean * mean, float3(0f))
-        val deviation = sqrt(variance) * varianceGamma
+        val historyColor = clamp(ColorSpaces.RgbToYCoCg(Smooth(historyUv)), minimum, maximum)
 
-        return clamp(historyColor, mean - deviation, mean + deviation)
+        // Weighed by how bright each is for its surroundings: averaged as light, one sample of a lamp
+        // outweighs nine of what is beside it, and an edge against the sky is jagged after the curve.
+        // By the surroundings and not by a constant, for the frame is in cd/m² and has no scale.
+        val scale = 1f / max(mean.x, Const.Epsilon)
+        val keep = saturate(feedback) / (1f + max(historyColor.x, 0f) * scale)
+        val take = (1f - saturate(feedback)) / (1f + max(currentColor.x, 0f) * scale)
+        val blended = (historyColor * keep + currentColor * take) / (keep + take)
+        return float4(max(ColorSpaces.YCoCgToRgb(blended), float3(0f)), 1f)
+    }
+
+    /// The offset from here to where it was, of the nearest surface about the pixel: an edge that moves
+    /// takes the pixels it half covers with it, which would otherwise follow what is behind it.
+    func Motion(): float2 {
+        // Reverse Z: the nearest is the largest.
+        var nearest = depthBuffer.Sample(pointSampler, uv).r
+        var there = uv
+
+        for (y in -1 .. 1) {
+            for (x in -1 .. 1) {
+                val tap = uv + float2(float(x), float(y)) * texelSize
+                val depth = depthBuffer.Sample(pointSampler, tap).r
+
+                if (depth > nearest) {
+                    nearest = depth
+                    there = tap
+                }
+            }
+        }
+
+        if (nearest > 0f) {
+            return motionVectors.Sample(pointSampler, there).xy - jitterMotion
+        }
+
+        val before = reprojection * float4(Transform.UvToNdc(uv), 0f, 1f)
+
+        if (before.w <= Const.Epsilon) {
+            return float2(2f, 2f)
+        }
+
+        return Transform.NdcToUv(before.xyz / before.w) - uv
+    }
+
+    /// The history between its texels, by Catmull and Rom's curve: a bilinear tap softens the image each
+    /// frame it is read in, and it is read in every one. Nine taps in five, without the corners.
+    func Smooth(at: float2): float3 {
+        val position = at / texelSize
+        val centre = floor(position - 0.5f) + 0.5f
+        val f = position - centre
+        val w0 = f * (-0.5f + f * (1f - 0.5f * f))
+        val w1 = 1f + f * f * (-2.5f + 1.5f * f)
+        val w2 = f * (0.5f + f * (2f - 1.5f * f))
+        val w3 = f * f * (-0.5f + 0.5f * f)
+        val w12 = w1 + w2
+        val middle = (centre + w2 / w12) * texelSize
+        val before = (centre - 1f) * texelSize
+        val after = (centre + 2f) * texelSize
+
+        val top = w12.x * w0.y
+        val left = w0.x * w12.y
+        val here = w12.x * w12.y
+        val right = w3.x * w12.y
+        val bottom = w12.x * w3.y
+        var sum = history.Sample(linearSampler, float2(middle.x, before.y)).rgb * top
+        sum += history.Sample(linearSampler, float2(before.x, middle.y)).rgb * left
+        sum += history.Sample(linearSampler, middle).rgb * here
+        sum += history.Sample(linearSampler, float2(after.x, middle.y)).rgb * right
+        sum += history.Sample(linearSampler, float2(middle.x, after.y)).rgb * bottom
+
+        return max(sum / (top + left + here + right + bottom), float3(0f))
     }
 }
