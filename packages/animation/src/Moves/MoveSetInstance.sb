@@ -1,0 +1,202 @@
+module Animation.Moves
+
+import Animation
+import Animation.Motions
+import Sable.Math.Geometry
+
+/// What one character plays of a move set. A game asks it for what is wanted,
+/// each frame if it likes, and it goes over into the move that fits best.
+///
+/// ```sable
+/// let set = try! MoveSet("legs", [
+///     MoveEntry("walk", UnresolvedMotion.shared, FacetSet(), MoveTraits(speed: 1.4)),
+///     MoveEntry("run", UnresolvedMotion.shared, FacetSet(), MoveTraits(speed: 4)),
+/// ])
+/// let legs = MoveSetInstance(set)
+/// assert(legs.ask(MoveQuery(MoveTargets(speed: 1))) && legs.current!.name == "walk")
+/// assert(!legs.ask(MoveQuery(MoveTargets(speed: 1.2))))
+/// assert(legs.ask(MoveQuery(MoveTargets(speed: 5))) && legs.current!.name == "run")
+/// ```
+public final class MoveSetInstance {
+    /// How many moves are mixed at once. A transition cut short by another,
+    /// again and again, drops the one below all.
+    public static const maxActiveMoves = 4
+
+    let selector: any MoveSelector
+    let scorer: any MoveScorer
+    let transitions: any MoveTransitionPolicy
+
+    // The current move is the last.
+    var active: ActiveMove[] = []
+
+    // The question that the current move is the answer to.
+    var answered: MoveQuery? = none
+
+    /// The moves.
+    public let set: MoveSet
+
+    /// What the last question was answered with: none where nothing fits, and
+    /// then what plays goes on.
+    public private(set) var selection: MoveSelection? = none
+
+    /// What it goes by.
+    public var phase: MovePhaseSource = .Own
+
+    public init(_ set: MoveSet, selector: any MoveSelector = BestMoveSelector(), scorer: any MoveScorer = DefaultMoveScorer(), transitions: any MoveTransitionPolicy = MoveTransitionRules()) {
+        self.set = set
+        self.selector = selector
+        self.scorer = scorer
+        self.transitions = transitions
+    }
+
+    /// The move it is in, or goes over into: none before the first.
+    public var current: MoveEntry? => active.last.map { set[$0.index] }
+
+    /// How many times as fast as authored that is played.
+    public var playbackRate: F32 => active.last?.rate ?? 1
+
+    /// How much of it there is, of 0...1: less while it still comes in.
+    public var transitionWeight: F32 => active.count > 1 ? active[active.count - 1].weight : 1
+
+    /// How many moves are mixed.
+    public var activeMoveCount: Int => active.count
+
+    /// Where the current move is in its cycle, if there is one.
+    public var cycle: MovePhase? => active.last.map { MovePhase(position: $0.step.position, foot: set.traits[$0.index].footPhase) }
+
+    /// Asks for a playing. Whether another one begins: not where the best is the
+    /// one that plays, which is then only retimed, where none fits, or where it
+    /// may not go over into it. A question that was answered is not worked out
+    /// again.
+    @discardable
+    public fn ask(_ query: MoveQuery) -> Bool {
+        if query == answered {
+            return false
+        }
+
+        answered = none
+        selection = selector.choose(set, query, scorer)
+        guard let selection else {
+            return false
+        }
+
+        if let playing = active.last, playing.index == selection.index {
+            active[active.count - 1].rate = selection.playbackRate
+            answered = query
+            return false
+        }
+
+        // (Vixen keeps a question whose answer was refused, and does not ask
+        // again when it would be allowed.)
+        guard let transition = transitions.transition(from: current, to: set[selection.index]) else {
+            return false
+        }
+
+        begin(selection, transition)
+        answered = query
+        return true
+    }
+
+    /// Has the next question worked out even if it is the last one again: for a
+    /// selector or a scorer that has changed its mind.
+    public fn invalidate() {
+        answered = none
+    }
+
+    fn begin(_ selection: MoveSelection, _ transition: MoveTransition) {
+        let traits = set.traits[selection.index]
+        var position: F32 = 0
+        if let cycle, transition.sync != .None {
+            position = transition.sync == .Footfall ? cycle.position(inStepWith: traits.footPhase) : cycle.position
+        }
+
+        if transition.duration <= 0 {
+            active.removeAll(keepingCapacity: true)
+        } else if active.count == MoveSetInstance.maxActiveMoves {
+            active.remove(at: 0)
+        }
+
+        active.append(ActiveMove(selection.index, traits.wrap, rate: selection.playbackRate, position: position, transition))
+    }
+
+    // How long a pass of a move takes that is played.
+    fn length(_ index: Int, _ parameters: AnimationParameters, _ scratch: PoseScratch) -> F32 {
+        return set.entries[active[index].index].motion.length(parameters, scratch) / active[index].rate.abs().maximum(0.0001)
+    }
+
+    fn length(_ parameters: AnimationParameters, _ scratch: PoseScratch) -> F32 => active.isEmpty ? 1 : length(active.count - 1, parameters, scratch)
+
+    // A transition takes its seconds however its moves are stretched.
+    fn advance(_ seconds: F32, _ parameters: AnimationParameters, _ scratch: PoseScratch) {
+        for index in 1..<active.count.max(other: 1) {
+            active[index].elapsed += seconds.abs()
+        }
+
+        if active.count > 1 && active[active.count - 1].weight >= 1 {
+            let top = active[active.count - 1]
+            active.removeAll(keepingCapacity: true)
+            active.append(top)
+        }
+
+        // From the current one down: what it is in step with goes as far.
+        var passes: F32 = 0
+        for number in 0..<active.count {
+            let index = active.count - 1 - number
+            let playing = active[index]
+            let wrap = set.traits[playing.index].wrap
+            let isTop = number == 0
+            if isTop, let position = phase.position(foot: set.traits[playing.index].footPhase) {
+                passes = playing.isPlayed ? MoveSetInstance.nearest(position - playing.step.position) : 0
+                active[index].step = wrap.step(from: playing.isPlayed ? playing.step.phase : position, by: passes, isFirst: !playing.isPlayed)
+                continue
+            }
+
+            if isTop || active[index + 1].transition.sync == .None {
+                passes = seconds / length(index, parameters, scratch) * (playing.rate < 0 ? -1 : 1)
+            }
+
+            active[index].step = wrap.step(from: playing.step.phase, by: passes, isFirst: !playing.isPlayed)
+        }
+    }
+
+    // The shorter way round.
+    static fn nearest(_ passes: F32) -> F32 => passes - passes.rounded(.ToNearestOrEven)
+
+    fn evaluate(_ context: MotionContext, into pose: inout Transform[:]) -> RootMotionDelta {
+        let count = active.count
+        var motion = play(0, context, uncovered(0), into: &pose)
+        for index in 1..<count.max(other: 1) {
+            var other = context.scratch.takePose()
+            let weight = active[index].weight
+            let delta = play(index, context, weight * uncovered(index), into: &other)
+            if let mask = active[index].transition.mask {
+                // What the mask leaves out is the new move's at once. (Vixen's
+                // stays the old one's until the end, though it is to be this.)
+                PoseBlend.lerp(&other, to: pose, by: 1 - weight, mask: mask)
+                pose.copy(from: other[..<pose.count])
+            } else {
+                PoseBlend.lerp(&pose, to: other[0...], by: weight)
+            }
+
+            context.scratch.give(other)
+            motion = motion.lerp(to: delta, by: weight)
+        }
+
+        return motion
+    }
+
+    // What those above leave to be seen.
+    fn uncovered(_ index: Int) -> F32 {
+        var left: F32 = 1
+        for above in index + 1..<active.count.max(other: index + 1) {
+            left *= 1 - active[above].weight
+        }
+
+        return left
+    }
+
+    fn play(_ index: Int, _ context: MotionContext, _ share: F32, into pose: inout Transform[:]) -> RootMotionDelta {
+        active[index].isPlayed = true
+        return set.entries[active[index].index].motion.evaluate(context.playing(active[index].step, share), into: &pose)
+    }
+}

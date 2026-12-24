@@ -1,0 +1,115 @@
+module Animation.Moves
+
+import Animation
+import Animation.Motions
+import Content
+import Sable.Concurrency
+
+/// Move sets by the asset they are of and the skeleton they are for, as
+/// `AnimationClipCache` has the clips they play. It keeps none alive. For any
+/// thread.
+///
+/// ```sable
+/// import Animation
+/// import Content
+/// import Models
+///
+/// let cache = MoveSetCache(AnimationClipCache())
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips")]))
+/// let (legs, walk) = (AssetReference(AssetId(UUID(high: 1, low: 1))), AssetReference(AssetId(UUID(high: 1, low: 2))))
+/// var content = MoveSetContent(name: "legs")
+/// content.moves = [MoveRecord("walk", clip: walk)]
+/// let set = try! cache.moves(legs, for: skeleton, content: { _ in content }, clip: { _ in AnimationClipContent(name: "Walk") })
+/// assert(set!["walk"] != none && set!.unresolved.isEmpty)
+/// ```
+@immutable
+public final class MoveSetCache: Sendable {
+    let sets: Mutex<[MoveSetCacheKey: CachedMoveSet]> = Mutex([:])
+
+    /// Where the clips are.
+    public let clips: AnimationClipCache
+
+    public init(_ clips: AnimationClipCache) {
+        self.clips = clips
+    }
+
+    /// The set of an asset for a skeleton, or none where there is no such
+    /// asset. What an asset has is asked for only where the set has to be made;
+    /// a set under it that is not there, or that is under itself, is left out,
+    /// and `unresolved` of the set says which.
+    public fn moves(_ asset: AssetReference, for skeleton: Skeleton, content: (AssetReference) -> MoveSetContent?, clip: (AssetReference) -> AnimationClipContent?) throws(MoveSetError) -> MoveSet? {
+        let key = MoveSetCacheKey(asset: asset, skeleton: ObjectIdentity(skeleton))
+        if let set = sets.withLock({ $0[key]?.set(for: skeleton) }) {
+            return set
+        }
+
+        var assets: AssetReference[] = []
+        guard let made = try make(asset, skeleton, content, clip, [], &assets) else {
+            return none
+        }
+
+        return sets.withLock { sets in
+            if let already = sets[key]?.set(for: skeleton) {
+                return already
+            }
+
+            sets = sets.filter { $1.set != none }
+            sets[key] = CachedMoveSet(set: made, skeleton: skeleton, assets: assets)
+            return made
+        }
+    }
+
+    /// Forgets the sets of an asset that was changed, and those laid over it.
+    /// Those being played go on.
+    public fn forget(_ asset: AssetReference) {
+        sets.withLock { sets in
+            sets = sets.filter { !$1.assets.contains(asset) }
+        }
+    }
+
+    fn make(_ asset: AssetReference, _ skeleton: Skeleton, _ content: (AssetReference) -> MoveSetContent?, _ clip: (AssetReference) -> AnimationClipContent?, _ above: AssetReference[], _ assets: inout AssetReference[]) throws(MoveSetError) -> MoveSet? {
+        guard let record = content(asset) else {
+            return none
+        }
+
+        assets.append(asset)
+        var path = above
+        path.append(asset)
+        var bases: MoveSet[] = []
+        var missing: String[] = []
+        for base in record.bases {
+            if !path.contains(base), let under = try make(base, skeleton, content, clip, path, &assets) {
+                bases.append(under)
+                missing.append(contentsOf: under.unresolved[0...])
+            } else {
+                missing.append("\(base.toString())")
+            }
+        }
+
+        return try record.set(over: bases, unresolved: missing) { entry in
+            guard let asset = entry.clip, let content = clip(asset) else {
+                return none
+            }
+
+            return ClipMotion(clips.clip(asset, for: skeleton) { content })
+        }
+    }
+}
+
+@derive(Equatable, Hashable)
+struct MoveSetCacheKey: Sendable {
+    let asset: AssetReference
+    let skeleton: ObjectIdentity
+}
+
+// With no move in it a set does not keep its skeleton, and another may come to
+// be where that was.
+struct CachedMoveSet: Sendable {
+    weak var set: MoveSet?
+    weak var skeleton: Skeleton?
+
+    // It, and those under it.
+    let assets: AssetReference[]
+
+    fn set(for skeleton: Skeleton) -> MoveSet? => self.skeleton === skeleton ? set : none
+}
