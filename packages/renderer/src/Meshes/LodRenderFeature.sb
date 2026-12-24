@@ -1,0 +1,258 @@
+module Rendering.Meshes
+
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+
+/// Draws one of several meshes for an object, a simpler one the smaller it is
+/// on the screen. Each level is an object of its own, and all but one of a
+/// group are hidden, in each view by itself.
+///
+/// A view with no `screenHeightScale`, as a shadow's is, keeps every level it
+/// sees.
+///
+/// With a `crossFadeDuration` two levels are drawn while one gives way to the
+/// other, and a shader that has the push constant `fade` is given how much of
+/// each is there. Leave it 0 where none has.
+///
+/// ```sable
+/// let lods = LodRenderFeature()
+/// let tree = lods.add([0.5, 0.1])
+/// assert(lods.group(tree).levelCount == 3)
+/// ```
+public final class LodRenderFeature: SubRenderFeature, DrawSubFeature {
+    // The first is of no object: one with no group has the number 0.
+    var groups: LodGroup[] = [LodGroup(thresholds: [])]
+    var free: Int[] = []
+    var members: RenderDataColumn<LodMembership>? = none
+
+    // For each group, its level in each view.
+    var levels: LodLevel[] = []
+    var viewCount: Int = 0
+
+    // How high each group is in the view that is looked at, by its finest
+    // level that is seen.
+    var heights: F32[] = []
+    var finest: I32[] = []
+
+    /// How long one level takes to give way to the next, in seconds.
+    public var crossFadeDuration: F32 = 0
+
+    /// How long the last frame took, which moves what fades on.
+    public var deltaTime: F32 = 0
+
+    /// How far past a threshold a level stays, as a part of it, so that an
+    /// object at one does not change with every frame.
+    public var hysteresis: F32 = 0.1
+
+    public init() {
+        super.init("Lod")
+    }
+
+    public override fn initialize(_ system: RenderSystem) {
+        members = system.objects.data[system.objects.data.register(LodMembership())]
+    }
+
+    // ---- Groups ------------------------------------------------------------
+
+    /// Makes a group of levels, one more than there are thresholds, and gives
+    /// its number.
+    public fn add(_ thresholds: F32[]) -> Int {
+        let group = LodGroup(thresholds: thresholds)
+        if let place = free.popLast() {
+            groups[place] = group
+            return place
+        }
+
+        groups.append(group)
+        return groups.count - 1
+    }
+
+    /// Gives a group's number back. Nothing may be in it.
+    public fn release(_ group: Int) {
+        check(group)
+        if free.contains(group) {
+            return
+        }
+
+        groups[group] = LodGroup(thresholds: [])
+        free.append(group)
+        for view in 0..<viewCount where group * viewCount + view < levels.count {
+            levels[group * viewCount + view] = LodLevel()
+        }
+    }
+
+    public fn group(_ number: Int) -> LodGroup => groups[number]
+
+    /// How many there are.
+    public var groupCount: Int => groups.count - 1 - free.count
+
+    /// Makes an object a level of a group, 0 the finest.
+    public fn assign(_ object: RenderObjectId, group: Int, level: Int) {
+        check(group)
+        precondition(level >= 0 && level < groups[group].levelCount, "the group \(group) has \(groups[group].levelCount) levels, and no \(level)")
+        precondition(members != none, "an object is put in a group once the feature is in a renderer")
+        members![object.index] = LodMembership(group: I32(group), level: I32(level))
+    }
+
+    // ---- What was chosen ---------------------------------------------------
+
+    /// The level a group has in a view; none until it was seen there.
+    public fn level(of group: Int, in view: RenderView) -> Int? {
+        let now = state(group, view.index)
+        return now.level < 0 ? none : Int(now.level)
+    }
+
+    /// The level that gives way in a view, while it does.
+    public fn fadingLevel(of group: Int, in view: RenderView) -> Int? {
+        let now = state(group, view.index)
+        return now.from < 0 ? none : Int(now.from)
+    }
+
+    /// How much of a level is there in a view, from 0 to 1. Those of the two
+    /// that are drawn come to 1.
+    public fn fade(of group: Int, level: Int, in view: RenderView) -> F32 {
+        let now = state(group, view.index)
+        if now.from < 0 || crossFadeDuration <= 0 {
+            return 1
+        }
+
+        let part = (now.elapsed / crossFadeDuration).clamped(to: 0...1)
+        return level == Int(now.level) ? part : level == Int(now.from) ? 1 - part : 0
+    }
+
+    public fn place(in variant: Effect) -> PushConstantPlace? => .of("fade", in: variant)
+
+    public fn push(_ object: RenderObjectId, _ context: RenderDrawContext, at place: PushConstantPlace) {
+        // To every object, or one would have what was pushed for the last.
+        let member = members!.values[object.index]
+        let part = context.view.map { member.group > 0 ? fade(of: Int(member.group), level: Int(member.level), in: $0) : 1 }
+        place.push(part ?? 1, context.commands)
+    }
+
+    // ---- A frame -----------------------------------------------------------
+
+    public override fn prepare(_ system: RenderSystem) throws {
+        if viewCount != system.views.count {
+            viewCount = system.views.count
+            levels.removeAll()
+        }
+
+        while levels.count < groups.count * viewCount {
+            levels.append(LodLevel())
+        }
+
+        if groupCount == 0 {
+            return
+        }
+
+        for view in system.views where view.screenHeightScale > 0 {
+            select(system, view)
+        }
+    }
+
+    fn select(_ system: RenderSystem, _ view: RenderView) {
+        heights = F32[](repeating: -1, count: groups.count)
+        finest = I32[](repeating: .max, count: groups.count)
+        // The members that are seen, looked at once for how high they are and
+        // once more to hide those that are not chosen.
+        var seen: Int[] = []
+        let members = members!.values
+        let words = system.visibility.words(of: view.index)
+        for w in 0..<words.count {
+            var rest = words[w]
+            while rest != 0 {
+                let index = (w << 6) + rest.trailingZeroCount
+                rest &= rest &- 1
+                let member = members[index]
+                if member.group <= 0 {
+                    continue
+                }
+
+                seen.append(index)
+                let group = Int(member.group)
+                let height = LodRenderFeature.height(system.objects.all[index].bounds, view)
+                // By the finest, as a simpler mesh may be a little smaller, and
+                // its group would change back at once.
+                if member.level < finest[group] || (member.level == finest[group] && height > heights[group]) {
+                    finest[group] = member.level
+                    heights[group] = height
+                }
+            }
+        }
+
+        for group in 1..<groups.count where heights[group] >= 0 {
+            let slot = group * viewCount + view.index
+            levels[slot] = advance(levels[slot], groups[group], heights[group])
+        }
+
+        for index in seen {
+            let member = members[index]
+            let now = levels[Int(member.group) * viewCount + view.index]
+            if member.level != now.level && member.level != now.from {
+                system.visibility.hide(RenderObjectId(index), in: view.index)
+            }
+        }
+    }
+
+    fn advance(_ now: LodLevel, _ group: LodGroup, _ height: F32) -> LodLevel {
+        let chosen = I32(choose(group, Int(now.level), height))
+        if now.level < 0 {
+            return LodLevel(level: chosen)
+        }
+
+        if chosen != now.level {
+            return LodLevel(level: chosen, from: crossFadeDuration <= 0 ? -1 : now.level)
+        }
+
+        if now.from < 0 {
+            return now
+        }
+
+        let elapsed = now.elapsed + deltaTime.maximum(0)
+        return elapsed >= crossFadeDuration ? LodLevel(level: chosen) : LodLevel(level: chosen, from: now.from, elapsed: elapsed)
+    }
+
+    fn choose(_ group: LodGroup, _ current: Int, _ height: F32) -> Int {
+        let chosen = group.thresholds.firstIndex(where: { height >= $0 }) ?? group.thresholds.count
+        if current < 0 || current == chosen {
+            return chosen
+        }
+
+        // The one between the two, on the side of where it is.
+        let threshold = group.thresholds[current.min(other: chosen)]
+        let margin = threshold * hysteresis
+        return height > threshold - margin && height < threshold + margin ? current : chosen
+    }
+
+    // How much of the screen's height a sphere takes. All of it from within,
+    // and none where it is nowhere.
+    static fn height(_ bounds: BoundingSphere, _ view: RenderView) -> F32 {
+        let distance = bounds.center.distance(to: view.position)
+        let height = distance <= 0 ? .infinity : bounds.radius * view.screenHeightScale / distance
+        return height.isNaN ? 0 : height
+    }
+
+    fn state(_ group: Int, _ view: Int) -> LodLevel {
+        let slot = group * viewCount + view
+        return view >= 0 && view < viewCount && slot >= 0 && slot < levels.count ? levels[slot] : LodLevel()
+    }
+
+    fn check(_ group: Int) {
+        precondition(group > 0 && group < groups.count, "there is no group \(group)")
+    }
+}
+
+// Which level of a group an object is.
+struct LodMembership: Sendable {
+    var group: I32 = 0
+    var level: I32 = 0
+}
+
+// The level a group has in a view, the one that still fades from it, and for
+// how long. None is -1.
+struct LodLevel: Sendable {
+    var level: I32 = -1
+    var from: I32 = -1
+    var elapsed: F32 = 0
+}

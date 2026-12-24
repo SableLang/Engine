@@ -1,0 +1,137 @@
+module Rendering
+
+import Platform.Graphics
+import Sable.Math.Geometry
+import Shaders
+
+/// What every shader reads of the view it draws, bound for the whole view: a
+/// copy on the device for each view and each frame that may be running.
+///
+/// There is one layout, and a shader declares as much of it as it reads, from
+/// the start on: `viewProjection`, `viewPosition`, `view` and
+/// `previousViewProjection`.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Platform.Graphics.Null
+///
+/// let device = NullDevice()
+/// let constants = ViewConstants(device, DescriptorAllocator(device))
+/// assert(constants.count == 0)
+/// ```
+public final class ViewConstants {
+    public static let byteCount: Int = 208
+
+    // Where a shader has each, by its name there.
+    static let places: [String: (offset: Int, kind: ParameterKind)] = [
+        "viewProjection": (offset: 0, kind: .Matrix4x4), "viewPosition": (offset: 64, kind: .Float3), "view": (offset: 80, kind: .Matrix4x4),
+        "previousViewProjection": (offset: 144, kind: .Matrix4x4),
+    ]
+
+    let device: any GraphicsDevice
+    let descriptors: DescriptorAllocator
+
+    // The view is held, so that no later one is taken for it.
+    var blocks: [ObjectIdentity: ViewBlock] = [:]
+
+    // The variants whose layout was looked at.
+    var checked: [VariantIdentity: Bool] = [:]
+
+    public init(_ device: any GraphicsDevice, _ descriptors: DescriptorAllocator) {
+        self.device = device
+        self.descriptors = descriptors
+    }
+
+    deinit {
+        for (_, block) in blocks {
+            block.ring.destroy()
+        }
+    }
+
+    /// How many views have a copy.
+    public var count: Int => blocks.count
+
+    /// Binds a view for a shader, whose pipeline is bound. False for one that
+    /// reads nothing of a view. One that has it laid out otherwise is an
+    /// error.
+    @discardable
+    public fn bind(_ commands: any CommandList, _ view: RenderView, for variant: Effect) throws -> Bool {
+        guard let block = variant.block(in: .PerView) else {
+            return false
+        }
+
+        try check(variant, block)
+        let constants = try constants(of: view, block.binding, block.kind)
+        let set = ResourceSet(variant, .PerView, ResourceParameters(), constants: constants)
+        if !set.isComplete {
+            return false
+        }
+
+        commands.bindDescriptorSet(.PerView, try descriptors.allocate(variant.setLayouts[DescriptorSetSlot.PerView as Int], set.writes[0...]), dynamicOffsets: [])
+        return true
+    }
+
+    /// What was sent last for a view; empty before it was bound.
+    public fn bytes(of view: RenderView) -> U8[:] => blocks[ObjectIdentity(view)]?.bytes[0...] ?? []
+
+    /// How often a view was sent: once for each change.
+    public fn uploadCount(of view: RenderView) -> Int => blocks[ObjectIdentity(view)]?.uploadCount ?? 0
+
+    /// Gives back what a view that is drawn no more has, and says whether it
+    /// had any.
+    @discardable
+    public fn forget(_ view: RenderView) -> Bool {
+        guard let block = blocks[ObjectIdentity(view)] else {
+            return false
+        }
+
+        block.ring.destroy()
+        blocks[ObjectIdentity(view)] = none
+        return true
+    }
+
+    fn constants(of view: RenderView, _ binding: U32, _ kind: DescriptorKind) throws(GraphicsError) -> DescriptorWrite {
+        let id = ObjectIdentity(view)
+        var block = blocks[id] ?? ViewBlock(view: view, ring: UploadRing(device, "View.\(view.name)", .Uniform))
+        var bytes = U8[](repeating: 0, count: ViewConstants.byteCount)
+        view.viewProjection.write(to: &bytes[0...], at: 0)
+        view.position.write(to: &bytes[0...], at: 64)
+        (view.camera?.view ?? .identity).write(to: &bytes[0...], at: 80)
+        view.previousViewProjection.write(to: &bytes[0...], at: 144)
+        if bytes != block.bytes {
+            block.ring.advance()
+            _ = try block.ring.reserve(bytes.count, elementSize: 1)
+            try block.ring.write(bytes[0...], at: 0)
+            block.bytes = bytes
+            block.uploadCount += 1
+            blocks[id] = block
+        }
+
+        return DescriptorWrite(binding: binding, kind: kind, buffer: block.ring.buffer, offset: block.ring.offset, size: bytes.count)
+    }
+
+    fn check(_ variant: Effect, _ block: EffectBlock) throws(EffectError) {
+        if checked[VariantIdentity(variant: variant)] != none {
+            return
+        }
+
+        for member in block.members {
+            let name = member.key.name.split(".").last?.toString() ?? ""
+            let place = ViewConstants.places[name]
+            if place?.offset != member.offset || place?.kind != member.key.kind {
+                let detail = place.map { "it is \($0.kind) at \($0.offset), not \(member.key.kind) at \(member.offset)" } ?? "a view has none"
+                throw .LayoutChanged(block: "the constants of a view", variant: variant.key.description(), detail: "'\(member.key.name)': \(detail)")
+            }
+        }
+
+        checked[VariantIdentity(variant: variant)] = true
+    }
+}
+
+struct ViewBlock {
+    // sable:allow unused_internal
+    let view: RenderView
+    var ring: UploadRing
+    var bytes: U8[] = []
+    var uploadCount: Int = 0
+}

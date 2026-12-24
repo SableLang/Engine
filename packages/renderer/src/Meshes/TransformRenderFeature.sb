@@ -1,0 +1,116 @@
+module Rendering.Meshes
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Sable.Math.Geometry
+import Shaders
+
+/// Says where each object stands: to a shader that takes it as the push
+/// constant `world`, or in one buffer of all objects, which a draw finds with
+/// its first instance (`enableRecords`).
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Sable.Math.Geometry
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let system = RenderSystem()
+/// let transforms = TransformRenderFeature(RenderResources(device, EffectSystem(EffectLoader(device))))
+/// system.add(RootRenderFeature("Boxes")).add(transforms)
+/// let box = system.objects.add(RenderObject(BoundingSphere(.zero, 1), stages: .empty))
+/// transforms.world[box.index] = Matrix4x4(translation: .up)
+/// ```
+public final class TransformRenderFeature: SubRenderFeature, DrawSubFeature {
+    let resources: RenderResources
+    var column: RenderDataColumn<Matrix4x4>? = none
+
+    // The permutation of the shader that reads the records, if it does.
+    var recordKey: PermutationKey<Bool>? = none
+
+    /// Whether the shader `enableRecords` was called for reads the records.
+    public private(set) var usesRecords: Bool = false
+
+    /// Where every object stands, by its index, when that is used.
+    public let records: UploadBuffer<Matrix4x4>
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        records = UploadBuffer(resources.device, "Transform.Records")
+        super.init("Transform")
+    }
+
+    /// Where each object stands, by its index: the identity until it is set.
+    public var world: RenderDataColumn<Matrix4x4> {
+        get {
+            guard let column else {
+                fatalError("an object is placed once the feature is in a renderer")
+            }
+
+            return column
+        }
+    }
+
+    public override fn initialize(_ system: RenderSystem) {
+        column = system.objects.data[system.objects.data.register(Matrix4x4.identity)]
+    }
+
+    /// Has a shader read where an object stands from a buffer of all of them,
+    /// so that draws that differ in nothing else can be one. The key is that
+    /// of the shader's permutation. False on a device that cannot draw so
+    /// many at once: there it is pushed for each draw, as it is for every
+    /// other shader.
+    ///
+    /// The scene is given the buffer as `transforms`, and `transformBase`,
+    /// either way, since the shader has them bound even when it reads neither.
+    @discardable
+    public fn enableRecords(_ key: PermutationKey<Bool>, _ materials: MaterialRenderFeature) -> Bool {
+        recordKey = key
+        usesRecords = resources.device.features.hasDrawIndirectCount
+        materials.setPermutation(key, usesRecords)
+        return usesRecords
+    }
+
+    /// Which of the frame's records is the first object's.
+    public var recordBase: Int => records.offset / MemoryLayout<Matrix4x4>.stride
+
+    // Whether a shader finds an object by its first instance.
+    fn readsRecords(_ variant: Effect) -> Bool {
+        guard usesRecords, let name = recordKey?.name else {
+            return false
+        }
+
+        return variant.key.values.contains(where: { $0.name == name && Bool.of(permutationText: $0.value) == true })
+    }
+
+    public override fn prepare(_ system: RenderSystem) throws {
+        guard let recordKey else {
+            return
+        }
+
+        if usesRecords {
+            records.begin()
+            _ = records.add(world.values[0..<system.objects.count])
+        }
+
+        if records.count == 0 {
+            _ = records.add(.identity)
+        }
+
+        if usesRecords || !records.buffer.isValid {
+            try records.upload()
+        }
+
+        let shader = recordKey.name.splitOnce(".")?.0.toString() ?? recordKey.name
+        resources.scene.resources.set(ParameterKey("\(shader).transforms"), records.buffer)
+        resources.scene.parameters.set(ParameterKey("\(shader).transformBase"), I32(recordBase))
+    }
+
+    public fn place(in variant: Effect) -> PushConstantPlace? => readsRecords(variant) ? none : .of("world", in: variant)
+
+    public fn push(_ object: RenderObjectId, _ context: RenderDrawContext, at place: PushConstantPlace) {
+        place.push(column!.values[object.index], context.commands)
+    }
+}

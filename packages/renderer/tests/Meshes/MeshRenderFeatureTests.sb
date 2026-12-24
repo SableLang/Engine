@@ -1,0 +1,129 @@
+module MeshRenderFeatureTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+import TestMeshes
+
+@test
+fn anIndexedMeshIsAnIndexedDraw() throws {
+    let frame = try MeshFrame()
+    frame.add(Material("Lit"), draw: MeshDraw(vertexBuffer: frame.vertices, indexBuffer: frame.indices, indexFormat: .UInt16, count: 36, firstIndex: 6, vertexOffset: 4))
+    try frame.draw()
+    let draw = commands(frame.device, .DrawIndexed)[0]
+    expect([draw.a, draw.b, draw.c, draw.d, draw.e] == [36, 1, 6, 4, 0])
+    expect(frame.count(.BindVertexBuffer) == 1 && frame.count(.BindIndexBuffer) == 1)
+    expect(frame.meshes.drawCount == 1 && frame.meshes.indexCount == 36)
+}
+
+@test
+fn oneWithNoIndicesIsDrawnWithoutThem() throws {
+    let frame = try MeshFrame()
+    frame.add(Material("Lit"), draw: MeshDraw(vertexBuffer: frame.vertices, count: 3))
+    try frame.draw()
+    expect(frame.count(.Draw) == 1 && frame.count(.DrawIndexed) == 0 && frame.count(.BindIndexBuffer) == 0)
+}
+
+@test
+fn anObjectWithNoMeshOrNoEffectIsNotDrawn() throws {
+    let frame = try MeshFrame()
+    frame.add(Material("Lit"), draw: MeshDraw())
+    frame.add(Material("Unknown"))
+    let bare = frame.system.objects.add(RenderObject(BoundingSphere(Vector3(0, 0, 10), 1), stages: frame.opaque.mask, featureIndex: frame.meshes.index))
+    frame.meshes.draws[bare.index] = MeshDraw(vertexBuffer: frame.vertices, count: 3)
+    try frame.draw()
+    expect(frame.count(.Draw) + frame.count(.DrawIndexed) == 0 && frame.meshes.drawCount == 0)
+    expect(frame.resources.effects.misses.count == 1)
+}
+
+@test
+fn aPlaceholderIsDrawnUntilTheShaderHasCompiled() throws {
+    let frame = try MeshFrame([lit(), effectData("Placeholder")])
+    let effects = frame.resources.effects
+    effects.placeholder = effects.resolve(EffectKey("Placeholder"))!.asPlaceholder()
+    let id = frame.add(Material("Lit"))
+    try frame.draw()
+    expect(frame.count(.DrawIndexed) == 1 && frame.materials.variant(of: id, in: frame.opaque)?.isPlaceholder == true)
+    expect(effects.pump() == 1)
+    try frame.draw()
+    expect(frame.materials.variant(of: id, in: frame.opaque)?.isPlaceholder == false)
+    expect(frame.count(.DrawIndexed) == 1 && frame.binds(.PerMaterial) == 1)
+}
+
+@test
+fn objectsOfOneEffectAreDrawnTogether() throws {
+    let frame = try MeshFrame([lit(), lit("Unlit")])
+    for i in 0..<6 {
+        frame.add(Material(i % 2 == 0 ? "Lit" : "Unlit"), z: 10 + F32(i))
+    }
+
+    try frame.draw()
+    expect(frame.count(.DrawIndexed) == 6 && frame.count(.BindPipeline) == 2 && frame.meshes.pipelineCount == 2)
+    // The buffers are the same for all.
+    expect(frame.count(.BindVertexBuffer) == 1 && frame.count(.BindIndexBuffer) == 1)
+}
+
+@test
+fn meshesOfOneGeometryBufferBindItOnceAndOthersEachTheirOwn() throws {
+    let frame = try MeshFrame()
+    let geometry = try GeometryBuffer(frame.device, vertexStride: 48, vertexCapacity: 256, indexCapacity: 256)
+    for _ in 0..<3 {
+        frame.add(Material("Lit"), draw: geometry.draw(geometry.allocate(vertices: 8, indices: 12)!))
+    }
+
+    try frame.draw()
+    expect(frame.count(.DrawIndexed) == 3 && frame.count(.BindVertexBuffer) == 1 && frame.count(.BindIndexBuffer) == 1)
+    let other = try MeshFrame()
+    for _ in 0..<3 {
+        other.add(Material("Lit"), draw: MeshDraw(
+            vertexBuffer: try other.device.createBuffer(BufferDescription(size: 256, usage: .Vertex)),
+            indexBuffer: try other.device.createBuffer(BufferDescription(size: 256, usage: .Index)), count: 3))
+    }
+
+    try other.draw()
+    expect(other.count(.BindVertexBuffer) == 3 && other.count(.BindIndexBuffer) == 3)
+}
+
+@test
+fn eachLayoutOfVerticesHasItsPipeline() throws {
+    let frame = try MeshFrame()
+    frame.meshes.schemas.append(VertexSchema(stride: 12, [VertexChannel("position", .Float32X3, offset: 0)]))
+    let material = Material("Lit")
+    for layout in [0, 1, 1] {
+        frame.add(material, draw: MeshDraw(vertexBuffer: frame.vertices, count: 3, vertexLayout: layout))
+    }
+
+    try frame.draw()
+    expect(frame.meshes.pipelineCount == 2)
+    try frame.draw()
+    expect(frame.meshes.pipelineCount == 2)
+}
+
+@test
+fn theSceneAndTheViewAreBoundOnceAfterThePipeline() throws {
+    var data = lit()
+    data.bindings.append(EffectBinding(name: "environment", slot: .PerFrame, kind: .SampledTexture, stages: .Fragment))
+    data.bindings.append(EffectBinding(name: "view", slot: .PerView, kind: .UniformBuffer, stages: .Vertex, byteCount: 64))
+    data.values.append(EffectValue(name: "Lit.viewProjection", kind: .Matrix4x4, offset: 0, byteCount: 64, slot: .PerView))
+    let frame = try MeshFrame([data])
+    for _ in 0..<4 {
+        frame.add(Material("Lit"))
+    }
+
+    // The scene lacks what the shader reads, so that it is not drawn.
+    try frame.draw()
+    expect(frame.count(.DrawIndexed) == 0)
+    try frame.draw()
+    expect(frame.meshes.degraded?.contains("environment") == true)
+    frame.resources.scene.resources.set(ParameterKey("Lit.environment"), try frame.texture())
+    try frame.draw()
+    expect(frame.count(.DrawIndexed) == 4 && frame.binds(.PerFrame) == 1 && frame.binds(.PerView) == 1)
+    let order = frame.device.recorder!.all.map { $0.kind }
+    expect(order.firstIndex(of: .BindPipeline)! < order.firstIndex(of: .BindDescriptorSet)!)
+}

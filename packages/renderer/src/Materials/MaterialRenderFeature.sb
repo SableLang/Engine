@@ -1,0 +1,568 @@
+module Rendering.Materials
+
+import Platform.Graphics
+import Rendering
+import Shaders
+
+/// Gives objects their materials: finds the variant of the shader for each,
+/// and writes what it reads. A sub-feature of whatever draws them.
+///
+/// A shader's permutations are to be known here (`register`), or its default
+/// is drawn: what an object asks for (`PermutationSubFeature`), the material
+/// has chosen, or is on for the whole frame (`setPermutation`), a later one
+/// before an earlier.
+///
+/// A material whose shader has not compiled, or lacks something it binds, is
+/// not drawn, and `degraded` says why.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let materials = MaterialRenderFeature(RenderResources(device, EffectSystem(EffectLoader(device))))
+/// let skinned: PermutationKey<Bool> = PermutationKey("Forward.Skinned", default: false)
+/// materials.register(skinned.any)
+/// assert(materials.permutations(of: "Forward") == [skinned.any])
+/// ```
+public final class MaterialRenderFeature: SubRenderFeature {
+    /// The push constant that says which record a shader's material is.
+    public static let recordName: String = "materialIndex"
+
+    let resources: RenderResources
+
+    // The number of an object's material, counted from 1, and that of what it
+    // is drawn with by a stage that has no shader of its own.
+    var assigned: RenderDataColumn<I32>? = none
+    var drawn: RenderDataColumn<I32>? = none
+    var groupKey: RenderDataKey<U32>? = none
+
+    // By stage: how its objects are grouped, where it has a shader.
+    var stageGroupKeys: (RenderDataKey<U32>?)[] = []
+
+    // Those given to an object, and by which number.
+    var materials: MaterialEntry[] = []
+    var numbers: [ObjectIdentity: Int] = [:]
+
+    var registered: [String: AnyParameterKey[]] = [:]
+    let chosen: ParameterCollection = ParameterCollection()
+
+    // What each object may be drawn with, the first being nothing. All are
+    // forgotten when what they are made of changes (`Basis`).
+    var variants: (MaterialVariant?)[] = [none]
+    var numbered: [VariantSlot: I32] = [:]
+
+    // For each variant and then each stage, that of the stage's own shader.
+    var overrides: I32[] = []
+    var groups: [EffectKey: U32] = [:]
+    var records: [U32: MaterialRecords] = [:]
+    var basis: Basis = Basis()
+    var frame: Int = 0
+
+    /// How many materials have a set or a record in this frame, each counted
+    /// once for each way it is drawn.
+    public private(set) var boundCount: Int = 0
+
+    /// Those that have none, and what is missing for them.
+    public private(set) var unbound: String[] = []
+
+    /// Whether anything is drawn worse than it was meant to be, and why.
+    public private(set) var degraded: String? = none
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        super.init("Material")
+    }
+
+    deinit {
+        if let table = resources.textures {
+            for entry in materials {
+                for view in entry.views where view.isValid {
+                    try? table.remove(view)
+                }
+            }
+        }
+    }
+
+    // ---- What a shader can be compiled with -------------------------------
+
+    /// Says that a shader has these permutations: what is before the dot in
+    /// the name of each. One it has not is no part of its variant.
+    public fn register(_ keys: AnyParameterKey...) {
+        for key in keys {
+            precondition(key.isPermutation, "'\(key.name)' is a value, and selects no variant")
+            let shader = MaterialRenderFeature.shader(of: key)
+            var known = registered[shader] ?? []
+            if !known.contains(key) {
+                known.append(key)
+                registered[shader] = known
+                basis = Basis()
+            }
+        }
+    }
+
+    /// Those a shader is known to have, in the order they were given.
+    public fn permutations(of shader: String) -> AnyParameterKey[] => registered[shader] ?? []
+
+    /// Chooses a permutation for everything a shader draws, whatever a
+    /// material says.
+    public fn setPermutation<T: PermutationValue>(_ key: PermutationKey<T>, _ value: T) {
+        register(key.any)
+        chosen.set(key, value)
+    }
+
+    /// Has a shader find its material in one buffer of all of them, by a
+    /// number that is pushed, so that two materials of a shader need nothing
+    /// bound between them. The key is that of the shader's permutation. False
+    /// on a device that cannot index textures, whose materials each have a
+    /// set.
+    @discardable
+    public fn enableRecords(_ key: PermutationKey<Bool>) -> Bool {
+        let can = BindlessTable.isSupported(by: resources.device)
+        setPermutation(key, can)
+        return can
+    }
+
+    // ---- Which object has which -------------------------------------------
+
+    /// Gives an object its material.
+    public fn assign(_ object: RenderObjectId, _ material: Material) {
+        column(assigned)[object.index] = I32(number(of: material))
+    }
+
+    /// How many materials there are. One stays for as long as this does.
+    public var materialCount: Int => materials.count
+
+    /// How many ways there are to draw them.
+    public var variantCount: Int => variants.count - 1
+
+    /// How often constants were sent, a material's own or its record: once
+    /// for each change.
+    public var uploadCount: Int {
+        get {
+            var total = 0
+            for one in variants {
+                total += one?.constants?.uploadCount ?? 0
+            }
+
+            for (_, buffer) in records {
+                total += buffer.uploadCount
+            }
+
+            return total
+        }
+    }
+
+    /// How many textures are given to a shader by an index.
+    public var indexedTextureCount: Int => materials.map { $0.views.count(where: { $0.isValid }) }.reduce(0) { $0 + $1 }
+
+    /// The maps of materials that no texture was given for. They sample the
+    /// table's fallback.
+    public var unresolvedTextureCount: Int => materials.map { entry in
+        entry.material.maps.count(where: { entry.material.textures[$0.name]?.isValid != true })
+    }.reduce(0) { $0 + $1 }
+
+    /// The effect an object is drawn with in a stage.
+    public fn variant(of object: RenderObjectId, in stage: RenderStage) -> Effect? => drawing(object, in: stage)?.compiled
+
+    /// The set an object is drawn with in a stage, for this frame.
+    public fn descriptors(of object: RenderObjectId, in stage: RenderStage) -> DescriptorSetHandle => drawing(object, in: stage)?.descriptors ?? .null
+
+    /// Which record of its shader's an object's material is in a stage.
+    public fn record(of object: RenderObjectId, in stage: RenderStage) -> Int? => drawing(object, in: stage).flatMap { $0.record >= 0 ? $0.record : none }
+
+    /// The constants an object is drawn with in a stage, as they were sent.
+    public fn constants(of object: RenderObjectId, in stage: RenderStage) -> U8[:] {
+        guard let one = drawing(object, in: stage) else {
+            return []
+        }
+
+        if one.record >= 0, let buffer = records[one.group] {
+            return buffer.bytes[one.record * buffer.stride..<(one.record + 1) * buffer.stride]
+        }
+
+        return one.constants?.bytes ?? []
+    }
+
+    /// How a stage's objects are grouped: those of one effect together.
+    public fn sortGroups(in stage: RenderStage) -> RenderDataKey<U32>? {
+        return stage.shaderName != none && stage.index < stageGroupKeys.count ? stageGroupKeys[stage.index] ?? groupKey : groupKey
+    }
+
+    // Which one an object is drawn with, 0 for none.
+    @inline(always)
+    package fn number(of object: RenderObjectId, in stage: RenderStage) -> Int {
+        let own = Int(drawn!.values[object.index])
+        if own == 0 || stage.shaderName == none {
+            return own
+        }
+
+        let slot = own * basis.stages.count + stage.index
+        return slot < overrides.count ? Int(overrides[slot]) : 0
+    }
+
+    package fn drawing(_ number: Int) -> MaterialVariant? => number < variants.count ? variants[number] : none
+
+    fn drawing(_ object: RenderObjectId, in stage: RenderStage) -> MaterialVariant? => drawing(number(of: object, in: stage))
+
+    // ---- A frame ----------------------------------------------------------
+
+    public override fn initialize(_ system: RenderSystem) {
+        assigned = system.objects.data[system.objects.data.register(0 as I32)]
+        drawn = system.objects.data[system.objects.data.register(0 as I32)]
+        groupKey = system.objects.data.register(U32.max)
+    }
+
+    public override fn prepare(_ system: RenderSystem) throws {
+        guard let parent else {
+            return
+        }
+
+        frame += 1
+        let contributors = parent.subFeatures.compactMap { $0 as? any PermutationSubFeature }
+        settle(system, contributors)
+        try indexTextures()
+        for one in variants {
+            if let one, one.compiled?.isPlaceholder != false {
+                let found = resources.effects.resolve(one.key)
+                if found !== one.compiled {
+                    one.compiled = found
+                }
+            }
+        }
+
+        choose(system, contributors, parent.index)
+        try bind()
+        parent.degraded = degraded
+    }
+
+    // Forgets what was chosen when it would be chosen otherwise now.
+    fn settle(_ system: RenderSystem, _ contributors: (any PermutationSubFeature)[]) {
+        var now = Basis(stages: system.stages.map { StageShader($0) }, permutations: contributors.flatMap { $0.permutations }, chosen: chosen.permutationVersion)
+        for entry in materials {
+            now.materials += entry.material.parameters.permutationVersion
+        }
+
+        // Read before the message, which cannot: Rikarin/Sable#1768, #60.
+        let owner = parent?.name ?? name
+        precondition(now.permutations.count <= 32, "\(owner) is compiled for \(now.permutations.count) things, and 32 is the most")
+        while stageGroupKeys.count < system.stages.count {
+            stageGroupKeys.append(none)
+        }
+
+        for stage in system.stages where stage.shaderName != none && stageGroupKeys[stage.index] == none {
+            stageGroupKeys[stage.index] = system.objects.data.register(U32.max)
+        }
+
+        if now != basis {
+            basis = now
+            variants = [none]
+            numbered.removeAll()
+            overrides.removeAll()
+            groups.removeAll()
+            records.removeAll()
+        }
+    }
+
+    // Each object that is seen, by its material and by each stage it is in.
+    fn choose(_ system: RenderSystem, _ contributors: (any PermutationSubFeature)[], _ feature: Int) {
+        let widths = contributors.map { U32($0.permutations.count) }
+        let imposing = system.stages.filter { $0.shaderName != none }
+        let columns = imposing.map { system.objects.data[stageGroupKeys[$0.index]!] }
+        let assigned = column(assigned)
+        let drawn = column(drawn)
+        let groups = system.objects.data[groupKey!]
+        let all = system.objects.all
+        let seen = system.views.map { system.visibility.words(of: $0.index) }
+        for w in 0..<(all.count + 63) >> 6 {
+            var rest: U64 = 0
+            for words in seen where w < words.count {
+                rest |= words[w]
+            }
+
+            while rest != 0 {
+                let index = (w << 6) + rest.trailingZeroCount
+                rest &= rest &- 1
+                if all[index].featureIndex != feature {
+                    continue
+                }
+
+                let material = assigned.values[index]
+                if material == 0 {
+                    drawn[index] = 0
+                    groups[index] = .max
+                    continue
+                }
+
+                let object = RenderObjectId(index)
+                var flags: U32 = 0
+                var shift: U32 = 0
+                for (i, one) in contributors.enumerated() {
+                    flags |= one.flags(of: object) << shift
+                    shift += widths[i]
+                }
+
+                let own = use(VariantSlot(material: material, flags: flags, stage: -1), none)
+                drawn[index] = own
+                groups[index] = variants[Int(own)]!.group
+                for (i, stage) in imposing.enumerated() where all[index].stages.contains(stage.index) {
+                    let slot = Int(own) * basis.stages.count + stage.index
+                    while overrides.count <= slot {
+                        overrides.append(0)
+                    }
+
+                    if overrides[slot] == 0 {
+                        overrides[slot] = use(VariantSlot(material: material, flags: flags, stage: I32(stage.index)), stage)
+                    }
+
+                    let one = variants[Int(overrides[slot])]!
+                    one.frame = frame
+                    columns[i][index] = one.group
+                }
+            }
+        }
+    }
+
+    fn use(_ slot: VariantSlot, _ stage: RenderStage?) -> I32 {
+        if let found = numbered[slot] {
+            variants[Int(found)]!.frame = frame
+            return found
+        }
+
+        let material = materials[Int(slot.material) - 1].material
+        let shader = stage?.shaderName ?? material.shaderName
+        let composes = stage.map { $0.composesMaterials } ?? true
+        let composition = composes ? material.composition : stage!.composition.count > 0 ? stage!.composition : MaterialCompiler.passComposition
+        let key = EffectKey(shader, choices(shader, material, slot.flags, composes), using: keys(shader, material, composes)[0...], composition: composition)
+        let group = groups[key] ?? U32(groups.count)
+        groups[key] = group
+        let made = MaterialVariant(key, material, stage, group: group)
+        made.compiled = resources.effects.resolve(key)
+        made.frame = frame
+        variants.append(made)
+        numbered[slot] = I32(variants.count - 1)
+        return I32(variants.count - 1)
+    }
+
+    // The permutations of a shader for a material: those it is known to have,
+    // and those the material was compiled with.
+    fn keys(_ shader: String, _ material: Material, _ composes: Bool) -> AnyParameterKey[] {
+        var found = permutations(of: shader)
+        for (key, _) in material.parameters.permutations {
+            if let own = translated(key, shader, material, composes), !found.contains(own) {
+                found.append(own)
+            }
+        }
+
+        return found
+    }
+
+    fn choices(_ shader: String, _ material: Material, _ flags: U32, _ composes: Bool) -> ParameterCollection {
+        let values = ParameterCollection()
+        for (key, _) in material.parameters.permutations {
+            if let own = translated(key, shader, material, composes) {
+                MaterialRenderFeature.copy(key, material.parameters, as: own, values)
+            }
+        }
+
+        let known = permutations(of: shader)
+        for (bit, name) in basis.permutations.enumerated() {
+            if known.contains(where: { $0.name == "\(shader).\(name)" }) {
+                values.set(PermutationKey("\(shader).\(name)", default: false), (flags >> U32(bit) & 1) != 0)
+            }
+        }
+
+        values.apply(chosen)
+        return values
+    }
+
+    // A material's permutation as the shader has it, which may be another
+    // than the material was compiled for.
+    fn translated(_ key: AnyParameterKey, _ shader: String, _ material: Material, _ composes: Bool) -> AnyParameterKey? {
+        let owner = MaterialRenderFeature.shader(of: key)
+        if owner == shader {
+            return key
+        }
+
+        return owner == material.shaderName && composes ? MaterialRenderFeature.renamed(key, shader) : none
+    }
+
+    // ---- What they read ---------------------------------------------------
+
+    fn bind() throws {
+        boundCount = 0
+        unbound = []
+        var untabled: String[] = []
+        let used = variants.compactMap { $0?.frame == frame ? $0 : none }
+        for one in used {
+            one.isDrawable = false
+            guard let variant = one.compiled, let block = one.recordBlock else {
+                continue
+            }
+
+            // Compiled again, it may have more in it.
+            if records[one.group]?.stride != block.byteCount {
+                records[one.group] = MaterialRecords(resources.device, stride: block.byteCount, "\(variant.key.shaderName).Records")
+            }
+
+            let buffer = records[one.group]!
+            one.record = buffer.index(of: one)
+            if let bytes = one.changedRecord() {
+                buffer.write(one.record, bytes)
+            }
+        }
+
+        for one in used {
+            guard let variant = one.compiled else {
+                continue
+            }
+
+            if one.indexesTextures && resources.textures == none && !untabled.contains(one.key.shaderName) {
+                untabled.append(one.key.shaderName)
+            }
+
+            one.written = .null
+            one.isDrawable = (!one.indexesTextures || resources.textures != none) && (!one.hasSet || one.material.descriptors.isValid)
+            if !one.hasSet {
+                continue
+            }
+
+            let set = one.fill(constants: try constants(of: one, variant))
+            if !set.isComplete {
+                if !one.material.descriptors.isValid {
+                    let place = one.stage.map { " in the stage '\($0.name)'" } ?? ""
+                    unbound.append("'\(one.key.shaderName)'\(place) is given no \(set.missing.joined(separator: ", "))")
+                }
+
+                continue
+            }
+
+            one.written = try resources.descriptors.allocate(variant.setLayouts[DescriptorSetSlot.PerMaterial as Int], set.writes[0...])
+            one.isDrawable = !one.indexesTextures || resources.textures != none
+            boundCount += 1
+        }
+
+        var reasons = unbound
+        reasons.append(contentsOf: untabled.map { "'\($0)' indexes its textures, and there is no table of them" })
+        // As the last frame found it, since a scene is bound when it is drawn.
+        for (shader, names) in resources.scene.missing where used.contains(where: { $0.key.shaderName == shader }) {
+            reasons.append("the scene has no \(names.joined(separator: ", ")) for '\(shader)'")
+        }
+
+        degraded = reasons.isEmpty ? none : "Not drawn: \(reasons.joined(separator: "; "))."
+    }
+
+    fn constants(of one: MaterialVariant, _ variant: Effect) throws(GraphicsError) -> DescriptorWrite? {
+        if let block = one.recordBlock {
+            return try records[one.group]!.upload(binding: block.binding)
+        }
+
+        if variant.block(in: .PerMaterial) == none {
+            return none
+        }
+
+        let constants = one.constants ?? EffectConstants(resources.device, "\(one.key.shaderName).Material")
+        one.constants = constants
+        return try constants.update(variant, in: .PerMaterial, one.material.parameters, fallback: one.stage?.parameters, writtenFor: one.writtenFor)
+    }
+
+    // Puts each texture in the table and its index in the material.
+    fn indexTextures() throws(GraphicsError) {
+        guard let table = resources.textures else {
+            return
+        }
+
+        for number in 0..<materials.count where materials[number].version != materials[number].material.texturesVersion {
+            let material = materials[number].material
+            for (i, map) in material.maps.enumerated() {
+                let view = material.textures[map.name] ?? .null
+                let held = materials[number].views[i]
+                if view == held {
+                    continue
+                }
+
+                // The first of the table is what is drawn with no texture.
+                material.parameters.set(map.index, view.isValid ? try table.add(view) : 0)
+                materials[number].views[i] = view
+                if held.isValid {
+                    try table.remove(held)
+                }
+            }
+
+            materials[number].version = material.texturesVersion
+        }
+    }
+
+    fn number(of material: Material) -> Int {
+        if let number = numbers[ObjectIdentity(material)] {
+            return number
+        }
+
+        materials.append(MaterialEntry(material: material, views: TextureViewHandle[](repeating: .null, count: material.maps.count)))
+        numbers[ObjectIdentity(material)] = materials.count
+        return materials.count
+    }
+
+    fn column<T>(_ found: RenderDataColumn<T>?) -> RenderDataColumn<T> {
+        guard let found else {
+            fatalError("a material is given to an object once the feature is in a renderer")
+        }
+
+        return found
+    }
+
+    static fn shader(of key: AnyParameterKey) -> String => key.name.splitOnce(".")?.0.toString() ?? key.name
+
+    static fn renamed(_ key: AnyParameterKey, _ shader: String) -> AnyParameterKey {
+        let name = "\(shader).\(key.name.splitOnce(".")?.1.toString() ?? key.name)"
+        return match key.kind {
+            case .Int  => PermutationKey(name, default: PermutationKey<I32>(key.name, default: 0).defaultValue).any
+            case .UInt => PermutationKey(name, default: PermutationKey<U32>(key.name, default: 0).defaultValue).any
+            case _     => PermutationKey(name, default: PermutationKey(key.name, default: false).defaultValue).any
+        }
+    }
+
+    static fn copy(_ key: AnyParameterKey, _ from: ParameterCollection, as own: AnyParameterKey, _ into: ParameterCollection) {
+        match key.kind {
+            case .Int  => into.set(PermutationKey<I32>(own.name, default: 0), from.get(PermutationKey<I32>(key.name, default: 0)))
+            case .UInt => into.set(PermutationKey<U32>(own.name, default: 0), from.get(PermutationKey<U32>(key.name, default: 0)))
+            case _     => into.set(PermutationKey(own.name, default: false), from.get(PermutationKey(key.name, default: false)))
+        }
+    }
+}
+
+// A material, and what of its textures is in the table: a view for each map.
+struct MaterialEntry {
+    let material: Material
+    var views: TextureViewHandle[]
+    var version: Int = 0
+}
+
+@derive(Equatable, Hashable)
+struct VariantSlot {
+    let material: I32
+    let flags: U32
+    let stage: I32
+}
+
+@derive(Equatable)
+struct StageShader {
+    let name: String?
+    let composition: ShaderComposition
+    let composesMaterials: Bool
+
+    init(_ stage: RenderStage) {
+        name = stage.shaderName
+        composition = stage.composition
+        composesMaterials = stage.composesMaterials
+    }
+}
+
+// All that decides which effect an object is drawn with, but itself.
+@derive(Equatable)
+struct Basis {
+    var stages: StageShader[] = []
+    var permutations: String[] = []
+    var chosen: Int = -1
+    var materials: Int = 0
+}

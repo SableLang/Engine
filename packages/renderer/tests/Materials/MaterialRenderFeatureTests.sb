@@ -1,0 +1,383 @@
+module MaterialRenderFeatureTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+import TestMeshes
+
+let tint: ParameterKey<Vector3> = ParameterKey("Lit.tint")
+let albedo: ParameterKey<TextureViewHandle> = ParameterKey("Lit.albedo")
+let useRecords: PermutationKey<Bool> = PermutationKey("Lit.UseMaterialRecords", default: false)
+let albedoIndex: ParameterKey<U32> = ParameterKey("Lit.albedoIndex")
+let normalIndex: ParameterKey<U32> = ParameterKey("Lit.normalIndex")
+
+fn coloured(_ red: F32) -> Material {
+    let made = Material("Lit")
+    made.parameters.set(tint, Vector3(red, 0, 0))
+    return made
+}
+
+fn red(_ frame: MeshFrame, _ object: RenderObjectId) -> F32 => .read(from: frame.materials.constants(of: object, in: frame.opaque), at: 0)
+
+fn withoutBindless() -> GraphicsDeviceFeatures {
+    var features = NullDevice.everything
+    features.hasBindless = false
+    features.maxBindlessDescriptors = 0
+    features.maxDescriptorSets = 4
+    return features
+}
+
+// ---- Its own set ----------------------------------------------------------
+
+fn textures(_ frame: MeshFrame, _ texture: TextureViewHandle? = none, _ shader: String = "Lit", _ name: String = "albedo") throws -> Material {
+    let made = Material(shader)
+    made.resources.set(ParameterKey("\(shader).\(name)"), try texture ?? frame.texture())
+    made.resources.set(ParameterKey("\(shader).\(name)Sampler"), try frame.device.createSampler(SamplerDescription()))
+    return made
+}
+
+@test
+fn aMaterialBindsItsOwnTextures() throws {
+    let frame = try MeshFrame([textured("Lit")])
+    let id = frame.add(try textures(frame))
+    try frame.draw()
+    expect(frame.materials.boundCount == 1)
+    expect(frame.materials.descriptors(of: id, in: frame.opaque).isValid)
+    expect(frame.binds(.PerMaterial) == 1 && frame.count(.DrawIndexed) == 1)
+}
+
+@test
+fn objectsOfAMaterialShareASet() throws {
+    let frame = try MeshFrame([textured("Lit")])
+    let material = try textures(frame)
+    for _ in 0..<6 {
+        frame.add(material)
+    }
+
+    try frame.draw()
+    expect(frame.materials.boundCount == 1 && frame.resources.descriptors.writeCount == 1)
+    expect(frame.binds(.PerMaterial) == 1 && frame.count(.DrawIndexed) == 6)
+}
+
+@test
+fn aMaterialThatDidNotChangeIsNotSentAgain() throws {
+    let frame = try MeshFrame()
+    let material = coloured(1)
+    let id = frame.add(material)
+    for _ in 0..<4 {
+        try frame.draw()
+    }
+
+    expect(frame.materials.uploadCount == 1 && red(frame, id) == 1)
+    material.parameters.set(tint, Vector3(0.5, 0, 0))
+    try frame.draw()
+    expect(frame.materials.uploadCount == 2 && red(frame, id) == 0.5)
+}
+
+@test
+fn anotherTextureIsAnotherSet() throws {
+    let frame = try MeshFrame([textured("Lit")])
+    let material = try textures(frame)
+    let id = frame.add(material)
+    try frame.draw()
+    let before = frame.materials.descriptors(of: id, in: frame.opaque)
+    material.resources.set(albedo, try frame.texture())
+    try frame.draw()
+    expect(frame.materials.descriptors(of: id, in: frame.opaque) != before)
+}
+
+@test
+fn oneThatLacksATextureIsNotDrawnAndSaysSo() throws {
+    let frame = try MeshFrame([textured("Lit")])
+    let id = frame.add(Material("Lit"))
+    try frame.draw()
+    expect(frame.materials.boundCount == 0 && !frame.materials.descriptors(of: id, in: frame.opaque).isValid)
+    expect(frame.binds(.PerMaterial) == 0 && frame.count(.DrawIndexed) == 0)
+    expect(frame.materials.unbound == ["'Lit' is given no albedo, albedoSampler"])
+    expect(frame.meshes.degraded?.contains("albedo") == true)
+}
+
+@test
+fn aSetTheProgramWroteIsBoundWhereNoneCanBe() throws {
+    let frame = try MeshFrame([textured("Lit")])
+    let material = Material("Lit")
+    let id = frame.add(material)
+    try frame.prepare()
+    let layout = frame.materials.variant(of: id, in: frame.opaque)!.setLayouts[DescriptorSetSlot.PerMaterial as Int]
+    material.descriptors = try frame.device.createDescriptorSet(layout, name: "by hand")
+    try frame.draw()
+    expect(frame.materials.descriptors(of: id, in: frame.opaque) == material.descriptors)
+    expect(frame.binds(.PerMaterial) == 1 && frame.count(.DrawIndexed) == 1 && frame.meshes.degraded == none)
+}
+
+// ---- A stage with a shader of its own -------------------------------------
+
+fn caster(_ frame: MeshFrame, _ name: String, _ texture: TextureViewHandle?, _ sampler: SamplerHandle) -> RenderStage {
+    let stage = frame.system.add(RenderStage(name))
+    stage.shaderName = "ShadowCaster"
+    if let texture {
+        stage.resources.set(ParameterKey("ShadowCaster.opacityMap"), texture)
+        stage.resources.set(ParameterKey("ShadowCaster.opacityMapSampler"), sampler)
+    }
+
+    frame.view.stages = frame.view.stages | stage.mask
+    return stage
+}
+
+@test
+fn aStagesShaderIsFilledFromTheStage() throws {
+    let frame = try MeshFrame([textured("Lit"), textured("ShadowCaster", "opacityMap")])
+    let sampler = try frame.device.createSampler(SamplerDescription())
+    let (first, second) = (try frame.texture(), try frame.texture())
+    let movers = caster(frame, "Movers", first, sampler)
+    let statics = caster(frame, "Statics", second, sampler)
+    let alike = caster(frame, "Alike", first, sampler)
+    let empty = caster(frame, "Empty", none, sampler)
+    let id = frame.add(try textures(frame), stages: [frame.opaque, movers, statics, alike, empty])
+    try frame.draw(statics)
+    let set = { (stage: RenderStage) in frame.materials.descriptors(of: id, in: stage) }
+    expect(set(movers).isValid && set(statics).isValid && set(movers) != set(statics))
+    expect(set(alike) == set(movers))
+    expect(frame.materials.variant(of: id, in: statics)?.key.shaderName == "ShadowCaster")
+    // Those that no one filled are named.
+    expect(frame.materials.variant(of: id, in: empty) != none && !set(empty).isValid)
+    expect(frame.materials.unbound == ["'ShadowCaster' in the stage 'Empty' is given no opacityMap, opacityMapSampler"])
+    expect(frame.count(.DrawIndexed) == 1)
+    try frame.draw(empty)
+    expect(frame.count(.DrawIndexed) == 0)
+}
+
+@test
+fn aStageWhoseShaderReadsNoMaterialIsBoundNone() throws {
+    let frame = try MeshFrame([textured("Lit"), effectData("DepthOnly")])
+    let prepass = frame.system.add(RenderStage("Prepass"))
+    prepass.shaderName = "DepthOnly"
+    frame.view.stages = frame.opaque.mask | prepass.mask
+    let id = frame.add(try textures(frame), stages: [frame.opaque, prepass])
+    try frame.draw(prepass)
+    expect(!frame.materials.descriptors(of: id, in: prepass).isValid)
+    expect(frame.materials.descriptors(of: id, in: frame.opaque).isValid)
+    expect(frame.binds(.PerMaterial) == 0 && frame.count(.DrawIndexed) == 1)
+}
+
+@test
+fn aStageThatComposesMaterialsReadsTheirValues() throws {
+    let frame = try MeshFrame([lit(), lit("GBuffer")])
+    let planes = frame.system.add(RenderStage("GBuffer"))
+    planes.shaderName = "GBuffer"
+    planes.composesMaterials = true
+    frame.view.stages = planes.mask
+    let made = Material("Lit", ShaderComposition([NamedValue("surface", "Brick")]))
+    made.parameters.set(tint, Vector3(0.25, 0, 0))
+    made.parameters.set(PermutationKey("Lit.Rough", default: false), true)
+    _ = ParameterKey<Vector3>("GBuffer.tint")
+    let id = frame.add(made, stages: [planes])
+    try frame.draw(planes)
+    let key = frame.materials.variant(of: id, in: planes)!.key
+    expect(key.composition["surface"] == "Brick" && key.description().contains("GBuffer.Rough=true"))
+    expect(F32.read(from: frame.materials.constants(of: id, in: planes), at: 0) == 0.25)
+    // Another shader for the stage is drawn with from the next frame on.
+    planes.shaderName = "Lit"
+    try frame.draw(planes)
+    expect(frame.materials.variant(of: id, in: planes)?.key.shaderName == "Lit")
+}
+
+// ---- Records --------------------------------------------------------------
+
+fn withRecords(_ features: GraphicsDeviceFeatures? = none) throws -> MeshFrame {
+    let frame = try MeshFrame([recorded()], features: features)
+    try frame.resources.indexTextures(fallback: try frame.texture())
+    frame.materials.enableRecords(useRecords)
+    return frame
+}
+
+@test
+fn twoMaterialsOfAShaderShareABufferAndAreBoundOnce() throws {
+    let frame = try withRecords()
+    let a = frame.add(coloured(1))
+    let b = frame.add(coloured(0.5))
+    try frame.draw()
+    let (first, second) = (frame.materials.record(of: a, in: frame.opaque)!, frame.materials.record(of: b, in: frame.opaque)!)
+    expect(first != second && red(frame, a) == 1 && red(frame, b) == 0.5)
+    expect(frame.materials.descriptors(of: a, in: frame.opaque).isValid)
+    expect(frame.materials.descriptors(of: a, in: frame.opaque) == frame.materials.descriptors(of: b, in: frame.opaque))
+    expect(frame.binds(.PerMaterial) == 1 && frame.binds(.Bindless) == 1)
+    expect(frame.pushed(at: 64).sorted() == [0, 1])
+    expect(frame.asked == ["Lit[Lit.UseMaterialRecords=true]"])
+}
+
+@test
+fn withASetEachTheyAreBoundTwice() throws {
+    let frame = try MeshFrame()
+    let id = frame.add(coloured(1))
+    frame.add(coloured(0.5))
+    try frame.draw()
+    expect(frame.binds(.PerMaterial) == 2 && frame.materials.record(of: id, in: frame.opaque) == none)
+}
+
+@test
+fn aRecordIsSentOnlyWhenItChanged() throws {
+    let frame = try withRecords()
+    let material = coloured(1)
+    let a = frame.add(material)
+    let b = frame.add(coloured(0.5))
+    for _ in 0..<20 {
+        try frame.draw()
+    }
+
+    expect(frame.materials.uploadCount == 1)
+    material.parameters.set(tint, Vector3(0.25, 0, 0))
+    try frame.draw()
+    expect(frame.materials.uploadCount == 2 && red(frame, a) == 0.25 && red(frame, b) == 0.5)
+}
+
+@test
+fn objectsOfAMaterialAreToldItsRecordOnce() throws {
+    let frame = try withRecords()
+    let material = coloured(1)
+    frame.add(material)
+    frame.add(material)
+    try frame.draw()
+    expect(frame.pushed(at: 64) == [0] && frame.count(.DrawIndexed) == 2)
+}
+
+@test
+fn aDeviceWithoutBindlessGivesEachMaterialASet() throws {
+    // The shader is compiled without them there, as the permutation says.
+    let frame = try MeshFrame([lit()], features: withoutBindless())
+    expect(!(try frame.resources.indexTextures(fallback: try frame.texture())) && frame.resources.textures == none)
+    expect(!frame.materials.enableRecords(useRecords))
+    let claiming = coloured(1)
+    claiming.parameters.set(useRecords, true)
+    let id = frame.add(claiming)
+    try frame.draw()
+    expect(frame.asked == ["Lit[Lit.UseMaterialRecords=false]"])
+    expect(frame.binds(.PerMaterial) == 1 && frame.count(.DrawIndexed) == 1 && red(frame, id) == 1)
+}
+
+// ---- Textures by an index -------------------------------------------------
+
+fn mapped() -> Material => Material("Lit", maps: [MaterialMap(name: "albedo", index: albedoIndex), MaterialMap(name: "normal", index: normalIndex)])
+
+@test
+fn aTextureBecomesANumberTheShaderReads() throws {
+    let frame = try withRecords()
+    let table = frame.resources.textures!
+    let material = mapped()
+    let (colour, normal) = (try frame.texture(), try frame.texture())
+    material.textures = ["albedo": colour, "normal": normal]
+    let bare = mapped()
+    let id = frame.add(material)
+    frame.add(bare)
+    try frame.draw()
+    let (first, second) = (require(table.index(of: colour), "a slot"), require(table.index(of: normal), "a slot"))
+    expect(first != second && first != 0 && second != 0)
+    expect(material.parameters.get(albedoIndex) == first && material.parameters.get(normalIndex) == second)
+    expect(U32.read(from: frame.materials.constants(of: id, in: frame.opaque), at: 16) == first)
+    // One without a texture has the fallback, and is counted.
+    expect(bare.parameters.get(albedoIndex) == 0)
+    expect(frame.materials.indexedTextureCount == 2 && frame.materials.unresolvedTextureCount == 2)
+}
+
+@test
+fn aSettledMaterialCostsTheTableNothing() throws {
+    let frame = try withRecords()
+    let table = frame.resources.textures!
+    let shared = try frame.texture()
+    let (first, second) = (mapped(), mapped())
+    first.textures["albedo"] = shared
+    second.textures["albedo"] = shared
+    frame.add(first)
+    frame.add(second)
+    try frame.draw()
+    let (writes, uploads) = (table.writeCount, frame.materials.uploadCount)
+    for _ in 0..<10 {
+        try frame.draw()
+    }
+
+    expect(table.writeCount == writes && frame.materials.uploadCount == uploads)
+    // The fallback and one more.
+    expect(table.count == 2 && first.parameters.get(albedoIndex) == second.parameters.get(albedoIndex))
+}
+
+@test
+fn anotherTextureGivesTheSlotBack() throws {
+    let frame = try withRecords()
+    let table = frame.resources.textures!
+    let material = mapped()
+    let (old, new) = (try frame.texture(), try frame.texture())
+    material.textures["albedo"] = old
+    frame.add(material)
+    try frame.draw()
+    let before = material.parameters.get(albedoIndex)
+    material.textures["albedo"] = new
+    try frame.draw()
+    expect(material.parameters.get(albedoIndex) != before && table.index(of: old) == none && table.index(of: new) != none)
+    material.textures["albedo"] = none
+    try frame.draw()
+    expect(material.parameters.get(albedoIndex) == 0 && table.count == 1)
+}
+
+@test
+fn theFeatureGivesItsSlotsBack() throws {
+    let device = NullDevice()
+    let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+    let fallback = try device.createTextureView(try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled)))
+    let texture = try device.createTextureView(try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled)))
+    try resources.indexTextures(fallback: fallback)
+    try indexOne(resources, texture)
+    expect(resources.textures!.count == 1)
+}
+
+fn indexOne(_ resources: RenderResources, _ texture: TextureViewHandle) throws {
+    let system = RenderSystem()
+    let root = system.add(RootRenderFeature("Any"))
+    let materials = MaterialRenderFeature(resources)
+    root.add(materials)
+    let material = mapped()
+    material.textures["albedo"] = texture
+    materials.assign(system.objects.add(RenderObject(BoundingSphere(.zero, 1), stages: .empty)), material)
+    try system.draw()
+    expect(resources.textures!.count == 2 && materials.materialCount == 1)
+}
+
+@test
+fn whatIndexesTexturesIsNotDrawnWithoutATable() throws {
+    let frame = try MeshFrame([recorded()])
+    frame.add(coloured(1))
+    try frame.draw()
+    expect(frame.count(.DrawIndexed) == 0 && frame.binds(.Bindless) == 0)
+    expect(frame.meshes.degraded?.contains("'Lit' indexes its textures") == true)
+    try frame.resources.indexTextures(fallback: try frame.texture())
+    try frame.draw()
+    expect(frame.count(.DrawIndexed) == 1 && frame.binds(.Bindless) == 1 && frame.meshes.degraded == none)
+}
+
+// ---- Permutations ---------------------------------------------------------
+
+@test
+fn aShaderIsKnownByWhatItsPermutationsAreCalled() throws {
+    let frame = try MeshFrame()
+    let (shadows, layers): (PermutationKey<Bool>, PermutationKey<Bool>) = (PermutationKey("Lit.Shadows", default: false), PermutationKey("Lit.Layers", default: false))
+    frame.materials.register(shadows.any, layers.any, shadows.any)
+    expect(frame.materials.permutations(of: "Lit") == [shadows.any, layers.any])
+    expect(frame.materials.permutations(of: "Other").isEmpty)
+}
+
+@test
+fn whatIsRegisteredLaterIsAskedForFromThenOn() throws {
+    let frame = try MeshFrame()
+    frame.add(coloured(1))
+    try frame.draw()
+    frame.materials.setPermutation(PermutationKey("Lit.Fog", default: false), true)
+    try frame.draw()
+    expect(Set(frame.asked).sorted() == ["Lit", "Lit[Lit.Fog=true]"])
+    expect(frame.materials.variantCount == 1)
+}

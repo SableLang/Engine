@@ -1,0 +1,90 @@
+module Rendering
+
+import Platform.Graphics
+
+// What waits to be copied to memory that only the device writes: the host
+// writes it here, and the next `record` copies it.
+//
+// There is a region for each frame that may be running, and `record` goes on
+// to the next. So it is called at most once a frame, or what the device still
+// copies from would be written over.
+package struct StagedCopies {
+    static const least = 64 << 10
+
+    let device: any GraphicsDevice
+    let name: String
+    var regions: (buffer: BufferHandle, capacity: Int)[]
+    var slot: Int = 0
+    var pending: (source: Int, target: BufferHandle, offset: Int, size: Int)[] = []
+
+    // How much of this frame's region is written.
+    package private(set) var used: Int = 0
+
+    package init(_ device: any GraphicsDevice, _ name: String) {
+        self.device = device
+        self.name = name
+        regions = (0..<device.framesInFlight.max(other: 1)).map { _ in (buffer: .null, capacity: 0) }
+    }
+
+    package var capacity: Int => regions[slot].capacity
+
+    // Whether so much more can be written before the next `record`. One with
+    // nothing in it grows to whatever it needs.
+    package fn canStage(_ bytes: Int) -> Bool => used == 0 || used + bytes <= capacity
+
+    // Makes room for so many bytes in all, or says that it cannot, as what is
+    // staged is already elsewhere.
+    package mutating fn reserve(_ bytes: Int) throws(GraphicsError) -> Bool {
+        if bytes <= capacity {
+            return true
+        }
+
+        if used > 0 {
+            return false
+        }
+
+        let grown = bytes.max(other: capacity * 2).max(other: StagedCopies.least)
+        let made = try device.createBuffer(BufferDescription(size: grown, usage: .CopySource, access: .HostUpload, name: "\(name).Staging"))
+        if regions[slot].buffer.isValid {
+            device.destroy(regions[slot].buffer)
+        }
+
+        regions[slot] = (buffer: made, capacity: grown)
+        return true
+    }
+
+    // Whether there was room for it.
+    package mutating fn write(_ bytes: U8[:], to target: BufferHandle, at offset: Int) throws(GraphicsError) -> Bool {
+        if !(try reserve(used + bytes.count)) {
+            return false
+        }
+
+        try device.write(regions[slot].buffer, offset: used, bytes)
+        pending.append((source: used, target: target, offset: offset, size: bytes.count))
+        used += bytes.count
+        return true
+    }
+
+    // Records the copies, and how many. What they are copied to is to be in
+    // the state for it.
+    package mutating fn record(_ commands: any CommandList) -> Int {
+        let count = pending.count
+        for copy in pending {
+            commands.copyBuffer(regions[slot].buffer, sourceOffset: copy.source, to: copy.target, destinationOffset: copy.offset, size: copy.size)
+        }
+
+        if count > 0 {
+            pending.removeAll(keepingCapacity: true)
+            used = 0
+            slot = (slot + 1) % regions.count
+        }
+
+        return count
+    }
+
+    package fn destroy() {
+        for place in regions where place.buffer.isValid {
+            device.destroy(place.buffer)
+        }
+    }
+}

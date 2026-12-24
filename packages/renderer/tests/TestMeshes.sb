@@ -1,0 +1,157 @@
+module TestMeshes
+
+// A small scene of meshes on a device that only writes down what it is told,
+// drawn with effects made up here: one for whatever is asked of a shader.
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Shaders
+import TestFrames
+import TestScenes
+
+/// The shaders a test is about, for whichever permutations they are asked.
+public struct TestShaders: EffectSource {
+    let shaders: EffectData[]
+
+    public init(_ shaders: EffectData[]) {
+        self.shaders = shaders
+    }
+
+    public fn data(for key: EffectKey) throws(EffectError) -> EffectData? {
+        guard var data = shaders.first(where: { $0.shaderName == key.shaderName }) else {
+            return none
+        }
+
+        data.permutations = key.values.map { EffectPermutation(name: $0.name, value: $0.value, kind: .Bool, defaultValue: "false") }
+        data.composition = key.composition.slots
+        return data
+    }
+}
+
+/// `Lit`, which takes where an object stands and its first bone, and reads a
+/// colour of its material.
+public fn lit(_ name: String = "Lit") -> EffectData {
+    var data = effectData(name, bindings: [EffectBinding(name: "constants", kind: .UniformBuffer, stages: .Fragment, byteCount: 32)], values: [
+        EffectValue(name: "\(name).tint", kind: .Float3, offset: 0, byteCount: 12), EffectValue(name: "\(name).albedoIndex", kind: .UInt, offset: 16, byteCount: 4),
+        EffectValue(name: "\(name).normalIndex", kind: .UInt, offset: 20, byteCount: 4),
+    ])
+    data.pushConstants = [pushes(("world", 64), ("firstBone", 4), ("fade", 4))]
+    data.attributes = [EffectAttribute(name: "position", location: 0, kind: .Float3)]
+    return data
+}
+
+/// `Lit`, with its material found by a number and its textures by an index.
+public fn recorded(_ name: String = "Lit") -> EffectData {
+    var data = lit(name)
+    data.bindings[0].kind = .StorageBuffer
+    data.bindings[0].count = 0
+    data.bindings.append(EffectBinding(name: "textures", slot: .Bindless, kind: .SampledTexture, stages: .Fragment, count: 0))
+    data.pushConstants = [pushes(("world", 64), ("materialIndex", 4))]
+    return data
+}
+
+/// A shader that binds a texture and a sampler by name.
+public fn textured(_ name: String, _ texture: String = "albedo") -> EffectData => effectData(name, bindings: [
+    EffectBinding(name: texture, binding: 0, kind: .SampledTexture, stages: .Fragment), EffectBinding(name: "\(texture)Sampler", binding: 1, kind: .Sampler, stages: .Fragment),
+])
+
+public fn pushes(_ members: (String, Int)...) -> EffectPushConstants {
+    var made = EffectPushConstants(stages: ShaderStage.Vertex | .Fragment, offset: 0, byteCount: 0)
+    for (name, size) in members {
+        made.members.append(EffectPushConstantMember(name: name, offset: made.byteCount, byteCount: size))
+        made.byteCount += size
+    }
+
+    return made
+}
+
+/// How a number that is pushed is written down: its four bytes.
+public fn head(_ value: F32) -> Int => U32.read(from: [value].bytes, at: 0) as Int
+
+/// A renderer of meshes with one view and one stage.
+public final class MeshFrame {
+    public let device: NullDevice
+    public let resources: RenderResources
+    public let system: RenderSystem = RenderSystem()
+    public let opaque: RenderStage
+    public let view: RenderView
+    public let meshes: MeshRenderFeature
+    public let transforms: TransformRenderFeature
+    public let materials: MaterialRenderFeature
+    public let vertices: BufferHandle
+    public let indices: BufferHandle
+
+    let target: TextureViewHandle
+
+    /// What each feature after the materials is comes from `parts`.
+    public init(_ shaders: EffectData[] = [lit()], features: GraphicsDeviceFeatures? = none, framesInFlight: Int = 2, _ parts: SubRenderFeature...) throws {
+        device = NullDevice(NullDeviceOptions(record: true, features: features, framesInFlight: framesInFlight))
+        resources = RenderResources(device, EffectSystem(EffectLoader(device), sources: [TestShaders(shaders)]))
+        opaque = system.add(RenderStage("Opaque"))
+        view = camera(opaque.mask)
+        meshes = system.add(MeshRenderFeature(resources))
+        transforms = TransformRenderFeature(resources)
+        materials = MaterialRenderFeature(resources)
+        meshes.add(transforms)
+        meshes.add(materials)
+        for part in parts {
+            meshes.add(part)
+        }
+
+        system.setViews([view])
+        vertices = try device.createBuffer(BufferDescription(size: 1024, usage: .Vertex))
+        indices = try device.createBuffer(BufferDescription(size: 1024, usage: .Index))
+        target = try device.createTextureView(try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 16, height: 16, usage: .ColourTarget)))
+    }
+
+    /// A mesh so far ahead of the camera, of three indices.
+    @discardable
+    public fn add(_ material: Material, z: F32 = 10, radius: F32 = 1, stages: RenderStage[] = [], draw: MeshDraw? = none) -> RenderObjectId {
+        var mask = opaque.mask
+        if !stages.isEmpty {
+            mask = stages.map { $0.mask }.reduce(.empty) { $0 | $1 }
+        }
+
+        let id = system.objects.add(at(z, mask, radius: radius, feature: meshes.index))
+        meshes.draws[id.index] = draw ?? MeshDraw(vertexBuffer: vertices, indexBuffer: indices, indexFormat: .UInt16, count: 3)
+        materials.assign(id, material)
+        return id
+    }
+
+    /// Prepares a frame and records none of it.
+    public fn prepare() throws {
+        resources.beginFrame()
+        try system.draw()
+    }
+
+    /// Prepares a frame and records a stage of it, of which alone the
+    /// recorder then knows.
+    public fn draw(_ stage: RenderStage? = none) throws {
+        try prepare()
+        device.recorder!.clear()
+        let list = device.beginCommandList()
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: target)], name: "Test"))
+        let context = RenderDrawContext(list, resources)
+        context.output = RenderOutput([.Rgba8UNorm])
+        try system.record(view, stage ?? opaque, context)
+        list.endRenderPass()
+        list.finish()
+        device.graphicsQueue.submit([list])
+    }
+
+    public fn texture() throws -> TextureViewHandle => try device.createTextureView(try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled)))
+
+    public fn count(_ kind: RecordedCommandKind) -> Int => commands(device, kind).count
+
+    public fn binds(_ slot: DescriptorSetSlot) -> Int => commands(device, .BindDescriptorSet).count(where: { $0.a == (slot as Int) })
+
+    /// Every variant that was asked for, as text.
+    public var asked: String[] => resources.effects.requests.map { $0.description() }
+
+    /// The push constants at an offset, their first bytes as a number.
+    public fn pushed(at offset: Int) -> Int[] => commands(device, .PushConstants).filter { $0.b == offset }.map { $0.d }
+}

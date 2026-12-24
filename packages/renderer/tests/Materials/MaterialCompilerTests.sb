@@ -1,0 +1,272 @@
+module MaterialCompilerTests
+
+import MaterialShaders
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Sable.Collections
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+
+fn compiled(_ features: (any MaterialFeature)[], shading: any MaterialShading = StandardShading()) throws -> Material {
+    let made = MaterialCompiler.compile(MaterialDescriptor(features, shading: shading))
+    return require(made.material, "\(made.diagnostics.map { $0.description() })")
+}
+
+fn errors(_ features: (any MaterialFeature)[]) -> MaterialDiagnosticId[] {
+    let made = MaterialCompiler.compile(MaterialDescriptor(features))
+    expect(made.material == none)
+    return made.errors.map { $0.id }
+}
+
+fn names(_ material: Material) -> String[] => material.parameters.keys.map { $0.name }
+
+let chain = "ForwardPlus.CompositeSurface"
+
+@test
+fn featuresFillTheSlotsOfTheChainInOrder() throws {
+    let slots = try compiled([MetalRoughnessFeature(), NormalMapFeature(), EmissiveFeature()]).composition
+    expect(slots["surface"] == "CompositeSurface")
+    expect(slots["CompositeSurface.first"] == "MetalRoughnessSurface")
+    expect(slots["CompositeSurface.second"] == "NormalMapSurface")
+    expect(slots["CompositeSurface.third"] == "EmissiveSurface")
+    expect(slots["CompositeSurface.fourth"] == "IdentitySurface")
+    expect(slots["CompositeSurface.eighth"] == "IdentitySurface")
+    expect(slots["shading"] == "StandardShading")
+    // The rest have a default in the shader.
+    expect(slots.count == 10)
+}
+
+@test
+fn eightFeaturesFitAndNineDoNot() throws {
+    var features: (any MaterialFeature)[] = [
+        MetalRoughnessFeature(), NormalMapFeature(), EmissiveFeature(), OcclusionFeature(), AnisotropyFeature(), ClearCoatFeature(), ClearCoatNormalMapFeature(),
+        SheenFeature(),
+    ]
+    expect(try compiled(features).composition["CompositeSurface.eighth"] == "SheenSurface")
+    features.append(SubsurfaceFeature())
+    expect(errors(features) == [.TooManyFeatures])
+}
+
+@test
+fn aFeaturesValuesAreUnderItsPlaceInTheMaterial() throws {
+    let material = try compiled([MetalRoughnessFeature(baseColor: Vector3(0.25, 0.5, 0.75), roughness: 0.125), EmissiveFeature(intensity: 3)])
+    expect(material.parameters.get(ParameterKey<Vector3>("\(chain).MetalRoughnessSurface.baseColor")) == Vector3(0.25, 0.5, 0.75))
+    expect(material.parameters.get(ParameterKey<F32>("\(chain).MetalRoughnessSurface.roughness")) == 0.125)
+    expect(material.parameters.get(ParameterKey<F32>("\(chain).EmissiveSurface.intensity")) == 3)
+}
+
+@test
+fn aShadingModelFillsItsOwnSlotAndHasItsOwnValues() throws {
+    let material = try compiled([MetalRoughnessFeature()], shading: CelShading(steps: 4))
+    expect(material.composition["shading"] == "CelShading")
+    expect(material.composition["surface"] == "CompositeSurface")
+    expect(material.parameters.get(ParameterKey<F32>("ForwardPlus.CelShading.steps")) == 4)
+    let skin = try compiled([SubsurfaceFeature()], shading: SubsurfaceShading(wrap: 0.25))
+    expect(skin.parameters.get(ParameterKey<F32>("ForwardPlus.SubsurfaceShading.wrap")) == 0.25)
+}
+
+@test
+fn layersAreElementsOfAnArrayAndTheirNumberAPermutation() throws {
+    let material = try compiled([MaterialLayersFeature(layers: [
+        MaterialLayer(baseColor: .unitX, roughness: 0.25), MaterialLayer(baseColor: .unitY, metalness: 1, roughness: 0.75, weight: 0.5), MaterialLayer(),
+    ])])
+    expect(material.parameters.get(PermutationKey<I32>("ForwardPlus.LayerCount", default: 2)) == 3)
+    let path = "\(chain).MaterialLayersSurface.layers"
+    expect(names(material).contains("\(path)[2].weight"))
+
+    // One layer after another, as far apart as the shader has them.
+    var values: EffectValue[] = []
+    for layer in 0..<2 {
+        for (member, kind, offset, size) in [("baseColor", ParameterKind.Float3, 0, 12), ("roughness", ParameterKind.Float, 16, 4)] {
+            values.append(EffectValue(name: "\(path)[\(layer)].\(member)", kind: kind, offset: layer * 32 + offset, byteCount: size))
+        }
+    }
+
+    let device = NullDevice()
+    let block = EffectBinding(name: "constants", kind: .UniformBuffer, stages: .Fragment, byteCount: 64)
+    let variant = try EffectLoader(device).load(effectData("ForwardPlus", bindings: [block], values: values))
+    let constants = EffectConstants(device, "Layers")
+    _ = try constants.update(variant, in: .PerMaterial, material.parameters)
+    let numbers = constants.bytes.reinterpreted(as: F32.self)
+    expect(numbers[0..<3].toArray() == [1, 0, 0] && numbers[4] == 0.25)
+    expect(numbers[8..<11].toArray() == [0, 1, 0] && numbers[12] == 0.75)
+}
+
+@test
+fn whatABlendMixesIsInsideIt() throws {
+    let material = try compiled([BlendFeature(under: MetalRoughnessFeature(), over: SpecularGlossinessFeature(glossiness: 0.9), weight: 0.25)])
+    expect(material.composition["CompositeSurface.first"] == "BlendSurface")
+    expect(material.composition["BlendSurface.under"] == "MetalRoughnessSurface")
+    expect(material.composition["BlendSurface.over"] == "SpecularGlossinessSurface")
+    expect(material.parameters.get(ParameterKey<F32>("\(chain).BlendSurface.blend")) == 0.25)
+    expect(material.parameters.get(ParameterKey<F32>("\(chain).BlendSurface.SpecularGlossinessSurface.glossiness")) == 0.9)
+
+    // A side left out is the shader's own default, and nothing here.
+    expect(try compiled([BlendFeature(over: MetalRoughnessFeature())]).composition["BlendSurface.under"] == none)
+}
+
+@test
+fn oneShaderFillsOneSlot() {
+    expect(errors([EmissiveFeature(intensity: 1), EmissiveFeature(intensity: 2)]) == [.DuplicateFeature])
+    let twice = MaterialCompiler.compile(MaterialDescriptor([BlendFeature(under: MetalRoughnessFeature(), over: MetalRoughnessFeature())]))
+    expect(twice.errors.map { $0.id } == [.DuplicateFeature])
+    expect(twice.errors[0].message.contains("MetalRoughnessSurface"))
+}
+
+@test
+fn aMaterialOfNothingIsOnlyWarnedOf() {
+    let made = MaterialCompiler.compile(MaterialDescriptor())
+    expect(made.material != none && made.errors.isEmpty)
+    expect(made.diagnostics.map { $0.id } == [.NoFeatures])
+    expect(made.diagnostics[0].description().hasPrefix("warning NoFeatures: "))
+}
+
+@test
+fn aMapIsTheMaterialsUnderAnyName() throws {
+    let plain = try compiled([TexturedMetalRoughnessFeature(), TexturedNormalMapFeature()])
+    expect(plain.maps.map { $0.name } == ["baseColorMap", "normalMap"])
+    expect(plain.maps[0].index.name == "\(chain).TexturedMetalRoughnessSurface.baseColorIndex")
+    expect(plain.parameters.has(plain.maps[1].index.any))
+
+    let named = try compiled([TexturedMetalRoughnessFeature(baseColorMap: "bricks"), TexturedEmissiveFeature(emissiveMap: "bricks")])
+    expect(named.maps.map { $0.name } == ["bricks", "bricks"])
+    expect(named.maps[0].index != named.maps[1].index)
+}
+
+@test
+fn aMapWithNoNameIsAnError() {
+    expect(errors([TexturedNormalMapFeature(normalMap: "")]) == [.UnnamedTextureMap])
+}
+
+@test
+fn aSplatMapThatPaintsFewerLayersThanThereAreIsWarnedOf() throws {
+    let layers = MaterialLayer[](repeating: MaterialLayer(), count: 4)
+    let made = MaterialCompiler.compile(MaterialDescriptor([TexturedMaterialLayersFeature(layers: layers)]))
+    expect(made.material != none)
+    expect(made.diagnostics.map { $0.id } == [.UnpaintedLayer])
+    let whole = MaterialCompiler.compile(MaterialDescriptor([TexturedMaterialLayersFeature(layers: layers, paintedChannels: 9, heightBlended: true)]))
+    expect(whole.diagnostics.isEmpty)
+    let material = require(whole.material)
+    expect(material.parameters.get(ParameterKey<I32>("\(chain).TexturedMaterialLayersSurface.paintedChannels")) == 4)
+    expect(material.parameters.get(PermutationKey<Bool>("ForwardPlus.HeightBlended", default: false)))
+    expect(material.maps.map { $0.name } == ["splatMap", "heightMap"])
+}
+
+struct Shift: MaterialFeature {
+    let shaderName: String
+
+    var stage: MaterialFeatureStage => .Coordinate
+
+    fn compile(_ context: MaterialCompilationContext) {
+        context.set("scale", 0.05 as F32)
+    }
+}
+
+@test
+fn whatMovesTheCoordinateComesFirst() throws {
+    let late = MaterialCompiler.compile(MaterialDescriptor([TexturedMetalRoughnessFeature(), Shift(shaderName: "ParallaxSurface")]))
+    expect(late.errors.map { $0.id } == [.CoordinateFeatureOutOfOrder])
+    expect(late.errors[0].message.contains("ParallaxSurface") && late.errors[0].message.contains("TexturedMetalRoughnessSurface"))
+    let early = try compiled([Shift(shaderName: "ParallaxSurface"), Shift(shaderName: "TileSurface"), TexturedMetalRoughnessFeature()])
+    expect(early.composition["CompositeSurface.first"] == "ParallaxSurface")
+}
+
+@test
+fn twoFeaturesThatDecideTheSurfaceAreRefused() throws {
+    let layers = TexturedMaterialLayersFeature(layers: [MaterialLayer(), MaterialLayer()])
+    let both = MaterialCompiler.compile(MaterialDescriptor([layers, TexturedMetalRoughnessFeature()]))
+    expect(both.errors.map { $0.id } == [.TwoBaseSurfaces])
+    expect(both.errors[0].message.contains("TexturedMaterialLayersSurface") && both.errors[0].message.contains("TexturedMetalRoughnessSurface"))
+    _ = try compiled([layers])
+    _ = try compiled([TexturedMetalRoughnessFeature(), TexturedOrmFeature(), EmissiveFeature()])
+}
+
+@test
+fn aGraphsSurfaceHasTheNamesOfItsGraph() throws {
+    let lava = GraphSurfaceFeature(
+        shader: "LavaSurface", numbers: [GraphSurfaceNumber(name: "flow", value: 2)], vectors: [GraphSurfaceVector(name: "glow", value: Vector4(1, 0.5, 0, 1))],
+        maps: [GraphSurfaceMap(member: "crustIndex", map: "crust")])
+    let material = try compiled([lava])
+    expect(material.composition["CompositeSurface.first"] == "LavaSurface")
+    expect(material.parameters.get(ParameterKey<F32>("\(chain).LavaSurface.flow")) == 2)
+    expect(material.parameters.get(ParameterKey<Vector4>("\(chain).LavaSurface.glow")) == Vector4(1, 0.5, 0, 1))
+    expect(material.maps.map { $0.index.name } == ["\(chain).LavaSurface.crustIndex"])
+    expect(errors([GraphSurfaceFeature()]) == [.UnnamedShader])
+}
+
+@test
+fn aNameThatIsAnotherKindOfValueElsewhereIsAnError() {
+    let one = GraphSurfaceFeature(shader: "OddSurface", numbers: [GraphSurfaceNumber(name: "speed", value: 1)], vectors: [GraphSurfaceVector(name: "speed", value: .zero)])
+    expect(errors([one]) == [.ParameterConflict])
+}
+
+@test
+fn aDeviceThatCannotIndexTexturesIsGivenNone() throws {
+    let descriptor = MaterialDescriptor([
+        ParallaxOcclusionFeature(), TexturedMetalRoughnessFeature(baseColor: .unitX, metalness: 1), TexturedNormalMapFeature(), TexturedOrmFeature(),
+        ClearCoatFeature(),
+    ])
+    let made = MaterialCompiler.compile(descriptor, indexesTextures: false)
+    let material = require(made.material)
+    expect(material.maps.isEmpty && made.errors.isEmpty)
+    expect(material.composition["CompositeSurface.first"] == "MetalRoughnessSurface")
+    expect(material.composition["CompositeSurface.second"] == "ClearCoatSurface")
+    expect(material.composition["CompositeSurface.third"] == "IdentitySurface")
+    expect(material.parameters.get(ParameterKey<F32>("\(chain).MetalRoughnessSurface.metalness")) == 1)
+    expect(made.diagnostics.map { $0.id } == [.TexturesLeftOut, .TexturesLeftOut, .TexturesLeftOut, .TexturesLeftOut])
+}
+
+@test
+fn noKindOfFeatureNeedsTextures() {
+    var features = everyFeature().map { $0 as any MaterialFeature }
+    features.append(GraphSurfaceFeature(shader: "Lava", maps: [GraphSurfaceMap(member: "crustIndex", map: "crust")]))
+    features.append(BlendFeature(under: TexturedMetalRoughnessFeature(), over: TexturedNormalMapFeature()))
+    for feature in features {
+        let made = MaterialCompiler.compile(MaterialDescriptor([feature]), indexesTextures: false)
+        expect(made.material?.maps.isEmpty == true, feature.shaderName)
+    }
+}
+
+@test
+fn materialsOfOtherFeaturesAreOtherVariants() throws {
+    fn key(_ features: (any MaterialFeature)[]) throws -> EffectKey {
+        let material = try compiled(features)
+        return EffectKey(material.shaderName, material.parameters, using: [], composition: material.composition)
+    }
+
+    expect(try key([MetalRoughnessFeature()]) != key([MetalRoughnessFeature(), ClearCoatFeature()]))
+    expect(try key([MetalRoughnessFeature(roughness: 0.1), NormalMapFeature()]) == key([MetalRoughnessFeature(), NormalMapFeature()]))
+}
+
+@test
+fn aSlotOfTheDrawingShaderCanBeFilled() throws {
+    let made = MaterialCompiler.compile(MaterialDescriptor([MetalRoughnessFeature()]), slots: [NamedValue("ForwardPlus.irradiance", "IrradianceFieldProbes")])
+    expect(require(made.material).composition["ForwardPlus.irradiance"] == "IrradianceFieldProbes")
+}
+
+@test
+fn everySlotOfTheLibraryWithNoDefaultHasSomething() throws {
+    var options = WalkOptions()
+    options.sorted = true
+    var found = Set<String>()
+    for try entry in try Directory.walk("packages", options: options) {
+        let path = entry.path.string!
+        if !entry.isFile || !path.hasSuffix(".rvn") {
+            continue
+        }
+
+        for line in try File.read(path).split("\n") where line.hasPrefix("    compose val ") && !line.contains("=") {
+            found.insert(line.trimmed().dropFirst(12).split(":")[0].toString())
+        }
+    }
+
+    expect(found.count == 10)
+    for slot in found {
+        expect(MaterialCompiler.passComposition[slot] != none, slot)
+    }
+}

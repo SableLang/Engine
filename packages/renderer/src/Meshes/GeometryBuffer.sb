@@ -1,0 +1,205 @@
+module Rendering.Meshes
+
+import Platform.Graphics
+import Rendering
+
+/// The vertices and indices of many meshes in two buffers, so that drawing
+/// one after another binds nothing.
+///
+/// They are in memory only the device writes. `write` puts a mesh where the
+/// host can, and `flush` copies what was written, at most once a frame and
+/// before what draws it.
+///
+/// ```sable
+/// fn load(_ mesh: U8[], _ indices: U8[], _ geometry: GeometryBuffer) throws -> MeshDraw? {
+///     guard let slice = geometry.allocate(vertices: mesh.count / geometry.vertexStride, indices: indices.count / geometry.indexStride) else {
+///         return none
+///     }
+///
+///     try geometry.write(slice, vertices: mesh[0...], indices: indices[0...])
+///     return geometry.draw(slice)
+/// }
+/// ```
+public final class GeometryBuffer {
+    let device: any GraphicsDevice
+    let name: String
+    let vertexRanges: RangeAllocator
+    let indexRanges: RangeAllocator
+    var staged: StagedCopies
+    var indexState: ResourceState = .Undefined
+
+    /// Where the vertices are.
+    public let vertices: BufferHandle
+
+    /// Where the indices are.
+    public let indices: BufferHandle
+
+    /// How many bytes a vertex is.
+    public let vertexStride: Int
+
+    /// How long an index is.
+    public let indexFormat: IndexFormat
+
+    /// How many vertices there is room for.
+    public let vertexCapacity: Int
+
+    /// How many indices there is room for.
+    public let indexCapacity: Int
+
+    /// How many meshes are in it.
+    public var sliceCount: Int => vertexRanges.allocationCount
+
+    /// What the vertices are ready for.
+    public private(set) var vertexState: ResourceState = .Undefined
+
+    /// Room for so many vertices and indices.
+    public init(
+        _ device: any GraphicsDevice, vertexStride: Int, vertexCapacity: Int, indexCapacity: Int, indexFormat: IndexFormat = .UInt32, name: String = "Geometry"
+    ) throws(GraphicsError) {
+        precondition(vertexStride > 0 && vertexCapacity > 0 && indexCapacity > 0, "'\(name)' has room for some vertices and some indices")
+        self.device = device
+        self.name = name
+        self.vertexStride = vertexStride
+        self.vertexCapacity = vertexCapacity
+        self.indexCapacity = indexCapacity
+        self.indexFormat = indexFormat
+        // What is in it goes with it, and is no leak.
+        vertexRanges = RangeAllocator(capacity: vertexCapacity, checksLeaks: false)
+        indexRanges = RangeAllocator(capacity: indexCapacity, checksLeaks: false)
+        staged = StagedCopies(device, name)
+        // The vertices are also copied from, and read by a compute shader:
+        // a mesh that morphs starts from them.
+        let made = try device.createBuffer(BufferDescription(
+            size: vertexCapacity * vertexStride, usage: BufferUsage.Vertex | .Storage | .CopyDestination | .CopySource, name: "\(name).Vertices"))
+        do {
+            indices = try device.createBuffer(BufferDescription(
+                size: indexCapacity * (indexFormat == .UInt16 ? 2 : 4), usage: BufferUsage.Index | .CopyDestination, name: "\(name).Indices"))
+        } catch {
+            device.destroy(made)
+            throw error
+        }
+
+        vertices = made
+    }
+
+    deinit {
+        staged.destroy()
+        device.destroy(vertices)
+        device.destroy(indices)
+    }
+
+    /// How many bytes an index is.
+    public var indexStride: Int => indexFormat == .UInt16 ? 2 : 4
+
+    /// How many vertices are taken.
+    public var usedVertices: Int => vertexRanges.allocatedBytes
+
+    /// How many indices are taken.
+    public var usedIndices: Int => indexRanges.allocatedBytes
+
+    /// The most vertices a mesh can have now. Below what is free where that
+    /// is in pieces.
+    public var largestFreeVertices: Int => vertexRanges.largestFreeRange
+
+    /// How many bytes wait for `flush`.
+    public var pendingBytes: Int => staged.used
+
+    /// How many bytes can wait for one `flush`.
+    public var stagingCapacity: Int => staged.capacity
+
+    /// Whether `write` has room for so many bytes before the next `flush`.
+    public fn canStage(_ bytes: Int) -> Bool => staged.canStage(bytes)
+
+    /// Makes room for so many bytes between two flushes, or says that it
+    /// cannot because some wait already.
+    @discardable
+    public fn reserve(_ bytes: Int) throws(GraphicsError) -> Bool => try staged.reserve(bytes)
+
+    /// Room for a mesh, or none where there is not enough of either.
+    public fn allocate(vertices count: Int, indices indexCount: Int = 0) -> GeometrySlice? {
+        precondition(count > 0 && indexCount >= 0, "a mesh has some vertices")
+        guard let baseVertex = vertexRanges.allocate(count)?.lowerBound else {
+            return none
+        }
+
+        var firstIndex = 0
+        if indexCount > 0 {
+            guard let first = indexRanges.allocate(indexCount)?.lowerBound else {
+                vertexRanges.free(at: baseVertex)
+                return none
+            }
+
+            firstIndex = first
+        }
+
+        return GeometrySlice(baseVertex: baseVertex, vertexCount: count, firstIndex: firstIndex, indexCount: indexCount)
+    }
+
+    /// Gives a mesh's room back. Nothing may draw it any more, and what frames
+    /// still draw must be done. Traps where it is not in here.
+    public fn free(_ slice: GeometrySlice) {
+        vertexRanges.free(at: slice.baseVertex)
+        if slice.indexCount > 0 {
+            indexRanges.free(at: slice.firstIndex)
+        }
+    }
+
+    /// Writes a mesh, which is there after the next `flush`. Throws where it
+    /// is not as long as its slice, or where too much waits (`canStage`).
+    public fn write(_ slice: GeometrySlice, vertices data: U8[:], indices indexData: U8[:] = []) throws(GraphicsError) {
+        if data.count != slice.vertexCount * vertexStride {
+            throw .Invalid("'\(name)' was given \(data.count) bytes for \(slice.vertexCount) vertices of \(vertexStride)")
+        }
+
+        if indexData.count != slice.indexCount * indexStride {
+            throw .Invalid("'\(name)' was given \(indexData.count) bytes for \(slice.indexCount) indices of \(indexStride)")
+        }
+
+        // For both at once, so that a mesh is never half there.
+        if !(try staged.reserve(staged.used + data.count + indexData.count)) {
+            throw .Refused("'\(name)' has no room for \(data.count + indexData.count) bytes more before the \(staged.used) that wait are flushed")
+        }
+
+        _ = try staged.write(data, to: vertices, at: slice.baseVertex * vertexStride)
+        if !indexData.isEmpty {
+            _ = try staged.write(indexData, to: indices, at: slice.firstIndex * indexStride)
+        }
+    }
+
+    /// Records the copies of what was written, and says how many. At most
+    /// once a frame, and in no render pass.
+    @discardable
+    public fn flush(_ commands: any CommandList) -> Int {
+        if staged.used == 0 {
+            return 0
+        }
+
+        commands.barrier(BarrierGroup(buffers: [
+            BufferBarrier(buffer: vertices, before: vertexState, after: .CopyDestination), BufferBarrier(buffer: indices, before: indexState, after: .CopyDestination),
+        ]))
+        let count = staged.record(commands)
+        commands.barrier(BarrierGroup(buffers: [
+            BufferBarrier(buffer: vertices, before: .CopyDestination, after: .VertexInput), BufferBarrier(buffer: indices, before: .CopyDestination, after: .VertexInput),
+        ]))
+        vertexState = .VertexInput
+        indexState = .VertexInput
+        return count
+    }
+
+    /// Makes the vertices ready for something else than drawing. The next
+    /// `flush` makes them ready to be drawn; without one, ask for that too.
+    public fn transition(_ commands: any CommandList, to state: ResourceState) {
+        if vertexState != state {
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: vertices, before: vertexState, after: state)]))
+            vertexState = state
+        }
+    }
+
+    /// What draws a mesh of it.
+    public fn draw(_ slice: GeometrySlice, vertexLayout: Int = 0) -> MeshDraw {
+        let isIndexed = slice.indexCount > 0
+        return MeshDraw(
+            vertexBuffer: vertices, indexBuffer: isIndexed ? indices : .null, indexFormat: indexFormat, count: isIndexed ? slice.indexCount : slice.vertexCount,
+            firstIndex: isIndexed ? slice.firstIndex : slice.baseVertex, vertexOffset: isIndexed ? slice.baseVertex : 0, vertexLayout: vertexLayout)
+    }
+}

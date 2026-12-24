@@ -1,0 +1,174 @@
+module Rendering.Meshes
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Shaders
+
+/// Draws meshes: each object the part of a vertex buffer its `MeshDraw` says,
+/// with the shader its `MaterialRenderFeature` found for it.
+///
+/// What else a shader is given comes from the other sub-features: where the
+/// object stands (`TransformRenderFeature`), its bones, its instances. Nothing
+/// is bound or pushed twice that is there already, and objects of one effect
+/// come one after another.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Rendering.Materials
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let system = RenderSystem()
+/// let meshes = system.add(MeshRenderFeature(resources))
+/// meshes.add(TransformRenderFeature(resources))
+/// meshes.add(MaterialRenderFeature(resources))
+/// assert(meshes.drawCount == 0)
+/// ```
+public final class MeshRenderFeature: RootRenderFeature {
+    let resources: RenderResources
+    let pipelines: PipelineCache
+    var column: RenderDataColumn<MeshDraw>? = none
+
+    /// The layouts of vertices, which `MeshDraw.vertexLayout` is the number of
+    /// one of. The first is `SurfaceVertex`.
+    public var schemas: VertexSchema[] = [SurfaceVertex.schema]
+
+    /// How many draws the last frame recorded, over all its views.
+    public private(set) var drawCount: Int = 0
+
+    /// How many indices, or vertices of a mesh that has none, those were of,
+    /// an instance not counted.
+    public private(set) var indexCount: Int = 0
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        pipelines = PipelineCache(resources.device)
+        super.init("Mesh")
+    }
+
+    /// What each object is drawn from, by its index: nothing until it is set.
+    public var draws: RenderDataColumn<MeshDraw> {
+        get {
+            guard let column else {
+                fatalError("an object is given a mesh once the feature is in a renderer")
+            }
+
+            return column
+        }
+    }
+
+    /// How many pipelines were made: one for each effect, layout of vertices
+    /// and pass it is drawn in.
+    public var pipelineCount: Int => pipelines.count
+
+    public override fn initialize(_ system: RenderSystem) {
+        column = system.objects.data[system.objects.data.register(MeshDraw())]
+    }
+
+    public override fn prepare(_ _system: RenderSystem) throws {
+        drawCount = 0
+        indexCount = 0
+    }
+
+    public override fn sortGroups(in stage: RenderStage) -> RenderDataKey<U32>? => part(MaterialRenderFeature.self)?.sortGroups(in: stage)
+
+    public override fn draw(_ _system: RenderSystem, _ context: RenderDrawContext, _ nodes: RenderNode[:]) throws {
+        guard let stage = context.stage, let materials = part(MaterialRenderFeature.self) else {
+            return
+        }
+
+        let commands = context.commands
+        let draws = draws.values
+        let transforms = part(TransformRenderFeature.self)
+        let instances = subFeatures.compactMap { $0 as? any InstanceSource }.first
+        let contributors = subFeatures.compactMap { $0 as? any DrawSubFeature }
+        let binder = MaterialBinder(resources, materials, context)
+        var pushing: (by: any DrawSubFeature, at: PushConstantPlace)[] = []
+        var readsRecords = false
+        var layout = -1
+        var pipeline = PipelineHandle.null
+        var vertices = BufferHandle.null
+        var indices = BufferHandle.null
+        var indexFormat = IndexFormat.UInt16
+        for node in nodes {
+            let object = node.object
+            let draw = draws[object.index]
+            if !draw.isDrawable {
+                continue
+            }
+
+            if binder.use(materials.number(of: object, in: stage)) {
+                let variant = binder.variant!
+                layout = -1
+                readsRecords = transforms?.readsRecords(variant) ?? false
+                pushing = contributors.compactMap { one in
+                    one.place(in: variant).map { (by: one, at: $0) }
+                }
+            }
+
+            guard let variant = binder.variant else {
+                continue
+            }
+
+            if draw.vertexLayout != layout {
+                layout = draw.vertexLayout
+                let made = try self.pipeline(variant, stage, context.output, layout)
+                if made != pipeline {
+                    commands.bindPipeline(made)
+                    pipeline = made
+                }
+            }
+
+            if !(try binder.bind()) {
+                continue
+            }
+
+            for one in pushing {
+                one.by.push(object, context, at: one.at)
+            }
+
+            if draw.vertexBuffer != vertices {
+                commands.bindVertexBuffer(0, draw.vertexBuffer)
+                vertices = draw.vertexBuffer
+            }
+
+            let batch = instances?.batch(of: object) ?? InstanceBatch()
+            let count = batch.count > 0 ? batch.count : draw.instanceCount.max(other: 1)
+            let first = batch.count > 0 ? batch.first : readsRecords ? object.index : 0
+            if draw.isIndexed {
+                if draw.indexBuffer != indices || draw.indexFormat != indexFormat {
+                    commands.bindIndexBuffer(draw.indexBuffer, format: draw.indexFormat)
+                    indices = draw.indexBuffer
+                    indexFormat = draw.indexFormat
+                }
+
+                commands.drawIndexed(draw.count, instanceCount: count, firstIndex: draw.firstIndex, vertexOffset: draw.vertexOffset, firstInstance: first)
+            } else {
+                commands.draw(draw.count, instanceCount: count, firstVertex: draw.firstIndex, firstInstance: first)
+            }
+
+            drawCount += 1
+            indexCount += draw.count
+        }
+    }
+
+    fn pipeline(_ variant: Effect, _ stage: RenderStage, _ output: RenderOutput, _ layout: Int) throws -> PipelineHandle {
+        let key = PipelineKey(variant, stage, vertexLayout: layout, output)
+        if let made = pipelines[key] {
+            return made
+        }
+
+        precondition(layout >= 0 && layout < schemas.count, "there is no layout \(layout) of vertices")
+        let buffers = try schemas[layout].layout(for: variant)
+        return try pipelines.getOrCreate(key) { () throws(GraphicsError) in
+            var description = try self.resources.modules.describe(variant, stage, output, vertexLayout: -1)
+            description.vertexBuffers = buffers
+            return description
+        }
+    }
+
+    fn part<F: SubRenderFeature>(_ _type: F.Type) -> F? => subFeatures.compactMap { $0 as? F }.first
+}

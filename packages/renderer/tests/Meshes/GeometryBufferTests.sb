@@ -1,0 +1,166 @@
+module GeometryBufferTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering.Meshes
+import Sable.Testing
+
+let stride = 32
+
+fn bytes(_ count: Int) -> U8[] => U8[](repeating: 1, count: count)
+
+fn made(_ device: NullDevice, vertices: Int = 1024, indices: Int = 4096) throws -> GeometryBuffer => try GeometryBuffer(device, vertexStride: stride, vertexCapacity: vertices, indexCapacity: indices)
+
+fn flushed(_ device: NullDevice, _ geometry: GeometryBuffer) -> Int {
+    let commands = device.beginCommandList()
+    let count = geometry.flush(commands)
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    return count
+}
+
+fn recorder() -> NullDevice => NullDevice(NullDeviceOptions(record: true))
+
+@test
+fn whatDoesNotFitBeforeAFlushIsSaidAndRefused() throws {
+    let device = recorder()
+    let geometry = try made(device, vertices: 1 << 16)
+    let block = bytes(32 << 10)
+    expect(geometry.canStage(1 << 40))
+    try geometry.write(geometry.allocate(vertices: block.count / stride)!, vertices: block[0...])
+    expect(geometry.canStage(16 << 10))
+    try geometry.write(geometry.allocate(vertices: block.count / stride)!, vertices: block[0...])
+    expect(!geometry.canStage(1))
+    expect(geometry.pendingBytes == 64 << 10)
+    let third = geometry.allocate(vertices: 1)!
+    expect(expectThrows(GraphicsError.self) { try geometry.write(third, vertices: bytes(stride)[0...]) }!.message.contains("no room for 32 bytes more"))
+    expect(flushed(device, geometry) == 2)
+    try geometry.write(third, vertices: bytes(stride)[0...])
+    expect(geometry.pendingBytes == stride)
+}
+
+@test
+fn roomIsMadeOnlyWhereNothingWaits() throws {
+    let geometry = try made(recorder(), vertices: 1 << 16)
+    expect(try geometry.reserve(4 << 20))
+    expect(geometry.stagingCapacity >= 4 << 20)
+    try geometry.write(geometry.allocate(vertices: 1)!, vertices: bytes(stride)[0...])
+    expect(!(try geometry.reserve(64 << 20)))
+    expect(try geometry.reserve(1 << 10))
+}
+
+@test
+fn twoMeshesShareTheBuffers() throws {
+    let geometry = try made(recorder())
+    let first = geometry.draw(geometry.allocate(vertices: 64, indices: 96)!)
+    let second = geometry.draw(geometry.allocate(vertices: 32, indices: 48)!, vertexLayout: 1)
+    expect(first.vertexBuffer == second.vertexBuffer && first.indexBuffer == second.indexBuffer)
+    expect(first.vertexOffset == 0 && second.vertexOffset == 64)
+    expect(first.firstIndex == 0 && second.firstIndex == 96)
+    expect(first.count == 96 && second.count == 48)
+    expect(first.vertexLayout == 0 && second.vertexLayout == 1)
+    expect(geometry.usedVertices == 96 && geometry.usedIndices == 144 && geometry.sliceCount == 2)
+}
+
+// It has no index to add its first vertex to.
+@test
+fn aMeshWithNoIndicesBeginsAtItsFirstVertex() throws {
+    let geometry = try made(recorder())
+    _ = geometry.allocate(vertices: 64)
+    let draw = geometry.draw(geometry.allocate(vertices: 30)!)
+    expect(draw.isDrawable && !draw.isIndexed)
+    expect(draw.count == 30 && draw.firstIndex == 64 && draw.vertexOffset == 0)
+}
+
+@test
+fn whatIsGivenBackIsOnePieceAgain() throws {
+    let geometry = try made(recorder(), vertices: 300)
+    let slices = (0..<3).map { _ in geometry.allocate(vertices: 100, indices: 3)! }
+    expect(geometry.allocate(vertices: 1) == none)
+    geometry.free(slices[0])
+    geometry.free(slices[2])
+    expect(geometry.largestFreeVertices == 100)
+    geometry.free(slices[1])
+    expect(geometry.largestFreeVertices == 300)
+    expect(geometry.usedVertices == 0 && geometry.usedIndices == 0 && geometry.sliceCount == 0)
+}
+
+@test
+fn whatIsRefusedKeepsNothing() throws {
+    let geometry = try made(recorder(), vertices: 1000, indices: 10)
+    expect(geometry.allocate(vertices: 100, indices: 64) == none)
+    expect(geometry.usedVertices == 0)
+    expect(geometry.allocate(vertices: 1000) != none)
+}
+
+@test
+fn aSliceIsGivenExactlyItsBytes() throws {
+    let geometry = try made(recorder())
+    let slice = geometry.allocate(vertices: 4, indices: 6)!
+    expect(expectThrows(GraphicsError.self) { try geometry.write(slice, vertices: bytes(3 * stride)[0...], indices: bytes(24)[0...]) }!.message.contains("96 bytes for 4 vertices"))
+    expect(expectThrows(GraphicsError.self) { try geometry.write(slice, vertices: bytes(4 * stride)[0...], indices: bytes(20)[0...]) }!.message.contains("20 bytes for 6 indices"))
+    expect(geometry.pendingBytes == 0)
+    try geometry.write(slice, vertices: bytes(4 * stride)[0...], indices: bytes(24)[0...])
+}
+
+@test
+fn eachMeshIsCopiedToItsPlace() throws {
+    let device = recorder()
+    let geometry = try made(device)
+    let first = geometry.allocate(vertices: 4, indices: 6)!
+    let second = geometry.allocate(vertices: 4, indices: 6)!
+    for slice in [first, second] {
+        try geometry.write(slice, vertices: bytes(4 * stride)[0...], indices: bytes(24)[0...])
+    }
+
+    expect(flushed(device, geometry) == 4)
+    let copies = device.recorder!.ofKind(.CopyBuffer)
+    expect(copies.map { $0.d } == [0, 0, 4 * stride, 24])
+    expect(device.recorder!.ofKind(.Barrier).count == 2)
+    expect(geometry.vertexState == .VertexInput)
+}
+
+// The frame before may still be copied from.
+@test
+fn whatIsWrittenAfterAFlushIsElsewhere() throws {
+    let device = recorder()
+    let geometry = try made(device)
+    let slice = geometry.allocate(vertices: 1)!
+    for _ in 0..<2 {
+        try geometry.write(slice, vertices: bytes(stride)[0...])
+        expect(flushed(device, geometry) == 1)
+    }
+
+    let copies = device.recorder!.ofKind(.CopyBuffer)
+    expect(copies.count == 2 && copies[0].a != copies[1].a)
+}
+
+@test
+fn aFlushOfNothingRecordsNothing() throws {
+    let device = recorder()
+    let geometry = try made(device)
+    expect(flushed(device, geometry) == 0)
+    expect(device.recorder!.ofKind(.CopyBuffer).isEmpty && device.recorder!.ofKind(.Barrier).isEmpty)
+}
+
+@test
+fn theVerticesAreMadeReadyOnce() throws {
+    let device = recorder()
+    let geometry = try made(device)
+    let commands = device.beginCommandList()
+    geometry.transition(commands, to: .CopySource)
+    geometry.transition(commands, to: .CopySource)
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    expect(device.recorder!.ofKind(.Barrier).count == 1)
+    expect(geometry.vertexState == .CopySource)
+}
+
+@test
+fn onlyTheDeviceWritesTheBuffers() throws {
+    let device = recorder()
+    let geometry = try GeometryBuffer(device, vertexStride: stride, vertexCapacity: 8, indexCapacity: 8, indexFormat: .UInt16)
+    expect(geometry.indexStride == 2)
+    expectThrows { try device.write(geometry.vertices, offset: 0, [0, 0, 0, 0]) }
+    expectThrows { try device.write(geometry.indices, offset: 0, [0, 0, 0, 0]) }
+}
