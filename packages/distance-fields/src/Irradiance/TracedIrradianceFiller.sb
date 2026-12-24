@@ -1,0 +1,106 @@
+module DistanceFields.Irradiance
+
+import DistanceFields
+import Geometry.DistanceFields
+import Sable.Math
+import Sable.Math.Geometry
+import Textures.Environment
+
+/// Fills probes by rays through a distance field, on this side: what the
+/// shader that does it (`IrradianceFill.rvn`) is held to, and what a bake can
+/// do with.
+///
+/// ```sable
+/// import Geometry.DistanceFields
+/// import Sable.Math.Geometry
+///
+/// struct Air: DistanceField {
+///     fn sample(_ position: Vector3) -> F32 => 1000
+///     fn sampleGradient(_ position: Vector3) -> Vector3 => .zero
+/// }
+///
+/// struct Overcast: RadianceSource {
+///     fn sky(_ direction: Vector3) -> Vector3 => .one
+///     fn surface(_ position: Vector3, normal: Vector3, direction: Vector3) -> Vector3 => .zero
+/// }
+///
+/// let field = IrradianceField(bounds: BoundingBox(Vector3.zero, Vector3(repeating: 8)), cells: Int3(2, 2, 2))
+/// field.allocate(size: 1)
+/// let filler = TracedIrradianceFiller(Air(), Overcast())
+/// assert(filler.fill(field, atMost: 5) == 5 && filler.fill(field) == 8)
+/// field.syncBorders()
+/// assert((field.reflected(Vector3(4, 4, 4), normal: .unitY).x - 1).abs() < 0.01)
+/// ```
+public final class TracedIrradianceFiller<Geometry: DistanceField, Light: RadianceSource> {
+    public let settings: IrradianceFillSettings
+
+    let geometry: Geometry
+    let light: Light
+    let directions: Vector3[]
+    var cursor: IrradianceBrickCursor = IrradianceBrickCursor()
+
+    public init(_ geometry: Geometry, _ light: Light, _ settings: IrradianceFillSettings = IrradianceFillSettings()) {
+        precondition(settings.isValid, "a field cannot be filled by \(settings)")
+        self.geometry = geometry
+        self.light = light
+        self.settings = settings
+        directions = TracedIrradianceFiller.sphere(settings.rayCount)
+    }
+
+    /// Fills the bricks whose turn it is, at most so many, and tells how many
+    /// those were. `dilate` and `syncBorders` are still to be called.
+    @discardable
+    public fn fill(_ field: IrradianceField, atMost count: Int = Int.max) -> Int {
+        let turns = cursor.take(field, count)
+        for (brick, isNew) in turns {
+            for index in 0..<64 {
+                let (x, y, z) = (index % 4, index / 4 % 4, index / 16)
+                let seen = trace(from: field.probePosition(brick, x, y, z))
+                field[brick, x, y, z] = isNew ? seen : field[brick, x, y, z].lerp(to: seen, by: 1 - settings.hysteresis)
+            }
+        }
+
+        return turns.count
+    }
+
+    /// What a probe at a point sees now.
+    ///
+    /// In something it sees nothing. And one that sees many surfaces from behind
+    /// is in something that the field is too coarse for.
+    public fn trace(from position: Vector3) -> IrradianceProbe {
+        if geometry.sample(position) < 0 {
+            return .empty
+        }
+
+        let trace = DistanceFieldTraceSettings(maxDistance: settings.maxDistance)
+        let share = 4 * F32.pi / F32(directions.count)
+        var radiance = SphericalHarmonicsL1()
+        var behind = 0
+        for direction in directions {
+            let hit = DistanceFieldTracer.trace(geometry, from: position, along: direction, trace)
+            let arriving = hit.isHit ? light.surface(hit.position, normal: hit.normal, direction: direction) : light.sky(direction)
+            radiance.add(arriving * share, from: direction)
+            if hit.isHit && hit.normal.dot(direction) > 0 {
+                behind += 1
+            }
+        }
+
+        var shadow: F32 = 1
+        if let sun = settings.sunDirection {
+            shadow = DistanceFieldTracer.shadow(geometry, at: position, towards: sun, distance: settings.maxDistance, softness: settings.sunSoftness, trace)
+        }
+
+        return IrradianceProbe(radiance, validity: 1 - F32(behind) / F32(directions.count), sunShadow: shadow)
+    }
+
+    // Ways all over a sphere, evenly, on a spiral; the same each time, and none
+    // along an axis, as most walls are.
+    static fn sphere(_ count: Int) -> Vector3[] {
+        return (0..<count).map { index in
+            let z = 1 - 2 * (F32(index) + 0.5) / F32(count)
+            let radius = (1 - z * z).max(other: 0).squareRoot()
+            let angle = F32(index) * 2.399963
+            return Vector3(radius * F32.cos(angle), radius * F32.sin(angle), z)
+        }
+    }
+}

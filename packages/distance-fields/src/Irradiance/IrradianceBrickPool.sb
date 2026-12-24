@@ -1,0 +1,138 @@
+module DistanceFields.Irradiance
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Room for so many bricks, and the probes in them, in the order a volume
+/// texture has its texels.
+///
+/// A brick has 4 probes along each axis and takes 5: the last is the first of
+/// the next brick, so that a filtered fetch goes from one to the other without
+/// knowing. Probe `i` is `i` quarters of the way across.
+///
+/// It does not grow. When it is full the field stays coarser, which is better
+/// than to make its textures anew when a scene is at its busiest.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// var pool = IrradianceBrickPool(slots: Int3(2, 2, 2))
+/// assert(pool.capacity == 8 && pool.resolution == Int3(10, 10, 10))
+/// assert(pool.allocate() == 0 && pool.allocate() == 1 && pool.count == 2)
+/// assert(pool.origin(of: 1) == Int3(5, 0, 0))
+/// ```
+public struct IrradianceBrickPool: Sendable {
+    /// How many probes a brick has along each axis.
+    public static const probesPerSide = 4
+
+    /// How many texels it takes there.
+    public static const texelsPerSide = 5
+
+    /// How many bricks there is room for along each axis.
+    public let slots: Int3
+
+    /// Every probe: along x first, then y, then z.
+    public private(set) var texels: IrradianceProbe[]
+
+    var free: Int[]
+    var isTaken: Bool[]
+
+    public init(slots: Int3) {
+        precondition(slots.x > 0 && slots.y > 0 && slots.z > 0, "a pool of \(slots.debugDescription()) has no room")
+        self.slots = slots
+        let capacity = Int(slots.volume)
+        texels = IrradianceProbe[](repeating: .empty, count: capacity * 125)
+        // The first is given first.
+        free = (0..<capacity).map { capacity - 1 - $0 }
+        isTaken = Bool[](repeating: false, count: capacity)
+    }
+
+    /// With room for at least so many, as near a cube as can be: a texture is
+    /// not as long as thousands of bricks in a row.
+    public init(capacity: Int) {
+        precondition(capacity > 0, "a pool for no brick")
+        var side: I32 = 1
+        while I64(side) * I64(side) * I64(side) < I64(capacity) {
+            side += 1
+        }
+
+        let layers = I32((capacity + Int(side * side) - 1) / Int(side * side))
+        self.init(slots: Int3(side, side, layers))
+    }
+
+    /// How many bricks there is room for.
+    public var capacity: Int => isTaken.count
+
+    /// How many there are.
+    public var count: Int => capacity - free.count
+
+    /// How many texels it has along each axis.
+    public var resolution: Int3 => slots * 5
+
+    /// Gives a place, with nothing in it, or none if there is no more.
+    @discardable
+    public mutating fn allocate() -> Int? {
+        guard let slot = free.popLast() else {
+            return none
+        }
+
+        isTaken[slot] = true
+        return slot
+    }
+
+    /// Takes a place back, and what was in it away.
+    public mutating fn release(_ slot: Int) {
+        precondition(isAllocated(slot), "the place \(slot) was not given")
+        isTaken[slot] = false
+        free.append(slot)
+        for z in 0..<5 {
+            for y in 0..<5 {
+                for x in 0..<5 {
+                    self[slot, x, y, z] = .empty
+                }
+            }
+        }
+    }
+
+    /// Whether a place is given.
+    public fn isAllocated(_ slot: Int) -> Bool => slot >= 0 && slot < capacity && isTaken[slot]
+
+    /// The first texel of a place.
+    public fn origin(of slot: Int) -> Int3 {
+        let index = I32(slot)
+        return Int3(index % slots.x, index / slots.x % slots.y, index / (slots.x * slots.y)) * 5
+    }
+
+    /// A probe of a brick, from 0 to 4 along each axis: at 4 is what it has of
+    /// the next one.
+    public subscript(slot: Int, x: Int, y: Int, z: Int) -> IrradianceProbe {
+        get => texels[index(slot, x, y, z)]
+        set {
+            texels[index(slot, x, y, z)] = newValue
+        }
+    }
+
+    /// What is anywhere in a brick, from 0 to 1 along each axis.
+    public fn sample(_ slot: Int, _ local: Vector3) -> IrradianceProbe {
+        let scaled = local.max(.zero).min(.one) * 4
+        let first = Int3(truncating: scaled).min(Int3(3, 3, 3))
+        let (x, y, z) = (Int(first.x), Int(first.y), Int(first.z))
+        let part = scaled - Vector3(F32(first.x), F32(first.y), F32(first.z))
+        fn along(_ y: Int, _ z: Int) -> IrradianceProbe => self[slot, x, y, z].lerp(to: self[slot, x + 1, y, z], by: part.x)
+        return along(y, z).lerp(to: along(y + 1, z), by: part.y).lerp(to: along(y, z + 1).lerp(to: along(y + 1, z + 1), by: part.y), by: part.z)
+    }
+
+    /// Where that is in a texture of the pool. A probe is in the middle of its
+    /// texel, which is what the half is for.
+    public fn textureCoordinate(_ slot: Int, _ local: Vector3) -> Vector3 {
+        let (origin, size) = (origin(of: slot), resolution)
+        let texel = Vector3(F32(origin.x), F32(origin.y), F32(origin.z)) + Vector3(repeating: 0.5) + local.max(.zero).min(.one) * 4
+        return texel / Vector3(F32(size.x), F32(size.y), F32(size.z))
+    }
+
+    fn index(_ slot: Int, _ x: Int, _ y: Int, _ z: Int) -> Int {
+        precondition(x >= 0 && x < 5 && y >= 0 && y < 5 && z >= 0 && z < 5 && slot >= 0 && slot < capacity, "no probe \(x), \(y), \(z) of the place \(slot)")
+        let (across, up) = (Int(slots.x), Int(slots.y))
+        return slot % across * 5 + x + across * 5 * (slot / across % up * 5 + y + up * 5 * (slot / (across * up) * 5 + z))
+    }
+}
