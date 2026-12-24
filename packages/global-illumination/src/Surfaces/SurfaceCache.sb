@@ -1,0 +1,186 @@
+module GlobalIllumination.Surfaces
+
+import Sable.Math.Geometry
+
+/// The cards of a scene: what is on them, the light that comes to each texel,
+/// and the light that goes from it.
+///
+/// What goes from a texel is `emissive + albedo * (direct + gathered)`. The two
+/// that come to it are irradiance over π, as all light here is.
+///
+/// What rays see is what was there when `publish` was last called. So those who
+/// light it may read some texels while they write others, and the order they do
+/// it in is not in what comes out.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+/// import Textures.Environment
+///
+/// let cache = SurfaceCache(Int2(64, 64))
+/// let card = cache.add(SurfaceCard(.PositiveY, centre: .zero, halfSize: Vector3(1, 0.1, 1), resolution: .one))!
+/// cache.setSurface(card, .zero, SurfaceTexel(albedo: Vector3(repeating: 0.5), normal: .unitY, depth: 0.1))
+/// cache.setDirect(card, .zero, Vector3(repeating: 2))
+/// cache.publish()
+/// assert(cache.radiance(at: .zero, normal: .unitY) == Vector3.one)
+/// assert(cache.radiance(at: .zero, normal: -Vector3.unitY) == none)
+/// ```
+public final class SurfaceCache {
+    public private(set) var atlas: SurfaceCacheAtlas
+
+    /// By number. The place of one that was removed is none until another has
+    /// it.
+    public private(set) var cards: (card: SurfaceCard, origin: Int2)?[] = []
+
+    /// How far above or below what a card has a point may be, to be on it.
+    public let depthTolerance: F32
+
+    var index: SurfaceCardIndex = SurfaceCardIndex()
+
+    // For each texel of the atlas. The light that goes from it is beside how
+    // deep it is, which is without end where there is no surface: that is all a
+    // ray asks for, and it is 16 bytes.
+    var seen: Vector4[]
+    var texels: SurfaceTexel[]
+    var direct: Vector3[]
+    var gathered: Vector3[]
+
+    static let nothing: Vector4 = Vector4(0, 0, 0, .infinity)
+
+    public init(_ size: Int2, depthTolerance: F32 = 0.1) {
+        precondition(depthTolerance > 0, "nothing is found within \(depthTolerance) of a surface")
+        atlas = SurfaceCacheAtlas(size)
+        self.depthTolerance = depthTolerance
+        let count = Int(size.x) * Int(size.y)
+        seen = Vector4[](repeating: SurfaceCache.nothing, count: count)
+        texels = SurfaceTexel[](repeating: SurfaceTexel(albedo: .zero, normal: .zero, depth: 0), count: count)
+        direct = Vector3[](repeating: .zero, count: count)
+        gathered = Vector3[](repeating: .zero, count: count)
+    }
+
+    /// Adds a card with nothing on it, and gives its number; none when the
+    /// atlas has no room for it.
+    public fn add(_ card: SurfaceCard) -> Int? {
+        guard let origin = atlas.take(card.resolution) else {
+            return none
+        }
+
+        let id = cards.firstIndex(where: { $0 == none }) ?? cards.count
+        if id == cards.count {
+            cards.append(none)
+        }
+
+        cards[id] = (card: card, origin: origin)
+        index.add(id, card.bounds)
+        for texel in SurfaceCache.texels(of: card) {
+            clear(id, texel)
+        }
+
+        return id
+    }
+
+    public fn remove(_ id: Int) {
+        let (card, origin) = known(id)
+        index.remove(id, card.bounds)
+        atlas.release(origin, card.resolution)
+        cards[id] = none
+    }
+
+    /// Says what is on a texel. The light that comes to it stays.
+    public fn setSurface(_ id: Int, _ texel: Int2, _ surface: SurfaceTexel) {
+        let at = place(id, texel)
+        texels[at] = surface
+        publish(at, depth: surface.depth)
+    }
+
+    /// Says that there is nothing on a texel.
+    public fn clear(_ id: Int, _ texel: Int2) {
+        let at = place(id, texel)
+        seen[at] = SurfaceCache.nothing
+        direct[at] = .zero
+        gathered[at] = .zero
+    }
+
+    /// What is on a texel, or none.
+    public fn surface(_ id: Int, _ texel: Int2) -> SurfaceTexel? {
+        let at = place(id, texel)
+        return seen[at].w.isFinite ? texels[at] : none
+    }
+
+    /// The light that comes to a texel from lamps and the sun.
+    public fn direct(_ id: Int, _ texel: Int2) -> Vector3 => direct[place(id, texel)]
+
+    public fn setDirect(_ id: Int, _ texel: Int2, _ light: Vector3) {
+        direct[place(id, texel)] = light
+    }
+
+    /// The light that comes to a texel from the sky and other surfaces.
+    public fn gathered(_ id: Int, _ texel: Int2) -> Vector3 => gathered[place(id, texel)]
+
+    public fn setGathered(_ id: Int, _ texel: Int2, _ light: Vector3) {
+        gathered[place(id, texel)] = light
+    }
+
+    /// The light that goes from a texel, as rays see it; zero where there is
+    /// nothing.
+    public fn outgoing(_ id: Int, _ texel: Int2) -> Vector3 => seen[place(id, texel)].xyz
+
+    /// Lets rays see the light that was set.
+    public fn publish() {
+        for id in 0..<cards.count {
+            if let (card, _) = cards[id] {
+                for texel in SurfaceCache.texels(of: card) {
+                    let at = place(id, texel)
+                    if seen[at].w.isFinite {
+                        publish(at, depth: seen[at].w)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The light that goes from a surface at a point and looking there, or none
+    /// where no card has it. Of several that do it is by the one that sees it
+    /// most from in front.
+    public fn radiance(at point: Vector3, normal: Vector3) -> Vector3? {
+        var found: Vector3? = none
+        var best: F32 = 0
+        for id in index.candidates(point) {
+            let (card, origin) = cards[Int(id)]!
+            let facing = normal.dot(card.facing.forward)
+            if facing > best, let (texel, depth) = card.project(point) {
+                let there = seen[Int(origin.y + texel.y) * Int(atlas.size.x) + Int(origin.x + texel.x)]
+                if (there.w - depth).abs() <= depthTolerance {
+                    (found, best) = (there.xyz, facing)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// All texels of a card, a row at a time.
+    public static fn texels(of card: SurfaceCard) -> some Sequence<Int2> {
+        let width = Int(card.resolution.x)
+        return (0..<card.texelCount).lazy.map { Int2(I32($0 % width), I32($0 / width)) }
+    }
+
+    fn publish(_ at: Int, depth: F32) {
+        let light = texels[at].emissive + texels[at].albedo * (direct[at] + gathered[at])
+        seen[at] = Vector4(light.x, light.y, light.z, depth)
+    }
+
+    // A card that must be there.
+    fn known(_ id: Int) -> (card: SurfaceCard, origin: Int2) {
+        guard id >= 0 && id < cards.count, let known = cards[id] else {
+            preconditionFailure("there is no card \(id)")
+        }
+
+        return known
+    }
+
+    fn place(_ id: Int, _ texel: Int2) -> Int {
+        let (card, origin) = known(id)
+        precondition(texel.x >= 0 && texel.y >= 0 && texel.x < card.resolution.x && texel.y < card.resolution.y, "a card of \(card.resolution.x) by \(card.resolution.y) has no texel \(texel.x), \(texel.y)")
+        return Int(origin.y + texel.y) * Int(atlas.size.x) + Int(origin.x + texel.x)
+    }
+}

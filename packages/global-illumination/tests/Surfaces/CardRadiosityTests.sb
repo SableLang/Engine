@@ -1,0 +1,157 @@
+module CardRadiosityTests
+
+import DistanceFields
+import GlobalIllumination.Surfaces
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestWorlds
+
+fn floor(_ albedo: F32) -> SurfaceCache {
+    let cache = SurfaceCache(Int2(4, 4))
+    TracedCardCapture(Floor(), Paint(Vector3(repeating: albedo))).capture(cache, cache.add(SurfaceCard(.PositiveY, centre: .zero, halfSize: Vector3(1, 0.2, 1), resolution: Int2(4, 4)))!)
+    return cache
+}
+
+@test
+fn theSunIsByItsAngleAndOverPi() {
+    let cache = floor(0.7)
+    let radiosity = CardRadiosity(Floor())
+    radiosity.light(cache, towards: Vector3(0, 5, 0), irradiance: Vector3(repeating: .pi))
+    expectClose(cache.direct(0, Int2(2, 2)).x, 1, within: 0.0001)
+    expectClose(cache.outgoing(0, Int2(2, 2)).x, 0.7, within: 0.0001)
+    radiosity.light(cache, towards: Vector3(1, 1, 0), irradiance: Vector3(repeating: .pi))
+    expectClose(cache.direct(0, Int2(2, 2)).x, 0.70711, within: 0.0001)
+    radiosity.light(cache, towards: Vector3(1, -1, 0), irradiance: Vector3(repeating: .pi))
+    expect(cache.direct(0, Int2(2, 2)) == .zero)
+}
+
+@test
+fn wallsHideTheSun() {
+    // It comes in by the open side, and from above there is the ceiling.
+    let cache = cornell(resolution: 8)
+    let radiosity = CardRadiosity(Box())
+    radiosity.light(cache, towards: .unitZ, irradiance: .one)
+    expectClose(cache.direct(4, Int2(3, 4)).x, 1 / F32.pi, within: 0.0001)
+    radiosity.light(cache, towards: Vector3(0, 1, 1), irradiance: .one)
+    expect(cache.direct(4, Int2(3, 4)) == .zero && cache.direct(0, Int2(3, 4)) == .zero)
+}
+
+@test
+fn anEvenSkyIsWhatAFloorGets() {
+    let cache = floor(0.7)
+    let radiosity = CardRadiosity(Floor(), sky: { _ in Vector3(repeating: 0.6) })
+    expectClose(radiosity.gather(cache), 0.6, within: 0.0001)
+    expectClose(cache.gathered(0, .one).x, 0.6, within: 0.0001)
+    expectClose(cache.outgoing(0, .one).x, 0.42, within: 0.0001)
+    // It does not send any to itself.
+    expect(radiosity.gather(cache) < 0.0001)
+}
+
+@test
+fn moreComesFromAboveThanFromTheSide() {
+    let cache = floor(1)
+    CardRadiosity(Floor(), rayCount: 1024, sky: { Vector3($0.y, $0.y * $0.y, $0.x) }).gather(cache)
+    // The integrals of cos² and cos³ over a hemisphere, over π.
+    expect(cache.gathered(0, .zero).nearEqual(Vector3(2.0 as F32 / 3, 0.5, 0), tolerance: 0.005), "\(cache.gathered(0, .zero))")
+}
+
+// ---- Cornell's box -------------------------------------------------------
+
+// Until a pass changes no texel by a thousandth. Gives how many it took.
+fn settle(_ cache: SurfaceCache) -> Int {
+    let radiosity = CardRadiosity(Box())
+    for pass in 1...40 where radiosity.gather(cache) < 0.001 {
+        return pass
+    }
+
+    fatalError("it goes on after 40 passes")
+}
+
+fn halton(_ index: Int, _ prime: Int) -> F32 {
+    var (sum, part, rest) = (0 as F32, 1 / F32(prime), index)
+    while rest > 0 {
+        sum += part * F32(rest % prime)
+        rest /= prime
+        part /= F32(prime)
+    }
+
+    return sum
+}
+
+// Of so many about a normal, more the nearer to it. Each bounce has two primes
+// of its own, or how one goes would tell how the next does.
+fn direction(_ path: Int, _ bounce: Int, _ normal: Vector3) -> Vector3 {
+    let primes = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
+    let (u, angle) = (halton(path + 1, primes[bounce * 2]), F32.tau * halton(path + 1, primes[bounce * 2 + 1]))
+    let side: Vector3 = normal.y.abs() < 0.99 ? .unitY : .unitX
+    let across = side.cross(normal).normalized()
+    return across * (u.squareRoot() * F32.cos(angle)) + normal.cross(across) * (u.squareRoot() * F32.sin(angle)) + normal * (1 - u).squareRoot()
+}
+
+const pathCount: Int = 2048
+
+// The light that comes to a point of the floor by what the cache has.
+fn arriving(_ cache: SurfaceCache, _ point: Vector3) -> Vector3 {
+    var sum = Vector3.zero
+    for path in 0..<pathCount {
+        let hit = DistanceFieldTracer.trace(Box(), from: point + Vector3(0, 0.01, 0), along: direction(path, 0, .unitY))
+        sum += hit.isHit ? cache.radiance(at: hit.position, normal: hit.normal) ?? .zero : .zero
+    }
+
+    return sum / F32(pathCount)
+}
+
+// And by paths, which know nothing of cards.
+fn truth(_ point: Vector3) -> Vector3 {
+    var sum = Vector3.zero
+    for path in 0..<pathCount {
+        var (origin, normal, share) = (point, Vector3.unitY, Vector3.one)
+        for bounce in 0..<5 {
+            let hit = DistanceFieldTracer.trace(Box(), from: origin + normal * 0.01, along: direction(path, bounce, normal))
+            if !hit.isHit {
+                break
+            }
+
+            sum += share * CornellPaint().emissive(hit.position, normal: hit.normal)
+            share = share * CornellPaint().albedo(hit.position, normal: hit.normal)
+            (origin, normal) = (hit.position, hit.normal)
+        }
+    }
+
+    return sum / F32(pathCount)
+}
+
+@test
+fn aBoxIsAsPathsHaveItWithin5Percent() {
+    let cache = cornell()
+    let passes = settle(cache)
+    expect(passes > 2, "\(passes)")
+    for x in [1, 0.55] as F32[] {
+        let (found, right) = (arriving(cache, Vector3(x, 0, 1)), truth(Vector3(x, 0, 1)))
+        expect((found - right).length < 0.05 * right.length, "at \(x) \(found), and by paths \(right)")
+    }
+}
+
+@test
+fn theRedWallComesToTheFloorByTheSecondBounce() {
+    let cache = cornell(resolution: 16)
+    let point = Vector3(0.2, 0, 1)
+    // The lamp alone, which is white.
+    let first = arriving(cache, point)
+    expectClose(first.x / first.y, 1, within: 0.001)
+    _ = settle(cache)
+    let settled = arriving(cache, point)
+    expect(settled.x / settled.y > 1.1 && settled.length > first.length, "\(first), \(settled)")
+}
+
+@test
+fn twoAreTheSameToTheLastBit() {
+    let caches = [cornell(resolution: 8), cornell(resolution: 8)]
+    expect(settle(caches[0]) == settle(caches[1]))
+    for (id, held) in caches[0].cards.enumerated() {
+        for texel in SurfaceCache.texels(of: held!.card) {
+            expect(caches[0].gathered(id, texel) == caches[1].gathered(id, texel))
+        }
+    }
+}

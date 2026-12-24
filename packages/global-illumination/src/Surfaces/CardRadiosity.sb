@@ -1,0 +1,106 @@
+module GlobalIllumination.Surfaces
+
+import DistanceFields
+import Geometry.DistanceFields
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Lights the cards of a cache: by the sun, and by the sky and each other.
+///
+/// Each `gather` reads the light of the one before, so that after so many of
+/// them there is light that came by so many surfaces. As none sends back all it
+/// gets, each adds less, and what it tells is how much.
+///
+/// The rays are the same each time, and those of the shader that does this
+/// (`SurfaceCacheGather.rvn`), which is held to it.
+///
+/// ```sable
+/// import Geometry.DistanceFields
+/// import Sable.Math.Geometry
+///
+/// struct Floor: DistanceField {
+///     fn sample(_ position: Vector3) -> F32 => position.y
+///     fn sampleGradient(_ position: Vector3) -> Vector3 => .unitY
+/// }
+///
+/// let radiosity = CardRadiosity(Floor(), sky: { _ in .one })
+/// assert(radiosity.gather(SurfaceCache(Int2(64, 64))) == 0)
+/// ```
+public struct CardRadiosity<Geometry: DistanceField> {
+    let geometry: Geometry
+    let sky: (Vector3) -> Vector3
+    let trace: DistanceFieldTraceSettings
+
+    // How far off its surface a ray begins, so that it does not meet that.
+    let bias: F32
+
+    // About an axis z, more of them the nearer to it: so many that each brings
+    // as much, and their mean is irradiance over π.
+    let directions: Vector3[]
+
+    /// `sky` is what a ray sees that meets nothing within `maxDistance`.
+    public init(_ geometry: Geometry, rayCount: Int = 32, maxDistance: F32 = 100, bias: F32 = 0.01, sky: @escaping (Vector3) -> Vector3 = { _ in .zero }) {
+        precondition(rayCount > 0 && maxDistance > 0 && bias >= 0, "no light is gathered by \(rayCount) rays of \(maxDistance) m")
+        self.geometry = geometry
+        self.sky = sky
+        self.bias = bias
+        trace = DistanceFieldTraceSettings(maxDistance: maxDistance)
+        directions = (0..<rayCount).map { index in
+            let share = (F32(index) + 0.5) / F32(rayCount)
+            let angle = F32.tau * F32(U32(index).bitReversed) / 4294967296
+            return Vector3(share.squareRoot() * F32.cos(angle), share.squareRoot() * F32.sin(angle), (1 - share).squareRoot())
+        }
+    }
+
+    /// Sets the light that comes to each texel from the sun, `irradiance` being
+    /// that on a surface which looks at it.
+    public fn light(_ cache: SurfaceCache, towards sun: Vector3, irradiance: Vector3) {
+        let way = sun.normalized()
+        each(cache) { id, texel, normal, origin in
+            let cosine = normal.dot(way)
+            let isLit = cosine > 0 && !DistanceFieldTracer.trace(geometry, from: origin, along: way, trace).isHit
+            cache.setDirect(id, texel, isLit ? irradiance * (cosine / F32.pi) : .zero)
+        }
+
+        cache.publish()
+    }
+
+    /// Sets the light that comes to each texel from the sky and from others, by
+    /// what those sent before, and tells by how much the light of a texel
+    /// changed at most. A surface that is not in the cache is dark.
+    @discardable
+    public fn gather(_ cache: SurfaceCache) -> F32 {
+        var change: F32 = 0
+        each(cache) { id, texel, normal, origin in
+            let side: Vector3 = normal.y.abs() < 0.99 ? .unitY : .unitX
+            let across = side.cross(normal).normalized()
+            let along = normal.cross(across)
+            var sum = Vector3.zero
+            for local in directions {
+                let direction = across * local.x + along * local.y + normal * local.z
+                let hit = DistanceFieldTracer.trace(geometry, from: origin, along: direction, trace)
+                sum += hit.isHit ? cache.radiance(at: hit.position, normal: hit.normal) ?? .zero : sky(direction)
+            }
+
+            let light = sum / F32(directions.count)
+            change = change.max(other: (light - cache.gathered(id, texel)).abs().maxComponent)
+            cache.setGathered(id, texel, light)
+        }
+
+        cache.publish()
+        return change
+    }
+
+    // Each texel with a surface, where that looks, and where its rays begin.
+    fn each(_ cache: SurfaceCache, _ body: (Int, Int2, Vector3, Vector3) -> Void) {
+        for id in 0..<cache.cards.count {
+            if let (card, _) = cache.cards[id] {
+                for texel in SurfaceCache.texels(of: card) {
+                    if let surface = cache.surface(id, texel) {
+                        body(id, texel, surface.normal, card.position(texel, depth: surface.depth) + surface.normal * bias)
+                    }
+                }
+            }
+        }
+    }
+}

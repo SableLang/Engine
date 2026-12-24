@@ -38,7 +38,8 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `gpu-culling`, which finds what is seen on the device and draws it with commands written there;
 `virtual-shadows`, which gives the sun a shadow map of pages, drawn where the camera sees them and kept until something in them changes;
 `post-effects`, which has exposure, bloom, the curve to the screen with its grade, antialiasing (TAA, FXAA and SMAA), ambient occlusion, fog and lit air, depth of field, motion blur, flares, streaks, outlines and the lens's own faults, and volumes that change them by place;
-`distance-fields`, which has the distance field about the camera, and probes of light that rays through it fill, or pictures of the scene, with the occlusion and the light a frame has of them; and
+`distance-fields`, which has the distance field about the camera, and probes of light that rays through it fill, or pictures of the scene, with the occlusion and the light a frame has of them;
+`global-illumination`, which keeps on surfaces how they light each other, so far on this side alone; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).
@@ -110,7 +111,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `virtual-shadows` | one large, sparse shadow map | `shaders`, `textures`, `models`, `renderer`; Platform | [#25](https://github.com/SableLang/Engine/issues/25) |
 | `post-effects` | screen effects | `shaders`, `textures`, `renderer`; Platform | [#26](https://github.com/SableLang/Engine/issues/26) |
 | `distance-fields` | distance fields and irradiance fields | `content`, `shaders`, `textures`, `models`, `renderer`; Platform, Geometry | [#27](https://github.com/SableLang/Engine/issues/27) |
-| `global-illumination` | the surface cache, screen probes and reflections | `shaders`, `textures`, `models`, `renderer`, `distance-fields`; Platform | [#28](https://github.com/SableLang/Engine/issues/28) |
+| `global-illumination` | the surface cache, screen probes and reflections | `shaders`, `textures`, `models`, `renderer`, `distance-fields`; Platform, Geometry | [#28](https://github.com/SableLang/Engine/issues/28) |
 | `virtual-geometry` | dense meshes as clusters | `content`, `shaders`, `textures`, `models`, `renderer`, `gpu-culling`; Platform, Geometry | [#29](https://github.com/SableLang/Engine/issues/29) |
 | `ray-tracing` | ray tracing on the hardware | `shaders`, `textures`, `models`, `renderer`; Platform | [#30](https://github.com/SableLang/Engine/issues/30) |
 | `ui-renderer` | Anbu's draw list on the GPU | `shaders`, `textures`, `renderer`; Platform, Anbu | [#42](https://github.com/SableLang/Engine/issues/42) |
