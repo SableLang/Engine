@@ -1,0 +1,174 @@
+module DebugOverlayTests
+
+import Ecs
+import Engine
+import Engine.Diagnostics
+import Engine.Overlays
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import Shaders
+import TestShaders
+import WorldRendering
+import WorldRendering.Debug
+
+// A world's frame with the overlay in it.
+final class Shown {
+    let device: NullDevice = NullDevice(NullDeviceOptions(record: true))
+    let renderer: WorldRenderer
+    var loop: EngineLoop = EngineLoop(threads: 1)
+
+    init(_ document: String = "game: { kind: StandardFrame, name: Frame, quality: Low }", isTested: Bool = false, hasShaders: Bool = true) throws {
+        let sources: (any EffectSource)[] = hasShaders ? [ShaderSources()] : []
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: sources), [DebugOverlayPackage(loop.debugDraw, isTested: isTested)], vertexCapacity: 64, indexCapacity: 64, threads: 1)
+        loop.add(TransformSystem())
+        renderer.register(in: &loop)
+        renderer.frameSize = Int2(64, 64)
+        loop.world.add(Camera(), to: Hierarchy.createTransform(LocalTransform(), in: &loop.world))
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: 64, height: 64, usage: TextureUsage.ColourTarget | .Sampled, name: "Window")
+        let texture = try device.createTexture(description)
+        renderer.imports["SceneColour"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description)
+        try renderer.load(try GraphicsCompositorAsset.parse(document))
+    }
+
+    // Until all shaders that a frame asks for are there: something has to be
+    // recorded for the overlay to ask for its own.
+    fn load() async throws {
+        loop.frame(.milliseconds(16))
+        for _ in 0..<20 {
+            try draw()
+            if !renderer.isLoading {
+                return
+            }
+
+            await renderer.finishLoading()
+        }
+
+        expect(false, "it loads for ever")
+    }
+
+    fn draw() throws {
+        device.recorder!.clear()
+        device.beginFrame()
+        let list = device.beginCommandList()
+        expect(try renderer.draw(list))
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+    }
+
+    // The passes, and how many vertices each line draw of the overlay's had.
+    fn passes() -> String[] => device.recorder!.all.filter { $0.kind == .BeginRenderPass }.map { $0.text ?? "" }
+
+    fn lines() -> Int[] {
+        var isIn = false
+        var found: Int[] = []
+        for command in device.recorder!.all {
+            if command.kind == .BeginRenderPass {
+                isIn = command.text == "DebugOverlay"
+            } else if command.kind == .Draw && isIn {
+                found.append(command.a)
+            }
+        }
+
+        return found
+    }
+}
+
+@test
+fn aFramesLinesAreDrawnLastOverThePicture() async throws {
+    let shown = try Shown()
+    shown.loop.debugDraw.line(.zero, .unitX, DebugColour.red, seconds: 1)
+    shown.loop.debugDraw.screenRect(.zero, Vector2(10, 10), DebugColour.white, seconds: 1)
+    try await shown.load()
+    expect(shown.passes().last == "DebugOverlay" && shown.lines() == [2, 8])
+    expect(shown.renderer.compositor!.degradations.isEmpty)
+}
+
+@test
+fn aFrameWithNothingRecordedHasNoPassForIt() throws {
+    let shown = try Shown()
+    shown.loop.debugDraw.line(.zero, .unitX, DebugColour.red)
+    // Let go of as the frame began.
+    shown.loop.frame(.milliseconds(16))
+    try shown.draw()
+    expect(!shown.passes().contains("DebugOverlay"))
+}
+
+@test
+fn oneThatIsOffIsNotDrawnEither() throws {
+    let shown = try Shown()
+    shown.loop.debugDraw.line(.zero, .unitX, DebugColour.red, seconds: 10)
+    shown.loop.debugDraw.isEnabled = false
+    try shown.draw()
+    expect(!shown.passes().contains("DebugOverlay"))
+}
+
+@test
+fn linesAreHiddenBySurfacesWhereAsked() async throws {
+    for isTested in [false, true] {
+        let shown = try Shown(isTested: isTested)
+        shown.loop.debugDraw.line(.zero, .unitX, DebugColour.red, seconds: 1)
+        try await shown.load()
+        let pass = require(shown.device.recorder!.all.first(where: { $0.kind == .BeginRenderPass && $0.text == "DebugOverlay" }))
+        expect((pass.b != 0) == isTested && shown.lines() == [2])
+        expect(shown.renderer.compositor!.degradations.isEmpty)
+    }
+}
+
+@test
+fn depthOfAnotherSizeHidesNothingAndIsToldOf() async throws {
+    let shown = try Shown("""
+        resources: [{ name: Small, format: Depth32Float, usage: [DepthStencilTarget, Sampled], scale: 0.5 }]
+        game: { kind: world-renderer/DebugOverlay, name: Lines, target: SceneColour, view: Camera, depth: Small }
+        """)
+    shown.loop.debugDraw.line(.zero, .unitX, DebugColour.red, seconds: 1)
+    try await shown.load()
+    let told = shown.renderer.compositor!.degradations
+    expect(told.count == 1 && told[0].reason.contains("'Small' is not as large"), "\(told.map { $0.reason })")
+    expect(shown.device.recorder!.all.contains(where: { $0.kind == .Draw && $0.a == 2 }))
+}
+
+@test
+fn withoutItsShaderTheFrameSaysSo() throws {
+    let shown = try Shown(hasShaders: false)
+    shown.loop.debugDraw.line(.zero, .unitX, DebugColour.red)
+    try shown.draw()
+    expect(shown.lines().isEmpty)
+    expect(shown.renderer.compositor!.degradations.contains(where: { $0.reason.contains("'DebugLine'") }))
+}
+
+@test
+fn aRendererOfOnesOwnCountsWhatItDrew() throws {
+    let shown = try Shown()
+    let draw = DebugDraw()
+    draw.text(.zero, "L", DebugColour.white)
+    draw.screenLine(.zero, Vector2(1, 1), DebugColour.white)
+    let renderer = DebugDrawRenderer(shown.renderer.resources)
+    try renderer.upload(draw, .identity, viewport: .zero)
+    expect(renderer.worldCount == 2 && renderer.screenCount == 1 && renderer.textCount == 1 && renderer.drawCount == 0 && renderer.degraded == none)
+}
+
+@test
+fn aRendererTellsWhatItDrewAndWhatTheDeviceTook() throws {
+    let shown = try Shown()
+    expect(shown.renderer.statistics == FrameStatistics())
+    let profiler = try GpuProfiler(shown.device)
+    shown.renderer.profiler = profiler
+    shown.loop.debugDraw.line(.zero, .unitX, DebugColour.red, seconds: 10)
+    for _ in 0..<6 {
+        shown.loop.frame(.milliseconds(16))
+        try shown.draw()
+    }
+
+    // Both ends of the overlay's pass, at the least.
+    expect(shown.device.recorder!.all.filter { $0.kind == .WriteTimestamp }.count >= 2)
+    expect(!profiler.latest.scopes.isEmpty)
+    let statistics = shown.renderer.statistics
+    expect(statistics.visible == 0 && statistics.culled == 0 && statistics.drawCalls == 0)
+    expect(statistics.gpuLatency == shown.renderer.frameCount - profiler.latest.frameIndex && statistics.gpuLatency > 0)
+    profiler.dispose()
+}

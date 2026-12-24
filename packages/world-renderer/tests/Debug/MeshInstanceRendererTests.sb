@@ -1,0 +1,177 @@
+module MeshInstanceRendererTests
+
+import Models
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestPasses
+import WorldRendering.Debug
+
+let white: Vector4 = Vector4(1, 1, 1, 1)
+let cubeMesh: MeshData = MeshPrimitives.cube()
+let ballMesh: MeshData = MeshPrimitives.sphere(segments: 12, rings: 6)
+
+final class Scene {
+    let pass: TestPass
+    let shapes: MeshInstanceRenderer
+    let view: MeshInstanceView = MeshInstanceView(.identity, position: Vector3(0, 0, 10), forward: .forward, near: 0.05, pixelScale: 0.002)
+
+    init(hasShaders: Bool = true, vertices: Int = 1 << 12) throws {
+        pass = try TestPass(hasShaders: hasShaders)
+        shapes = try MeshInstanceRenderer(pass.resources, vertexCapacity: vertices, indexCapacity: 1 << 14)
+    }
+
+    fn draw() throws -> RecordedCommand[] {
+        return try pass.draw({ commands in shapes.flush(commands) }, { commands in try shapes.record(commands, view, pass.output) })
+    }
+}
+
+fn draws(_ told: RecordedCommand[]) -> RecordedCommand[] => told.filter { $0.kind == .DrawIndexed }
+
+fn count(_ told: RecordedCommand[], _ kind: RecordedCommandKind) -> Int => told.filter { $0.kind == kind }.count
+
+fn still(_ count: Int) -> MeshInstance[] => MeshInstance[](repeating: MeshInstance(.identity, white), count: count)
+
+@test
+fn aHundredOfOneShapeAreOneDraw() throws {
+    let scene = try Scene()
+    let cube = require(try scene.shapes.add(cubeMesh))
+    let all = (0..<100).map { MeshInstance(Matrix4x4(translation: Vector3($0 as F32 * 2, 0, 0)), white) }
+    try scene.shapes.upload(all[0...], [MeshInstanceBatch(cube, first: 0, count: 100)])
+    let told = draws(try scene.draw())
+    expect(scene.shapes.degraded == none, "\(scene.shapes.degraded ?? "")")
+    expect(told.count == 1 && scene.shapes.drawCount == 1)
+    expect(told[0].a == cubeMesh.indices.count && told[0].b == 100 && told[0].c == cube.slice.firstIndex && told[0].d == cube.slice.baseVertex && told[0].e == 0)
+    expect(scene.shapes.count == 100 && scene.shapes.droppedCount == 0 && scene.shapes.triangleCount == cubeMesh.triangleCount * 100)
+}
+
+@test
+fn twoShapesAreTwoDrawsOutOfTheSameBuffers() throws {
+    let scene = try Scene()
+    let cube = require(try scene.shapes.add(cubeMesh))
+    let ball = require(try scene.shapes.add(ballMesh))
+    try scene.shapes.upload(still(2)[0...], [MeshInstanceBatch(cube, first: 0, count: 1), MeshInstanceBatch(ball, first: 1, count: 1)])
+    let told = try scene.draw()
+    let drawn = draws(told)
+    expect(drawn.count == 2 && drawn[1].d == cubeMesh.vertexCount && drawn[1].e == 1 && ball.slice.baseVertex == cubeMesh.vertexCount)
+    expect(count(told, .BindVertexBuffer) == 2 && count(told, .BindIndexBuffer) == 1 && count(told, .BindPipeline) == 1)
+}
+
+@test
+fn aShapesEdgesComeAfterItsTriangles() throws {
+    let scene = try Scene()
+    let cube = require(try scene.shapes.add(cubeMesh))
+    // Of each of its 6 sides the 4 around it, and the one across.
+    expect(cube.triangleIndices == cubeMesh.indices.count && cube.edgeCount == 30)
+    try scene.shapes.upload(still(2)[0...], [MeshInstanceBatch(cube, first: 1, count: 1, isWire: true), MeshInstanceBatch(cube, first: 0, count: 1)])
+    let told = try scene.draw()
+    let drawn = draws(told)
+    expect(drawn.map { $0.a } == [cube.triangleIndices, cube.edgeIndices])
+    expect(drawn[1].c == cube.slice.firstIndex + cube.triangleIndices && drawn[1].d == cube.slice.baseVertex)
+    expect(count(told, .BindPipeline) == 2 && scene.shapes.edgeCount == 30 && scene.shapes.triangleCount == 12)
+}
+
+@test
+fn aShapeIsCopiedOnce() throws {
+    let scene = try Scene()
+    let cube = require(try scene.shapes.add(cubeMesh))
+    try scene.shapes.upload(still(1)[0...], [MeshInstanceBatch(cube, first: 0, count: 1)])
+    expect(count(try scene.draw(), .CopyBuffer) == 2)
+    expect(count(try scene.draw(), .CopyBuffer) == 0)
+    expect(scene.shapes.shapeCount == 1)
+    scene.shapes.remove(cube)
+    expect(scene.shapes.shapeCount == 0)
+}
+
+@test
+fn aBatchOfInstancesThereAreNotIsLeftOutWhole() throws {
+    let scene = try Scene()
+    let cube = require(try scene.shapes.add(cubeMesh))
+    let batches = [
+        MeshInstanceBatch(cube, first: 0, count: 3), MeshInstanceBatch(cube, first: 3, count: 3), MeshInstanceBatch(cube, first: -1, count: 2),
+        MeshInstanceBatch(cube, first: 0, count: 0),
+    ]
+    try scene.shapes.upload(still(4)[0...], batches)
+    let drawn = draws(try scene.draw())
+    expect(drawn.count == 1 && drawn[0].b == 3 && scene.shapes.droppedCount == 2 && scene.shapes.triangleCount == 36)
+    try scene.shapes.upload([], [])
+    expect(draws(try scene.draw()).isEmpty && scene.shapes.drawCount == 0)
+}
+
+@test
+fn whatDoesNotFitIsNotAdded() throws {
+    let scene = try Scene(vertices: 30)
+    expect(try scene.shapes.add(MeshData()) == none)
+    expect(try scene.shapes.add(cubeMesh) != none)
+    expect(try scene.shapes.add(cubeMesh) == none)
+}
+
+@test
+fn moreThanGoesInAFrameWaits() throws {
+    let scene = try Scene(vertices: 1 << 16)
+    let shapes = scene.shapes
+    expect(shapes.stagingCost(of: cubeMesh) >= 24 * 24 + (36 + 60) * 4)
+    // While something is on its way, there is no more room made for it.
+    expect(try shapes.add(cubeMesh) != none)
+    expect(!(try shapes.reserve(64 << 20)))
+    var added = 0
+    while added < 10000, try shapes.add(ballMesh) != none {
+        added += 1
+    }
+
+    expect(added > 0 && added < 10000)
+}
+
+@test
+fn withoutItsShaderNoneIsDrawn() throws {
+    let scene = try Scene(hasShaders: false)
+    let cube = require(try scene.shapes.add(cubeMesh))
+    try scene.shapes.upload(still(1)[0...], [MeshInstanceBatch(cube, first: 0, count: 1)])
+    expect(draws(try scene.draw()).isEmpty && scene.shapes.degraded != none)
+}
+
+@test
+fn normalsStayAcrossASurfaceThatIsStretched() {
+    let instance = MeshInstance(Matrix4x4(scale: Vector3(4, 1, 1)) * Matrix4x4(translation: Vector3(3, 0, 0)), white)
+    for normal in cubeMesh.normals {
+        let turned = instance.normals.transformDirection(normal).normalized()
+        expect(turned.nearEqual(normal, tolerance: 1e-4))
+    }
+
+    let flat = Matrix4x4(scale: .zero)
+    expect(MeshInstance(flat, white).normals == flat)
+}
+
+@test
+fn anInstanceIsLaidOutAsTheShaderReadsIt() {
+    expect(MemoryLayout<MeshShapeVertex>.stride == 24 && MemoryLayout<MeshInstance>.stride == 192)
+    var gold = MaterialSurface()
+    gold.metalness = 0.75
+    gold.roughness = 0.25
+    gold.emissive = Vector3(3, 2, 1)
+    let instance = MeshInstance(Matrix4x4(translation: Vector3(7, 8, 9)), Vector4(0.1, 0.2, 0.3, 0.4), style: Vector4(2.5, 2, 1, 0), surface: gold, checker: 5, tint: 6)
+    let bytes = [instance].bytes
+    let numbers = (0..<48).map { index in
+        F32.fromBits((0..<4).reduce(0 as U32) { $0 | (bytes[index * 4 + $1] as U32) << U32($1 * 8) })
+    }
+
+    expect(numbers[12..<16].toArray() == [7, 8, 9, 1])
+    expect(numbers[16] == 1 && numbers[21] == 1 && numbers[26] == 1)
+    expect(numbers[32..<48].toArray() == [0.1, 0.2, 0.3, 0.4, 2.5, 2, 1, 0, 0.75, 0.25, 5, 6, 3, 2, 1, 1])
+}
+
+@test
+fn aPixelIsLargerFurtherAway() {
+    var camera = RenderCamera()
+    camera.fieldOfView = F32.pi / 2
+    var view = MeshInstanceView(camera, height: 100)
+    // At a distance of 10, 20 of the world are in 100 pixels.
+    expect((view.worldPerPixel(at: Vector3(5, 5, -10)) - 0.2).abs() < 1e-5)
+    expect((view.worldPerPixel(at: Vector3(0, 0, 10)) - 0.02 * camera.near).abs() < 1e-6)
+    view.isOrthographic = true
+    expect(view.worldPerPixel(at: Vector3(0, 0, -10)) == view.pixelScale)
+}

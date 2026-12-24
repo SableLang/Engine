@@ -1,0 +1,199 @@
+module WorldRendering.Debug
+
+import Models
+import Platform.Graphics
+import Rendering
+import Rendering.Meshes
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Draws shapes that stay on the device, each once for all that are of it:
+/// what an editor shows of a scene, or a level that is only blocked out.
+///
+/// ```sable
+/// import Models
+/// import Platform.Graphics
+/// import Rendering
+/// import Sable.Math.Geometry
+///
+/// fn draw(_ shapes: MeshInstanceRenderer, _ places: Matrix4x4[], _ commands: any CommandList, _ view: MeshInstanceView, _ output: RenderOutput) throws {
+///     // Once, before the pass:
+///     guard let cube = try shapes.add(MeshPrimitives.cube()) else {
+///         return
+///     }
+///
+///     shapes.flush(commands)
+///     // And each frame:
+///     try shapes.upload(places.map { MeshInstance($0, Vector4(1, 1, 1, 1)) }[0...], [MeshInstanceBatch(cube, first: 0, count: places.count)])
+///     try shapes.record(commands, view, output)
+/// }
+/// ```
+public final class MeshInstanceRenderer {
+    let geometry: GeometryBuffer
+    let instances: UploadBuffer<MeshInstance>
+    let pipelines: DebugPipelines
+    var batches: MeshInstanceBatch[] = []
+
+    public var light: DebugLight = DebugLight()
+
+    /// How many batches were left out, as they count on instances there are
+    /// not.
+    public private(set) var droppedCount: Int = 0
+
+    /// How many draws the last recording had.
+    public private(set) var drawCount: Int = 0
+
+    /// How many triangles and edges the frame has, each as often as it is
+    /// drawn.
+    public private(set) var triangleCount: Int = 0
+    public private(set) var edgeCount: Int = 0
+
+    /// One with room for shapes of so many vertices and indices in all.
+    public init(_ resources: RenderResources, vertexCapacity: Int = 1 << 18, indexCapacity: Int = 1 << 20) throws(GraphicsError) {
+        geometry = try GeometryBuffer(
+            resources.device, vertexStride: MemoryLayout<MeshShapeVertex>.stride, vertexCapacity: vertexCapacity, indexCapacity: indexCapacity, name: "MeshShapes")
+        instances = UploadBuffer(resources.device, "MeshInstances", usage: .Vertex)
+        pipelines = DebugPipelines(resources, "DebugShapes", MeshShapeVertex.schema, [
+            DebugPipelines.way("Shapes", .standard, .TriangleList), DebugPipelines.way("ShapeEdges", .testOnly, .LineList),
+        ])
+    }
+
+    /// How many shapes there are.
+    public var shapeCount: Int => geometry.sliceCount
+
+    /// How many instances the frame has.
+    public var count: Int => instances.count
+
+    /// Why the last recording drew nothing though there was something, if so.
+    public var degraded: String? => pipelines.degraded
+
+    /// How many bytes a mesh takes on its way to the device, at most.
+    public fn stagingCost(of mesh: MeshData) -> Int {
+        // An edge is of two triangles in most, but may be of one in all.
+        return mesh.vertexCount * geometry.vertexStride + mesh.indices.count / 3 * 9 * geometry.indexStride
+    }
+
+    /// Makes room for so many bytes on their way in one frame. False while
+    /// there are some on their way.
+    @discardable
+    public fn reserve(_ bytes: Int) throws(GraphicsError) -> Bool => try geometry.reserve(bytes)
+
+    /// Takes a mesh, to be drawn from the next `flush` on. None where it has no
+    /// vertices, where there is no room for it, or where as much is on its way
+    /// already as goes in a frame; the last is well in the next.
+    public fn add(_ mesh: MeshData) throws(GraphicsError) -> MeshShapeGeometry? {
+        if mesh.positions.isEmpty {
+            return none
+        }
+
+        var vertices: MeshShapeVertex[] = []
+        vertices.reserveCapacity(mesh.vertexCount)
+        let hasNormals = mesh.normals.count == mesh.vertexCount
+        for index in 0..<mesh.vertexCount {
+            vertices.append(MeshShapeVertex(mesh.positions[index], hasNormals ? mesh.normals[index] : .unitY))
+        }
+
+        let triangles = mesh.indices.count / 3 * 3
+        var indices = mesh.indices[0..<triangles].toArray()
+        MeshInstanceRenderer.addEdges(&indices)
+        if !geometry.canStage(vertices.count * geometry.vertexStride + indices.count * geometry.indexStride) {
+            return none
+        }
+
+        guard let slice = geometry.allocate(vertices: vertices.count, indices: indices.count) else {
+            return none
+        }
+
+        try geometry.write(slice, vertices: vertices.bytes, indices: indices.bytes)
+        return MeshShapeGeometry(slice: slice, triangleIndices: triangles, edgeIndices: indices.count - triangles)
+    }
+
+    /// Lets go of a shape that nothing draws any more.
+    public fn remove(_ shape: MeshShapeGeometry) {
+        geometry.free(shape.slice)
+    }
+
+    /// Copies what was added to where it is drawn from, outside of a pass, and
+    /// says how many copies that took.
+    @discardable
+    public fn flush(_ commands: any CommandList) -> Int => geometry.flush(commands)
+
+    /// Takes the instances of a frame, in place of the last frame's.
+    public fn upload(_ all: MeshInstance[:], _ batches: MeshInstanceBatch[]) throws(GraphicsError) {
+        self.batches.removeAll(keepingCapacity: true)
+        droppedCount = 0
+        triangleCount = 0
+        edgeCount = 0
+        for batch in batches where batch.count > 0 && batch.indexCount > 0 {
+            if batch.first < 0 || batch.first + batch.count > all.count {
+                droppedCount += 1
+                continue
+            }
+
+            self.batches.append(batch)
+            if batch.isWire {
+                edgeCount += batch.shape.edgeCount * batch.count
+            } else {
+                triangleCount += batch.shape.triangleCount * batch.count
+            }
+        }
+
+        instances.begin()
+        if !self.batches.isEmpty {
+            _ = instances.add(all)
+        }
+
+        try instances.upload()
+    }
+
+    /// Draws them, in a pass that draws into `output`: what is solid, and then
+    /// what is edges, which are hidden by it.
+    public fn record(_ commands: any CommandList, _ view: MeshInstanceView, _ output: RenderOutput) throws {
+        drawCount = 0
+        if batches.isEmpty {
+            return
+        }
+
+        guard let variant = pipelines.shader() else {
+            return
+        }
+
+        for isWire in [false, true] where batches.contains(where: { $0.isWire == isWire }) {
+            commands.bindPipeline(try pipelines.pipeline(variant, isWire ? 1 : 0, output))
+            DebugPipelines.push("viewProjection", view.viewProjection, variant, commands)
+            DebugPipelines.push("light", light.packed, variant, commands)
+            DebugPipelines.push("eye", Vector4(view.position, view.isOrthographic ? 1 : 0), variant, commands)
+            DebugPipelines.push("view", Vector4(view.forward, view.near), variant, commands)
+            DebugPipelines.push("pixels", Vector4(view.pixelScale, 0, 0, 0), variant, commands)
+            commands.bindVertexBuffer(0, geometry.vertices, offset: 0)
+            commands.bindVertexBuffer(1, instances.buffer, offset: instances.offset)
+            commands.bindIndexBuffer(geometry.indices, format: geometry.indexFormat, offset: 0)
+            for batch in batches where batch.isWire == isWire {
+                commands.drawIndexed(
+                    batch.indexCount, instanceCount: batch.count, firstIndex: batch.firstIndex, vertexOffset: batch.shape.slice.baseVertex, firstInstance: batch.first)
+                drawCount += 1
+            }
+        }
+    }
+
+    // Adds each edge of the triangles once.
+    static fn addEdges(_ indices: inout U32[]) {
+        let triangles = indices.count
+        var seen = Set<U64>()
+        var corner = 0
+        while corner < triangles {
+            for side in 0..<3 {
+                let from = indices[corner + side]
+                let to = indices[corner + (side + 1) % 3]
+                let low = from.min(other: to)
+                let high = from.max(other: to)
+                if low != high && seen.insert(U64(low) << 32 | U64(high)) {
+                    indices.append(low)
+                    indices.append(high)
+                }
+            }
+
+            corner += 3
+        }
+    }
+}

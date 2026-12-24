@@ -1,0 +1,162 @@
+module WorldRendering.Debug
+
+import Ecs
+import Engine.Diagnostics
+import Engine.Overlays
+import Platform.Graphics
+import Sable.Math.Geometry
+
+/// What each pass of a frame took on the device: the most expensive, in the
+/// order they ran in, each with a bar and the most it took of late. Its name is
+/// `gpu`.
+///
+/// ```sable
+/// import Platform.Graphics
+///
+/// let gpu = GpuOverlay()
+/// gpu.isAvailable = true
+/// gpu.frame = GpuFrame(frameIndex: 1, scopes: [GpuScope(name: "Main", level: 0, beginTicks: 0, endTicks: 5)], period: 1_000_000)
+/// assert(gpu.name == "gpu" && gpu.visiblePasses.isEmpty)
+/// ```
+public final class GpuOverlay: DiagnosticOverlay {
+    /// How many passes it shows.
+    public static const maximumRows = 12
+
+    /// How long a peak takes to come down to what a pass takes now.
+    public static const peakSeconds: F32 = 3
+
+    var tracks: GpuTrack[] = []
+    var lastFrame: Int? = none
+
+    public var anchor: OverlayAnchor = .BottomRight
+    public var isEnabled: Bool = false
+    public var width: F32 = 300
+
+    /// The last frame the device has told the times of.
+    public var frame: GpuFrame = .empty
+
+    /// How many frames ago that was.
+    public var latency: Int = 0
+
+    /// Whether the device is asked at all.
+    public var isAvailable: Bool = false
+
+    /// How many passes there was no room to time.
+    public var droppedCount: Int = 0
+
+    /// The passes that are shown, in order.
+    public private(set) var visiblePasses: String[] = []
+
+    /// How much of the frame was in none of its passes, from 0 to 1.
+    public private(set) var unattributedFraction: F32 = 0
+
+    public init() { }
+
+    public var name: String => "gpu"
+
+    /// Takes what a profiler knows, in the frame of a number; none for none.
+    public fn read(_ profiler: GpuProfiler?, at frameIndex: Int) {
+        isAvailable = profiler != none
+        frame = profiler?.latest ?? .empty
+        latency = frame.scopes.isEmpty ? 0 : frameIndex - frame.frameIndex
+        droppedCount = profiler?.dropped ?? 0
+    }
+
+    /// The most a pass took of late, in milliseconds.
+    public fn peak(of pass: String) -> F64 => tracks.first(where: { $0.name == pass })?.peak ?? 0
+
+    /// Forgets what passes took.
+    public fn reset() {
+        tracks.removeAll()
+        visiblePasses.removeAll()
+        lastFrame = none
+        unattributedFraction = 0
+    }
+
+    public fn draw(_ surface: OverlaySurface, _ time: GameTime) {
+        let theme = surface.theme
+        if !isAvailable || frame.scopes.isEmpty {
+            visiblePasses.removeAll()
+            surface.panel(anchor, width: width, rows: 1, title: "GPU").text(0, isAvailable ? "waiting for the first frame" : "the device is not timed", theme.muted)
+            return
+        }
+
+        let seconds = time.unscaledElapsed.inSeconds
+        if lastFrame != frame.frameIndex {
+            lastFrame = frame.frameIndex
+            take(frame, seconds)
+        } else {
+            for index in 0..<tracks.count {
+                let now = tracks[index].smoothed
+                tracks[index].hold(now, seconds)
+            }
+        }
+
+        let shown = GpuOverlay.selected(tracks)
+        visiblePasses = shown.map { $0.name }
+        let total = frame.milliseconds
+        // One within another is in that one's time already.
+        let attributed = tracks.filter { $0.level == 0 }.reduce(0.0) { $0 + $1.smoothed }
+        let rest = (total - attributed).maximum(0)
+        unattributedFraction = GpuOverlay.share(rest, total)
+
+        let panel = surface.panel(anchor, width: width, rows: shown.count + (droppedCount > 0 ? 3 : 2), title: "GPU")
+        panel.row(0, "\(frame.scopes.count) passes", "\(total:.2) ms -\(latency)", theme.health(ofFrame: total))
+        for (index, track) in shown.enumerated() {
+            let share = GpuOverlay.share(track.smoothed, total)
+            let colour = share >= 0.35 ? theme.bad : share >= 0.15 ? theme.warning : theme.good
+            panel.meter(index + 1, "  ".repeated(track.level) + track.name, "\(track.smoothed:.2) \(share * 100:.0)%", share, colour, peak: GpuOverlay.share(track.peak, total))
+        }
+
+        panel.row(shown.count + 1, "in none", "\(rest:.2) \(unattributedFraction * 100:.0)%", unattributedFraction > 0.25 ? theme.warning : theme.muted)
+        if droppedCount > 0 {
+            panel.row(shown.count + 2, "not timed", "\(droppedCount)", theme.bad)
+        }
+    }
+
+    // A pass that is there twice is shown as the last.
+    fn take(_ frame: GpuFrame, _ seconds: F64) {
+        var next: GpuTrack[] = []
+        for scope in frame.scopes {
+            let cost = frame.milliseconds(of: scope)
+            var track = tracks.first(where: { $0.name == scope.name }) ?? GpuTrack(name: scope.name, level: scope.level, smoothed: cost)
+            track.level = scope.level
+            track.smoothed += (cost - track.smoothed) * 0.25
+            track.hold(cost, seconds)
+            if let index = next.firstIndex(where: { $0.name == scope.name }) {
+                next[index] = track
+            } else {
+                next.append(track)
+            }
+        }
+
+        tracks = next
+    }
+
+    static fn selected(_ tracks: GpuTrack[]) -> GpuTrack[] {
+        if tracks.count <= maximumRows {
+            return tracks
+        }
+
+        let cut = tracks.map { $0.smoothed }.sorted(by: { $0 > $1 })[maximumRows - 1]
+        return tracks.filter { $0.smoothed >= cut }.prefix(maximumRows)
+    }
+
+    static fn share(_ part: F64, _ total: F64) -> F32 => total > 0 ? F32(part / total) : 0
+}
+
+// What is known of a pass over several frames.
+struct GpuTrack {
+    let name: String
+    var level: Int
+    var smoothed: F64
+    var peak: F64 = 0
+
+    mutating fn hold(_ cost: F64, _ seconds: F64) {
+        if cost >= peak {
+            peak = cost
+        } else {
+            peak -= (peak - cost) * (seconds / F64(GpuOverlay.peakSeconds)).clamped(to: 0...1)
+        }
+    }
+}

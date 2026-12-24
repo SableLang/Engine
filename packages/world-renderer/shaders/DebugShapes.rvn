@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package WorldRenderer
+
+import Shaders.Core
+import Shaders.Shading
+
+// A shape that is on the device, drawn once for each instance of it: an editor's scene, a level that is
+// blocked out, a crowd's stand-ins.
+//
+// A matrix comes as its rows, as vertex attributes: Sable's are row-major and multiply a row, so a
+// position is `x * row0 + y * row1 + z * row2 + row3`.
+
+shader DebugShapes {
+    /// From the world to the clip space.
+    [PushConstant] var viewProjection: mat4
+
+    /// Where the light goes, and how bright what it does not reach is.
+    [PushConstant] var light: float4 = float4(0f, -1f, 0f, 0.35f)
+
+    /// Where the camera is, and 1 for one without perspective.
+    [PushConstant] var eye: float4
+
+    /// Which way it looks, and its near plane. The length of its direction is 1.
+    [PushConstant] var view: float4
+
+    /// How much of the world a pixel is: at a distance of 1, or with no perspective anywhere.
+    [PushConstant] var pixels: float4
+
+    stream var normalWS: float3
+    stream var tint: float4
+    stream var toEyeWS: float3
+    stream var positionWS: float3
+    stream var glow: float3
+
+    /// Metalness and roughness.
+    stream var shading: float2
+
+    /// How large a square of the checker is, 0 for none, and how much an axis colours it.
+    stream var grid: float2
+
+    /// `style` is an outline's width in pixels, how many pixels behind its surface it is, whether it is one
+    /// flat colour, and whether its colour is its normal. Each is apart from the others.
+    ///
+    /// `surface` is metalness, roughness, and the two of `grid`.
+    [VertexShader]
+    [Semantic("SV_Position")]
+    func Vertex(
+        position: float3,
+        normal: float3,
+        model0: float4,
+        model1: float4,
+        model2: float4,
+        model3: float4,
+        normal0: float3,
+        normal1: float3,
+        normal2: float3,
+        colour: float4,
+        style: float4,
+        surface: float4,
+        emissive: float4
+    ): float4 {
+        var world = (position.x * model0.xyz) + (position.y * model1.xyz) + (position.z * model2.xyz) + model3.xyz
+        var facing = (normal.x * normal0) + (normal.y * normal1) + (normal.z * normal2)
+
+        // One scaled to nothing has no normal, and nothing to see it on.
+        if (dot(facing, facing) > 0.000001f) {
+            facing = normalize(facing)
+        } else {
+            facing = float3(0f, 1f, 0f)
+        }
+
+        tint = colour
+
+        if (style.w > 0.5f) {
+            tint = float4((facing * 0.5f) + 0.5f, 1f)
+        }
+
+        shading = surface.xy
+        grid = surface.zw
+        positionWS = world
+        glow = emissive.rgb
+
+        // How large a pixel is here, and where the eye is from here. `MeshInstanceView.worldPerPixel` is
+        // the same.
+        var scale = pixels.x
+        var toEye = -view.xyz
+
+        if (eye.w < 0.5f) {
+            scale = pixels.x * max(dot(world - eye.xyz, view.xyz), view.w)
+            val offset = eye.xyz - world
+
+            if (dot(offset, offset) > 0.000001f) {
+                toEye = normalize(offset)
+            }
+        }
+
+        if (style.x > 0f) {
+            // Across the view alone: moved towards the eye, it would be over the middle of the shape and not
+            // around it.
+            val across = facing - (toEye * dot(facing, toEye))
+
+            if (dot(across, across) > 0.000001f) {
+                world = world + (normalize(across) * (scale * style.x))
+            }
+
+            // And away from the eye, so that the shape itself is before it.
+            world = world - (toEye * (scale * style.y))
+        }
+
+        // What faces the light has its own colour, so what is to be flat does so everywhere.
+        if (style.z > 0.5f && dot(light.xyz, light.xyz) > 0.000001f) {
+            facing = -normalize(light.xyz)
+        }
+
+        normalWS = facing
+        toEyeWS = toEye
+        return viewProjection * float4(world, 1f)
+    }
+
+    [FragmentShader]
+    [Semantic("SV_Target")]
+    func Fragment([Semantic("SV_IsFrontFace")] isFront: bool): float4 {
+        var n = normalize(normalWS)
+
+        // Both sides are drawn, and the inside of an open shape is lit as its outside.
+        if (!isFront) {
+            n = -n
+        }
+
+        val metalness = saturate(shading.x)
+
+        // A mirror with one light is black but for one pixel, so that none is quite one.
+        val alpha = Brdf.Alpha(clamp(shading.y, 0.045f, 1f))
+        val albedo = Checkered(tint.rgb, n)
+        val diffuseColour = albedo * (1f - metalness)
+        val f0 = lerp(float3(0.04f), albedo, metalness)
+
+        val l = -normalize(light.xyz)
+        val v = Math.SafeNormalize(toEyeWS)
+        val h = Math.SafeNormalize(l + v)
+        val NdotL = saturate(dot(n, l))
+        val NdotV = max(abs(dot(n, v)), 0.0001f)
+        val NdotH = saturate(dot(n, h))
+        val VdotH = saturate(dot(v, h))
+        val lobe = Brdf.DistributionGgx(NdotH, alpha) * Brdf.VisibilitySmithGgx(NdotL, NdotV, alpha)
+        val specular = lobe * Brdf.FresnelSchlick(f0, VdotH)
+
+        // The light is as bright as pi, so that what is rough and faces it has just its own colour: there is
+        // neither exposure nor a curve after this.
+        val key = ((diffuseColour * NdotL) + (specular * (Const.Pi * NdotL))) * (1f - light.w)
+
+        // A metal reflects what is around it, and there is nothing around it here. It gets of its own colour
+        // what the rest gets, or it would be black.
+        val ambient = (diffuseColour + (f0 * metalness)) * light.w
+        val lit = key + ambient + glow
+        return float4(lit * tint.a, tint.a)
+    }
+
+    /// Squares as large everywhere in the world, however the shape is scaled, so that they say how large it
+    /// is. A wall is of another tint than a floor. Where a square is less than two pixels they fade, and do
+    /// not flicker.
+    func Checkered(albedo: float3, n: float3): float3 {
+        if (grid.x < 0.0001f) {
+            return albedo
+        }
+
+        val along = abs(n)
+        var flat = positionWS.xz
+        var axis = float3(1f)
+
+        if (along.x > along.y && along.x >= along.z) {
+            flat = positionWS.zy
+            axis = float3(1.08f, 0.96f, 0.95f)
+        } else {
+            if (along.z > along.y) {
+                flat = positionWS.xy
+                axis = float3(0.95f, 0.98f, 1.08f)
+            }
+        }
+
+        val cell = flat / grid.x
+        val across = max(abs(ddx(cell.x)), abs(ddy(cell.x)))
+        val down = max(abs(ddx(cell.y)), abs(ddy(cell.y)))
+        val fade = saturate(1f - (max(across, down) * 2f))
+        val squares = mod(floor(cell.x) + floor(cell.y), 2f)
+        val shade = lerp(1f, lerp(0.84f, 1.16f, squares), fade)
+        return albedo * shade * lerp(float3(1f), axis, grid.y)
+    }
+}

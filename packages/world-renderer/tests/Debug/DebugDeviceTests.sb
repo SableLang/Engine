@@ -1,0 +1,165 @@
+module DebugDeviceTests
+
+// The shaders on a Vulkan device, and what is in the picture then. Lavapipe is
+// one. Without any they are skipped, or fail where PLATFORM_REQUIRE_VULKAN is
+// set.
+
+import Engine.Diagnostics
+import Models
+import Platform.Graphics
+import Platform.Graphics.Vulkan
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestShaders
+import WorldRendering.Debug
+
+let side: Int = 64
+let red: Vector4 = Vector4(1, 0, 0, 1)
+let green: Vector4 = Vector4(0, 1, 0, 1)
+let blue: Vector4 = Vector4(0, 0, 1, 1)
+let output: RenderOutput = RenderOutput([.Rgba8UNorm], depth: .Depth32Float)
+
+// Four across at the origin are the height of the picture.
+fn camera() -> RenderCamera {
+    var camera = RenderCamera(position: Vector3(0, 0, 2), forward: Vector3(0, 0, -1), aspectRatio: 1)
+    camera.fieldOfView = F32.pi / 2
+    return camera
+}
+
+// A picture with depth, black, drawn into once.
+final class Canvas {
+    let device: any GraphicsDevice
+    let resources: RenderResources
+
+    init(_ device: any GraphicsDevice) {
+        self.device = device
+        resources = RenderResources(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]))
+    }
+
+    // Its texels, red, green and blue from 0 to 255.
+    fn draw(_ before: (any CommandList) throws -> Void, _ record: (any CommandList) throws -> Void) throws -> Pixels {
+        let picture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: TextureUsage.ColourTarget | .CopySource, name: "Picture"))
+        let depth = try device.createTexture(TextureDescription(format: .Depth32Float, width: side, height: side, usage: .DepthStencilTarget, name: "Depth"))
+        let (pictureView, depthView) = (try device.createTextureView(picture), try device.createTextureView(depth))
+        let target = try device.createBuffer(BufferDescription(size: side * side * 4, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try before(commands)
+        commands.barrier(BarrierGroup(textures: [
+            TextureBarrier(texture: picture, before: .Undefined, after: .ColourTarget), TextureBarrier(texture: depth, before: .Undefined, after: .DepthStencilWrite),
+        ]))
+        commands.beginRenderPass(RenderPassDescription(
+            colourAttachments: [ColourAttachment(view: pictureView, load: .Clear, clearColour: Vector4(0, 0, 0, 1))],
+            depthStencil: DepthStencilAttachment(view: depthView, depthLoad: .Clear, clearDepth: 0), name: "Canvas"))
+        commands.setViewport(Viewport(width: side as F32, height: side as F32))
+        commands.setScissor(ScissorRect(x: 0, y: 0, width: side, height: side))
+        try record(commands)
+        commands.endRenderPass()
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: picture, before: .ColourTarget, after: .CopySource)]))
+        commands.copyTextureToBuffer(TextureRegion(texture: picture), size: Int3(I32(side), I32(side), 1), to: target, destinationOffset: 0)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+        let bytes = U8[](repeating: 0, count: side * side * 4)
+        var all = bytes[0...]
+        try device.read(target, offset: 0, into: &all)
+        device.destroy(target)
+        device.destroy(pictureView)
+        device.destroy(depthView)
+        device.destroy(picture)
+        device.destroy(depth)
+        return Pixels(texels: all.toArray())
+    }
+}
+
+struct Pixels {
+    let texels: U8[]
+
+    fn at(_ x: Int, _ y: Int) -> Int[] => (0..<3).map { Int(texels[(y * side + x) * 4 + $0]) }
+
+    fn count(_ isOne: (Int[]) -> Bool) -> Int => (0..<side * side).filter { isOne(at($0 % side, $0 / side)) }.count
+}
+
+fn run(_ body: (Canvas) throws -> Void) throws {
+    try VulkanTestDevice.run { device in
+        try body(Canvas(device))
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn shapesAreSolidOutlinedAndHideWhatIsBehindThem() throws {
+    try run { canvas in
+        let camera = camera()
+        let view = MeshInstanceView(camera, height: side)
+        let shapes = try MeshInstanceRenderer(canvas.resources, vertexCapacity: 1 << 12, indexCapacity: 1 << 14)
+        let ball = require(try shapes.add(MeshPrimitives.sphere(segments: 24, rings: 12)))
+        // One flat red, and around it three pixels of green, behind it.
+        let instances = [MeshInstance(.identity, red, style: Vector4(0, 0, 1, 0)), MeshInstance(.identity, green, style: Vector4(3, 4, 1, 0))]
+        let lines = LineRenderer(canvas.resources)
+        try lines.upload([LineVertex(Vector3(-1.9, 0.01, -1), blue), LineVertex(Vector3(1.9, 0.01, -1), blue)])
+        try shapes.upload(instances[0...], [MeshInstanceBatch(ball, first: 0, count: 2)])
+        let pixels = try canvas.draw({ commands in shapes.flush(commands) }, { commands in
+            try shapes.record(commands, view, output)
+            try lines.record(commands, camera.viewProjection, output)
+        })
+
+        require(shapes.degraded == none && lines.degraded == none, "\(shapes.degraded ?? "") \(lines.degraded ?? "")")
+        let middle = pixels.at(side / 2, side / 2)
+        expect(middle[0] > 200 && middle[1] < 40 && middle[2] < 40, "\(middle)")
+        expect(pixels.at(2, 2) == [0, 0, 0])
+        expect(pixels.count { $0[1] > 150 && $0[0] < 40 } > 40, "an outline all around")
+        let hidden = pixels.count { $0[2] > 200 && $0[0] < 40 }
+        expect(hidden > 4 && hidden < side - 12, "\(hidden) of the line are seen")
+    }
+}
+
+@test(tags: ["nightly"])
+fn aShapesEdgesAndTrianglesOfAFrameAreDrawn() throws {
+    try run { canvas in
+        let camera = camera()
+        let shapes = try MeshInstanceRenderer(canvas.resources, vertexCapacity: 1 << 12, indexCapacity: 1 << 14)
+        let cube = require(try shapes.add(MeshPrimitives.cube()))
+        try shapes.upload([MeshInstance(.identity, green, style: Vector4(0, 0, 1, 0))], [MeshInstanceBatch(cube, first: 0, count: 1, isWire: true)])
+        let meshes = MeshRenderer(canvas.resources)
+        meshes.light.ambient = 1
+        // In the upper left corner, and half seen through.
+        let corners = [Vector3(-1.9, 1.9, 0), Vector3(-1.9, 1, 0), Vector3(-1, 1.9, 0)].map { MeshVertex($0, .unitZ, Vector4(1, 0, 0, 0.5)) }
+        try meshes.upload(corners[0...], [0, 1, 2])
+        let pixels = try canvas.draw({ commands in shapes.flush(commands) }, { commands in
+            try shapes.record(commands, MeshInstanceView(camera, height: side), output)
+            try meshes.record(commands, camera.viewProjection, output)
+        })
+
+        require(shapes.degraded == none && meshes.degraded == none, "\(shapes.degraded ?? "") \(meshes.degraded ?? "")")
+        let green = pixels.count { $0[1] > 100 }
+        expect(green > 40 && green < 800, "\(green)")
+        let corner = pixels.at(4, 4)
+        expect(corner[0] > 120 && corner[0] < 135 && corner[1] == 0, "\(corner)")
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatIsRecordedIsWhereItWasSaidToBe() throws {
+    try run { canvas in
+        let camera = camera()
+        let draw = DebugDraw()
+        draw.line(Vector3(0, -1.5, 0), Vector3(0, 1.5, 0), red)
+        // A pixel's middle: from the left, a quarter from the top.
+        draw.screenLine(Vector2(4.5, 16.5), Vector2(40.5, 16.5), blue)
+        let renderer = DebugDrawRenderer(canvas.resources)
+        try renderer.upload(draw, camera.view, viewport: Vector2(side as F32, side as F32))
+        let pixels = try canvas.draw({ _ in }, { commands in try renderer.record(commands, camera.viewProjection, output) })
+        require(renderer.degraded == none, renderer.degraded ?? "")
+        expect(pixels.at(10, 16) == [0, 0, 255] && pixels.at(10, 47) == [0, 0, 0] && pixels.at(50, 16) == [0, 0, 0])
+        let reds = pixels.count { $0 == [255, 0, 0] }
+        expect(reds > 40 && reds < 52, "\(reds)")
+        expect(renderer.drawCount == 2)
+    }
+}

@@ -1,0 +1,114 @@
+module Engine.Diagnostics
+
+import Sable.Concurrency
+import Sable.Diagnostics
+
+/// Where the time of a loop's last frame went: its phases, its systems, and
+/// every span the game starts in them (`Tracer.withSpan`).
+///
+/// It listens for spans, and a loop makes them only where it is told to
+/// (`EngineLoop.isTraced`). What else in the program starts spans is left
+/// alone.
+///
+/// ```sable
+/// import Engine
+/// import Sable.Diagnostics
+/// import Sable.Time
+///
+/// let timeline = FrameTimeline()
+/// let listening = Tracing.addListener(timeline)
+/// var loop = EngineLoop()
+/// loop.isTraced = true
+/// loop.frame(.milliseconds(16))
+/// listening.cancel()
+/// assert(timeline.scopes[0].name == "Frame" && timeline.scopes.contains(where: { $0.name == "Update" }))
+/// ```
+@immutable
+public final class FrameTimeline: SpanListener {
+    /// What a loop calls the span of a frame, and the tracer it has it from.
+    public static const frameName = "Frame"
+    public static const tracerName = "Engine"
+
+    let state: Mutex<TimelineState> = Mutex(TimelineState())
+
+    public init() { }
+
+    /// The last whole frame, itself first, and then in the order they began.
+    public var scopes: TimedScope[] => state.withLock { $0.scopes }
+
+    /// How long that frame took; 0 before there was one.
+    public var milliseconds: F64 => state.withLock { $0.scopes.first?.milliseconds ?? 0 }
+
+    /// How many frames it has seen.
+    public var frameCount: Int => state.withLock { $0.frameCount }
+
+    public fn sample(_ tracer: Tracer, _ name: String, _ _kind: SpanKind, traceId: TraceId, parent: SpanContext?) -> SamplingDecision {
+        // Not sampled: it is no concern of whoever exports traces.
+        if parent == none {
+            if tracer.name != FrameTimeline.tracerName || name != FrameTimeline.frameName {
+                return .Drop
+            }
+
+            state.withLock { $0.begin(traceId) }
+            return .RecordOnly
+        }
+
+        return state.withLock { $0.current == traceId } ? .RecordOnly : .Drop
+    }
+
+    public fn ended(_ span: SpanRecord) {
+        state.withLock { $0.add(span) }
+    }
+}
+
+struct TimelineState {
+    var current: TraceId? = none
+    var spans: SpanRecord[] = []
+    var scopes: TimedScope[] = []
+    var frameCount: Int = 0
+
+    mutating fn begin(_ trace: TraceId) {
+        current = trace
+        spans.removeAll(keepingCapacity: true)
+    }
+
+    mutating fn add(_ span: SpanRecord) {
+        if span.context.traceId != current {
+            return
+        }
+
+        spans.append(span)
+        if span.parentSpanId == none {
+            scopes = TimelineState.arranged(spans, under: span)
+            frameCount += 1
+            current = none
+        }
+    }
+
+    // Each in the first row under what it is part of that is free by then.
+    static fn arranged(_ spans: SpanRecord[], under frame: SpanRecord) -> TimedScope[] {
+        var rows: [SpanId: Int] = [:]
+        var ends: Int[] = []
+        var arranged: TimedScope[] = []
+        for span in spans.sorted(by: { $0.startTime == $1.startTime ? $0.duration > $1.duration : $0.startTime < $1.startTime }) {
+            var row = 0
+            if let parent = span.parentSpanId {
+                row = (rows[parent] ?? 0) + 1
+            }
+
+            while row < ends.count && ends[row] > span.startTime {
+                row += 1
+            }
+
+            while ends.count <= row {
+                ends.append(.min)
+            }
+
+            ends[row] = span.endTime
+            rows[span.context.spanId] = row
+            arranged.append(TimedScope(name: span.name, start: F64(span.startTime - frame.startTime) / 1e6, milliseconds: F64(span.duration) / 1e6, row: row))
+        }
+
+        return arranged
+    }
+}

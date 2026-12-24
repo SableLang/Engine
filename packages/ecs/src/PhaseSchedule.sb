@@ -1,11 +1,15 @@
 module Ecs
 
 import Sable.Concurrency
+import Sable.Diagnostics
 
 // A phase's systems, and how they are run.
 final class PhaseSchedule {
+    static let tracer: Tracer = Tracer("Ecs")
+
     let systems: (any System)[]
     let contexts: SystemContext[]
+    let names: String[]
 
     // For each, how many it waits for, and who waits for it.
     let waiting: Int[]
@@ -21,6 +25,7 @@ final class PhaseSchedule {
     init(_ nodes: SystemNode[], _ registered: (any System)[]) {
         systems = nodes.map { registered[$0.index] }
         contexts = nodes.map { SystemContext($0.description) }
+        names = nodes.map { $0.description.name }
         waiting = nodes.map { $0.dependsOn.count }
         var followers = Int[][](repeating: [], count: nodes.count)
         var isChain = true
@@ -49,7 +54,7 @@ final class PhaseSchedule {
         }
     }
 
-    fn run(_ world: inout World, at time: GameTime, threads: Int) {
+    fn run(_ world: inout World, at time: GameTime, threads: Int, in trace: SpanContext? = none) {
         // A version each, in their order: a system that looks for what was
         // written since its last turn finds what those after it wrote, and
         // not what it did itself.
@@ -60,11 +65,11 @@ final class PhaseSchedule {
         // Another for what is written once they have run.
         _ = world.advanceVersion()
         if isChain || threads == 1 {
-            for (place, system) in systems.enumerated() {
-                system.run(with: contexts[place])
+            for place in 0..<systems.count {
+                run(place, in: trace)
             }
         } else {
-            runTogether(threads)
+            runTogether(threads, in: trace)
         }
 
         for context in contexts {
@@ -76,10 +81,21 @@ final class PhaseSchedule {
         playback(into: &world)
     }
 
+    fn run(_ place: Int, in trace: SpanContext?) {
+        guard let trace else {
+            systems[place].run(with: contexts[place])
+            return
+        }
+
+        let span = PhaseSchedule.tracer.startSpan(names[place], parent: trace)
+        Tracing.withContext(span.context) { systems[place].run(with: contexts[place]) }
+        span.end()
+    }
+
     // Each turn of the loop runs one system, the first that may. Where there
     // is none, another thread has one that some system waits for, and a turn
     // waits for it to end.
-    fn runTogether(_ threads: Int) {
+    fn runTogether(_ threads: Int, in trace: SpanContext?) {
         let waiting = waiting
         state.withLock { state in
             state.ready.removeAll()
@@ -96,7 +112,7 @@ final class PhaseSchedule {
             Runtime.share(self)
             parallelFor(0..<systems.count, degree: threads) { _ in
                 let place = state.withLock(when: hasReady, { !$0.ready.isEmpty }) { $0.take() }
-                systems[place].run(with: contexts[place])
+                run(place, in: trace)
                 state.withLock { $0.finish(followers[place]) }
                 hasReady.notifyAll()
             }
