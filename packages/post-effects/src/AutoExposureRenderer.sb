@@ -1,0 +1,212 @@
+module PostEffects
+
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Shaders
+
+/// Measures the frame and eases the exposure to it (`AutoExposureAsset`).
+public final class AutoExposureRenderer: SceneRenderer {
+    /// The bins the shader counts in.
+    public static const binCount = 64
+
+    let resources: RenderResources
+    let post: PostProcessing
+
+    public var asset: AutoExposureAsset
+
+    /// The dispatches of the last frame, in order.
+    public private(set) var passes: ComputeRenderer[] = []
+
+    /// The exposure, kept from frame to frame.
+    public private(set) var exposure: BufferHandle = .null
+
+    var histogram: BufferHandle = .null
+
+    // What the passes are made for, and whether there was a frame before.
+    var made: (metering: MeteringMode, samples: Int)? = none
+    var hasPrevious: Bool = false
+
+    public init(_ resources: RenderResources, _ asset: AutoExposureAsset, _ post: PostProcessing) {
+        self.resources = resources
+        self.asset = asset
+        self.post = post
+        super.init()
+    }
+
+    deinit {
+        for buffer in [exposure, histogram] where buffer.isValid {
+            resources.device.destroy(buffer)
+        }
+    }
+
+    override fn unnamed() -> String => "AutoExposure"
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        try add(&exposure, asset.output, MemoryLayout<F32>.stride, .CopySource, to: frame)
+        let samples = asset.samples.max(other: 2)
+        if made?.metering != asset.metering || made?.samples != samples {
+            passes = asset.metering == .Histogram ? counting() : reducing(samples)
+            made = (metering: asset.metering, samples: samples)
+        }
+
+        if asset.metering == .Histogram {
+            try add(&histogram, bins, AutoExposureRenderer.binCount * MemoryLayout<U32>.stride, .CopySource, to: frame)
+        } else {
+            var size = samples / 2
+            for level in 0..<passes.count - 1 {
+                try frame.make(self.level(level), Int2(I32(size), I32(size)), .R32Float, TextureUsage.Storage | .Sampled, for: self)
+                size = (size / 2).max(other: 1)
+            }
+        }
+
+        for pass in passes {
+            set(pass.parameters, samples)
+            try pass.build(compositor, frame)
+            degraded = degraded ?? pass.degraded
+        }
+
+        hasPrevious = degraded == none
+    }
+
+    var bins: String => "\(description()).Histogram"
+
+    fn level(_ index: Int) -> String => "\(description()).Level\(index)"
+
+    // The graph is told what the last frame left it as, and leaves it so.
+    fn add(_ buffer: inout BufferHandle, _ name: String, _ size: Int, _ usage: BufferUsage, to frame: CompositorFrame) throws(FrameError) {
+        let description = BufferDescription(size: size, usage: BufferUsage.Storage | usage, name: name)
+        let isNew = !buffer.isValid
+        do {
+            if isNew {
+                buffer = try resources.device.createBuffer(description)
+            }
+        } catch {
+            throw .Device(node: self.description(), reason: error.message)
+        }
+
+        do {
+            frame.add(name, try frame.graph.importBuffer(buffer, description, entry: isNew ? .Undefined : .ShaderRead, exit: .ShaderRead), description)
+        } catch {
+            throw .Graph(node: self.description(), reason: error.message)
+        }
+    }
+
+    fn counting() -> ComputeRenderer[] {
+        let names = ["Clear", "Count", "Resolve"]
+        return (0..<3).map { mode in
+            let pass = pass("ExposureHistogram", names[mode])
+            pass.permutationKeys = [ExposureKeys.mode.any]
+            pass.parameters.set(ExposureKeys.mode, I32(mode))
+            pass.reads = [asset.source]
+            pass.bufferWrites = [bins, asset.output]
+            pass.descriptors.bindings = [
+                ResourceBinding("source", .Resource(name: asset.source)), ResourceBinding("sourceSampler", .Described(sampler: .linearClamp)),
+                ResourceBinding("histogram", .Resource(name: bins)), ResourceBinding("exposure", .Resource(name: asset.output)),
+            ]
+            return pass
+        }
+    }
+
+    fn reducing(_ samples: Int) -> ComputeRenderer[] {
+        var made: ComputeRenderer[] = []
+        var size = samples / 2
+        while true {
+            let level = made.count
+            let source = level == 0 ? asset.source : self.level(level - 1)
+            let pass = pass("ExposureReduction", "Reduce\(level)")
+            pass.permutationKeys = [ExposureKeys.firstStep.any]
+            pass.parameters.set(ExposureKeys.firstStep, level == 0)
+            pass.groups = groups(size)
+            pass.reads = [source]
+            pass.writes = [self.level(level)]
+            pass.descriptors.bindings = [
+                ResourceBinding("source", .Resource(name: source)), ResourceBinding("sourceSampler", .Described(sampler: .linearClamp)),
+                ResourceBinding("target", .Resource(name: self.level(level))),
+            ]
+            made.append(pass)
+            if size <= 1 {
+                break
+            }
+
+            size /= 2
+        }
+
+        let last = level(made.count - 1)
+        let adapt = pass("ExposureAdaptation", "Adapt")
+        adapt.reads = [last]
+        adapt.bufferWrites = [asset.output]
+        adapt.descriptors.bindings = [ResourceBinding("source", .Resource(name: last)), ResourceBinding("exposure", .Resource(name: asset.output))]
+        made.append(adapt)
+        return made
+    }
+
+    fn groups(_ size: Int) -> Int3 {
+        let count = I32((size + 7) / 8)
+        return Int3(count, count, 1)
+    }
+
+    fn pass(_ shader: String, _ step: String) -> ComputeRenderer {
+        let pass = ComputeRenderer(resources, shader)
+        pass.name = "\(description()).\(step)"
+        return pass
+    }
+
+    fn set(_ parameters: ParameterCollection, _ samples: Int) {
+        if asset.metering == .Histogram {
+            if parameters.get(ExposureKeys.mode) == 1 {
+                passes[1].groups = groups(samples)
+            }
+
+            parameters.set(ExposureKeys.samples, I32(samples))
+            parameters.set(ExposureKeys.minimumLogLuminance, asset.minimumLogLuminance)
+            parameters.set(ExposureKeys.maximumLogLuminance, asset.maximumLogLuminance)
+            parameters.set(ExposureKeys.lowPercentile, asset.lowPercentile)
+            parameters.set(ExposureKeys.highPercentile, asset.highPercentile.max(other: asset.lowPercentile))
+            parameters.set(ExposureKeys.meteringPower, asset.meteringPower)
+        }
+
+        // Without a frame before, or from somewhere else, it is there at once.
+        let shader = asset.metering == .Histogram ? ExposureKeys.counted : ExposureKeys.reduced
+        parameters.set(shader.deltaTime, hasPrevious && !post.isCut ? post.deltaTime : 10_000)
+        parameters.set(shader.brightenRate, asset.brightenRate)
+        parameters.set(shader.darkenRate, asset.darkenRate)
+        parameters.set(shader.middleGrey, asset.middleGrey)
+        parameters.set(shader.minimumExposure, Photometry.exposure(ofEv100: post.overlay.meterMaximumEv.over(asset.maximumEv)))
+        parameters.set(shader.maximumExposure, Photometry.exposure(ofEv100: post.overlay.meterMinimumEv.over(asset.minimumEv)))
+    }
+}
+
+// What both ways of measuring ease by.
+struct EasingKeys {
+    let deltaTime: ParameterKey<F32>
+    let brightenRate: ParameterKey<F32>
+    let darkenRate: ParameterKey<F32>
+    let middleGrey: ParameterKey<F32>
+    let minimumExposure: ParameterKey<F32>
+    let maximumExposure: ParameterKey<F32>
+
+    init(_ shader: String) {
+        deltaTime = ParameterKey("\(shader).deltaTime")
+        brightenRate = ParameterKey("\(shader).brightenRate")
+        darkenRate = ParameterKey("\(shader).darkenRate")
+        middleGrey = ParameterKey("\(shader).middleGrey")
+        minimumExposure = ParameterKey("\(shader).minimumExposure")
+        maximumExposure = ParameterKey("\(shader).maximumExposure")
+    }
+}
+
+enum ExposureKeys {
+    static let counted: EasingKeys = EasingKeys("ExposureHistogram")
+    static let reduced: EasingKeys = EasingKeys("ExposureAdaptation")
+    static let mode: PermutationKey<I32> = PermutationKey("ExposureHistogram.Mode", default: 0)
+    static let firstStep: PermutationKey<Bool> = PermutationKey("ExposureReduction.FirstStep", default: true)
+    static let samples: ParameterKey<I32> = ParameterKey("ExposureHistogram.samples")
+    static let minimumLogLuminance: ParameterKey<F32> = ParameterKey("ExposureHistogram.minimumLogLuminance")
+    static let maximumLogLuminance: ParameterKey<F32> = ParameterKey("ExposureHistogram.maximumLogLuminance")
+    static let lowPercentile: ParameterKey<F32> = ParameterKey("ExposureHistogram.lowPercentile")
+    static let highPercentile: ParameterKey<F32> = ParameterKey("ExposureHistogram.highPercentile")
+    static let meteringPower: ParameterKey<F32> = ParameterKey("ExposureHistogram.meteringPower")
+}

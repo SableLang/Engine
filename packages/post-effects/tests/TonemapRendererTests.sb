@@ -1,0 +1,140 @@
+module TonemapRendererTests
+
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import PostEffects
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestImage
+
+fn tonemap(_ frame: ImageFrame, _ change: (inout TonemapAsset) -> Void = { _ in }, output: PixelFormat = .Rgba8UNormSrgb) throws -> TonemapRenderer {
+    try frame.texture("Scene")
+    try frame.texture("Screen", output)
+    var asset = TonemapAsset(source: "Scene", output: "Screen", view: "Camera")
+    change(&asset)
+    return TonemapRenderer(frame.resources, asset, frame.post, frame.view)
+}
+
+fn number(_ node: TonemapRenderer, _ name: String) -> F32 => node.parameters.get(ParameterKey("Tonemap.\(name)"))
+
+fn vector(_ node: TonemapRenderer, _ name: String) -> Vector3 => node.parameters.get(ParameterKey("Tonemap.\(name)"))
+
+fn isOn(_ node: TonemapRenderer, _ name: String) -> Bool => node.parameters.get(PermutationKey("Tonemap.\(name)", default: false))
+
+@test
+fn aloneItReadsTheSceneAndNothingElse() throws {
+    let frame = ImageFrame()
+    let node = try tonemap(frame)
+    try frame.draw(node)
+    expect(node.degraded == none && frame.passes == ["Tonemap"] && node.reads == ["Scene"] && node.composition.count == 0)
+    expect(!isOn(node, "EncodeSrgb") && !isOn(node, "UseColorGrading"))
+    // A format that does not encode has it done by the shader.
+    let plain = try tonemap(frame, output: .Rgba8UNorm)
+    try frame.draw(plain)
+    expect(isOn(plain, "EncodeSrgb"))
+}
+
+@test
+fn whatItIsGivenFillsItsSlots() throws {
+    let frame = ImageFrame()
+    let node = try tonemap(frame) {
+        $0.bloom = "Bloom"
+        $0.dirt = "Dust"
+        $0.exposureBuffer = "Exposure"
+        $0.table = "Table"
+        $0.curve = .Filmic
+    }
+
+    try frame.texture("Bloom", share: 0.5)
+    try frame.texture("Dust")
+    let description = TextureDescription(format: .Rgba8UNorm, width: 16, height: 16, usage: .Sampled, depth: 16, dimension: .Texture3D, name: "Table")
+    let table = try frame.device.createTexture(description)
+    frame.compositor.imports["Table"] = ImportedTexture(texture: table, view: try frame.device.createTextureView(table), description: description)
+    let meter = AutoExposureRenderer(frame.resources, AutoExposureAsset(source: "Scene", output: "Exposure"), frame.post)
+    try frame.draw(SceneRendererSequence([meter, node]))
+    expect(node.degraded == none, "\(node.degraded ?? "")")
+    expect(node.composition["glow"] == "DirtyGlow" && node.composition["table"] == "ColourTable" && node.composition["exposureSource"] == "MeteredExposure")
+    expect(number(node, "ColourTable.lutSize") == 16 && number(node, "filmicToeStrength") == 0.2)
+    let clean = try tonemap(frame) { $0.bloom = "Bloom" }
+    try frame.draw(clean)
+    expect(clean.composition["glow"] == "BloomGlow" && clean.degraded == none)
+}
+
+@test
+fn theExposureIsTheNumbersThenTheLenses() throws {
+    let frame = ImageFrame()
+    let node = try tonemap(frame)
+    expect(node.exposure == 1)
+    frame.view.camera!.lens = RenderLens(aperture: 16, shutterTime: 0.01, sensitivity: 100)
+    expectClose(node.exposure, Photometry.exposure(ofEv100: 14.643856), within: 0.0000001)
+    node.asset.exposure = 0.25
+    expectClose(node.exposure, 0.25, within: 0.0001)
+    var settings = PostProcessSettings()
+    settings.ev100 = Photometry.ev100(ofExposure: 1)
+    settings.exposureCompensation = -2
+    frame.post.overlay.add(settings, weight: 0.5)
+    // Half of two stops, and not half of the light.
+    expectClose(node.exposure, 0.5, within: 0.0001)
+    try frame.draw(node)
+    expect(number(node, "exposureCompensation") == -1)
+}
+
+@test
+fn aVolumeLiesOverWhatTheNodeHas() throws {
+    let frame = ImageFrame()
+    let node = try tonemap(frame) {
+        $0.contrast = 1.2
+        $0.saturation = 0.5
+    }
+
+    var settings = PostProcessSettings()
+    settings.contrast = 1.4
+    settings.colourFilter = .zero
+    settings.bloomIntensity = 0.4
+    settings.bloomTint = .zero
+    settings.hueShift = 1
+    frame.post.overlay.add(settings, weight: 0.5)
+    try frame.draw(node)
+    expectClose(number(node, "contrast"), 1.3, within: 0.0001)
+    expectClose(number(node, "bloomIntensity"), 0.3, within: 0.0001)
+    expect(number(node, "saturation") == 0.5 && number(node, "hueShift") == 0.5)
+    expect(vector(node, "colorFilter") == Vector3(0.5, 0.5, 0.5) && vector(node, "bloomTint") == Vector3(0.5, 0.5, 0.5))
+    frame.post.overlay = PostProcessOverlay()
+    try frame.draw(node)
+    expect(number(node, "contrast") == 1.2 && vector(node, "colorFilter") == .one)
+}
+
+@test(arguments: [0, 0.25, 0.5, 0.75, 1] as F32[])
+fn aBalanceIsBetweenItsEnds(_ weight: F32) throws {
+    let node = try tonemap(ImageFrame()) { $0.temperature = 0 }
+    let (own, other) = (node.whiteBalance, Photometry.whiteBalance(3200))
+    var settings = PostProcessSettings()
+    settings.temperature = 3200
+    let frame = ImageFrame()
+    let mixed = try tonemap(frame)
+    frame.post.overlay.add(settings, weight: weight)
+    // Kelvin blended from 0 would pass by a candle.
+    expect(mixed.whiteBalance.distance(to: own.lerp(to: other, by: weight)) < 0.0001)
+}
+
+@test
+fn aGradeIsCompiledOnlyWhereThereIsOne() throws {
+    let frame = ImageFrame()
+    let node = try tonemap(frame)
+    var settings = PostProcessSettings()
+    var grading = ColorGrading()
+    grading.shadows.gain = Vector3(3, 1, 1)
+    grading.global.saturation = 0
+    settings.grading = grading
+    frame.post.overlay.add(settings, weight: 0.5)
+    try frame.draw(node)
+    // From one that changes nothing, not from one of zeros.
+    expect(isOn(node, "UseColorGrading") && number(node, "gradeGlobalSaturation") == 0.5 && vector(node, "gradeShadowGain") == Vector3(2, 1, 1))
+    expect(vector(node, "gradeHighlightGain") == .one && node.degraded == none)
+    frame.post.overlay = PostProcessOverlay()
+    try frame.draw(node)
+    expect(!isOn(node, "UseColorGrading"))
+}

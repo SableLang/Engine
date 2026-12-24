@@ -1,0 +1,155 @@
+module PostDeviceTests
+
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import PostEffects
+import Rendering
+import Rendering.Lights
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestImage
+
+fn grey(_ light: F32) -> Vector4 => Vector4(light, light, light, 1)
+
+fn stops(_ exposure: F32, _ scene: F32) -> F32 => F32.log2(exposure * scene / 0.18).abs()
+
+@test(arguments: [MeteringMode.Histogram, .Average], tags: ["nightly"])
+fn theMiddleOfTheSceneBecomesGrey(_ metering: MeteringMode) throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        try frame.image("Scene") { _, _ in grey(100) }
+        let node = AutoExposureRenderer(frame.resources, AutoExposureAsset(source: "Scene", output: "Exposure", metering: metering), frame.post)
+        try frame.draw(node)
+        let first = try frame.number(node.exposure)
+        // Within half a bin of the histogram.
+        expect(stops(first, 100) < (metering == .Histogram ? 0.25 : 0.01), "\(first)")
+        // Sixteen times as bright, it is gone to by the rate.
+        try frame.image("Scene") { _, _ in grey(1600) }
+        frame.post.deltaTime = 0.1
+        try frame.draw(node)
+        let second = try frame.number(node.exposure)
+        for _ in 0..<60 {
+            try frame.draw(node)
+        }
+
+        let last = try frame.number(node.exposure)
+        expect(stops(last, 1600) < (metering == .Histogram ? 0.25 : 0.01), "\(last)")
+        expectClose(second, first + (last - first) * (1 - F32.exp(-0.3)), within: first * 0.01)
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aWindowDoesNotDarkenTheRoom() throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        try frame.image("Scene") { x, _ in grey(x < 2 ? 100_000 : 10) }
+        var found: F32[] = []
+        for metering in [MeteringMode.Histogram, .Average] {
+            let node = AutoExposureRenderer(frame.resources, AutoExposureAsset(source: "Scene", output: "Exposure", metering: metering), frame.post)
+            try frame.draw(node)
+            found.append(try frame.number(node.exposure))
+            device.waitIdle()
+        }
+
+        expect(stops(found[0], 10) < 0.25 && stops(found[1], 10) > 0.35, "\(found)")
+    }
+}
+
+@test(tags: ["nightly"])
+fn theBloomIsOfWhatIsAboveTheThreshold() throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        try frame.target("Bloom", share: 0.5)
+        try frame.image("Scene") { _, _ in grey(10_000) }
+        let node = BloomRenderer(frame.resources, BloomAsset(source: "Scene", output: "Bloom", levels: 3), frame.post)
+        try frame.draw(node)
+        // 7000 above it, once from each level: averages of what is the same.
+        for pixel in try frame.pixels("Bloom") {
+            expectClose(pixel.x, 21_000, within: 50)
+        }
+
+        try frame.image("Scene") { _, _ in grey(1000) }
+        try frame.draw(node)
+        expect(try frame.pixels("Bloom").allSatisfy { $0.x == 0 })
+        // One light is spread, and gets darker with the distance.
+        try frame.image("Scene") { x, y in grey((30..<34).contains(x) && (14..<18).contains(y) ? 10_000 : 0) }
+        try frame.draw(node)
+        let row = try frame.pixels("Bloom")[(8 * 32)..<(9 * 32)].map { $0.x }
+        expect(row[16] > 3000 && row[20] > 1 && row[20] < row[18] && row[18] < row[16], "\(row)")
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn theCurveComesAfterTheExposureAndTheGrade() throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        try frame.target("Screen")
+        try frame.image("Scene") { _, _ in Vector4(200, 100, 50, 1) }
+        fn drawn(_ change: (inout TonemapAsset) -> Void) throws -> Vector4 {
+            var asset = TonemapAsset(source: "Scene", output: "Screen", exposure: 0.004, curve: .None)
+            change(&asset)
+            let node = TonemapRenderer(frame.resources, asset, frame.post)
+            try frame.draw(node)
+            expect(node.degraded == none)
+            let pixel = try frame.pixels("Screen")[100]
+            // What is no format of sRGB is encoded by the shader.
+            fn linear(_ value: F32) -> F32 => value <= 0.04045 ? value / 12.92 : .pow((value + 0.055) / 1.055, 2.4)
+            return Vector4(linear(pixel.x), linear(pixel.y), linear(pixel.z), 1)
+        }
+
+        fn expectColour(_ found: Vector4, _ expected: Vector4, _ name: String) {
+            expect(found.distance(to: expected) < 0.003, "\(name): \(found)")
+        }
+
+        expectColour(try drawn { _ in }, Vector4(0.8, 0.4, 0.2, 1), "alone")
+        // A grade that changes nothing.
+        expectColour(try drawn { $0.grading = ColorGrading() }, Vector4(0.8, 0.4, 0.2, 1), "graded")
+        expectColour(try drawn { $0.colourFilter = Vector3(0.5, 1, 1) }, Vector4(0.4, 0.4, 0.2, 1), "filtered")
+        var grading = ColorGrading()
+        grading.global.gain = Vector3(1, 0.5, 1)
+        grading.global.offset = Vector3(0, 0, 0.1)
+        expectColour(try drawn { $0.grading = grading }, Vector4(0.8, 0.2, 0.3, 1), "gained")
+        let light: F32 = 0.2126 * 0.8 + 0.7152 * 0.4 + 0.0722 * 0.2
+        expectColour(try drawn { $0.saturation = 0 }, Vector4(light, light, light, 1), "grey")
+        // Reinhard's: white is what the white point is.
+        let white = try drawn {
+            $0.curve = .Reinhard
+            $0.exposure = 0.02
+        }
+
+        expectClose(white.x, 1, within: 0.003)
+        // Each curve ends at white or below it.
+        for curve in [ToneCurve.Aces, .AgX, .Filmic] {
+            let bright = try drawn {
+                $0.curve = curve
+                $0.exposure = 0.02
+            }
+
+            expect(bright.x > 0.6 && bright.x <= 1.01 && bright.z < bright.x, "\(curve): \(bright)")
+        }
+
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aBrightRegionComesDownAndADarkOneUp() throws {
+    try VulkanTestDevice.run { device in
+        let frame = ImageFrame(device)
+        try frame.target("Adapted")
+        // Four stops above what the exposure has as grey, and four below.
+        let middle: F32 = 0.18 / Photometry.exposure(ofEv100: 12)
+        try frame.image("Scene") { x, _ in grey(x < 32 ? middle * 16 : middle / 16) }
+        let node = LocalExposureRenderer(frame.resources, LocalExposureAsset(source: "Scene", output: "Adapted"), frame.post)
+        try frame.draw(node)
+        let row = try frame.pixels("Adapted")[(16 * 64)..<(17 * 64)].map { F32.log2($0.x / middle) }
+        expectClose(row[8], 4 * 0.4, within: 0.02)
+        expectClose(row[56], -4 * 0.6, within: 0.02)
+        // No halo: the last of the bright side is as the rest of it.
+        expectClose(row[24], row[8], within: 0.1)
+        device.waitIdle()
+    }
+}

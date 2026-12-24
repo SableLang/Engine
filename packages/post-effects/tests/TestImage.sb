@@ -1,0 +1,148 @@
+module TestImage
+
+// A frame of nodes over textures the test makes, with the shaders as they are.
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import PostEffects
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+import TestShaders
+
+public final class ImageFrame {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+    public let post: PostProcessing = PostProcessing()
+    public let compositor: GraphicsCompositor
+    public let view: RenderView = RenderView("Camera")
+    public let size: Int2
+
+    let graph: RenderGraph
+
+    public init(_ device: any GraphicsDevice = NullDevice(NullDeviceOptions(record: true)), size: Int2 = Int2(64, 32), hasShaders: Bool = true) {
+        self.device = device
+        self.size = size
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        if hasShaders {
+            resources.effects.add(ShaderSources())
+        }
+
+        compositor = GraphicsCompositor(RenderSystem(threads: 1), resources)
+        compositor.frameSize = size
+        view.camera = RenderCamera(forward: Vector3(0, 0, -1), aspectRatio: 2)
+        graph = RenderGraph(device)
+    }
+
+    /// Gives the frame a texture; `share` is how much of the frame's size it
+    /// has.
+    @discardable
+    public fn texture(_ name: String, _ format: PixelFormat = .Rgba16Float, share: F32 = 1) throws -> TextureHandle {
+        let (width, height) = (Int((size.x as F32) * share).max(other: 1), Int((size.y as F32) * share).max(other: 1))
+        let usage = (format == .Depth32Float ? .DepthStencilTarget : TextureUsage.ColourTarget) | .Sampled | .CopySource | .CopyDestination
+        let description = TextureDescription(format: format, width: width, height: height, usage: usage, name: name)
+        let texture = try device.createTexture(description)
+        compositor.imports[name] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description)
+        return texture
+    }
+
+    /// Gives the frame a texture to draw into that is read afterwards.
+    public fn target(_ name: String, share: F32 = 1) throws {
+        try texture(name, .Rgba32Float, share: share)
+        compositor.imports[name]!.exit = .CopySource
+    }
+
+    /// Draws a frame, of which alone the recorder then knows.
+    public fn draw(_ node: SceneRenderer, with other: GraphicsCompositor? = none) throws {
+        (device as? NullDevice)?.recorder?.clear()
+        let compositor = other ?? compositor
+        compositor.game = node
+        device.beginFrame()
+        resources.beginFrame()
+        graph.reset()
+        let frame = try compositor.build(graph)
+        let commands = device.beginCommandList()
+        try frame.execute(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+    }
+
+    /// The names of the passes of the last frame that draw.
+    public var passes: String[] => (device as! NullDevice).recorder!.ofKind(.BeginRenderPass).map { $0.text ?? "" }
+
+    public var dispatches: (Int, Int, Int)[] => (device as! NullDevice).recorder!.ofKind(.Dispatch).map { ($0.a, $0.b, $0.c) }
+
+    // ---- On a device that draws ------------------------------------------
+
+    /// Gives the frame a texture of numbers, each pixel of its own.
+    public fn image(_ name: String, _ pixel: (Int, Int) -> Vector4) throws {
+        var pixels: Vector4[] = []
+        for y in 0..<Int(size.y) {
+            for x in 0..<Int(size.x) {
+                pixels.append(pixel(x, y))
+            }
+        }
+
+        let bytes = pixels[0...].bytes
+        let upload = try device.createBuffer(BufferDescription(size: bytes.count, usage: .CopySource, access: .HostUpload, name: "Pixels"))
+        try device.write(upload, offset: 0, bytes)
+        let known = compositor.imports[name]?.texture
+        let texture = try known ?? self.texture(name, .Rgba32Float)
+        try submit { commands in
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .CopyDestination)]))
+            commands.copyBufferToTexture(upload, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(size.x, size.y, 1))
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .ShaderRead)]))
+        }
+
+        device.destroy(upload)
+        compositor.imports[name]!.entry = .ShaderRead
+        compositor.imports[name]!.exit = .ShaderRead
+    }
+
+    /// The pixels of a texture of Rgba32Float that a frame left to be copied.
+    public fn pixels(_ name: String) throws -> Vector4[] {
+        let made = compositor.imports[name]!
+        let (width, height) = (made.description.width, made.description.height)
+        let buffer = try device.createBuffer(BufferDescription(size: width * height * 16, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try submit { commands in
+            commands.copyTextureToBuffer(TextureRegion(texture: made.texture), size: Int3(I32(width), I32(height), 1), to: buffer, destinationOffset: 0)
+        }
+
+        return try floats(buffer, width * height * 4)
+    }
+
+    /// The number in a buffer that shaders read.
+    public fn number(_ source: BufferHandle) throws -> F32 {
+        let buffer = try device.createBuffer(BufferDescription(size: 4, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try submit { commands in
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: source, before: .ShaderRead, after: .CopySource)]))
+            commands.copyBuffer(source, sourceOffset: 0, to: buffer, destinationOffset: 0, size: 4)
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: source, before: .CopySource, after: .ShaderRead)]))
+        }
+
+        var bytes = U8[](repeating: 0, count: 4)
+        try device.read(buffer, offset: 0, into: &bytes[0...])
+        device.destroy(buffer)
+        return .fromBits(.read(from: bytes[0...], at: 0))
+    }
+
+    fn floats(_ buffer: BufferHandle, _ count: Int) throws -> Vector4[] {
+        var bytes = U8[](repeating: 0, count: count * 4)
+        try device.read(buffer, offset: 0, into: &bytes[0...])
+        device.destroy(buffer)
+        let all = (0..<count).map { F32.fromBits(.read(from: bytes[0...], at: $0 * 4)) }
+        return (0..<count / 4).map { Vector4(all[$0 * 4], all[$0 * 4 + 1], all[$0 * 4 + 2], all[$0 * 4 + 3]) }
+    }
+
+    fn submit(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+}

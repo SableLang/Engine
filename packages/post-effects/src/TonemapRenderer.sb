@@ -1,0 +1,181 @@
+module PostEffects
+
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Shaders
+
+/// Brings the light to the screen (`TonemapAsset`).
+public final class TonemapRenderer: FullScreenRenderer {
+    let post: PostProcessing
+
+    public var asset: TonemapAsset
+
+    /// Whose lens decides the exposure, where neither a buffer nor a number
+    /// does.
+    public let view: RenderView?
+
+    public init(_ resources: RenderResources, _ asset: TonemapAsset, _ post: PostProcessing, _ view: RenderView? = none) {
+        self.asset = asset
+        self.post = post
+        self.view = view
+        super.init(resources, "Tonemap")
+        colourTargets = [asset.output]
+        permutationKeys = [TonemapKeys.curve.any, TonemapKeys.encodeSrgb.any, TonemapKeys.useGrading.any]
+        read("source", asset.source)
+        sample("sourceSampler")
+        meter(asset.exposureBuffer)
+        var slots: NamedValue[] = []
+        if !asset.bloom.isEmpty {
+            let shader = asset.dirt.isEmpty ? "BloomGlow" : "DirtyGlow"
+            slots.append(NamedValue("glow", shader))
+            read("\(shader).bloom", asset.bloom)
+            sample("\(shader).bloomSampler")
+            if !asset.dirt.isEmpty {
+                read("\(shader).dirt", asset.dirt)
+            }
+        }
+
+        if !asset.table.isEmpty {
+            slots.append(NamedValue("table", "ColourTable"))
+            read("ColourTable.lut", asset.table)
+            sample("ColourTable.lutSampler")
+        }
+
+        composition = composition.merged(with: ShaderComposition(slots[0...]))
+    }
+
+    /// The exposure where nothing is measured.
+    public var exposure: F32 {
+        get {
+            let own = asset.exposure ?? view?.camera?.lens.map { Photometry.exposure(ofEv100: $0.ev100) } ?? 1
+            // Halfway between two is as many stops from either.
+            return Photometry.exposure(ofEv100: post.overlay.ev100.over(Photometry.ev100(ofExposure: own)))
+        }
+    }
+
+    /// What makes the light that is to look white so.
+    public var whiteBalance: Vector3 {
+        get {
+            let (temperature, tint) = (post.overlay.temperature, post.overlay.tint)
+            let own = Photometry.whiteBalance(asset.temperature, tint: asset.tint)
+            if temperature.value == none && tint.value == none {
+                return own
+            }
+
+            // Blended as factors: kelvin has a jump at 0, which is none.
+            let other = Photometry.whiteBalance(temperature.value ?? asset.temperature, tint: tint.value ?? asset.tint)
+            return own.lerp(to: other, by: temperature.weight.max(other: tint.weight))
+        }
+    }
+
+    public override fn configure(_ frame: CompositorFrame) throws(FrameError) {
+        let overlay = post.overlay
+        // A format of sRGB encodes what is written to it by itself.
+        let format = try frame.describeTexture(asset.output, for: self).format
+        parameters.set(TonemapKeys.curve, I32(asset.curve as U8))
+        parameters.set(TonemapKeys.encodeSrgb, format.toLinear == format)
+        parameters.set(TonemapKeys.exposure, exposure)
+        parameters.set(TonemapKeys.exposureCompensation, overlay.exposureCompensation.over(0))
+        parameters.set(TonemapKeys.whitePoint, asset.whitePoint)
+        parameters.set(TonemapKeys.bloomIntensity, overlay.bloomIntensity.over(asset.bloomIntensity))
+        parameters.set(TonemapKeys.bloomTint, overlay.bloomTint.over(asset.bloomTint))
+        parameters.set(TonemapKeys.dirtIntensity, asset.dirtIntensity)
+        parameters.set(TonemapKeys.contrast, overlay.contrast.over(asset.contrast))
+        parameters.set(TonemapKeys.saturation, overlay.saturation.over(asset.saturation))
+        parameters.set(TonemapKeys.whiteBalance, whiteBalance)
+        parameters.set(TonemapKeys.colourFilter, overlay.colourFilter.over(asset.colourFilter))
+        parameters.set(TonemapKeys.hueShift, overlay.hueShift.over(asset.hueShift))
+        parameters.set(TonemapKeys.shadowTint, asset.shadowTint)
+        parameters.set(TonemapKeys.highlightTint, asset.highlightTint)
+        parameters.set(TonemapKeys.splitBalance, asset.splitBalance)
+        if !asset.table.isEmpty {
+            parameters.set(TonemapKeys.tableSize, F32(try frame.describeTexture(asset.table, for: self).width))
+        }
+
+        if asset.curve == .Filmic {
+            set(asset.filmic)
+        }
+
+        let isGraded = asset.grading != none || overlay.grading.value != none
+        parameters.set(TonemapKeys.useGrading, isGraded)
+        if isGraded {
+            set(overlay.grading.over(asset.grading ?? ColorGrading()))
+        }
+    }
+
+    fn set(_ curve: FilmicCurve) {
+        parameters.set(TonemapKeys.shoulderStrength, curve.shoulderStrength)
+        parameters.set(TonemapKeys.linearStrength, curve.linearStrength)
+        parameters.set(TonemapKeys.linearAngle, curve.linearAngle)
+        parameters.set(TonemapKeys.toeStrength, curve.toeStrength)
+        parameters.set(TonemapKeys.toeNumerator, curve.toeNumerator)
+        parameters.set(TonemapKeys.toeDenominator, curve.toeDenominator)
+    }
+
+    fn set(_ grading: ColorGrading) {
+        for (keys, range) in [
+            (TonemapKeys.global, grading.global), (TonemapKeys.shadows, grading.shadows), (TonemapKeys.midtones, grading.midtones),
+            (TonemapKeys.highlights, grading.highlights),
+        ] {
+            parameters.set(keys.saturation, range.saturation)
+            parameters.set(keys.contrast, range.contrast)
+            parameters.set(keys.gamma, range.gamma)
+            parameters.set(keys.gain, range.gain)
+            parameters.set(keys.offset, range.offset)
+        }
+
+        parameters.set(TonemapKeys.shadowsMax, grading.shadowsMax)
+        parameters.set(TonemapKeys.highlightsMin, grading.highlightsMin)
+    }
+}
+
+struct GradeKeys {
+    let saturation: ParameterKey<F32>
+    let contrast: ParameterKey<F32>
+    let gamma: ParameterKey<Vector3>
+    let gain: ParameterKey<Vector3>
+    let offset: ParameterKey<Vector3>
+
+    init(_ name: String) {
+        saturation = ParameterKey("Tonemap.grade\(name)Saturation")
+        contrast = ParameterKey("Tonemap.grade\(name)Contrast")
+        gamma = ParameterKey("Tonemap.grade\(name)Gamma")
+        gain = ParameterKey("Tonemap.grade\(name)Gain")
+        offset = ParameterKey("Tonemap.grade\(name)Offset")
+    }
+}
+
+enum TonemapKeys {
+    static let curve: PermutationKey<I32> = PermutationKey("Tonemap.Operator", default: 1)
+    static let encodeSrgb: PermutationKey<Bool> = PermutationKey("Tonemap.EncodeSrgb", default: false)
+    static let useGrading: PermutationKey<Bool> = PermutationKey("Tonemap.UseColorGrading", default: false)
+    static let exposure: ParameterKey<F32> = ParameterKey("Tonemap.exposure")
+    static let exposureCompensation: ParameterKey<F32> = ParameterKey("Tonemap.exposureCompensation")
+    static let whitePoint: ParameterKey<F32> = ParameterKey("Tonemap.whitePoint")
+    static let bloomIntensity: ParameterKey<F32> = ParameterKey("Tonemap.bloomIntensity")
+    static let bloomTint: ParameterKey<Vector3> = ParameterKey("Tonemap.bloomTint")
+    static let dirtIntensity: ParameterKey<F32> = ParameterKey("Tonemap.bloomDirtIntensity")
+    static let contrast: ParameterKey<F32> = ParameterKey("Tonemap.contrast")
+    static let saturation: ParameterKey<F32> = ParameterKey("Tonemap.saturation")
+    static let whiteBalance: ParameterKey<Vector3> = ParameterKey("Tonemap.whiteBalance")
+    static let colourFilter: ParameterKey<Vector3> = ParameterKey("Tonemap.colorFilter")
+    static let hueShift: ParameterKey<F32> = ParameterKey("Tonemap.hueShift")
+    static let shadowTint: ParameterKey<Vector3> = ParameterKey("Tonemap.shadowTint")
+    static let highlightTint: ParameterKey<Vector3> = ParameterKey("Tonemap.highlightTint")
+    static let splitBalance: ParameterKey<F32> = ParameterKey("Tonemap.splitBalance")
+    static let tableSize: ParameterKey<F32> = ParameterKey("Tonemap.ColourTable.lutSize")
+    static let shoulderStrength: ParameterKey<F32> = ParameterKey("Tonemap.filmicShoulderStrength")
+    static let linearStrength: ParameterKey<F32> = ParameterKey("Tonemap.filmicLinearStrength")
+    static let linearAngle: ParameterKey<F32> = ParameterKey("Tonemap.filmicLinearAngle")
+    static let toeStrength: ParameterKey<F32> = ParameterKey("Tonemap.filmicToeStrength")
+    static let toeNumerator: ParameterKey<F32> = ParameterKey("Tonemap.filmicToeNumerator")
+    static let toeDenominator: ParameterKey<F32> = ParameterKey("Tonemap.filmicToeDenominator")
+    static let global: GradeKeys = GradeKeys("Global")
+    static let shadows: GradeKeys = GradeKeys("Shadow")
+    static let midtones: GradeKeys = GradeKeys("Midtone")
+    static let highlights: GradeKeys = GradeKeys("Highlight")
+    static let shadowsMax: ParameterKey<F32> = ParameterKey("Tonemap.gradeShadowsMax")
+    static let highlightsMin: ParameterKey<F32> = ParameterKey("Tonemap.gradeHighlightsMin")
+}

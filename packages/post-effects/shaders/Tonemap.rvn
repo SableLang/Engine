@@ -30,52 +30,30 @@ shader Tonemap {
     /// 0 Reinhard, 1 ACES, 2 AgX, 3 filmic (Hable), 4 none (clamp only).
     [Permutation] val Operator: int = 1
 
-    /// Whether to apply a 3D grading LUT after the curve.
-    [Permutation] val UseLut: bool = false
-
     /// Whether to encode sRGB in the shader. Off is correct when the swapchain is an _SRGB format.
     [Permutation] val EncodeSrgb: bool = false
 
-    /// Whether the exposure comes from `AutoExposure`'s buffer rather than from `exposure`.
-    ///
-    /// A permutation rather than a uniform, for the reason `UseLut` is one: off, the binding and the
-    /// load fold out of the variant entirely, so a frame with an authored exposure declares no buffer
-    /// and binds none. It is also what makes this additive — every consumer that existed before this
-    /// permutation compiles to the variant it already compiled to.
-    [Permutation] val UseExposureBuffer: bool = false
+    /// Where the exposure is from.
+    compose val exposureSource: IExposureSource = AuthoredExposure
 
-    /// Whether the bloom pyramid is added to the scene before the curve.
+    /// The light the lens spread over the image, added before the curve.
     ///
-    /// ⚠ Here rather than in a compositing pass of its own, and the reason is what bloom *is*: light
-    /// that the lens spread across the image, which is scene-referred and belongs in the sum before
-    /// exposure and before the curve. Added after the tonemap it would be a bright fringe painted on
-    /// a graded image — it could not blow out, and a highlight already at white would gain a halo
-    /// that is somehow brighter than the thing making it.
-    ///
-    /// It also removes the reason a frame needed an additive-resolve node it does not have. `Bloom`
-    /// publishes the *pyramid* — the part of the image above its threshold, blurred — and nothing
-    /// composites it; a document that tonemapped that pyramid instead of the scene got a black
-    /// screen, which is a mistake this permutation makes unavailable.
-    [Permutation] val UseBloom: bool = false
+    /// ⚠ Here and not in a pass after this one: it is light of the scene, and belongs in the sum before
+    /// exposure and curve. Added later it could not blow out, and a highlight that is white already
+    /// would have a halo brighter than what makes it.
+    compose val glow: IGlowSource = NoGlow
+
+    /// The table applied after the curve.
+    compose val table: IColourTable = NoColourTable
 
     var source: Texture2D
     var sourceSampler: Sampler
-    var lut: Texture3D
-    var lutSampler: Sampler
-
-    /// The blurred highlights, in the source's own units. Read only when `UseBloom`.
-    var bloom: Texture2D
-    var bloomSampler: Sampler
 
     /// How much of the pyramid reaches the image. A fraction: bloom is spill, not a second exposure.
     var bloomIntensity: float = 0.2f
 
     /// What colour the spill is, which is the coating on the lens rather than the light.
     var bloomTint: float3 = float3(1f, 1f, 1f)
-
-    /// Dust and smears on the front element, brightening the bloom where they are. Read with `UseBloom`.
-    var bloomDirt: Texture2D
-    var bloomDirtSampler: Sampler
 
     /// How much the dirt brightens the bloom. Zero is a clean lens, which is the default.
     ///
@@ -98,14 +76,6 @@ shader Tonemap {
     ///
     /// Zero is no change, because 2⁰ is 1.
     var exposureCompensation: float = 0f
-
-    /// What `AutoExposure` left for this frame. One element, read only when `UseExposureBuffer`.
-    ///
-    /// ⚠ Read here rather than copied in by the host, which is the whole reason the auto-exposure
-    /// pass is compute: the value is produced on the device and consumed on the device. A host that
-    /// read it back to put it in the block above would pay a stall and a frame of latency for a
-    /// number it never looks at.
-    var exposureBuffer: Buffer<float>
 
     var whitePoint: float = 4f
     var contrast: float = 1f
@@ -189,9 +159,6 @@ shader Tonemap {
     var filmicToeNumerator: float = 0.02f
     var filmicToeDenominator: float = 0.30f
 
-    /// LUT edge size in texels, needed to compute the half-texel inset.
-    var lutSize: float = 32f
-
     stream var uv: float2
 
     [VertexShader]
@@ -204,18 +171,11 @@ shader Tonemap {
     [FragmentShader]
     [Semantic("SV_Target")]
     func Fragment(): float4 {
-        val metered = UseExposureBuffer ? exposureBuffer[0] : exposure
-        val scale = metered * exp2(exposureCompensation)
-        var radiance = source.Sample(sourceSampler, uv).rgb
+        val scale = exposureSource.Exposure(exposure) * exp2(exposureCompensation)
 
-        // Before the exposure multiply, because the pyramid is in the scene's units — it was built
-        // from this same texture. Exposing the two separately would make the glow's brightness depend
-        // on the exposure twice.
-        if (UseBloom) {
-            var spill = bloom.Sample(bloomSampler, uv).rgb * bloomIntensity * bloomTint
-            spill = spill * (1f + bloomDirt.Sample(bloomDirtSampler, uv).rgb * bloomDirtIntensity)
-            radiance += spill
-        }
+        // Before the exposure, because the glow is in the scene's units: it was made from this texture.
+        val spill = glow.Glow(uv) * bloomIntensity * bloomTint * (1f + glow.Dirt(uv) * bloomDirtIntensity)
+        val radiance = source.Sample(sourceSampler, uv).rgb + spill
 
         var color = radiance * scale * whiteBalance
         color = Grade(color)
@@ -226,9 +186,7 @@ shader Tonemap {
 
         color = Curve(color)
 
-        if (UseLut) {
-            color = ApplyLut(color)
-        }
+        color = table.Look(color)
 
         if (EncodeSrgb) {
             color = ColorSpaces.LinearToSrgb(color)
@@ -396,15 +354,5 @@ shader Tonemap {
             y - 0.2721f * ri - 0.6474f * rq,
             y - 1.1070f * ri + 1.7046f * rq
         )
-    }
-
-    /// Samples a 3D grading LUT with the half-texel inset a linear-filtered LUT needs.
-    ///
-    /// Without the inset the first and last slices are sampled beyond their centres, so the darkest
-    /// and brightest values are wrong — visible as a colour shift in exactly the regions people check.
-    func ApplyLut(color: float3): float3 {
-        val scale = (lutSize - 1f) / lutSize
-        val offset = 0.5f / lutSize
-        return lut.Sample(lutSampler, saturate(color) * scale + offset).rgb
     }
 }

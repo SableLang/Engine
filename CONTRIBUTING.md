@@ -87,7 +87,7 @@ Platform's CI does, or the layer's warning of an extension it does not know
 fails every one:
 
 ```bash
-sable test -p gpu-culling -p virtual-shadows --filter 'tag:nightly'
+sable test -p gpu-culling -p virtual-shadows -p post-effects --filter 'tag:nightly'
 ```
 
 Some tests hold what we write to another program, and are skipped where it is

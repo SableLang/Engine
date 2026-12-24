@@ -1,0 +1,99 @@
+module AutoExposureRendererTests
+
+import Platform.Graphics
+import PostEffects
+import Rendering
+import Rendering.Lights
+import Sable.Testing
+import Shaders
+import TestImage
+
+fn meter(_ frame: ImageFrame, _ metering: MeteringMode, samples: Int = 256) throws -> AutoExposureRenderer {
+    try frame.texture("Scene")
+    let node = AutoExposureRenderer(frame.resources, AutoExposureAsset(source: "Scene", output: "Exposure", metering: metering, samples: samples), frame.post)
+    node.name = "Meter"
+    return node
+}
+
+fn eased(_ node: AutoExposureRenderer, _ name: String) -> F32 {
+    let shader = node.asset.metering == .Histogram ? "ExposureHistogram" : "ExposureAdaptation"
+    return node.passes.last!.parameters.get(ParameterKey("\(shader).\(name)"))
+}
+
+@test
+fn theHistogramIsThreeDispatches() throws {
+    let frame = ImageFrame()
+    let node = try meter(frame, .Histogram)
+    try frame.draw(node)
+    expect(node.degraded == none && node.passes.map { $0.name } == ["Meter.Clear", "Meter.Count", "Meter.Resolve"])
+    let counts = frame.dispatches
+    expect(counts.count == 3 && counts[0].0 == 1 && counts[1].0 == 32 && counts[1].1 == 32 && counts[2].0 == 1)
+}
+
+@test
+fn theAverageIsHalvedToOneTexel() throws {
+    let frame = ImageFrame()
+    let node = try meter(frame, .Average, samples: 16)
+    try frame.draw(node)
+    expect(node.degraded == none, "\(node.degraded ?? "")")
+    // 8, 4, 2 and 1, and then the exposure.
+    expect(node.passes.map { $0.name } == ["Meter.Reduce0", "Meter.Reduce1", "Meter.Reduce2", "Meter.Reduce3", "Meter.Adapt"])
+    let isFirst = PermutationKey("ExposureReduction.FirstStep", default: true)
+    expect(node.passes[..<4].map { $0.parameters.get(isFirst) } == [true, false, false, false])
+    expect(node.passes[1].reads == ["Meter.Level0"] && node.passes[4].reads == ["Meter.Level3"])
+}
+
+@test(arguments: [MeteringMode.Histogram, .Average])
+fn theFirstFrameIsRightAtOnce(_ metering: MeteringMode) throws {
+    let frame = ImageFrame()
+    let node = try meter(frame, metering)
+    frame.post.deltaTime = 0.01
+    try frame.draw(node)
+    let buffer = node.exposure
+    expect(eased(node, "deltaTime") == 10_000)
+    try frame.draw(node)
+    expect(eased(node, "deltaTime") == 0.01 && node.exposure == buffer)
+    // Another place is not eased to.
+    frame.post.isCut = true
+    try frame.draw(node)
+    expect(eased(node, "deltaTime") == 10_000)
+}
+
+@test
+fn itExposesBetweenTheBrightnessesItMay() throws {
+    let frame = ImageFrame()
+    let node = try meter(frame, .Histogram)
+    try frame.draw(node)
+    // The brightest scene has the smallest exposure.
+    expectClose(eased(node, "minimumExposure"), Photometry.exposure(ofEv100: 17), within: 0.0000001)
+    expectClose(eased(node, "maximumExposure"), 8, within: 0.001)
+    var settings = PostProcessSettings()
+    settings.meterMinimumEv = 5
+    settings.meterMaximumEv = 13
+    frame.post.overlay.add(settings, weight: 0.5)
+    try frame.draw(node)
+    expectClose(eased(node, "minimumExposure"), Photometry.exposure(ofEv100: 15), within: 0.0000001)
+    expectClose(Photometry.ev100(ofExposure: eased(node, "maximumExposure")), 0.8684828, within: 0.0001)
+}
+
+@test
+fn theWayItMeasuresMayChange() throws {
+    let frame = ImageFrame()
+    let node = try meter(frame, .Histogram)
+    try frame.draw(node)
+    node.asset.metering = .Average
+    try frame.draw(node)
+    expect(node.passes.count == 9 && node.degraded == none)
+    node.asset.metering = .Histogram
+    node.asset.samples = 512
+    try frame.draw(node)
+    expect(node.passes.count == 3 && frame.dispatches[1].0 == 64)
+}
+
+@test
+fn whatItCouldNotMeasureIsSaid() throws {
+    let frame = ImageFrame(hasShaders: false)
+    let node = try meter(frame, .Histogram)
+    try frame.draw(node)
+    expect(node.degraded?.contains("ExposureHistogram") == true && frame.dispatches.isEmpty)
+}
