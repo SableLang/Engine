@@ -1,0 +1,121 @@
+module Ktx2Tests
+
+import Platform.Graphics
+import Sable.Testing
+import TestTextures
+import Textures
+import Textures.Files
+
+fn small(_ format: PixelFormat = .R8UNorm, _ side: Int = 1, levels: Int = 1) -> TextureData => TextureData(format, width: side, height: side, levelCount: levels)
+
+fn word(_ file: U8[], _ at: Int) -> Int => file.readU32(at: at, endian: .Little) as Int
+fn long(_ file: U8[], _ at: Int) -> Int => file.readU64(at: at, endian: .Little) as Int
+
+fn refusal(_ file: U8[]) -> String? => expectThrows(TextureError.self) { _ = try Ktx2.read(file[0...]) }?.message
+
+@test
+fn aTexelIsTheFileTheSpecificationSays() throws {
+    var texture = small(.Rgba8UNorm)
+    texture.write([0x11, 0x22, 0x33, 0x44], level: 0)
+    let file = try Ktx2.write(texture)
+    expect(file[..<12].toArray() == [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A])
+    // The format, the size of a number, the size (0 deep, and of 0 layers),
+    // faces, levels, no scheme, the descriptor, and no other data.
+    expect((0..<13).map { word(file, 12 + $0 * 4) } == [37, 1, 1, 1, 0, 0, 1, 1, 0, 104, 92, 0, 0])
+    expect([64, 72, 80, 88, 96].map { long(file, $0) } == [0, 0, 196, 4, 4])
+    expect(word(file, 104) == 92 && word(file, 108) == 0 && word(file, 112) == (2 | (88 << 16)))
+    expect(file[196...].toArray() == [0x11, 0x22, 0x33, 0x44])
+}
+
+@test
+fn everyFormatComesBack() throws {
+    expect(FormatNumbers.formats.count == 31)
+    for format in FormatNumbers.formats {
+        let texture = filled(TextureData(format, width: 37, height: 13))
+        expect(try Ktx2.read(try Ktx2.write(texture)[0...]) == texture)
+    }
+}
+
+@test
+fn cubesArraysAndVolumesComeBack() throws {
+    let textures = [
+        TextureData(.Rgba8UNorm, width: 8, height: 8, faceCount: 6), TextureData(.Bc1RgbaUNorm, width: 8, height: 8, layerCount: 3, faceCount: 6),
+        TextureData(.R8UNorm, width: 8, height: 4, layerCount: 4), TextureData(.Rgba16Float, width: 8, height: 8, depth: 4),
+    ]
+    for texture in textures {
+        let whole = filled(texture)
+        expect(try Ktx2.read(try Ktx2.write(whole)[0...]) == whole)
+    }
+}
+
+@test
+fn theSmallestLevelIsFirstAndEachIsAligned() throws {
+    let layout = try Ktx2.layout(try Ktx2.write(TextureData(.Rgba32Float, width: 16, height: 16))[0...])
+    for level in 1..<layout.levelCount {
+        expect(layout.range(of: level).upperBound <= layout.range(of: level - 1).lowerBound && layout.range(of: level).lowerBound % 16 == 0)
+    }
+}
+
+@test
+fn theSmallerLevelsAreReadAlone() throws {
+    let texture = filled(TextureData(.Rgba8UNorm, width: 16, height: 8))
+    let file = try Ktx2.write(texture)
+    // Of the head of the file alone.
+    let length = try Ktx2.layoutLength(file[..<Ktx2.headLength])
+    let layout = try Ktx2.layout(file[..<length])
+    expect(length == 80 + 5 * 24 && layout.levelCount == 5 && layout.width == 16)
+    let tail = try layout.texture(from: 2, file[layout.range(from: 2)])
+    expect(tail.width == 4 && tail.height == 2 && tail.levelCount == 3)
+    for level in 0..<3 {
+        expect(tail.level(level).toArray() == texture.level(level + 2).toArray())
+    }
+
+    expect(file[layout.range(of: 1)].toArray() == texture.level(1).toArray())
+    expect(expectThrows(TextureError.self) { _ = try layout.texture(from: 0, file[layout.range(from: 1)]) } != none)
+}
+
+@test
+fn theLevelsOfABudgetAreAsManyAsFit() throws {
+    let layout = try Ktx2.layout(try Ktx2.write(TextureData(.R8UNorm, width: 16, height: 16))[0...])
+    expect(layout.range(from: 2).count == 24 && layout.range(from: 0).count == 344)
+    expect([10_000, 24, 23, 0].map { layout.level(within: $0) } == [0, 2, 3, 4])
+}
+
+@test
+fn whatIsNoneOrIsNotReadSaysWhy() throws {
+    expect(refusal(U8[](repeating: 0, count: 128))?.contains("does not begin") == true && refusal([])?.contains("does not begin") == true)
+    var packed = try Ktx2.write(small())
+    packed.writeU32(2, at: 44, endian: .Little)
+    expect(refusal(packed)?.contains("the scheme 2") == true)
+    var other = try Ktx2.write(small())
+    other.writeU32(3, at: 12, endian: .Little)
+    expect(refusal(other)?.contains("Vulkan's 3") == true)
+    expect(expectThrows(TextureError.self) { _ = try Ktx2.write(small(.Depth32Float)) } != none)
+}
+
+@test
+fn aDamagedFileIsRefused() throws {
+    let whole = try Ktx2.write(TextureData(.Rgba8UNorm, width: 8, height: 8))
+    fn changed(_ at: Int, _ value: U64) -> U8[] {
+        var file = whole
+        file.writeU64(value, at: at, endian: .Little)
+        return file
+    }
+
+    expect(refusal(changed(88, 99))?.contains("99 bytes") == true)
+    expect(refusal(changed(80, 1_000_000)) != none && refusal(changed(80, 3)) != none && refusal(changed(80, .max)) != none)
+    expect(refusal(changed(20, 0xFFFF_FFFF_FFFF_FFFF)) != none && refusal(changed(40, 0xFFFF_FFFF)) != none && refusal(changed(36, 5 | 4 << 32)) != none)
+    expect(refusal(whole[..<100].toArray())?.contains("list of levels") == true && refusal(whole.dropLast(1).toArray())?.contains("the file at") == true)
+}
+
+@test(tags: ["property"])
+fn noFileStopsTheProgram() throws {
+    let whole = try Ktx2.write(filled(TextureData(.Bc4RUNorm, width: 16, height: 16)))
+    forAll(Gen.number(in: 0...199), Gen.number(in: 0...255)) { at, value in
+        var file = whole
+        file[at] = value as U8
+        if let texture = try? Ktx2.read(file[0...]) {
+            expect(texture.pixels.count > 0)
+        }
+    }
+}

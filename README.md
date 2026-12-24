@@ -32,7 +32,8 @@ order it has to happen.
 A package is what a game or a server can leave out. This is the whole list,
 as decided in [#2](https://github.com/SableLang/Engine/issues/2); a package is
 made when its issue starts. So far there are `ecs`; `content`; `assets`; `input`;
-`models`; `shaders`; `renderer`, which has its core, the compositor, the standard frame,
+`models`; `textures`, which has mip chains and files, and no block compression or
+environment maps yet; `shaders`; `renderer`, which has its core, the compositor, the standard frame,
 meshes and materials, and no lights yet; `engine`, which has the frame loop, behaviours and coroutines,
 transforms and scenes; and
 `engine-pins`, which is not for programs: it pins the four repositories above

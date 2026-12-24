@@ -1,0 +1,211 @@
+module Textures
+
+import Platform.Graphics
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// Makes the smaller levels of a texture from its first.
+///
+/// ```sable
+/// import Platform.Graphics
+///
+/// var texture = TextureData(.R8UNorm, width: 2, height: 2)
+/// texture.write([0, 100, 200, 255], level: 0)
+/// MipChain.generate(&texture)
+/// assert(texture.level(1).toArray() == [139])
+/// ```
+public enum MipChain {
+    /// Whether the smaller levels of a format can be made. Those of a
+    /// compressed one are made before it is compressed.
+    public static fn canGenerate(_ format: PixelFormat) -> Bool => SampleKind.of(format) != none
+
+    /// Makes every level but the first.
+    public static fn generate(_ texture: inout TextureData, _ options: MipOptions = .linear) {
+        let format = texture.format
+        guard let kind = SampleKind.of(format) else {
+            preconditionFailure("the levels of \(format) are not made here: a compressed texture's are made before it is compressed")
+        }
+
+        precondition(!options.isAlphaWeighted || kind.channels == 4, "\(format) has no alpha to weigh its colours by")
+        precondition(!options.areNormals || kind.channels >= 2, "\(format) has one channel, which is no direction")
+        for level in 1..<texture.levelCount.max(other: 1) {
+            let step = MipStep(kind, options, from: texture.levels[level - 1], to: texture.levels[level])
+            for image in 0..<texture.imageCount {
+                let source = texture.image(image, level: level - 1).toArray()
+                texture.modify(level: level, image: image) { target in
+                    step.run(source[0...], &target)
+                }
+            }
+        }
+    }
+}
+
+// How much of three texels, from `first` on, one of the level below is.
+struct MipTaps {
+    let first: Int
+    let count: Int
+    let weights: Vector3
+
+    // A side of an even size has two texels for each; one of an odd size, three
+    // of which the outer ones are only partly covered; one of 1 is only itself.
+    init(_ at: Int, _ size: Int) {
+        if size == 1 {
+            first = 0
+            count = 1
+            weights = .unitX
+            return
+        }
+
+        first = at * 2
+        if size % 2 == 0 {
+            count = 2
+            weights = Vector3(0.5, 0.5, 0)
+            return
+        }
+
+        count = 3
+        let (half, whole) = ((size / 2) as F32, size as F32)
+        weights = Vector3((half - (at as F32)) / whole, half / whole, ((at + 1) as F32) / whole)
+    }
+}
+
+// Making one level of one picture.
+struct MipStep: Sendable {
+    let kind: SampleKind
+    let options: MipOptions
+    let source: TextureLevel
+    let target: TextureLevel
+    let across: MipTaps[]
+
+    init(_ kind: SampleKind, _ options: MipOptions, from source: TextureLevel, to target: TextureLevel) {
+        self.kind = kind
+        self.options = options
+        self.source = source
+        self.target = target
+        across = (0..<target.width).map { MipTaps($0, source.width) }
+    }
+
+    fn run(_ from: U8[:], _ to: inout U8[:]) {
+        let row = target.width * kind.channels * kind.size
+        // A row is some microseconds; fewer than these are not worth a thread.
+        let grain = (4096 / target.width).max(other: 1)
+        to.parallelModifyChunks(of: row, grain: grain) { chunk in
+            let index = chunk.startIndex / row
+            self.makeRow(from, chunk, y: index % self.target.height, z: index / self.target.height)
+        }
+    }
+
+    fn makeRow(_ from: U8[:], _ to: ArrayChunk<U8>, y: Int, z: Int) {
+        let (down, deep) = (MipTaps(y, source.height), MipTaps(z, source.depth))
+        for x in 0..<target.width {
+            var sum = MipSum(options)
+            let wide = across[x]
+            for k in 0..<deep.count {
+                for j in 0..<down.count {
+                    let weight = deep.weights[k] * down.weights[j]
+                    var texel = ((deep.first + k) * source.height + down.first + j) * source.width + wide.first
+                    for i in 0..<wide.count {
+                        sum.add(read(from, texel), weight * wide.weights[i])
+                        texel += 1
+                    }
+                }
+            }
+
+            write(sum.result, to, x)
+        }
+    }
+
+    // A texel's numbers, from 0 to 1 where they are not floats: light where
+    // they are colours, and from -1 to 1 where they are directions.
+    fn read(_ from: U8[:], _ texel: Int) -> Vector4 {
+        var value = Vector4(0, 0, 0, 1)
+        let at = texel * kind.channels * kind.size
+        for channel in 0..<kind.channels {
+            let place = at + channel * kind.size
+            let isColour = options.isSrgb && channel < 3
+            value[channel] = match kind.number {
+                case .Byte    => isColour ? Srgb.linear(byte: from[place]) : (from[place] as F32) / 255
+                case .UNorm16 => light((from.readU16(at: place, endian: .Little) as F32) / 65535, isColour)
+                case .Half    => light(from.readF16(at: place, endian: .Little) as F32, isColour)
+                case .Single  => light(from.readF32(at: place, endian: .Little), isColour)
+            }
+        }
+
+        if options.areNormals {
+            let (x, y) = (value.x * 2 - 1, value.y * 2 - 1)
+            let z = kind.channels > 2 ? value.z * 2 - 1 : (1 - x * x - y * y).max(other: 0).squareRoot()
+            return Vector4(x, y, z, value.w)
+        }
+
+        return value
+    }
+
+    fn light(_ value: F32, _ isColour: Bool) -> F32 => isColour ? Srgb.linear(value.clamped(to: 0...1)) : value
+
+    fn write(_ value: Vector4, _ to: ArrayChunk<U8>, _ x: Int) {
+        var shown = value
+        if options.areNormals {
+            shown = Vector4(value.x * 0.5 + 0.5, value.y * 0.5 + 0.5, value.z * 0.5 + 0.5, value.w)
+        }
+
+        let at = x * kind.channels * kind.size
+        for channel in 0..<kind.channels {
+            let place = at + channel * kind.size
+            let number = options.isSrgb && channel < 3 ? Srgb.encoded(shown[channel].clamped(to: 0...1)) : shown[channel]
+            match kind.number {
+                case .Byte    => to[place] = .clamping((number * 255).rounded())
+                case .UNorm16 => put((U16.clamping((number * 65535).rounded())) as U32, 2, to, place)
+                case .Half    => put((number as F16).bits as U32, 2, to, place)
+                case .Single  => put(number.bits, 4, to, place)
+            }
+        }
+    }
+
+    fn put(_ bits: U32, _ count: Int, _ to: ArrayChunk<U8>, _ at: Int) {
+        for i in 0..<count {
+            to[at + i] = .truncating(bits >> U32(i * 8))
+        }
+    }
+}
+
+// The texels one is made of, added up.
+struct MipSum {
+    let options: MipOptions
+    var weighted: Vector4 = .zero
+    var plain: Vector4 = .zero
+    var covered: F32 = 0
+
+    init(_ options: MipOptions) {
+        self.options = options
+    }
+
+    mutating fn add(_ value: Vector4, _ weight: F32) {
+        plain += value * weight
+        if options.isAlphaWeighted {
+            let cover = weight * value.w.max(other: 0)
+            weighted += value * cover
+            covered += cover
+        }
+    }
+
+    var result: Vector4 {
+        get {
+            if options.areNormals {
+                let direction = Vector3(plain.x, plain.y, plain.z)
+                let length = direction.length
+                // Those that cancel each other point straight out.
+                let up = length < 1e-6 ? .unitZ : direction / length
+                return Vector4(up.x, up.y, up.z, plain.w)
+            }
+
+            // Where nothing is there, its colour is still what is next to
+            // something at the level below.
+            if options.isAlphaWeighted && covered > 0 {
+                let colour = weighted / covered
+                return Vector4(colour.x, colour.y, colour.z, plain.w)
+            }
+
+            return plain
+        }
+    }
+}

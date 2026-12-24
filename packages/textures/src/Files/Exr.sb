@@ -1,0 +1,321 @@
+module Textures.Files
+
+import Sable.Concurrency
+import Sable.IO.Compression
+import Textures
+
+/// OpenEXR files of one part in rows, not compressed or with ZIP, and with
+/// one channel, three or four.
+///
+/// ```sable
+/// import Textures
+///
+/// let sky = FloatImage(width: 1, height: 2, channels: 3, samples: [0, 0.5, 20, 0, 0.25, 4])
+/// assert(try! Exr.read(try! Exr.write(sky)[0...]) == sky)
+/// ```
+public enum Exr {
+    static const magic: U32 = 20_000_630
+
+    // How many rows ZIP has together.
+    static const rows = 16
+
+    public static fn write(_ image: FloatImage, _ number: ExrNumber = .Float) throws(TextureError) -> U8[] {
+        // Channels are in the order of their names.
+        let order = match image.channels {
+            case 1 => [(name: "Y", channel: 0)]
+            case 3 => [(name: "B", channel: 2), (name: "G", channel: 1), (name: "R", channel: 0)]
+            case 4 => [(name: "A", channel: 3), (name: "B", channel: 2), (name: "G", channel: 1), (name: "R", channel: 0)]
+            case _ => throw .Unsupported("an EXR file is written with one channel, three or four, not \(image.channels)")
+        }
+
+        var file = ByteBuffer()
+        file.writeU32(magic)
+        file.writeU32(2)
+        var list = ByteBuffer()
+        for (name, _) in order {
+            writeText(&list, name)
+            for word in [number as Int, 0, 1, 1] {
+                list.writeI32(I32(word))
+            }
+        }
+
+        list.writeU8(0)
+        var window = ByteBuffer()
+        for word in [0, 0, image.width - 1, image.height - 1] {
+            window.writeI32(I32(word))
+        }
+
+        var one = ByteBuffer()
+        one.writeF32(1)
+        attribute(&file, "channels", "chlist", list.bytes)
+        attribute(&file, "compression", "compression", [3])
+        attribute(&file, "dataWindow", "box2i", window.bytes)
+        attribute(&file, "displayWindow", "box2i", window.bytes)
+        attribute(&file, "lineOrder", "lineOrder", [0])
+        attribute(&file, "pixelAspectRatio", "float", one.bytes)
+        attribute(&file, "screenWindowCenter", "v2f", U8[](repeating: 0, count: 8))
+        attribute(&file, "screenWindowWidth", "float", one.bytes)
+        file.writeU8(0)
+        let blocks = (0..<(image.height + rows - 1) / rows).parallel.map { packed(image, order.map({ $0.channel }), number, $0) }
+        var offset = file.count + blocks.count * 8
+        for block in blocks {
+            file.writeU64(offset as U64)
+            offset += block.count + 8
+        }
+
+        for (i, block) in blocks.enumerated() {
+            file.writeI32((i * rows) as I32)
+            file.writeI32((block.count) as I32)
+            file.write(bytes: block[0...])
+        }
+
+        return file.bytes
+    }
+
+    static fn writeText(_ file: inout ByteBuffer, _ text: String) {
+        file.writeUtf8(text)
+        file.writeU8(0)
+    }
+
+    static fn attribute(_ file: inout ByteBuffer, _ name: String, _ type: String, _ value: U8[]) {
+        writeText(&file, name)
+        writeText(&file, type)
+        file.writeI32(I32(value.count))
+        file.write(bytes: value[0...])
+    }
+
+    // The rows of a block, a channel of a row after another, and compressed
+    // where that is less.
+    static fn packed(_ image: FloatImage, _ order: Int[], _ number: ExrNumber, _ block: Int) -> U8[] {
+        let first = block * rows
+        let last = (first + rows).min(other: image.height)
+        var plain = ByteBuffer()
+        for y in first..<last {
+            for channel in order {
+                for x in 0..<image.width {
+                    if number == .Half {
+                        plain.writeF16(image[x, y, channel] as F16)
+                    } else {
+                        plain.writeF32(image[x, y, channel])
+                    }
+                }
+            }
+        }
+
+        let raw = plain.bytes
+        // The bytes at even places and then those at odd, and of each how much
+        // more it is than the last: what is alike is then next to each other.
+        let half = (raw.count + 1) / 2
+        var moved = U8[](repeating: 0, count: raw.count)
+        for i in 0..<raw.count {
+            moved[i % 2 == 0 ? i / 2 : half + i / 2] = raw[i]
+        }
+
+        var before = moved[0]
+        for i in 1..<moved.count {
+            let here = moved[i]
+            moved[i] = here &- before &+ 128
+            before = here
+        }
+
+        let zipped = Zlib.compress(moved[0...])
+        return zipped.count < raw.count ? zipped : raw
+    }
+
+    public static fn read(_ file: U8[:]) throws(TextureError) -> FloatImage {
+        do {
+            return try decoded(file)
+        } catch let error as TextureError {
+            throw error
+        } catch {
+            throw .Malformed("the EXR file is damaged: \(error)")
+        }
+    }
+
+    static fn decoded(_ file: U8[:]) throws -> FloatImage {
+        var reader = ByteReader(file)
+        if file.count < 8 || (try reader.readU32()) != magic {
+            throw TextureError.Malformed("this is no EXR file: it does not begin as one")
+        }
+
+        if ((try reader.readU32()) & ~0xFF) != 0 {
+            throw TextureError.Unsupported("an EXR file of tiles or of many parts is not read")
+        }
+
+        let head = try ExrHead(&reader)
+        let row = head.width * head.channels.reduce(0) { $0 + $1.number.size }
+        let count = (head.height + head.rows - 1) / head.rows
+        // Deflate makes a byte of no more than 1032: what a file says of its
+        // size is not believed beyond that.
+        if row * head.height > file.count * 1100 || count > reader.remaining / 16 {
+            throw TextureError.Malformed("a picture of \(head.width)×\(head.height) is not in \(file.count) bytes")
+        }
+
+        var image = FloatImage(width: head.width, height: head.height, channels: head.channels.count)
+        for _ in 0..<count {
+            let offset = try reader.readU64()
+            guard offset <= U64(file.count) else {
+                throw TextureError.Malformed("a block of the EXR file is outside of it")
+            }
+
+            var block = ByteReader(file)
+            try block.seek(to: offset as Int)
+            let first = (try block.readI32() as Int) - head.top
+            let size = try block.readI32() as Int
+            guard first >= 0, first < head.height, first % head.rows == 0, size >= 0 else {
+                throw TextureError.Malformed("a block of the EXR file has the row \(first), of \(head.height)")
+            }
+
+            let here = head.rows.min(other: head.height - first)
+            let packed = try block.readBytes(size)
+            let plain = size < here * row ? try unpacked(packed, here * row) : packed.toArray()
+            try unpack(plain, head, &image, first, here)
+        }
+
+        return image
+    }
+
+    static fn unpacked(_ bytes: U8[:], _ count: Int) throws -> U8[] {
+        var limits = DecompressionLimits()
+        limits.maximumLength = count
+        var moved = try Zlib.decompress(bytes, limits: limits)
+        if moved.count != count {
+            throw TextureError.Malformed("a block of the EXR file has \(moved.count) bytes, not \(count)")
+        }
+
+        for i in 1..<count {
+            moved[i] = moved[i] &+ moved[i - 1] &- 128
+        }
+
+        let half = (count + 1) / 2
+        var plain = U8[](repeating: 0, count: count)
+        for i in 0..<count {
+            plain[i] = moved[i % 2 == 0 ? i / 2 : half + i / 2]
+        }
+
+        return plain
+    }
+
+    static fn unpack(_ bytes: U8[], _ head: ExrHead, _ image: inout FloatImage, _ first: Int, _ count: Int) throws {
+        var reader = ByteReader(bytes[0...])
+        for y in first..<first + count {
+            for channel in head.channels {
+                for x in 0..<head.width {
+                    image[x, y, channel.lane] = channel.number == .Half ? try reader.readF16() as F32 : try reader.readF32()
+                }
+            }
+        }
+    }
+}
+
+// What the head of a file says.
+struct ExrHead {
+    let width: Int
+    let height: Int
+    let top: Int
+
+    // How many rows a block has.
+    let rows: Int
+
+    // In the order they are in the file, and where each goes in a texel.
+    let channels: (number: ExrNumber, lane: Int)[]
+
+    init(_ reader: inout ByteReader) throws {
+        var found: (name: String, number: ExrNumber)[] = []
+        var compression = -1
+        var window: Int[] = []
+        while reader.peekU8() != 0 {
+            let name = try ExrHead.text(&reader)
+            _ = try ExrHead.text(&reader)
+            let size = try reader.readI32() as Int
+            if size < 0 {
+                throw TextureError.Malformed("'\(name)' of the EXR file is \(size) bytes")
+            }
+
+            var value = ByteReader(try reader.readBytes(size))
+            match name {
+                case "channels"    => found = try ExrHead.list(&value)
+                case "compression" => compression = try value.readU8() as Int
+                case "dataWindow" => {
+                    window = []
+                    for _ in 0..<4 {
+                        window.append(try value.readI32() as Int)
+                    }
+                }
+                case _ => { }
+            }
+        }
+
+        try reader.skip(1)
+        rows = match compression {
+            // None, and ZIP of one row.
+            case 0, 2 => 1
+            case 3    => Exr.rows
+            case _    => throw TextureError.Unsupported("the EXR file's compression, \(compression), is not read")
+        }
+
+        guard window.count == 4 else {
+            throw TextureError.Malformed("the EXR file does not say how large it is")
+        }
+
+        width = window[2] - window[0] + 1
+        height = window[3] - window[1] + 1
+        top = window[1]
+        if !(1...TextureData.maximumSide).contains(width) || !(1...TextureData.maximumSide).contains(height) {
+            throw TextureError.Malformed("no picture is \(width)×\(height)")
+        }
+
+        let wanted = match found.count {
+            case 1 => [found[0].name]
+            case 3 => ["R", "G", "B"]
+            case 4 => ["R", "G", "B", "A"]
+            case _ => throw TextureError.Unsupported("an EXR file with \(found.count) channels is not read")
+        }
+
+        var lanes: (number: ExrNumber, lane: Int)[] = []
+        for channel in found {
+            guard let lane = wanted.firstIndex(of: channel.name) else {
+                throw TextureError.Unsupported("the EXR file's channel '\(channel.name)' is not read")
+            }
+
+            if lanes.contains(where: { $0.lane == lane }) {
+                throw TextureError.Malformed("the EXR file has the channel '\(channel.name)' twice")
+            }
+
+            lanes.append((number: channel.number, lane: lane))
+        }
+
+        channels = lanes
+    }
+
+    static fn text(_ reader: inout ByteReader) throws -> String {
+        // How far the zero that ends it is, found by one that looks ahead.
+        var ahead = reader
+        var count = 0
+        while try ahead.readU8() != 0 {
+            count += 1
+        }
+
+        let text = try reader.readUtf8(byteCount: count)
+        try reader.skip(1)
+        return text
+    }
+
+    static fn number(_ type: Int) -> ExrNumber? => type == 1 ? .Half : type == 2 ? .Float : none
+
+    static fn list(_ reader: inout ByteReader) throws -> (name: String, number: ExrNumber)[] {
+        var found: (name: String, number: ExrNumber)[] = []
+        while reader.peekU8() != 0 {
+            let name = try text(&reader)
+            let type = try reader.readI32() as Int
+            try reader.skip(4)
+            guard let number = number(type), try reader.readI32() == 1, try reader.readI32() == 1 else {
+                throw TextureError.Unsupported("the EXR file's channel '\(name)' is of whole numbers, or has fewer texels than others")
+            }
+
+            found.append((name: name, number: number))
+        }
+
+        return found
+    }
+}

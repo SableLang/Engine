@@ -1,0 +1,141 @@
+module Textures.Files
+
+import Platform.Graphics
+import Textures
+
+/// KTX2 files, version 2.0 of the Khronos Texture format, not compressed again
+/// as a whole.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Textures
+///
+/// let texture = TextureData(.Rgba8UNorm, width: 4, height: 4)
+/// assert(try! Ktx2.read(try! Ktx2.write(texture)[0...]) == texture)
+/// ```
+public enum Ktx2 {
+    static let identifier: U8[] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+
+    /// How many bytes the head of every file is. It says how many more there
+    /// are before the levels: `layoutLength`.
+    public static const headLength = 80
+    static const entryLength = 24
+
+    public static fn write(_ texture: TextureData) throws(TextureError) -> U8[] {
+        guard let number = FormatNumbers.vulkan(texture.format) else {
+            throw .Unsupported("a KTX2 file is not written here with \(texture.format)")
+        }
+
+        let descriptor = FormatDescriptor.bytes(texture.format)
+        let start = headLength + texture.levelCount * entryLength
+        // A level begins where both a block of it and four bytes may.
+        let alignment = texture.format.blockSize.max(other: 4)
+        var offsets = Int[](repeating: 0, count: texture.levelCount)
+        var end = start + descriptor.count
+        for level in (0..<texture.levelCount).reversed() {
+            offsets[level] = (end + alignment - 1) / alignment * alignment
+            end = offsets[level] + texture.levels[level].range.count
+        }
+
+        var file = ByteBuffer()
+        file.write(bytes: identifier[0...])
+        // A volume of one and an array of one are written as neither.
+        let head = [
+            number, U32(typeSize(texture.format)), U32(texture.width), U32(texture.height), texture.depth > 1 ? U32(texture.depth) : 0,
+            texture.layerCount > 1 ? U32(texture.layerCount) : 0, U32(texture.faceCount), U32(texture.levelCount), 0, U32(start), U32(descriptor.count), 0, 0, 0, 0, 0, 0,
+        ]
+        for word in head {
+            file.writeU32(word)
+        }
+
+        for level in 0..<texture.levelCount {
+            let length = U64(texture.levels[level].range.count)
+            file.writeU64(U64(offsets[level]))
+            file.writeU64(length)
+            file.writeU64(length)
+        }
+
+        file.write(bytes: descriptor[0...])
+        for level in (0..<texture.levelCount).reversed() {
+            file.write(bytes: U8[](repeating: 0, count: offsets[level] - file.count)[0...])
+            file.write(bytes: texture.level(level))
+        }
+
+        return file.bytes
+    }
+
+    /// The whole texture.
+    public static fn read(_ file: U8[:]) throws(TextureError) -> TextureData {
+        let layout = try layout(file)
+        let run = layout.range(from: 0)
+        if run.upperBound > file.count {
+            throw .Malformed("the levels end at \(run.upperBound), and the file at \(file.count)")
+        }
+
+        return try layout.texture(from: 0, file[run])
+    }
+
+    /// How many bytes of a file `layout` needs, of its first `headLength`.
+    public static fn layoutLength(_ head: U8[:]) throws(TextureError) -> Int {
+        if head.count < headLength || head[..<identifier.count] != identifier[0...] {
+            throw .Malformed("this is no KTX2 file: it does not begin as one")
+        }
+
+        let levels = Int(head.readU32(at: 40, endian: .Little)).max(other: 1)
+        if levels > 32 {
+            throw .Malformed("no texture has \(levels) levels")
+        }
+
+        return headLength + levels * entryLength
+    }
+
+    /// What the file has, and where, of its first `layoutLength` bytes. The
+    /// levels need not be there.
+    public static fn layout(_ file: U8[:]) throws(TextureError) -> Ktx2Layout {
+        let start = try layoutLength(file)
+        if file.count < start {
+            throw .Malformed("the file ends within its list of levels")
+        }
+
+        fn word(_ index: Int) -> Int => file.readU32(at: identifier.count + index * 4, endian: .Little) as Int
+        if word(8) != 0 {
+            throw .Unsupported("the file is compressed as a whole, with the scheme \(word(8)), which is not read")
+        }
+
+        guard let format = FormatNumbers.format(vulkan: U32(word(0))) else {
+            throw .Unsupported("the file's format, Vulkan's \(word(0)), is not read")
+        }
+
+        let (width, height, depth) = (word(2), word(3).max(other: 1), word(4).max(other: 1))
+        let (layers, faces, count) = (word(5).max(other: 1), word(6), word(7).max(other: 1))
+        if let refused = TextureData.refusal(format, width: width, height: height, depth: depth, levelCount: count, layerCount: layers, faceCount: faces) {
+            throw .Malformed(refused)
+        }
+
+        var ranges: Range<Int>[] = []
+        for level in 0..<count {
+            let entry = headLength + level * entryLength
+            let (offset, length) = (file.readU64(at: entry, endian: .Little), file.readU64(at: entry + 8, endian: .Little))
+            let expected = format.levelSize(width: (width >> level).max(other: 1), height: (height >> level).max(other: 1), depth: (depth >> level).max(other: 1)) * layers * faces
+            if length != U64(expected) {
+                throw .Malformed("the level \(level) says it is \(length) bytes, and is \(expected)")
+            }
+
+            // The smallest is first, each ends before the next larger begins,
+            // and none is so far that no file reaches it.
+            if offset < U64(start) || offset > 1 << 60 || (level > 0 && offset + length > U64(ranges[level - 1].lowerBound)) {
+                throw .Malformed("the level \(level) is not where one can be")
+            }
+
+            ranges.append(offset as Int..<(offset + length) as Int)
+        }
+
+        return Ktx2Layout(format, width: width, height: height, depth: depth, layerCount: layers, faceCount: faces, ranges: ranges)
+    }
+
+    static fn typeSize(_ format: PixelFormat) -> Int => match format {
+        case .R16UNorm, .Rg16UNorm, .Rgba16UNorm, .R16Float, .Rg16Float, .Rgba16Float => 2
+        case .R32Float, .Rg32Float, .Rgba32Float                                      => 4
+        case _                                                                        => 1
+    }
+}
