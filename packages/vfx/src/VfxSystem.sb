@@ -1,0 +1,165 @@
+module Vfx
+
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// One effect that plays. With the same graph, seed and steps it is the same,
+/// particle for particle, on any number of threads.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let smoke = VfxEffect(capacity: 64, spawners: [.Rate(30)], initializers: [.Position(.zero), .Velocity(.up), .Lifetime(from: 1, to: 1)], updaters: [.Integrate])
+/// let system = VfxSystem(try! smoke.compiled())
+/// system.origin = Vector3(0, 2, 0)
+/// for _ in 0..<30 {
+///     system.step(1.0 / 60)
+/// }
+///
+/// assert(system.particles.count >= 14 && system.particles.vector(.Position, at: 0).y > 2.4)
+/// ```
+public final class VfxSystem {
+    public let graph: VfxGraph
+
+    /// What tells it from others that play the same.
+    public let seed: U32
+
+    public let particles: ParticleBuffer
+
+    /// Where particles are made. Those there are stay where they are.
+    public var origin: Vector3 = .zero
+
+    /// Whether more come. Those there are live on without it.
+    public var isEmitting: Bool = true
+
+    /// Whether to keep where particles died, for a `VfxSubEmitter`.
+    public var recordsDeaths: Bool = false
+
+    /// At most how many threads step it; 0 for as many as there are workers.
+    public var threads: Int = 1
+
+    /// With how many particles more than one thread is worth it.
+    public var parallelThreshold: Int = 4096
+
+    /// For how long it has played, in seconds.
+    public private(set) var time: F64 = 0
+
+    /// How many the last step made, the last of `particles`.
+    public private(set) var spawnedCount: Int = 0
+
+    /// For how many it had no room.
+    public private(set) var refusedCount: Int = 0
+
+    /// How many died in it.
+    public private(set) var diedCount: Int = 0
+
+    /// Where, if `recordsDeaths`.
+    public private(set) var deaths: ParticleDeath[] = []
+
+    // For each spawner: what part of a particle is left over, and how often it
+    // has burst.
+    var owed: F32[]
+    var bursts: Int[]
+
+    // What a page has where new particles begin in the middle of a vector.
+    var kept: Lanes[] = []
+
+    public init(_ graph: VfxGraph, seed: U32 = 1) {
+        self.graph = graph
+        self.seed = seed
+        particles = ParticleBuffer(graph)
+        owed = F32[](repeating: 0, count: graph.source.spawners.count)
+        bursts = Int[](repeating: 0, count: graph.source.spawners.count)
+    }
+
+    /// Goes on by so many seconds: those there are first, then come new ones.
+    public fn step(_ seconds: F32) {
+        spawnedCount = 0
+        refusedCount = 0
+        diedCount = 0
+        deaths.removeAll(keepingCapacity: true)
+        if !(seconds > 0) {
+            return
+        }
+
+        advance(seconds)
+        time += seconds as F64
+        if isEmitting {
+            for index in 0..<graph.source.spawners.count {
+                let wanted = due(index, seconds)
+                let added = emit(wanted, at: origin)
+                spawnedCount += added
+                refusedCount += wanted - added
+            }
+        }
+    }
+
+    /// Makes some at once, wherever and with that much more speed. Returns for
+    /// how many there was room.
+    @discardable
+    public fn emit(_ count: Int, at place: Vector3, velocity: Vector3 = .zero) -> Int {
+        let new = particles.spawn(count)
+        let size = particles.layout.pageSize
+        var first = new.lowerBound
+        while first < new.upperBound {
+            let end = ((first / size + 1) * size).min(new.upperBound)
+            let birth = VfxBirth(layout: particles.layout, seed: seed, origin: place, velocity: velocity)
+            birth.run(graph.initializers, &particles.pages[first / size], from: first % size, &kept)
+            first = end
+        }
+
+        return new.count
+    }
+
+    /// Goes back to where it began: what follows is as it was the first time.
+    public fn reset() {
+        particles.clear()
+        time = 0
+        for index in 0..<owed.count {
+            owed[index] = 0
+            bursts[index] = 0
+        }
+
+        spawnedCount = 0
+        refusedCount = 0
+        diedCount = 0
+        deaths.removeAll(keepingCapacity: true)
+    }
+
+    fn advance(_ seconds: F32) {
+        let sweep = VfxSweep(layout: particles.layout, seconds: seconds, time: time as F32)
+        let steps = graph.updaters
+        if threads != 1 && particles.count >= parallelThreshold {
+            particles.pages.parallelModify(degree: threads) { page in sweep.run(steps, &page) }
+        } else {
+            for index in 0..<particles.pages.count {
+                sweep.run(steps, &particles.pages[index])
+            }
+        }
+
+        diedCount = particles.reap(&deaths, records: recordsDeaths)
+    }
+
+    // How many a spawner makes now.
+    fn due(_ index: Int, _ seconds: F32) -> Int {
+        match graph.source.spawners[index] {
+            case .Rate(let rate) => {
+                owed[index] += rate.maximum(0) * seconds
+                let whole = owed[index].floor()
+                owed[index] -= whole
+                return whole as Int
+            }
+            case .Burst(let count, let start, let interval) => {
+                let since = time - start as F64
+                if since < 0 {
+                    return 0
+                }
+
+                let due = interval > 0 ? (since / interval as F64).floor() as Int + 1 : 1
+                let missed = due - bursts[index]
+                bursts[index] = due
+                return missed * count.max(0)
+            }
+        }
+    }
+}

@@ -1,0 +1,186 @@
+module Vfx
+
+import Sable.Math.Geometry
+
+/// The particles of a system. Those that live are the first `count`; when one
+/// dies the last takes its place, so an index is a particle's only until the
+/// next step, and its `identifier` is what it keeps.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let graph = try! VfxEffect(capacity: 4, initializers: [.Position(.unitX)]).compiled()
+/// let particles = ParticleBuffer(graph)
+/// assert(particles.spawn(3) == 0..<3 && particles.free == 1)
+/// particles.set(.Position, Vector3(1, 2, 3), at: 2)
+/// assert(particles.vector(.Position, at: 2).z == 3)
+/// ```
+///
+/// What it does not have (`graph.attributes`) reads as 0.
+public final class ParticleBuffer {
+    /// The effect they are of.
+    public let graph: VfxGraph
+
+    /// How many live.
+    public private(set) var count: Int = 0
+
+    // What the next one is called.
+    var next: U32 = 0
+
+    let layout: ParticleLayout
+    var pages: ParticlePage[] = []
+
+    // The numbers of one that is moved.
+    var moved: F32[]
+
+    public init(_ graph: VfxGraph) {
+        self.graph = graph
+        layout = graph.layout
+        moved = F32[](repeating: 0, count: graph.layout.columns)
+    }
+
+    /// The most there may be.
+    public var capacity: Int => graph.source.capacity
+
+    /// For how many more there is room.
+    public var free: Int => capacity - count
+
+    /// What they take, which grows with how many there were at most.
+    public var bytes: Int => pages.count * (layout.columns + 1) * layout.blocks * 32
+
+    /// Adds as many as there is room for, with nothing of them set but their
+    /// identifiers. Returns which they are.
+    public fn spawn(_ wanted: Int) -> Range<Int> {
+        let first = count
+        let added = wanted.clamped(to: 0...free)
+        var left = added
+        while left > 0 {
+            let (page, row) = (count / layout.pageSize, count % layout.pageSize)
+            if page == pages.count {
+                pages.append(ParticlePage(layout))
+            }
+
+            let here = left.min(layout.pageSize - row)
+            for index in row..<row + here {
+                pages[page].identifiers[index >> 3][index & 7] = next
+                next &+= 1
+            }
+
+            pages[page].count = row + here
+            count += here
+            left -= here
+        }
+
+        return first..<count
+    }
+
+    /// Takes one away. The last is then where it was.
+    public fn remove(at index: Int) {
+        precondition(index >= 0 && index < count, "there is no particle \(index)")
+        let last = count - 1
+        let (from, to) = (last / layout.pageSize, index / layout.pageSize)
+        if index != last {
+            let identifier = pages[from].take(last % layout.pageSize, layout, &moved)
+            pages[to].put(moved, identifier, index % layout.pageSize, layout)
+        }
+
+        pages[from].count -= 1
+        count = last
+    }
+
+    /// Takes them all away and starts to count anew. It keeps its memory.
+    public fn clear() {
+        for page in 0..<pages.count {
+            pages[page].count = 0
+        }
+
+        count = 0
+        next = 0
+    }
+
+    // Takes away those that lived their life.
+    fn reap(_ deaths: inout ParticleDeath[], records: Bool) -> Int {
+        guard layout.age >= 0 && layout.lifetime >= 0 else {
+            return 0
+        }
+
+        let before = count
+        var page = 0
+        while page * layout.pageSize < count {
+            var row = pages[page].finished(from: 0, layout)
+            while row < pages[page].count {
+                let index = page * layout.pageSize + row
+                if records {
+                    deaths.append(ParticleDeath(position: vector(.Position, at: index), velocity: vector(.Velocity, at: index)))
+                }
+
+                // What takes its place may be done too.
+                remove(at: index)
+                row = pages[page].finished(from: row, layout)
+            }
+
+            page += 1
+        }
+
+        return before - count
+    }
+
+    /// Its number, that no other has had since the last `clear`.
+    public fn identifier(at index: Int) -> U32 {
+        let row = index % layout.pageSize
+        return pages[index / layout.pageSize].identifiers[row >> 3][row & 7]
+    }
+
+    /// An attribute that is one number.
+    public fn number(_ attribute: VfxAttribute, at index: Int) -> F32 => read(layout.column(attribute), index)
+
+    /// An attribute that is a vector: a position or a velocity.
+    public fn vector(_ attribute: VfxAttribute, at index: Int) -> Vector3 {
+        let column = layout.column(attribute)
+        return column < 0 ? .zero : Vector3(read(column, index), read(column + 1, index), read(column + 2, index))
+    }
+
+    /// Its color.
+    public fn color(at index: Int) -> Vector4 {
+        let column = layout.color
+        return column < 0 ? .zero : Vector4(read(column, index), read(column + 1, index), read(column + 2, index), read(column + 3, index))
+    }
+
+    /// A custom attribute, by which of the effect's it is
+    /// (`VfxGraph.slot(of:)`): in as many numbers as it has, and 0.
+    public fn custom(_ slot: Int, at index: Int) -> Vector4 {
+        let (column, count) = (layout.customs[slot].first, layout.customs[slot].count)
+        return Vector4(read(column, index), count > 1 ? read(column + 1, index) : 0, count > 2 ? read(column + 2, index) : 0, count > 3 ? read(column + 3, index) : 0)
+    }
+
+    /// Changes one, if they have it.
+    public fn set(_ attribute: VfxAttribute, _ value: F32, at index: Int) {
+        write(layout.column(attribute), value, index)
+    }
+
+    public fn set(_ attribute: VfxAttribute, _ value: Vector3, at index: Int) {
+        let column = layout.column(attribute)
+        if column >= 0 {
+            write(column, value.x, index)
+            write(column + 1, value.y, index)
+            write(column + 2, value.z, index)
+        }
+    }
+
+    @inline(always)
+    fn read(_ column: Int, _ index: Int) -> F32 {
+        if column < 0 {
+            return 0
+        }
+
+        let row = index % layout.pageSize
+        return pages[index / layout.pageSize].values[column * layout.blocks + (row >> 3)][row & 7]
+    }
+
+    fn write(_ column: Int, _ value: F32, _ index: Int) {
+        if column >= 0 {
+            let row = index % layout.pageSize
+            pages[index / layout.pageSize].values[column * layout.blocks + (row >> 3)][row & 7] = value
+        }
+    }
+}

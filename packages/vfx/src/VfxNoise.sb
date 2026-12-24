@@ -1,0 +1,100 @@
+module Vfx
+
+import Sable.Math.Geometry
+
+/// What `VfxOperation.Turbulence` swirls particles by: the curl of three
+/// smooth random fields. It has no sources and no sinks, so particles go
+/// around in it and don't gather.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let here = Vector3(0.3, 0.6, 0.9)
+/// assert(VfxNoise.curl(here, field: 1) == VfxNoise.curl(here, field: 1))
+/// assert(VfxNoise.curl(here, field: 1) != VfxNoise.curl(here, field: 2))
+/// ```
+public enum VfxNoise {
+    /// At a point, whose cells are 1 wide, of one of many fields.
+    public static fn curl(_ point: Vector3, field: U32) -> Vector3 {
+        let curl = curl(VectorLanes(repeating: point), field)
+        return Vector3(curl.x[0], curl.y[0], curl.z[0])
+    }
+
+    // Each octave twice as fine as the last and half as strong.
+    @inline(always)
+    static fn turbulence(_ point: VectorLanes, _ field: U32, _ octaves: Int) -> VectorLanes {
+        var total = VectorLanes(repeating: .zero)
+        var (scale, share) = (F32(1), F32(1))
+        for octave in 0..<octaves {
+            // A field is still in the corners of its cells. Moved, no two
+            // octaves are so in one place, and none in the origin, where
+            // effects begin.
+            let moved = point * Lanes(repeating: scale) + VectorLanes(repeating: Vector3(repeating: (octave + 1) as F32 * 0.37))
+            total = total + curl(moved, field &+ octave as U32) * Lanes(repeating: share)
+            scale *= 2
+            share *= 0.5
+        }
+
+        return total
+    }
+
+    static fn curl(_ point: VectorLanes, _ field: U32) -> VectorLanes {
+        let (x, y, z) = (point.x.floor(), point.y.floor(), point.z.floor())
+        let inside = VectorLanes(point.x - x, point.y - y, point.z - z)
+        let (blend, slope) = (VfxNoise.blend(inside), VfxNoise.slope(inside))
+        let one = SIMD<U32, 8>(repeating: 1)
+        let (cellX, cellY, cellZ) = (cell(x), cell(y), cell(z))
+        let seed = SIMD<U32, 8>(repeating: field)
+        let (low, high) = (VfxRandom.hash(cellX ^ seed), VfxRandom.hash((cellX &+ one) ^ seed))
+        let nextY = cellY &+ one
+        let (h00, h01) = (VfxRandom.hash(low ^ cellY), VfxRandom.hash(low ^ nextY))
+        let (h10, h11) = (VfxRandom.hash(high ^ cellY), VfxRandom.hash(high ^ nextY))
+        let nextZ = cellZ &+ one
+        let near = (VfxRandom.hash(h00 ^ cellZ), VfxRandom.hash(h01 ^ cellZ), VfxRandom.hash(h10 ^ cellZ), VfxRandom.hash(h11 ^ cellZ))
+        let far = (VfxRandom.hash(h00 ^ nextZ), VfxRandom.hash(h01 ^ nextZ), VfxRandom.hash(h10 ^ nextZ), VfxRandom.hash(h11 ^ nextZ))
+        // Ten bits of each corner for each of the three fields.
+        let a = gradient(near, far, 0, blend, slope)
+        let b = gradient(near, far, 10, blend, slope)
+        let c = gradient(near, far, 20, blend, slope)
+        return VectorLanes(c.y - b.z, a.z - c.x, b.x - a.y)
+    }
+
+    @inline(always)
+    static fn cell(_ floor: Lanes) -> SIMD<U32, 8> => .reinterpreting(SIMD<I32, 8>.converting(floor))
+
+    // How a field changes along each axis.
+    @inline(always)
+    static fn gradient(_ near: (SIMD<U32, 8>, SIMD<U32, 8>, SIMD<U32, 8>, SIMD<U32, 8>), _ far: (SIMD<U32, 8>, SIMD<U32, 8>, SIMD<U32, 8>, SIMD<U32, 8>), _ shift: U32, _ blend: VectorLanes, _ slope: VectorLanes) -> VectorLanes {
+        let (n00, n01, n10, n11) = (corner(near.0, shift), corner(near.1, shift), corner(near.2, shift), corner(near.3, shift))
+        let (f00, f01, f10, f11) = (corner(far.0, shift), corner(far.1, shift), corner(far.2, shift), corner(far.3, shift))
+        // Between the corners along z first.
+        let (d00, d01, d10, d11) = (f00 - n00, f01 - n01, f10 - n10, f11 - n11)
+        let (v00, v01, v10, v11) = (n00 + d00 * blend.z, n01 + d01 * blend.z, n10 + d10 * blend.z, n11 + d11 * blend.z)
+        let (y0, y1) = (v01 - v00, v11 - v10)
+        let x = (v10 + y1 * blend.y) - (v00 + y0 * blend.y)
+        let y = y0 + (y1 - y0) * blend.x
+        let (z0, z1) = (d00 + (d01 - d00) * blend.y, d10 + (d11 - d10) * blend.y)
+        let z = z0 + (z1 - z0) * blend.x
+        return VectorLanes(x * slope.x, y * slope.y, z * slope.z)
+    }
+
+    @inline(always)
+    static fn corner(_ hash: SIMD<U32, 8>, _ shift: U32) -> Lanes {
+        let bits = (hash >> SIMD(repeating: shift)) & SIMD(repeating: 1023)
+        return Lanes.converting(SIMD<I32, 8>.reinterpreting(bits)) * ((1.0 / 1023) as F32)
+    }
+
+    // 6t⁵ - 15t⁴ + 10t³: flat at both ends, and so is its slope, or the
+    // motion would jerk where cells meet.
+    @inline(always)
+    static fn blend(_ t: VectorLanes) -> VectorLanes => VectorLanes(blend(t.x), blend(t.y), blend(t.z))
+
+    @inline(always)
+    static fn blend(_ t: Lanes) -> Lanes => t * t * t * (t * (t * 6 - 15) + 10)
+
+    @inline(always)
+    static fn slope(_ t: VectorLanes) -> VectorLanes => VectorLanes(slope(t.x), slope(t.y), slope(t.z))
+
+    @inline(always)
+    static fn slope(_ t: Lanes) -> Lanes => t * t * (t * (t - 2) + 1) * 30
+}

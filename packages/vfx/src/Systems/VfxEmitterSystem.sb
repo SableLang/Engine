@@ -1,0 +1,169 @@
+module Vfx.Systems
+
+import Content
+import Ecs
+import Engine
+import Sable.Math.Geometry
+import Vfx
+
+@query(none: [VfxPlayback.self])
+struct Starting {
+    let entity: Entity
+    let emitter: VfxEmitter
+    let world: WorldTransform
+}
+
+@query
+struct Emitting {
+    let entity: Entity
+    let emitter: VfxEmitter
+    let world: WorldTransform
+    var playback: VfxPlayback
+}
+
+@query(none: [VfxEmitter.self])
+struct Ended {
+    let entity: Entity
+    let playback: VfxPlayback
+}
+
+/// Plays the effects of a world, each where its entity is. Many small ones are
+/// shared out among threads, and a large one is by itself.
+///
+/// ```sable
+/// import Content
+/// import Ecs
+/// import Engine
+/// import Sable.Math.Geometry
+/// import Vfx
+///
+/// let puff = VfxEffect(capacity: 8, spawners: [.Burst(5, at: 0, every: 0)], initializers: [.Position(.zero)])
+/// let id = ObjectId(high: 1, low: 2)
+/// var loop = EngineLoop()
+/// let system = VfxEmitterSystem()
+/// loop.add(system)
+/// _ = loop.world.create(VfxEmitter(ContentReference(id, loaded: LoadedContent(puff))), WorldTransform(.identity))
+/// loop.frame(.milliseconds(16))
+/// assert(system.effectCount == 1 && system.particleCount == 5)
+/// ```
+@system(.PreRender, after: [TransformSystem.self])
+public final class VfxEmitterSystem {
+    // Fewer particles in all are done sooner than they are handed out.
+    static const leastShared = 4096
+
+    let batch: VfxBatch = VfxBatch()
+    var graphs: [ObjectId: VfxGraph] = [:]
+
+    /// How many threads it uses at most; 0 for as many as there are workers.
+    public let threads: Int
+
+    /// How many effects there are, and particles in them.
+    public private(set) var effectCount: Int = 0
+    public private(set) var particleCount: Int = 0
+
+    /// Effects that can't be played, and why.
+    public private(set) var failures: [ObjectId: VfxEffectError] = [:]
+
+    public init(threads: Int = 0) {
+        self.threads = threads
+    }
+
+    /// Does a step, for what has a world and no frame loop.
+    public fn apply(in world: inout World, _ seconds: F32) {
+        var commands = CommandBuffer()
+        step(world.query(Starting.self), world.query(Emitting.self), world.query(Ended.self), &commands, seconds)
+        commands.playback(into: &world)
+        _ = world.advanceVersion()
+    }
+
+    fn update(_ starting: Query<Starting>, _ emitting: Query<Emitting>, _ ended: Query<Ended>, _ commands: inout CommandBuffer, _ time: GameTime) {
+        step(starting, emitting, ended, &commands, time.deltaSeconds)
+    }
+
+    fn step(_ starting: Query<Starting>, _ emitting: Query<Emitting>, _ ended: Query<Ended>, _ commands: inout CommandBuffer, _ seconds: F32) {
+        batch.clear()
+        var stale = 0
+        emitting.forEach { entity, emitter, world, playback in
+            if emitter.asset?.id != playback.asset || entity != playback.owner {
+                // A new one of what it says now, or none.
+                if let next = begin(emitter, for: entity) {
+                    playback = next
+                } else {
+                    stale += 1
+                    return
+                }
+            }
+
+            follow(playback.system, emitter, world)
+        }
+
+        if stale > 0 {
+            var chunks = emitting.chunks()
+            while let chunk = chunks.next() {
+                let emitters = chunk.values(VfxEmitter.self)
+                let playbacks = chunk.values(VfxPlayback.self)
+                for (index, entity) in chunk.entities.enumerated() where emitters[index].asset?.id != playbacks[index].asset {
+                    commands.remove(VfxPlayback.self, from: entity)
+                }
+            }
+        }
+
+        // They begin in this frame, though they have the component after it.
+        var chunks = starting.chunks()
+        while let chunk = chunks.next() {
+            let emitters = chunk.values(VfxEmitter.self)
+            let places = chunk.values(WorldTransform.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                if let playback = begin(emitters[index], for: entity) {
+                    follow(playback.system, emitters[index], places[index])
+                    commands.add(playback, to: entity)
+                }
+            }
+        }
+
+        var others = ended.chunks()
+        while let chunk = others.next() {
+            for entity in chunk.entities {
+                commands.remove(VfxPlayback.self, from: entity)
+            }
+        }
+
+        batch.run(seconds, threads: batch.particleCount < VfxEmitterSystem.leastShared ? 1 : threads)
+        effectCount = batch.count
+        particleCount = batch.particleCount
+    }
+
+    fn follow(_ system: VfxSystem, _ emitter: VfxEmitter, _ world: WorldTransform) {
+        system.origin = world.position
+        system.isEmitting = emitter.isPlaying
+        batch.add(system)
+    }
+
+    fn begin(_ emitter: VfxEmitter, for entity: Entity) -> VfxPlayback? {
+        guard let asset = emitter.asset, let graph = graph(asset) else {
+            return none
+        }
+
+        return VfxPlayback(system: VfxSystem(graph, seed: emitter.seed != 0 ? emitter.seed : VfxRandom.hash(entity.id as U32)), asset: asset.id, owner: entity)
+    }
+
+    // One for all who play an effect.
+    fn graph(_ asset: ContentReference<VfxEffect>) -> VfxGraph? {
+        if let graph = graphs[asset.id] {
+            return graph
+        }
+
+        guard failures[asset.id] == none, let described = asset.value else {
+            return none
+        }
+
+        do {
+            let graph = try described.compiled()
+            graphs[asset.id] = graph
+            return graph
+        } catch {
+            failures[asset.id] = error
+            return none
+        }
+    }
+}

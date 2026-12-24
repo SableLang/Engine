@@ -45,7 +45,8 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `audio`, which so far has voices, buses, effects, spatial sound, streaming, events, music, their records, an ECS system and a mix that a tool can turn;
 `physics`, bodies, shapes, constraints, queries and characters, simulated by
 Jolt Physics, whose source is in the package, with the systems that have
-entities be them, and `audio-physics`, which has walls muffle sounds; and
+entities be them, and `audio-physics`, which has walls muffle sounds;
+`vfx`, particle effects compiled and simulated on the CPU, and not yet drawn; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).

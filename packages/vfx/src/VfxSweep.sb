@@ -1,0 +1,192 @@
+module Vfx
+
+import Sable.Math
+import Sable.Math.Geometry
+
+// What updaters do to one page in a step. It knows nothing of other pages, so
+// threads may have one each.
+struct VfxSweep: Sendable {
+    let layout: ParticleLayout
+    let seconds: F32
+    let time: F32
+
+    fn run(_ steps: VfxStep[], _ page: inout ParticlePage) {
+        let blocks = (page.count + 7) >> 3
+        if blocks == 0 {
+            return
+        }
+
+        if layout.age >= 0 {
+            add(&page.values, layout.age, blocks, seconds)
+        }
+
+        for step in steps {
+            apply(step, &page.values, 0..<blocks)
+        }
+    }
+
+    @inline(always)
+    fn add(_ values: inout Lanes[:], _ column: Int, _ blocks: Int, _ amount: F32) {
+        let start = column * layout.blocks
+        for index in start..<start + blocks {
+            values[index] = values[index] + amount
+        }
+    }
+
+    fn apply(_ step: VfxStep, _ values: inout Lanes[:], _ blocks: Range<Int>) {
+        match step.operation {
+            case .Integrate => {
+                let (to, from) = (layout.position * layout.blocks, layout.velocity * layout.blocks)
+                for axis in 0..<3 {
+                    let start = axis * layout.blocks
+                    for block in blocks {
+                        values[to + start + block] = values[to + start + block] + values[from + start + block] * seconds
+                    }
+                }
+            }
+            case .Gravity(let gravity) => {
+                let change = gravity * seconds
+                for (axis, amount) in [change.x, change.y, change.z].enumerated() {
+                    let start = (layout.velocity + axis) * layout.blocks
+                    for block in blocks {
+                        values[start + block] = values[start + block] + amount
+                    }
+                }
+            }
+            case .Drag(let drag) => {
+                let left = F32.exp(-drag * seconds)
+                for axis in 0..<3 {
+                    let start = (layout.velocity + axis) * layout.blocks
+                    for block in blocks {
+                        values[start + block] = values[start + block] * left
+                    }
+                }
+            }
+            case .Rotate => {
+                let (to, from) = (layout.rotation * layout.blocks, layout.angularVelocity * layout.blocks)
+                for block in blocks {
+                    values[to + block] = values[to + block] + values[from + block] * seconds
+                }
+            }
+            case .SizeOverLife(let from, let to)  => blend(&values, layout.size, blocks, from, to)
+            case .ColorOverLife(let from, let to) => blend(&values, layout.color, 4, blocks, from, to)
+            case .CustomOverLife(_, let from, let to) => {
+                blend(&values, layout.customs[step.slot].first, layout.customs[step.slot].count, blocks, from, to)
+            }
+            case .Attract(let center, let strength, let radius) => {
+                let middle = VectorLanes(repeating: center)
+                for block in blocks {
+                    let way = middle - vector(values, layout.position, block)
+                    push(&values, block, way, way.length, strength, radius)
+                }
+            }
+            case .Vortex(let center, let axis, let strength, let radius) => {
+                let middle = VectorLanes(repeating: center)
+                let line = VectorLanes(repeating: axis.normalized())
+                for block in blocks {
+                    let offset = vector(values, layout.position, block) - middle
+                    let away = offset - line * offset.dot(line)
+                    push(&values, block, line.cross(away), away.length, strength, radius)
+                }
+            }
+            case .Turbulence(let frequency, let strength, let drift, let octaves) => {
+                let scale = VectorLanes(repeating: frequency)
+                let moved = VectorLanes(repeating: Vector3(repeating: drift * time))
+                let amount = Lanes(repeating: strength * seconds)
+                let count = octaves.clamped(to: 1...4)
+                for block in blocks {
+                    let push = VfxNoise.turbulence(vector(values, layout.position, block) * scale + moved, step.salt, count)
+                    store(&values, layout.velocity, block, vector(values, layout.velocity, block) + push * amount)
+                }
+            }
+            case .CollidePlane(let normal, let distance, let bounce, let friction) => {
+                let up = VectorLanes(repeating: normal)
+                for block in blocks {
+                    let position = vector(values, layout.position, block)
+                    let height = position.dot(up) - distance
+                    let inside = height.lanesLess(than: .zero)
+                    if inside.anyTrue {
+                        collide(&values, block, inside, position - up * height, up, bounce, friction)
+                    }
+                }
+            }
+            case .CollideSphere(let center, let radius, let bounce, let friction) => {
+                let middle = VectorLanes(repeating: center)
+                let above = VectorLanes(repeating: .unitY)
+                for block in blocks {
+                    let offset = vector(values, layout.position, block) - middle
+                    let length = offset.length
+                    let inside = length.lanesLess(than: Lanes(repeating: radius))
+                    if inside.anyTrue {
+                        // In the very middle no way out is nearer than another.
+                        let away = length.lanesGreater(than: .zero)
+                        let share = Lanes(repeating: 1) / Lanes.select(away, length, Lanes(repeating: 1))
+                        let normal = VectorLanes.select(away, offset * share, above)
+                        collide(&values, block, inside, middle + normal * Lanes(repeating: radius), normal, bounce, friction)
+                    }
+                }
+            }
+            default => { }
+        }
+    }
+
+    // Along a way that is so long, less towards the radius.
+    @inline(always)
+    fn push(_ values: inout Lanes[:], _ block: Int, _ way: VectorLanes, _ length: Lanes, _ strength: F32, _ radius: F32) {
+        let away = length.lanesGreater(than: .zero)
+        var share = Lanes(repeating: strength * seconds) / Lanes.select(away, length, Lanes(repeating: 1))
+        if radius > 0 {
+            let left = (Lanes(repeating: 1) - length * (1 / radius)).maximum(.zero)
+            share = share * left * left
+        }
+
+        store(&values, layout.velocity, block, vector(values, layout.velocity, block) + way * Lanes.select(away, share, .zero))
+    }
+
+    @inline(always)
+    fn collide(_ values: inout Lanes[:], _ block: Int, _ inside: SIMDMask<8>, _ surface: VectorLanes, _ normal: VectorLanes, _ bounce: F32, _ friction: F32) {
+        let velocity = vector(values, layout.velocity, block)
+        let approach = velocity.dot(normal)
+        let along = velocity - normal * approach
+        // What already leaves goes on as it did.
+        let away = Lanes.select(approach.lanesLess(than: .zero), approach * -bounce.clamped(to: 0...1), approach)
+        let after = along * Lanes(repeating: 1 - friction.clamped(to: 0...1)) + normal * away
+        store(&values, layout.velocity, block, .select(inside, after, velocity))
+        store(&values, layout.position, block, .select(inside, surface, vector(values, layout.position, block)))
+    }
+
+    @inline(always)
+    fn blend(_ values: inout Lanes[:], _ column: Int, _ count: Int, _ blocks: Range<Int>, _ from: Vector4, _ to: Vector4) {
+        let (first, last) = ([from.x, from.y, from.z, from.w], [to.x, to.y, to.z, to.w])
+        for part in 0..<count {
+            blend(&values, column + part, blocks, first[part], last[part])
+        }
+    }
+
+    @inline(always)
+    fn blend(_ values: inout Lanes[:], _ column: Int, _ blocks: Range<Int>, _ from: F32, _ to: F32) {
+        let (start, ages, lifetimes) = (column * layout.blocks, layout.age * layout.blocks, layout.lifetime * layout.blocks)
+        let (first, change) = (Lanes(repeating: from), Lanes(repeating: to - from))
+        let one = Lanes(repeating: 1)
+        for block in blocks {
+            let life = values[lifetimes + block]
+            let lives = life.lanesGreater(than: .zero)
+            let share = (values[ages + block] / Lanes.select(lives, life, one)).maximum(.zero).minimum(one)
+            values[start + block] = first + change * Lanes.select(lives, share, one)
+        }
+    }
+
+    @inline(always)
+    fn vector(_ values: Lanes[:], _ column: Int, _ block: Int) -> VectorLanes {
+        let start = column * layout.blocks + block
+        return VectorLanes(values[start], values[start + layout.blocks], values[start + 2 * layout.blocks])
+    }
+
+    @inline(always)
+    fn store(_ values: inout Lanes[:], _ column: Int, _ block: Int, _ vector: VectorLanes) {
+        let start = column * layout.blocks + block
+        values[start] = vector.x
+        values[start + layout.blocks] = vector.y
+        values[start + 2 * layout.blocks] = vector.z
+    }
+}

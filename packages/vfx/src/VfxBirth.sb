@@ -1,0 +1,149 @@
+module Vfx
+
+import Sable.Math
+import Sable.Math.Geometry
+
+// What initializers do to the new particles of one page: those from a row to
+// its end.
+struct VfxBirth {
+    let layout: ParticleLayout
+    let seed: U32
+    let origin: Vector3
+    let velocity: Vector3
+
+    fn run(_ steps: VfxStep[], _ page: inout ParticlePage, from row: Int, _ kept: inout Lanes[]) {
+        let blocks = (row >> 3)..<((page.count + 7) >> 3)
+        // Whole vectors are written, and in the first may be some that were
+        // there already: they are put back after.
+        let shared = row & 7
+        kept.removeAll(keepingCapacity: true)
+        if shared > 0 {
+            for column in 0..<layout.columns {
+                kept.append(page.values[column * layout.blocks + blocks.lowerBound])
+            }
+        }
+
+        if layout.columns > 0 {
+            let still = VfxSweep(layout: layout, seconds: 0, time: 0)
+            for column in 0..<layout.columns {
+                fill(&page.values, column, blocks, 0)
+            }
+
+            for step in steps {
+                if step.isUpdater {
+                    still.apply(step, &page.values, blocks)
+                } else {
+                    set(step, &page.values, page.identifiers, blocks)
+                }
+            }
+
+            if layout.velocity >= 0 && velocity != .zero {
+                for block in blocks {
+                    still.store(&page.values, layout.velocity, block, still.vector(page.values, layout.velocity, block) + VectorLanes(repeating: velocity))
+                }
+            }
+
+            if layout.age >= 0 {
+                fill(&page.values, layout.age, blocks, 0)
+            }
+        }
+
+        if shared > 0 {
+            let old = SIMD<I32, 8>.sequence(start: 0, step: 1).lanesLess(than: SIMD(repeating: shared as I32))
+            for column in 0..<layout.columns {
+                let index = column * layout.blocks + blocks.lowerBound
+                page.values[index] = .select(old, kept[column], page.values[index])
+            }
+        }
+    }
+
+    fn set(_ step: VfxStep, _ values: inout Lanes[:], _ particles: SIMD<U32, 8>[:], _ blocks: Range<Int>) {
+        let place = VfxSweep(layout: layout, seconds: 0, time: 0)
+        let salt = step.salt
+        match step.operation {
+            case .Position(let at) => {
+                for block in blocks {
+                    place.store(&values, layout.position, block, VectorLanes(repeating: origin + at))
+                }
+            }
+            case .PositionInSphere(let center, let radius) => {
+                for block in blocks {
+                    let way = VfxRandom.direction(particles[block], seed, salt)
+                    // The largest of three is as far out as one of a ball's
+                    // points is.
+                    let first = VfxRandom.value(particles[block], seed, salt &+ 2)
+                    let second = VfxRandom.value(particles[block], seed, salt &+ 3)
+                    let share = first.maximum(second).maximum(VfxRandom.value(particles[block], seed, salt &+ 4))
+                    place.store(&values, layout.position, block, VectorLanes(repeating: origin + center) + way * (share * radius))
+                }
+            }
+            case .PositionInBox(let from, let to) => {
+                let (low, size) = (VectorLanes(repeating: origin + from), VectorLanes(repeating: to - from))
+                for block in blocks {
+                    let share = VectorLanes(VfxRandom.value(particles[block], seed, salt), VfxRandom.value(particles[block], seed, salt &+ 1), VfxRandom.value(particles[block], seed, salt &+ 2))
+                    place.store(&values, layout.position, block, low + size * share)
+                }
+            }
+            case .Velocity(let velocity) => {
+                for block in blocks {
+                    place.store(&values, layout.velocity, block, VectorLanes(repeating: velocity))
+                }
+            }
+            case .VelocityAnyWay(let from, let to) => {
+                for block in blocks {
+                    let way = VfxRandom.direction(particles[block], seed, salt)
+                    place.store(&values, layout.velocity, block, way * VfxRandom.range(particles[block], seed, salt &+ 2, from, to))
+                }
+            }
+            case .VelocityInCone(let axis, let angle, let from, let to) => {
+                let ahead = axis.normalized()
+                let right = (ahead.y.abs() < 0.99 ? .unitY : Vector3.unitX).cross(ahead).normalized()
+                let (x, y, z) = (VectorLanes(repeating: right), VectorLanes(repeating: ahead.cross(right)), VectorLanes(repeating: ahead))
+                let edge = F32.cos(angle)
+                for block in blocks {
+                    // Even over the cap and not over the angle, or they crowd
+                    // around the axis.
+                    let way = VfxRandom.around(VfxRandom.range(particles[block], seed, salt, edge, 1), VfxRandom.value(particles[block], seed, salt &+ 1))
+                    let speed = VfxRandom.range(particles[block], seed, salt &+ 2, from, to)
+                    place.store(&values, layout.velocity, block, (x * way.x + y * way.y + z * way.z) * speed)
+                }
+            }
+            case .Lifetime(let from, let to)        => draw(&values, layout.lifetime, particles, blocks, salt, from, to)
+            case .Size(let from, let to)            => draw(&values, layout.size, particles, blocks, salt, from, to)
+            case .Rotation(let from, let to)        => draw(&values, layout.rotation, particles, blocks, salt, from, to)
+            case .AngularVelocity(let from, let to) => draw(&values, layout.angularVelocity, particles, blocks, salt, from, to)
+            case .Color(let color) => {
+                for (part, value) in [color.x, color.y, color.z, color.w].enumerated() {
+                    fill(&values, layout.color + part, blocks, value)
+                }
+            }
+            case .Custom(_, let value) => {
+                let custom = layout.customs[step.slot]
+                let parts = [value.x, value.y, value.z, value.w]
+                for part in 0..<custom.count {
+                    fill(&values, custom.first + part, blocks, parts[part])
+                }
+            }
+            case .RandomCustom(_, let from, let to) => {
+                let custom = layout.customs[step.slot]
+                let (low, high) = ([from.x, from.y, from.z, from.w], [to.x, to.y, to.z, to.w])
+                for part in 0..<custom.count {
+                    draw(&values, custom.first + part, particles, blocks, salt &+ part as U32, low[part], high[part])
+                }
+            }
+            default => { }
+        }
+    }
+
+    fn fill(_ values: inout Lanes[:], _ column: Int, _ blocks: Range<Int>, _ value: F32) {
+        for block in blocks {
+            values[column * layout.blocks + block] = Lanes(repeating: value)
+        }
+    }
+
+    fn draw(_ values: inout Lanes[:], _ column: Int, _ particles: SIMD<U32, 8>[:], _ blocks: Range<Int>, _ salt: U32, _ from: F32, _ to: F32) {
+        for block in blocks {
+            values[column * layout.blocks + block] = VfxRandom.range(particles[block], seed, salt, from, to)
+        }
+    }
+}
