@@ -37,7 +37,7 @@ meshes and materials, and lights with their shadows; `engine`, which has the fra
 transforms, scenes, cameras with their blends and shakes, players and splines, debug drawing, overlays and a console; `world-renderer`, which draws a world: its components, its assets, the frame made of them, and what is drawn over it for whoever makes it;
 `gpu-culling`, which finds what is seen on the device and draws it with commands written there;
 `virtual-shadows`, which gives the sun a shadow map of pages, drawn where the camera sees them and kept until something in them changes;
-`post-effects`, which so far has exposure, bloom, the curve to the screen with its grade, antialiasing (TAA, FXAA and SMAA), ambient occlusion, and volumes that change them by place; and
+`post-effects`, which so far has exposure, bloom, the curve to the screen with its grade, antialiasing (TAA, FXAA and SMAA), ambient occlusion, fog and lit air, depth of field, motion blur, flares, streaks, outlines and the lens's own faults, and volumes that change them by place; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).

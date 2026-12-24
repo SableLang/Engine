@@ -1,0 +1,166 @@
+module PostEffects
+
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Shaders
+
+/// Puts fog over the scene (`FogAsset`), and the air near the camera over that
+/// where it is marched.
+public final class FogRenderer: SceneRenderer, ResizeTarget {
+    let resources: RenderResources
+    let post: PostProcessing
+
+    public var asset: FogAsset
+
+    public let view: RenderView
+
+    /// What puts it over the scene.
+    public private(set) var pass: FullScreenRenderer
+
+    /// What marches the air near the camera; none until a frame has it.
+    public private(set) var volume: VolumetricFogRenderer? = none
+
+    /// Whether there was fog in the last frame.
+    public private(set) var isClear: Bool = false
+
+    // Whether the pass has a volume to read.
+    var isMarched: Bool = false
+
+    public init(_ resources: RenderResources, _ asset: FogAsset, _ post: PostProcessing, _ view: RenderView) {
+        self.resources = resources
+        self.asset = asset
+        self.post = post
+        self.view = view
+        pass = FogRenderer.pass(resources, asset, none)
+        super.init()
+    }
+
+    override fn unnamed() -> String => "Fog"
+
+    public fn reset() {
+        volume?.reset()
+    }
+
+    static fn pass(_ resources: RenderResources, _ asset: FogAsset, _ volume: String?) -> FullScreenRenderer {
+        let pass = FullScreenRenderer(resources, "Fog")
+        pass.colourTargets = [asset.output]
+        pass.permutationKeys = [FogKeys.mode.any, FogKeys.heightFalloff.any, FogKeys.sunScattering.any]
+        pass.read("source", asset.source)
+        pass.read("depthBuffer", asset.depth)
+        pass.sample("linearSampler")
+        pass.sample("pointSampler", .pointClamp)
+        if let volume {
+            pass.composition = ShaderComposition([NamedValue("volume", "MarchedFog")])
+            pass.read("MarchedFog.fogVolume", volume)
+            pass.sample("MarchedFog.volumeSampler")
+        }
+
+        return pass
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        let far = post.overlay.fogDensity.over(asset.density).max(other: 0)
+        // The air is that of the fog, but where a volume says otherwise.
+        let near = asset.marched == none ? 0 : post.overlay.volumetricDensity.over(far).max(other: 0)
+        isClear = far == 0 && near == 0
+        if isClear {
+            if try frame.passOn(asset.source, as: asset.output, for: self) {
+                return
+            }
+        }
+
+        let camera = try view.perspective(for: self, "Fog")
+        try frame.makeOutput(asset.output, like: asset.source, for: self)
+        let marched = near > 0 ? try march(compositor, frame, near) : none
+        if (marched != none) != isMarched || pass.name.isEmpty {
+            isMarched = marched != none
+            pass = FogRenderer.pass(resources, asset, marched)
+            pass.name = description()
+        }
+
+        try set(pass.parameters, camera, far)
+        try pass.build(compositor, frame)
+        degraded = degraded ?? pass.degraded
+    }
+
+    // The texture it is in, or none where it cannot be.
+    fn march(_ compositor: GraphicsCompositor, _ frame: CompositorFrame, _ density: F32) throws(FrameError) -> String? {
+        if !resources.scene.resources.has(SceneKeys.shadowSampler.any) {
+            degraded = "nothing lights the scene before it, as 'lights/Clusters' does, so that the air is not marched"
+            return none
+        }
+
+        let volume = volume ?? VolumetricFogRenderer(resources, asset, post, view)
+        self.volume = volume
+        volume.name = "\(description()).Air"
+        volume.asset = asset
+        volume.density = density
+        try volume.build(compositor, frame)
+        degraded = volume.degraded
+        return degraded == none ? volume.output : none
+    }
+
+    fn set(_ parameters: ParameterCollection, _ camera: RenderCamera, _ density: F32) throws(FrameError) {
+        let overlay = post.overlay
+        guard let inverse = camera.viewProjection.inverted() else {
+            throw .BadNode(node: description(), kind: "Fog", reason: "the camera of '\(view.name)' sees nothing")
+        }
+
+        parameters.set(FogKeys.mode, I32(asset.curve as U8))
+        parameters.set(FogKeys.heightFalloff, overlay.fogHeightFalloff.over(asset.heightFalloff))
+        parameters.set(FogKeys.sunScattering, overlay.fogSunScattering.over(asset.sunScattering))
+        parameters.set(FogKeys.inverseViewProjection, inverse)
+        parameters.set(FogKeys.cameraPosition, camera.position)
+        parameters.set(FogKeys.density, density)
+        parameters.set(FogKeys.start, asset.start)
+        parameters.set(FogKeys.end, asset.end)
+        parameters.set(FogKeys.height, asset.height)
+        parameters.set(FogKeys.heightFalloffRate, asset.heightFalloffRate)
+        parameters.set(FogKeys.near, camera.near)
+        parameters.set(FogKeys.far, camera.far)
+        parameters.set(FogKeys.anisotropy, overlay.volumetricPhaseG.over(asset.anisotropy))
+        let albedo = overlay.volumetricAlbedo.over(asset.albedo)
+        parameters.set(FogKeys.colour, overlay.fogColour.over(asset.colour ?? sky * albedo))
+        let scene = resources.scene.parameters
+        let sun = scene.get(SceneKeys.lightDirection)
+        parameters.set(FogKeys.sunDirection, sun == .zero ? Vector3(0, -1, 0) : sun)
+        parameters.set(FogKeys.sunColour, scene.get(SceneKeys.lightColour) * albedo)
+        if isMarched, let grid = asset.marched {
+            parameters.set(FogKeys.volumeNear, grid.near)
+            parameters.set(FogKeys.volumeFar, grid.far)
+            parameters.set(FogKeys.volumeSlices, F32(grid.slices.max(other: 1)))
+        }
+    }
+
+    // The light of the sky, on average over all of it.
+    var sky: Vector3 {
+        get {
+            let scene = resources.scene.parameters
+            return scene.get(SceneKeys.environmentSh[0]) * (0.282095 * scene.get(SceneKeys.ambientIntensity))
+        }
+    }
+}
+
+enum FogKeys {
+    static let mode: PermutationKey<I32> = PermutationKey("Fog.Mode", default: 1)
+    static let heightFalloff: PermutationKey<Bool> = PermutationKey("Fog.HeightFalloff", default: true)
+    static let sunScattering: PermutationKey<Bool> = PermutationKey("Fog.SunScattering", default: true)
+    static let inverseViewProjection: ParameterKey<Matrix4x4> = ParameterKey("Fog.inverseViewProjection")
+    static let cameraPosition: ParameterKey<Vector3> = ParameterKey("Fog.cameraPosition")
+    static let colour: ParameterKey<Vector3> = ParameterKey("Fog.fogColour")
+    static let density: ParameterKey<F32> = ParameterKey("Fog.density")
+    static let start: ParameterKey<F32> = ParameterKey("Fog.fogStart")
+    static let end: ParameterKey<F32> = ParameterKey("Fog.fogEnd")
+    static let height: ParameterKey<F32> = ParameterKey("Fog.fogHeight")
+    static let heightFalloffRate: ParameterKey<F32> = ParameterKey("Fog.heightFalloffRate")
+    static let sunDirection: ParameterKey<Vector3> = ParameterKey("Fog.sunDirection")
+    static let sunColour: ParameterKey<Vector3> = ParameterKey("Fog.sunColour")
+    static let anisotropy: ParameterKey<F32> = ParameterKey("Fog.sunAnisotropy")
+    static let near: ParameterKey<F32> = ParameterKey("Fog.cameraNear")
+    static let far: ParameterKey<F32> = ParameterKey("Fog.cameraFar")
+    static let volumeNear: ParameterKey<F32> = ParameterKey("Fog.MarchedFog.volumeNear")
+    static let volumeFar: ParameterKey<F32> = ParameterKey("Fog.MarchedFog.volumeFar")
+    static let volumeSlices: ParameterKey<F32> = ParameterKey("Fog.MarchedFog.volumeSlices")
+}

@@ -1,0 +1,256 @@
+module LensDeviceTests
+
+// What a lens and a shutter do to an image, as a GPU draws it.
+
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import PostEffects
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestImage
+
+let camera: RenderCamera = RenderCamera(forward: Vector3(0, 0, -1), aspectRatio: 2)
+
+fn grey(_ light: F32) -> Vector4 => Vector4(light, light, light, 1)
+
+// What the depth buffer has for something so far away.
+fn stored(_ depth: F32) -> Vector4 => Vector4(camera.projection.transformPosition(Vector3(0, 0, -depth)).z, 0, 0, 0)
+
+fn frame(_ device: any GraphicsDevice, _ size: Int2 = Int2(128, 64)) throws -> ImageFrame {
+    let frame = ImageFrame(device, size: size)
+    frame.view.camera = camera
+    try frame.target("Made")
+    return frame
+}
+
+@test(tags: ["nightly"])
+fn aPointOutOfFocusIsAsWideAsTheLensHasIt() throws {
+    try VulkanTestDevice.run { device in
+        let frame = try frame(device)
+        let lens = RenderLens(aperture: 1.4, focalLength: 100, focusDistance: 1.5)
+        frame.view.camera!.lens = lens
+        try frame.image("Scene") { x, y in grey(x == 64 && y == 32 ? 1000 : 0) }
+        try frame.image("Depth") { _, _ in stored(20) }
+        frame.post.overlay.add(changed { $0.maximumDefocus = 1000 })
+        let asset = DepthOfFieldAsset(source: "Scene", depth: "Depth", output: "Made", view: "Camera", samples: 256, hasBlades: false)
+        let node = DepthOfFieldRenderer(frame.resources, asset, frame.post, frame.view)
+        try frame.draw(node)
+        let radius = lens.circleOfConfusion(at: 20) * 32
+        let wide = try frame.pixels("Made")
+        // Wide enough to tell, and all of it within the disc.
+        expect(node.degraded == none && radius > 3, "\(radius)")
+        var sum: F32 = 0
+        for y in 0..<64 {
+            for x in 0..<128 {
+                let away = Vector2(x as F32 - 64, y as F32 - 32).length
+                let light = wide[y * 128 + x].x
+                sum += light
+                expect(away < radius + 1.5 ? true : light == 0, "\(away) \(light)")
+                expect(away > radius - 1.5 || light > 0, "\(away) \(light)")
+            }
+        }
+
+        // No light is lost or made.
+        expectClose(sum, 1000, within: 100)
+        try frame.image("Depth") { _, _ in stored(1.5) }
+        try frame.draw(node)
+        expect(try frame.pixels("Made")[32 * 128 + 64].x == 1000)
+        device.waitIdle()
+    }
+}
+
+// A bright square of 16 pixels that moves 16 to the right in a frame.
+fn moving(_ frame: ImageFrame, _ inFront: Bool) throws {
+    let isSquare = { (x: Int, y: Int) in x >= 56 && x < 72 && y >= 24 && y < 40 }
+    try frame.image("Scene") { x, y in grey(isSquare(x, y) ? 100 : 10) }
+    // Where it was, from where it is.
+    try frame.image("Motion") { x, y in Vector4(isSquare(x, y) == inFront ? -16.0 / 128 : 0, 0, 0, 0) }
+    try frame.image("Depth") { x, y in stored(isSquare(x, y) ? 5 : 20) }
+}
+
+@test(tags: ["nightly"])
+fn whatMovesIsSmearedOverWhatIsBehindIt() throws {
+    try VulkanTestDevice.run { device in
+        let frame = try frame(device)
+        try moving(frame, true)
+        let asset = MotionBlurAsset(source: "Scene", motion: "Motion", depth: "Depth", output: "Made", view: "Camera", samples: 16, maximumLength: 1000)
+        let node = MotionBlurRenderer(frame.resources, asset, frame.post, frame.view)
+        try frame.draw(node)
+        let pixels = try frame.pixels("Made")
+        let light = { (x: Int, y: Int) in pixels[y * 128 + x].x }
+        // Half the frame it was open, so 8 pixels: 4 past each side, fading.
+        expect(node.degraded == none && light(64, 32) == 100, "\(light(64, 32))")
+        expect(light(54, 32) > 20 && light(54, 32) < 55 && light(74, 32) > 20 && light(57, 32) < 90, "\((50..<62).map { light($0, 32) })")
+        expect(light(50, 32) == 10 && light(78, 32) == 10 && light(64, 22) == 10 && light(64, 42) == 10)
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatIsStillInFrontStaysSharp() throws {
+    try VulkanTestDevice.run { device in
+        let frame = try frame(device)
+        try moving(frame, false)
+        let asset = MotionBlurAsset(source: "Scene", motion: "Motion", depth: "Depth", output: "Made", view: "Camera", samples: 16, maximumLength: 1000)
+        let node = MotionBlurRenderer(frame.resources, asset, frame.post, frame.view)
+        try frame.draw(node)
+        let pixels = try frame.pixels("Made")
+        for x in 50..<78 {
+            expectClose(pixels[32 * 128 + x].x, x >= 56 && x < 72 ? 100 : 10, within: 0.5)
+        }
+
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn theSkyIsSmearedAsTheCameraTurns() throws {
+    try VulkanTestDevice.run { device in
+        let frame = try frame(device)
+        try frame.image("Scene") { x, _ in grey(x < 64 ? 0 : 100) }
+        try frame.image("Motion") { _, _ in .zero }
+        try frame.image("Depth") { _, _ in .zero }
+        frame.view.viewProjection = camera.viewProjection
+        frame.view.advance()
+        var turned = camera
+        turned.forward = Vector3(0.1, 0, -1).normalized()
+        frame.view.camera = turned
+        frame.view.viewProjection = turned.viewProjection
+        let asset = MotionBlurAsset(source: "Scene", motion: "Motion", depth: "Depth", output: "Made", view: "Camera", maximumLength: 1000)
+        let node = MotionBlurRenderer(frame.resources, asset, frame.post, frame.view)
+        try frame.draw(node)
+        let row = try frame.pixels("Made")[32 * 128..<33 * 128].map { $0.x }
+        // About 5.5 pixels, of which half.
+        expect(row[59] == 0 && row[68] == 100 && row[63] > 5 && row[64] < 95, "\(row[58..<70])")
+        device.waitIdle()
+    }
+}
+
+// The brightest of a part of the image.
+fn most(_ pixels: Vector4[], _ xs: Range<Int>, _ ys: Range<Int>) -> F32 {
+    var most: F32 = 0
+    for y in ys {
+        for x in xs {
+            most = most.max(other: pixels[y * 128 + x].x)
+        }
+    }
+
+    return most
+}
+
+@test(tags: ["nightly"])
+fn aFlareIsAcrossFromItsLight() throws {
+    try VulkanTestDevice.run { device in
+        let frame = try frame(device)
+        // Up and to the left.
+        try frame.image("Scene") { x, y in grey(x >= 28 && x < 36 && y >= 12 && y < 20 ? 100_000 : 100) }
+        let node = LensFlareRenderer(frame.resources, LensFlareAsset(source: "Scene", output: "Made", haloIntensity: 0), frame.post)
+        try frame.draw(node)
+        let pixels = try frame.pixels("Made")
+        expect(node.degraded == none && most(pixels, 66..<128, 34..<64) > 200, "\(most(pixels, 66..<128, 34..<64))")
+        expectClose(most(pixels, 66..<128, 0..<28), 100, within: 1)
+        // Nothing is bright enough.
+        try frame.image("Scene") { _, _ in grey(10_000) }
+        try frame.draw(node)
+        expect(try frame.pixels("Made").allSatisfy { $0.x == 10_000 })
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aStreakGoesOneWay() throws {
+    try VulkanTestDevice.run { device in
+        let frame = try frame(device)
+        try frame.image("Scene") { x, y in grey(x >= 60 && x < 68 && y >= 28 && y < 36 ? 100_000 : 100) }
+        let node = LightStreakRenderer(frame.resources, LightStreakAsset(source: "Scene", output: "Made", passes: 2, samples: 2), frame.post)
+        try frame.draw(node)
+        let pixels = try frame.pixels("Made")
+        let light = { (x: Int, y: Int) in pixels[y * 128 + x].x }
+        // 8 texels of 4 pixels each way, and less with every one.
+        expect(node.degraded == none && light(74, 32) > 1000 && light(90, 32) > 200 && light(38, 32) > 200, "\([light(38, 32), light(74, 32), light(90, 32)])")
+        for x in 68..<127 {
+            expect(light(x + 1, 32) <= light(x, 32) + 0.01 * light(x, 32) && light(127 - x - 1, 32) <= light(127 - x, 32) * 1.01, "\(x)")
+        }
+
+        expectClose(light(64, 50), 100, within: 1)
+        expectClose(light(126, 32), 100, within: 1)
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn theCornersAreAsDarkAsIsAsked() throws {
+    try VulkanTestDevice.run { device in
+        let frame = try frame(device)
+        try frame.image("Scene") { _, _ in grey(0.5) }
+        for intensity in [0 as F32, 0.4] {
+            let node = VignetteRenderer(frame.resources, VignetteAsset(source: "Scene", output: "Made", intensity: intensity, grain: 0), frame.post)
+            try frame.draw(node)
+            let pixels = try frame.pixels("Made")
+            expect(node.degraded == none && pixels[32 * 128 + 64].x == 0.5)
+            expectClose(pixels[0].x, 0.5 * (1 - intensity), within: 0.01)
+            expectClose(pixels[63 * 128 + 127].x, pixels[0].x, within: 0.001)
+            device.waitIdle()
+        }
+    }
+}
+
+@test(tags: ["nightly"])
+fn aShareOfAStepIsAShareOfThePixels() throws {
+    try VulkanTestDevice.run { device in
+        let frame = try frame(device)
+        // A quarter of the way from the 100th step to the next, of numbers a
+        // screen takes as they are.
+        let step: F32 = 100.25 / 255
+        let light = F32.pow((step + 0.055) / 1.055, 2.4)
+        try frame.image("Scene") { _, _ in grey(light) }
+        try frame.texture("Screen", .Rgba8UNorm)
+        try frame.draw(SceneRendererSequence([
+            VignetteRenderer(frame.resources, VignetteAsset(source: "Scene", output: "Screen", intensity: 0, aberration: 0, grain: 0), frame.post),
+            // Unchanged, into numbers that can be read.
+            VignetteRenderer(frame.resources, VignetteAsset(source: "Screen", output: "Made", intensity: 0, aberration: 0, grain: 0), frame.post),
+        ]))
+        let steps = try frame.pixels("Made").map { $0.x * 255 }
+        let mean = steps.reduce(0 as F32) { $0 + $1 } / F32(steps.count)
+        expectClose(mean, 100.25, within: 0.04)
+        expect(steps.contains(where: { $0 > 100.5 }) && steps.allSatisfy { ($0 - 100.25).abs() < 1.5 })
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aFloorHasNoLineAndABoxHasOne() throws {
+    try VulkanTestDevice.run { device in
+        let frame = try frame(device)
+        let inverse = camera.projection.inverted()!
+        // A floor two metres down, up to the horizon, with a box on it.
+        try frame.image("Depth") { x, y in
+            if x >= 50 && x < 80 && y >= 20 && y < 50 {
+                return stored(4)
+            }
+
+            let ray = inverse.transformPosition(Vector3(0, 1 - ((y as F32) + 0.5) / 32, 0.5))
+            return ray.y < 0 ? stored((ray.z * 2 / ray.y).min(other: 900)) : .zero
+        }
+
+        try frame.image("Scene") { _, _ in grey(0) }
+        try frame.image("Mask") { x, _ in grey(x < 20 ? 1 : 0) }
+        let edges = OutlineRenderer(frame.resources, OutlineAsset(source: "Scene", output: "Made", depth: "Depth", view: "Camera"), frame.view)
+        try frame.draw(edges)
+        var pixels = try frame.pixels("Made")
+        let red = { (x: Int, y: Int) in pixels[y * 128 + x].x }
+        expect(edges.degraded == none && red(50, 30) == 1 && red(79, 30) == 1 && red(65, 20) == 1 && red(65, 35) == 0)
+        for y in 38..<60 {
+            expect(red(20, y) == 0, "\(y)")
+        }
+
+        let selected = OutlineRenderer(frame.resources, OutlineAsset(source: "Scene", output: "Made", depth: "Depth", view: "Camera", selection: "Mask"), frame.view)
+        try frame.draw(selected)
+        pixels = try frame.pixels("Made")
+        // Beside it, and not over it.
+        expect(red(20, 10) == 1 && red(19, 10) == 0 && red(50, 30) == 0)
+        device.waitIdle()
+    }
+}

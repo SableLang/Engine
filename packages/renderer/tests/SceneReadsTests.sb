@@ -1,0 +1,105 @@
+module SceneReadsTests
+
+// Passes that read the scene in their own set of the frame, as air that is lit
+// does.
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+
+fn air(_ stage: ShaderStage) -> EffectData => effectData("Air", stage == .Compute ? [.Compute] : [.Vertex, .Fragment], bindings: [
+    EffectBinding(name: "constants", slot: .PerFrame, binding: 0, kind: .UniformBuffer, stages: stage, byteCount: 16),
+    EffectBinding(name: "environment", slot: .PerFrame, binding: 1, kind: .SampledTexture, stages: stage),
+    EffectBinding(name: "lamps", slot: .PerFrame, binding: 2, kind: .StorageBuffer, stages: stage),
+], values: [EffectValue(name: "Air.ambient", kind: .Float, offset: 0, byteCount: 4, slot: .PerFrame)])
+
+// A node that publishes these, and one that reads the scene and writes "Aired".
+fn lit(_ stage: ShaderStage, _ textures: String[], _ buffers: String[]) throws -> (TestFrame, SceneRenderer, GraphicsCompositor) {
+    let frame = try TestFrame([], [air(stage)])
+    let node: SceneRenderer
+    if stage == .Compute {
+        let made = ComputeRenderer(frame.resources, "Air")
+        made.writes = ["Aired"]
+        made.seesScene = true
+        node = made
+    } else {
+        let made = FullScreenRenderer(frame.resources, "Air")
+        made.colourTargets = ["Aired"]
+        made.seesScene = true
+        node = made
+    }
+
+    let publisher = DelegateSceneRenderer(building: { compositor, given throws(FrameError) in
+        for name in textures {
+            given.publish("environment", try given.texture(name, for: compositor.game!))
+        }
+
+        for name in buffers {
+            given.publish("lamps", try given.buffer(name, for: compositor.game!))
+        }
+    })
+
+    let compositor = frame.compositor(publisher, node, reader(texture: "Aired"))
+    compositor.imports["Sky"] = try frame.imported("Sky")
+    compositor.imports["Aired"] = try frame.imported("Aired", usage: TextureUsage.ColourTarget | .Sampled | .Storage)
+    compositor.bufferImports["Lamps"] = try frame.imported("Lamps", bytes: 256, usage: .Storage)
+    return (frame, node, compositor)
+}
+
+@test(arguments: [ShaderStage.Compute, .Fragment])
+fn whatWasPublishedIsReadAsASurfaceReadsIt(_ stage: ShaderStage) throws {
+    let (frame, node, compositor) = try lit(stage, ["Sky"], ["Lamps"])
+    try frame.draw(compositor)
+    expect(node.degraded == none)
+    let writes = frame.device.recordedWrites!
+    expect(writes.filter { $0.kind == .SampledTexture }.map { $0.textureView } == [compositor.imports["Sky"]!.view])
+    expect(writes.filter { $0.kind == .StorageBuffer }.map { $0.buffer } == [compositor.bufferImports["Lamps"]!.buffer])
+    // After the pipeline, whose layout it is of, and before what it does.
+    let bind = commands(frame.device, .BindDescriptorSet)
+    let work = commands(frame.device, stage == .Compute ? .Dispatch : .Draw)[0]
+    expect(bind.map { $0.a } == [DescriptorSetSlot.PerFrame as Int] && bind[0].sequence < work.sequence)
+    expect(bind[0].sequence > commands(frame.device, .BindPipeline)[0].sequence)
+}
+
+@test(arguments: [ShaderStage.Compute, .Fragment])
+fn withoutAllOfItNothingIsDrawnAndTheErrorSaysWhat(_ stage: ShaderStage) throws {
+    let (frame, _, compositor) = try lit(stage, ["Sky"], [])
+    expect(frame.refusal(compositor)?.description().contains("lamps") == true, "\(frame.refusal(compositor)?.description() ?? "")")
+    // What a pass writes is not among what it reads.
+    let (other, _, own) = try lit(stage, ["Aired"], ["Lamps"])
+    expect(other.refusal(own)?.description().contains("environment") == true, "\(other.refusal(own)?.description() ?? "")")
+}
+
+@test
+fn oneThatDoesNotAskIsBoundNothingOfIt() throws {
+    let (frame, node, compositor) = try lit(.Compute, ["Sky"], ["Lamps"])
+    (node as! ComputeRenderer).seesScene = false
+    try frame.draw(compositor)
+    expect(commands(frame.device, .BindDescriptorSet).isEmpty)
+}
+
+// A package that casts shadows on all that light falls on.
+struct Shadows: RenderPackage {
+    var name: String => "shadows"
+
+    fn register(in setup: RenderSetup) throws(FrameError) { try setup.compose("shadow", "Atlas") }
+}
+
+@test
+fn itHasTheSlotsThatPackagesFilled() throws {
+    let frame = try TestFrame([Shadows()])
+    let nodes = [true, false].map { sees in
+        let node = ComputeRenderer(frame.resources, "Air")
+        node.composition = ShaderComposition([NamedValue("volume", "Marched")])
+        node.seesScene = sees
+        return node
+    }
+
+    try frame.draw(frame.compositor(nodes[0], nodes[1]))
+    expect(nodes[0].degraded?.contains("shadow=Atlas,volume=Marched") == true, "\(nodes[0].degraded ?? "")")
+    expect(nodes[1].degraded?.contains("volume=Marched") == true && nodes[1].degraded?.contains("Atlas") == false)
+}

@@ -1,0 +1,203 @@
+module PostEffects
+
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+
+/// Marches the air near the camera (`MarchedFogAsset`), of a fog that has it:
+/// what is in each cell, what light that sends to the camera, and what it comes
+/// to along each way.
+public final class VolumetricFogRenderer: SceneRenderer, ResizeTarget {
+    let post: PostProcessing
+
+    /// The fog, of which this is the near part.
+    public var asset: FogAsset
+
+    public let view: RenderView
+
+    /// How much of the light a metre of the thickest takes.
+    public var density: F32 = 0
+
+    /// What fills the cells, lights them, and sums them up.
+    public let steps: ComputeRenderer[]
+
+    /// Whether there is a frame before to go by.
+    public var hasHistory: Bool => textures.hasHistory
+
+    let textures: HistoryTextures
+    var frameIndex: Int = 0
+
+    public init(_ resources: RenderResources, _ asset: FogAsset, _ post: PostProcessing, _ view: RenderView) {
+        self.asset = asset
+        self.post = post
+        self.view = view
+        textures = HistoryTextures(resources.device)
+        steps = [ComputeRenderer(resources, "VolumetricFogInject"), ComputeRenderer(resources, "VolumetricFog"), ComputeRenderer(resources, "VolumetricFog")]
+        super.init()
+        steps[0].permutationKeys = [FogInjectKeys.columns.any, FogInjectKeys.rows.any, FogInjectKeys.slices.any, FogInjectKeys.heightFalloff.any]
+        for step in steps[1...] {
+            step.seesScene = true
+            step.permutationKeys = [FogLightKeys.pass.any, FogLightKeys.columns.any, FogLightKeys.rows.any, FogLightKeys.slices.any, FogLightKeys.shadowed.any]
+        }
+
+        steps[1].parameters.set(FogLightKeys.pass, 0)
+        steps[2].parameters.set(FogLightKeys.pass, 1)
+    }
+
+    override fn unnamed() -> String => "VolumetricFog"
+
+    public fn reset() {
+        textures.reset()
+    }
+
+    /// What the frame has the sum by: what each cell and all before it send to
+    /// the camera, and in the alpha how much they let through.
+    public var output: String => "\(description()).Volume"
+
+    var media: String => "\(description()).Media"
+    var lit: String => "\(description()).Lit"
+    var history: String => "\(description()).History"
+
+    var grid: MarchedFogAsset => asset.marched ?? MarchedFogAsset()
+
+    var size: Int3 => Int3(I32(grid.columns.max(other: 1)), I32(grid.rows.max(other: 1)), I32(grid.slices.max(other: 1)))
+
+    /// Where in its cells a frame looks, from their middle: never where one of
+    /// the last few did.
+    public static fn jitter(_ frame: Int) -> Vector3 => Vector3(halton(frame + 1, 2), halton(frame + 1, 3), halton(frame + 1, 5)) - Vector3(0.5, 0.5, 0.5)
+
+    static fn halton(_ index: Int, _ base: Int) -> F32 {
+        var (left, share, sum) = (index, 1 as F32, 0 as F32)
+        while left > 0 {
+            share /= base as F32
+            sum += share * ((left % base) as F32)
+            left /= base
+        }
+
+        return sum
+    }
+
+    fn describe(_ name: String) -> TextureDescription => TextureDescription(
+        format: .Rgba16Float, width: Int(size.x), height: Int(size.y), usage: TextureUsage.Storage | .Sampled, depth: Int(size.z), dimension: .Texture3D, name: name)
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        let camera = try view.perspective(for: self, "Fog")
+        do {
+            for name in [media, output] {
+                frame.add(name, try frame.graph.createTexture(describe(name)))
+            }
+        } catch {
+            throw .Graph(node: description(), reason: error.message)
+        }
+
+        try textures.begin(frame, describe(history), output: lit, history: history, for: self)
+        bind()
+        set(camera)
+        degraded = none
+        for step in steps {
+            try step.build(compositor, frame)
+            degraded = degraded ?? step.degraded
+        }
+
+        textures.hasHistory = degraded == none
+        frameIndex = (frameIndex + 1) % 1024
+    }
+
+    // By the node's name, which it has by now.
+    fn bind() {
+        if !steps[0].writes.isEmpty {
+            return
+        }
+
+        for (index, name) in ["Inject", "Light", "Sum"].enumerated() {
+            steps[index].name = "\(description()).\(name)"
+        }
+
+        steps[0].writes = [media]
+        steps[0].descriptors.bindings = [ResourceBinding("target", .Resource(name: media))]
+        for (step, names) in [(steps[1], (media, history, lit)), (steps[2], (lit, lit, output))] {
+            step.reads = names.0 == names.1 ? [names.0] : [names.0, names.1]
+            step.writes = [names.2]
+            step.descriptors.bindings = [
+                ResourceBinding("source", .Resource(name: names.0)), ResourceBinding("history", .Resource(name: names.1)), ResourceBinding("target", .Resource(name: names.2)),
+                ResourceBinding("volumeSampler", .Described(sampler: .linearClamp)),
+            ]
+        }
+    }
+
+    fn set(_ camera: RenderCamera) {
+        let keepsLast = hasHistory && !post.isCut
+        let jitter = grid.feedback > 0 ? VolumetricFogRenderer.jitter(frameIndex) : .zero
+        let inverse = camera.view.inverted() ?? .identity
+        let across = ClusterGrid.tanHalfFov(of: camera)
+        let filling = steps[0].parameters
+        filling.set(FogInjectKeys.columns, size.x)
+        filling.set(FogInjectKeys.rows, size.y)
+        filling.set(FogInjectKeys.slices, size.z)
+        filling.set(FogInjectKeys.heightFalloff, post.overlay.fogHeightFalloff.over(asset.heightFalloff))
+        filling.set(FogInjectKeys.inverseView, inverse)
+        filling.set(FogInjectKeys.tanHalfFov, across)
+        filling.set(FogInjectKeys.near, grid.near)
+        filling.set(FogInjectKeys.far, grid.far)
+        filling.set(FogInjectKeys.density, density)
+        filling.set(FogInjectKeys.albedo, post.overlay.volumetricAlbedo.over(asset.albedo))
+        filling.set(FogInjectKeys.height, asset.height)
+        filling.set(FogInjectKeys.heightFalloffRate, asset.heightFalloffRate)
+        filling.set(FogInjectKeys.jitter, jitter)
+        for step in steps[1...] {
+            let lighting = step.parameters
+            lighting.set(FogLightKeys.columns, size.x)
+            lighting.set(FogLightKeys.rows, size.y)
+            lighting.set(FogLightKeys.slices, size.z)
+            lighting.set(FogLightKeys.shadowed, grid.shadows)
+            lighting.set(FogLightKeys.inverseView, inverse)
+            lighting.set(FogLightKeys.tanHalfFov, across)
+            lighting.set(FogLightKeys.near, grid.near)
+            lighting.set(FogLightKeys.far, grid.far)
+            lighting.set(FogLightKeys.anisotropy, post.overlay.volumetricPhaseG.over(asset.anisotropy))
+            lighting.set(FogLightKeys.previousViewProjection, view.previousViewProjection)
+            lighting.set(FogLightKeys.feedback, keepsLast ? grid.feedback.max(other: 0).min(other: 0.99) : 0)
+            lighting.set(FogLightKeys.jitter, jitter)
+        }
+
+        let groups = Int3((size.x + 7) / 8, (size.y + 7) / 8, size.z)
+        steps[0].groups = groups
+        steps[1].groups = groups
+        steps[2].groups = Int3(groups.x, groups.y, 1)
+    }
+}
+
+enum FogInjectKeys {
+    static let columns: PermutationKey<I32> = PermutationKey("VolumetricFogInject.GridX", default: 160)
+    static let rows: PermutationKey<I32> = PermutationKey("VolumetricFogInject.GridY", default: 90)
+    static let slices: PermutationKey<I32> = PermutationKey("VolumetricFogInject.GridZ", default: 64)
+    static let heightFalloff: PermutationKey<Bool> = PermutationKey("VolumetricFogInject.HeightFalloff", default: true)
+    static let inverseView: ParameterKey<Matrix4x4> = ParameterKey("VolumetricFogInject.inverseView")
+    static let tanHalfFov: ParameterKey<Vector2> = ParameterKey("VolumetricFogInject.tanHalfFov")
+    static let near: ParameterKey<F32> = ParameterKey("VolumetricFogInject.fogNear")
+    static let far: ParameterKey<F32> = ParameterKey("VolumetricFogInject.fogFar")
+    static let density: ParameterKey<F32> = ParameterKey("VolumetricFogInject.density")
+    static let albedo: ParameterKey<Vector3> = ParameterKey("VolumetricFogInject.scatteringAlbedo")
+    static let height: ParameterKey<F32> = ParameterKey("VolumetricFogInject.fogHeight")
+    static let heightFalloffRate: ParameterKey<F32> = ParameterKey("VolumetricFogInject.heightFalloffRate")
+    static let jitter: ParameterKey<Vector3> = ParameterKey("VolumetricFogInject.jitter")
+}
+
+enum FogLightKeys {
+    static let pass: PermutationKey<I32> = PermutationKey("VolumetricFog.Pass", default: 0)
+    static let columns: PermutationKey<I32> = PermutationKey("VolumetricFog.GridX", default: 160)
+    static let rows: PermutationKey<I32> = PermutationKey("VolumetricFog.GridY", default: 90)
+    static let slices: PermutationKey<I32> = PermutationKey("VolumetricFog.GridZ", default: 64)
+    static let shadowed: PermutationKey<Bool> = PermutationKey("VolumetricFog.Shadowed", default: true)
+    static let inverseView: ParameterKey<Matrix4x4> = ParameterKey("VolumetricFog.inverseView")
+    static let tanHalfFov: ParameterKey<Vector2> = ParameterKey("VolumetricFog.tanHalfFovOfGrid")
+    static let near: ParameterKey<F32> = ParameterKey("VolumetricFog.fogNear")
+    static let far: ParameterKey<F32> = ParameterKey("VolumetricFog.fogFar")
+    static let anisotropy: ParameterKey<F32> = ParameterKey("VolumetricFog.phaseG")
+    static let previousViewProjection: ParameterKey<Matrix4x4> = ParameterKey("VolumetricFog.previousViewProjection")
+    static let feedback: ParameterKey<F32> = ParameterKey("VolumetricFog.historyBlend")
+    static let jitter: ParameterKey<Vector3> = ParameterKey("VolumetricFog.jitter")
+}

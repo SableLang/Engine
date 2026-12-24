@@ -1,0 +1,202 @@
+module LensRendererTests
+
+// The nodes that do what a lens, a shutter and film do.
+
+import Platform.Graphics
+import PostEffects
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestImage
+
+fn number(_ pass: FullScreenRenderer, _ name: String) -> F32 => pass.parameters.get(ParameterKey(name))
+
+fn count(_ pass: FullScreenRenderer, _ name: String) -> I32 => pass.parameters.get(PermutationKey<I32>(name, default: 0))
+
+fn isOn(_ pass: FullScreenRenderer, _ name: String) -> Bool => pass.parameters.get(PermutationKey(name, default: false))
+
+fn scene(_ size: Int2 = Int2(64, 32)) throws -> ImageFrame {
+    let frame = ImageFrame(size: size)
+    try frame.texture("Scene")
+    try frame.texture("Motion", .Rg16Float)
+    try frame.texture("Depth", .Depth32Float)
+    return frame
+}
+
+// Reads what a node made, so that the graph does not leave it out.
+fn draw(_ frame: ImageFrame, _ node: SceneRenderer, reading output: String) throws {
+    if frame.compositor.imports["Screen"] == none {
+        try frame.texture("Screen")
+    }
+
+    try frame.draw(SceneRendererSequence([node, SharpenRenderer(frame.resources, SharpenAsset(source: output, output: "Screen"))]))
+}
+
+// ---- Focus -----------------------------------------------------------------
+
+@test
+fn withNoFocusTheImageIsHandedOn() throws {
+    let frame = try scene(Int2(128, 64))
+    let node = DepthOfFieldRenderer(frame.resources, DepthOfFieldAsset(source: "Scene", depth: "Depth", output: "Focused", view: "Camera"), frame.post, frame.view)
+    try draw(frame, node, reading: "Focused")
+    expect(node.isSharp && frame.passes == ["Sharpen"])
+    frame.view.camera!.lens = RenderLens(aperture: 2, focalLength: 50, focusDistance: 3)
+    try draw(frame, node, reading: "Focused")
+    expect(!node.isSharp && node.degraded == none && frame.passes == ["DepthOfField", "Sharpen"])
+    // A volume may want none of it.
+    frame.post.overlay.add(changed { $0.maximumDefocus = 0 })
+    try draw(frame, node, reading: "Focused")
+    expect(node.isSharp && frame.passes == ["Sharpen"])
+    frame.view.camera = none
+    expectThrows(FrameError.self) { try draw(frame, node, reading: "Focused") }
+}
+
+@test
+fn anOutputThatIsThereIsDrawnInto() throws {
+    let frame = try scene()
+    try frame.texture("Focused")
+    let node = DepthOfFieldRenderer(frame.resources, DepthOfFieldAsset(source: "Scene", depth: "Depth", output: "Focused", view: "Camera"), frame.post, frame.view)
+    try frame.draw(node)
+    expect(node.isSharp && frame.passes == ["DepthOfField"] && number(node.pass, "DepthOfField.focusDistance") == 0)
+}
+
+@test
+fn theBlurIsThatOfTheLens() throws {
+    let frame = try scene(Int2(128, 64))
+    let lens = RenderLens(aperture: 2, focalLength: 50, focusDistance: 3, bladeCount: 7)
+    frame.view.camera!.lens = lens
+    let asset = DepthOfFieldAsset(source: "Scene", depth: "Depth", output: "Focused", view: "Camera", samples: 0, hasBlades: false)
+    let node = DepthOfFieldRenderer(frame.resources, asset, frame.post, frame.view)
+    try draw(frame, node, reading: "Focused")
+    expectClose(number(node.pass, "DepthOfField.defocus"), lens.circleOfConfusion(at: 1_000_000) * 32, within: 0.0001)
+    expect(number(node.pass, "DepthOfField.focusDistance") == 3 && number(node.pass, "DepthOfField.bladeCount") == 7)
+    expect(count(node.pass, "DepthOfField.Samples") == 1 && !isOn(node.pass, "DepthOfField.UseBladeShape"))
+    // As wide in an image of any size.
+    expectClose(number(node.pass, "DepthOfField.maxRadius"), 24 * 64.0 / 1080, within: 0.0001)
+}
+
+// ---- Motion ----------------------------------------------------------------
+
+fn blur(_ frame: ImageFrame, samples: Int = 8) -> MotionBlurRenderer {
+    let asset = MotionBlurAsset(source: "Scene", motion: "Motion", depth: "Depth", output: "Smeared", view: "Camera", samples: samples)
+    return MotionBlurRenderer(frame.resources, asset, frame.post, frame.view)
+}
+
+@test
+fn theSmearIsAsLongAsTheShutterIsOpen() throws {
+    let frame = try scene()
+    let node = blur(frame)
+    try draw(frame, node, reading: "Smeared")
+    expect(node.shutter == 0.5 && node.degraded == none && frame.passes == ["MotionBlur.Tiles", "MotionBlur.Nearby", "MotionBlur.Image", "Sharpen"], "\(frame.passes)")
+    frame.view.camera!.lens = RenderLens(shutterTime: 1.0 / 240)
+    try draw(frame, node, reading: "Smeared")
+    expectClose(node.shutter, 0.25, within: 0.0001)
+    // Longer than the frame there is nothing.
+    frame.view.camera!.lens = RenderLens(shutterTime: 1)
+    try draw(frame, node, reading: "Smeared")
+    expect(node.shutter == 1)
+    for one in 0..<2 {
+        frame.post.isCut = one == 0
+        frame.post.deltaTime = one == 0 ? 0.01 : 0
+        try draw(frame, node, reading: "Smeared")
+        expect(node.shutter == 0 && frame.passes == ["Sharpen"])
+    }
+}
+
+@test
+fn aTileIsAsWideAsASmearReaches() throws {
+    let frame = try scene(Int2(1920, 1080))
+    let node = blur(frame, samples: 100)
+    try draw(frame, node, reading: "Smeared")
+    let pass = node.passes[0]
+    expect(pass.parameters.get(ParameterKey<I32>("MotionBlur.tileSize")) == 24 && pass.parameters.get(ParameterKey<Vector2>("MotionBlur.tileTexelSize")) == Vector2(1.0 / 80, 1.0 / 45))
+    expect(count(pass, "MotionBlur.Samples") == 32)
+}
+
+// ---- Flares ----------------------------------------------------------------
+
+@test
+fn aFlareIsAsBrightAsAVolumeHasIt() throws {
+    let frame = try scene()
+    let node = LensFlareRenderer(frame.resources, LensFlareAsset(source: "Scene", output: "Flared", ghosts: 40, haloIntensity: 0, starburst: 0.5), frame.post, frame.view)
+    frame.view.camera!.lens = RenderLens(bladeCount: 9)
+    try draw(frame, node, reading: "Flared")
+    let pass = node.passes[1]
+    expect(node.degraded == none && frame.passes == ["LensFlare.Bright", "LensFlare.Gather", "Sharpen"])
+    expect(count(pass, "LensFlare.Ghosts") == 16 && !isOn(pass, "LensFlare.UseHalo") && isOn(pass, "LensFlare.UseStarburst") && number(pass, "LensFlare.starburstBlades") == 9)
+    frame.post.overlay.add(changed { $0.flareIntensity = 2 })
+    try draw(frame, node, reading: "Flared")
+    expectClose(number(pass, "LensFlare.ghostIntensity"), 0.12, within: 0.00001)
+    frame.post.overlay.add(changed { $0.flareIntensity = 0 })
+    try draw(frame, node, reading: "Flared")
+    expect(frame.passes == ["Sharpen"])
+}
+
+@test
+fn eachBlurOfAStreakReachesFurtherAndTheLastFades() throws {
+    let frame = try scene()
+    let asset = LightStreakAsset(source: "Scene", output: "Streaked", passes: 2, samples: 3, direction: Vector2(3, 4))
+    let node = LightStreakRenderer(frame.resources, asset, frame.post)
+    try draw(frame, node, reading: "Streaked")
+    expect(node.degraded == none && frame.passes == ["LightStreak.Bright", "LightStreak.Blur0", "LightStreak.Blur1", "LightStreak.Add", "Sharpen"], "\(frame.passes)")
+    expect(node.passes[1...2].map { number($0, "LightStreak.stride") } == [1, 4])
+    expect(node.passes[1...2].map { number($0, "LightStreak.fades") } == [0, 1])
+    // By the texels of what it reads.
+    expect(node.passes[1].parameters.get(ParameterKey<Vector2>("LightStreak.texelSize")) == Vector2(1.0 / 16, 1.0 / 8))
+    expect(node.passes[1].parameters.get(ParameterKey<Vector2>("LightStreak.direction")).nearEqual(Vector2(0.6, 0.8), tolerance: 0.0001))
+    node.asset.passes = 20
+    try draw(frame, node, reading: "Streaked")
+    expect(node.passes.count == 10)
+    node.asset.intensity = 0
+    try draw(frame, node, reading: "Streaked")
+    expect(frame.passes == ["Sharpen"])
+}
+
+// ---- The last step ---------------------------------------------------------
+
+@test(arguments: [
+    (format: PixelFormat.Bgra8UNormSrgb, steps: 255 as Int?, encodes: false), (format: .Rgba8UNorm, steps: 255, encodes: true),
+    (format: .Rgb10A2UNorm, steps: 1023, encodes: true), (format: .Rgba16Float, steps: none, encodes: false),
+])
+fn theNoiseIsOfTheStepsOfTheFormat(_ one: (format: PixelFormat, steps: Int?, encodes: Bool)) throws {
+    let frame = try scene()
+    try frame.texture("Screen", one.format)
+    let node = VignetteRenderer(frame.resources, VignetteAsset(source: "Scene", output: "Screen"), frame.post)
+    try frame.draw(node)
+    expect(node.degraded == none && VignetteRenderer.steps(of: one.format) == one.steps && isOn(node, "Vignette.UseDither") == (one.steps != none))
+    expect(isOn(node, "Vignette.EncodeSrgb") == one.encodes && isOn(node, "Vignette.SrgbTarget") == (one.format == .Bgra8UNormSrgb))
+    expect(number(node, "Vignette.ditherLevels") == F32(one.steps ?? 255) && number(node, "Vignette.aspectRatio") == 2)
+}
+
+@test
+fn whatIsNotAskedForIsNotCompiled() throws {
+    let frame = try scene()
+    try frame.texture("Screen", .Bgra8UNormSrgb)
+    let node = VignetteRenderer(frame.resources, VignetteAsset(source: "Scene", output: "Screen", intensity: 0, aberration: 0, grain: 0, dither: 0), frame.post)
+    try frame.draw(node)
+    let names = ["UseVignette", "UseChromaticAberration", "UseGrain", "UseLensDistortion", "UseDither"]
+    expect(node.degraded == none && !names.contains(where: { isOn(node, "Vignette.\($0)") }))
+    // A volume has it all the same.
+    frame.post.overlay.add(changed { $0.vignetteIntensity = 0.5 })
+    frame.post.overlay.add(changed { $0.grainIntensity = 0.5 }, weight: 0.5)
+    node.asset.distortion = 0.1
+    let before = number(node, "Vignette.frameIndex")
+    try frame.draw(node)
+    expect(number(node, "Vignette.vignetteIntensity") == 0.5 && number(node, "Vignette.grainIntensity") == 0.25 && isOn(node, "Vignette.UseLensDistortion"))
+    expect(number(node, "Vignette.frameIndex") != before)
+}
+
+@test
+fn anOutlineIsOfWhatItIsGiven() throws {
+    let frame = try scene()
+    try frame.texture("Normals")
+    try frame.texture("Mask", .R8UNorm)
+    try frame.texture("Screen")
+    let edges = OutlineRenderer(frame.resources, OutlineAsset(source: "Scene", output: "Screen", depth: "Depth", view: "Camera", normals: "Normals"), frame.view)
+    try frame.draw(edges)
+    expect(edges.degraded == none && isOn(edges, "Outline.UseNormals") && !isOn(edges, "Outline.SelectionOnly") && number(edges, "Outline.farPlane") == 1000)
+    let selected = OutlineRenderer(frame.resources, OutlineAsset(source: "Scene", output: "Screen", depth: "Depth", view: "Camera", selection: "Mask"), frame.view)
+    try frame.draw(selected)
+    expect(selected.degraded == none && !isOn(selected, "Outline.UseNormals") && isOn(selected, "Outline.SelectionOnly"))
+}

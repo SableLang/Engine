@@ -5,175 +5,61 @@ package PostEffects
 
 import Shaders.Core
 import Shaders.Geometry
-
-// For `ShadowCascade` and `Lighting`, which is where the reverse-Z compare and the two biases live.
 import Shaders.Shading
-
-// ⚠ Imported for `FrameShadow` and `FrameClusters`, and it is the right edge
-// rather than a convenient one. Cascade
-// *selection* is the part of shadowing that is easy to restate and fatal to restate differently —
-// containment rather than depth, the two-column fold, the edge blend, the fade at the shadow
-// distance — and `FrameLit.rvn` already carries the transliteration of `ClusteredShading`'s version
-// with `TerrainShaderParityTests` holding it against drift. A froxel that selected its cascade by a
-// second copy of that rule would shadow the air on one side of the terrain boundary and the ground
-// on the other. The struct takes every resource as a parameter precisely so a pass in another set
-// can call it, which is the case this is.
-//
-// The cluster lookup is the same argument one package further on. `FrameClusters` is the frame's
-// 16×9×24 grid — the one the culling pass actually binned lights into — and a froxel that derived its
-// cluster from a second copy of that arithmetic would read the list culled for somewhere else. The
-// `Renderer.Pipeline` original cannot be imported here: `FrameLit.rvn`'s own header records that
-// reaching into it drags the whole pipeline library and its unbound compose slots along, which is why
-// the transliteration exists at all.
 import Renderer.FrameLighting
 
-// Froxel volumetric fog: the three compute stages that fill a volume the composite then reads.
+// The air near the camera, in cells of the view ("froxels"): what is in it,
+// what light it sends to the camera, and what that comes to along each way.
 //
-// `docs/plan/06-rendering-pipeline.md` § P2. Two shaders and three dispatches, and the seam between
-// them is not arbitrary: `VolumetricFogInject` reads nothing and the other two sample a volume. A set
-// is written whole or not at all, so a pass that shares a set with a sampler it never uses still has
-// to bind something into it — see `VolumetricFogInject`'s own note for what that cost on a device.
-// The two that *do* sample share a set and a `Pass` permutation, as `ExposureHistogram`'s steps do.
+// The light is the scene's: the sun and its shadows, the lamps of the cell and
+// theirs, the sky. It is read where a surface reads it, by the same names, so
+// that no two of them can differ.
 //
-// **What is reused, and what the plan document got wrong.** It says this "shares the clustering
-// grid". Half of that is right. The Z distribution is the cluster grid's — `near · (far/near)^(k/n)`,
-// and `DepthOf`'s negation with it — and a froxel finds its light list through `ClusterGrid.Of`. But
-// the grid itself is 16×9×24 with a light capacity of 32, and it is a *structured buffer*: far too
-// coarse for fog, and the wrong kind of resource for a stage that wants to filter its neighbours.
-// This owns its own volumes, at its own resolution, over its own near and far.
-//
-// **The far plane is this shader's own and not the camera's**, which is the single most important
-// number here. A froxel grid over a camera's whole range spends most of its slices on distance no fog
-// is visible at, and the near slices — where every visible shaft actually is — end up thinner than a
-// metre apart. Sixty-four to a hundred metres is the useful range; beyond it the composite falls back
-// to the analytic falloff `Fog.rvn` has always had.
-//
-// The scattering arithmetic is `WaterShading.rvn`'s, deliberately and without re-derivation: the
-// Henyey–Greenstein phase and Beer–Lambert transmittance are the same functions of the same
-// quantities whether the medium is a lake or a valley, and that file's versions have a fixture behind
-// them. What is different is the integration — water composites one homogeneous slab in closed form,
-// and this marches an inhomogeneous one — which is why `WaterVolume.InScatter` is not called here.
+// The cells are not those of the lights (`FrameClusters`), which are far too
+// coarse; and they go to a depth of their own, for over all a camera sees the
+// near ones, where shafts of light are seen, would be metres deep.
 
-/// The froxel grid's shape and the arithmetic for finding a froxel in it.
-///
-/// Permutations rather than constants, unlike `ClusterGrid`: nothing here sizes a struct, so the
-/// dimensions are free to be a quality decision. A tier picks them, the host declares volumes to
-/// match, and the variant is recompiled — which is the point, because the loop bound in `Integrate`
-/// wants to be a constant.
+/// Where the cells are. Each slice is as much deeper than the last one as that
+/// was, which is how a view has its room.
 struct FroxelGrid {
-    /// The view-space depth at which slice `k` begins. `ClusterGrid.SliceDepth`, verbatim.
-    ///
-    /// Exponential and not uniform: a uniform split spends most of its slices on distance nothing
-    /// occupies, and this gives every slice the same *ratio* of depths, which is how perspective
-    /// actually distributes what a camera sees. Invertible in closed form, so `SliceOf` is a
-    /// logarithm rather than a search.
     static func SliceDepth(slice: int, slices: int, near: float, far: float): float {
         return near * pow(far / near, float(slice) / float(slices))
     }
 
-    /// Which slice a view-space depth falls in — `SliceDepth`'s inverse, unclamped.
-    ///
-    /// Fractional, because the composite wants to filter between two slices rather than land in one.
-    /// The caller clamps: a pixel beyond the fog's far plane has no slice, and that is the case the
-    /// analytic fallback exists for rather than something to round into the last one.
+    /// In which slice a depth is, with how far into it.
     static func SliceOf(viewDepth: float, slices: int, near: float, far: float): float {
         val ratio = log(max(viewDepth, near) / near) / max(log(far / near), Const.Epsilon)
         return ratio * float(slices)
     }
 
-    /// How far in front of the camera a view-space position is.
-    ///
-    /// **Negated, because the engine's view space is right-handed** — `Matrix4x4.LookAt` puts the
-    /// camera looking down −Z, so a visible point's `z` is negative while every depth here is a
-    /// positive distance. `ClusterGrid.DepthOf` is the same line, and its own comment records that
-    /// this sign has already cost one debugging round.
-    static func DepthOf(positionVS: float3): float => -positionVS.z
-
-    /// The view-space ray through a point on the grid. `ClusterGrid.Ray`, verbatim.
-    ///
-    /// ⚠ `z` is −1, so this is a *direction whose view depth is one*: multiplying it by a depth gives
-    /// the view-space position at that depth directly, and its length is how much further a metre
-    /// along the ray is than a metre of depth. `Integrate` needs exactly that ratio to turn a slice's
-    /// depth range into a path length.
+    /// The way through a point of the image, one metre deep. The grid's rows go
+    /// down as an image's do.
     static func Ray(uv: float2, tanHalfFov: float2): float3 {
-        val ndc = uv * 2f - 1f
+        val ndc = Transform.UvToNdc(uv)
         return float3(ndc.x * tanHalfFov.x, ndc.y * tanHalfFov.y, -1f)
     }
 
-    /// The grid UV a froxel's centre sits at, in the grid's own coordinates.
-    ///
-    /// ⚠ No y flip, and `ClusterGrid.UvOf` says the same about its own pair: this is not a texture
-    /// coordinate for anything but the volumes, and what it must be is the exact inverse of the ray
-    /// `Ray` builds. The composite in `Fog.rvn` converts once, where a screen UV meets the volume.
-    ///
-    /// `jitter` is in froxels and is a *sample* offset, not a grid offset: the froxel still owns the
-    /// same cell, and this moves where inside it the medium is asked. Zero is the exact centre, which
-    /// is what every caller passed before there was anything to average the offsets back out.
-    static func Uv(x: int, y: int, gridX: int, gridY: int, jitter: float2): float2 {
-        return float2(
-            (float(x) + 0.5f + jitter.x) / float(gridX),
-            (float(y) + 0.5f + jitter.y) / float(gridY)
-        )
+    /// The point of a cell that a frame looks at: its middle, moved by `jitter`
+    /// of a cell.
+    static func Point(cell: int3, grid: int3, near: float, far: float, tanHalfFov: float2, jitter: float3): float3 {
+        val uv = (float2(float(cell.x), float(cell.y)) + 0.5f + jitter.xy) / float2(float(grid.x), float(grid.y))
+        val depth = near * pow(far / near, (float(cell.z) + 0.5f + jitter.z) / float(grid.z))
+        return Ray(uv, tanHalfFov) * depth
     }
 
-    /// The view depth partway through slice `z`, in the ratio the slices are cut by.
-    ///
-    /// ⚠ The *geometric* midpoint and not the arithmetic one, because the slices are geometric: the
-    /// centre of `[near·rᵏ, near·rᵏ⁺¹]` under a ratio split is `near·rᵏ·√r`, which is the half-power
-    /// factored out here. Sampling the medium at one midpoint and lighting it at another is a volume
-    /// whose density and whose illumination describe different points — invisible in a uniform fog
-    /// and a half-slice offset in every shaft.
-    ///
-    /// ⚠ The jitter rides in the *exponent* and not on the depth. A slice is a ratio of depths, so a
-    /// fixed number of metres is most of the first slice and a rounding error in the last; adding it
-    /// here offsets by a constant fraction of whichever slice this is, which is what "half a froxel"
-    /// has to mean on a geometric grid.
-    static func CentreDepth(z: int, slices: int, near: float, far: float, jitter: float): float {
-        return SliceDepth(z, slices, near, far) * pow(far / near, (0.5f + jitter) / float(slices))
-    }
-
-    /// The view-space position of a froxel's centre — the one point the whole grid agrees on.
-    ///
-    /// ⚠ **Injection and lighting must reach this through the same function, with the same jitter.**
-    /// They are separate dispatches over the same grid, and a froxel whose coefficients were written
-    /// for one position and whose in-scatter was computed at another is the failure `Fog.rvn` records
-    /// about its own three numbers: smooth, plausible, and wrong everywhere. The jitter is a parameter
-    /// rather than a constant precisely so that the two dispatches are handed one value by one host.
-    static func Centre(
-        x: int,
-        y: int,
-        z: int,
-        gridX: int,
-        gridY: int,
-        gridZ: int,
-        near: float,
-        far: float,
-        tanHalfFov: float2,
-        jitter: float3
-    ): float3 {
-        return Ray(Uv(x, y, gridX, gridY, jitter.xy), tanHalfFov) * CentreDepth(z, gridZ, near, far, jitter.z)
+    static func Uvw(cell: int3, grid: int3): float3 {
+        return (float3(float(cell.x), float(cell.y), float(cell.z)) + 0.5f) / float3(float(grid.x), float(grid.y), float(grid.z))
     }
 }
 
-/// The medium's coefficients, written into a volume. The one pass that reads nothing.
-///
-/// ⚠ **A shader of its own, and not a third `Pass` of the one below, for a reason a device found.**
-/// A descriptor set is written whole or not at all, so a variant that shared a set with the passes
-/// that sample a volume would have to bind *something* into that sampled slot — and the only 3D
-/// textures in the frame at this point are the ones these passes write. Pointing a sampled binding at
-/// a storage image the same dispatch writes asks the driver for one image in two layouts at once,
-/// which the validation layers reject per dispatch and a release driver does not. The permutation
-/// does not fold the binding away either: the layers report `source` and `volumeSampler` as
-/// statically used in the variant that never calls them. Two shaders is what actually separates them.
+/// What is in the air: how much a metre scatters, by colour, and in `a` how much
+/// it takes.
 shader VolumetricFogInject {
     [Permutation] val GridX: int = 160
     [Permutation] val GridY: int = 90
     [Permutation] val GridZ: int = 64
-
-    /// Whether density thins with altitude, for a valley that fills from the bottom.
     [Permutation] val HeightFalloff: bool = true
 
-    /// Scattering in `rgb`, extinction in `a`.
     [Format("rgba16f")] var target: RWTexture3D<float4>
 
     var inverseView: mat4
@@ -184,365 +70,146 @@ shader VolumetricFogInject {
     var scatteringAlbedo: float3 = float3(0.9f, 0.92f, 0.95f)
     var fogHeight: float = 0f
     var heightFalloffRate: float = 0.05f
-
-    /// Where inside its froxel this frame samples the medium, in froxels.
-    ///
-    /// ⚠ **The same three numbers `VolumetricFog` is given, from the same host value.** The lighting
-    /// pass reprojects and averages what these two dispatches agree on; two different offsets is a
-    /// density written for one point and lit at another, which is the failure `FroxelGrid.Centre`'s
-    /// own note exists about and which the averaging would then make permanent.
     var jitter: float3
 
     [ComputeShader(8, 8, 1)]
     func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
-        val x = int(id.x)
-        val y = int(id.y)
-        val z = int(id.z)
-
-        if (x >= GridX || y >= GridY || z >= GridZ) {
+        val cell = int3(int(id.x), int(id.y), int(id.z))
+        if (cell.x >= GridX || cell.y >= GridY || cell.z >= GridZ) {
             return
         }
 
-        val positionVS = FroxelGrid.Centre(x, y, z, GridX, GridY, GridZ, fogNear, fogFar, tanHalfFov, jitter)
-        val world = Math.TransformPoint(inverseView, positionVS)
-
-        // `Fog.rvn`'s `HeightDensity`, and it has to be: the analytic fallback and the volume meet at
-        // the far plane, and a valley that thins at one rate inside and another beyond it is a
-        // visible ring at exactly the distance the two swap over.
-        val altitude = HeightFalloff ? exp(-max(world.y - fogHeight, 0f) * heightFalloffRate) : 1f
-
-        // Two numbers rather than one, because they are two physical quantities and only their ratio
-        // is the albedo. Extinction is what leaves the straight-through ray — scattering *and*
-        // absorption — and scattering is the part that comes back somewhere else.
-        val extinction = max(density * altitude, 0f)
-
-        target.Store(int3(x, y, z), float4(scatteringAlbedo * extinction, extinction))
+        val position = FroxelGrid.Point(cell, int3(GridX, GridY, GridZ), fogNear, fogFar, tanHalfFov, jitter)
+        val world = Math.TransformPoint(inverseView, position)
+        val thinned = HeightFalloff ? exp(-max(world.y - fogHeight, 0f) * heightFalloffRate) : 1f
+        val extinction = max(density * thinned, 0f)
+        target.Store(cell, float4(scatteringAlbedo * extinction, extinction))
     }
 }
 
+/// What light it sends to the camera, and what that comes to.
 shader VolumetricFog {
-    /// 0 lights the medium, 1 marches it. The injection is `VolumetricFogInject` above.
+    /// 0 lights each cell, 1 sums them along each way.
     [Permutation] val Pass: int = 0
-
-    /// How many froxels across, down and deep. The host declares volumes of exactly this shape.
     [Permutation] val GridX: int = 160
     [Permutation] val GridY: int = 90
     [Permutation] val GridZ: int = 64
 
-    /// Whether the sun's cascades are consulted per froxel — the difference between glow and shafts.
-    ///
-    /// ⚠ **The whole reason the volume exists.** Unshadowed, a froxel grid computes the same
-    /// in-scatter an analytic falloff already gives for a fraction of the cost, and the only thing it
-    /// buys is a height gradient `Fog.rvn` also has. A beam is the *absence* of light behind a
-    /// caster, so it cannot be derived from distance and altitude at all — something has to ask, per
-    /// point in the air, whether the sun reaches it.
-    ///
-    /// ⚠ Availability and not preference. The host turns this on when the frame actually published
-    /// cascades and an atlas, on `TerrainSceneRenderer.DetectMode`'s rule — a frame with no shadow
-    /// node has nothing to sample and no toggle can conjure it.
-    [Permutation] val Shadowed: bool = false
+    /// Whether the sun and the lamps are asked for their shadows.
+    [Permutation] val Shadowed: bool = true
 
-    /// Whether pass 0 blends its answer with the previous frame's, reprojected.
-    ///
-    /// ⚠ **What makes the composite's seat after TAA earned rather than convenient.** A screen-space
-    /// accumulator reprojects a *surface*; a froxel is not one, and it moves through the grid as the
-    /// camera turns rather than across the screen. So the volume does its own temporal work, in the
-    /// grid's own coordinates, using the previous frame's view-projection to find where a froxel's
-    /// world point sat in the last grid. Without this the seat is an assertion nothing backs and every
-    /// shadow edge crawls at the sampling rate of a 160×90×64 grid.
-    ///
-    /// ⚠ It is pass 0's alone. The march is a prefix sum over an already-averaged volume — running it
-    /// through the history as well would average a quantity that is itself an integral of averages,
-    /// and the extra lag buys nothing the first blend did not.
-    [Permutation] val Reproject: bool = false
+    /// The sun's shadow where it is had in pages, and the lamps'.
+    compose val directionalShadow: IDirectionalShadowSource = NoDirectionalShadows
+    compose val punctualShadow: IPunctualShadowSource = NoPunctualShadows
 
-    /// The volume this dispatch writes: the lit medium, then the marched result.
     [Format("rgba16f")] var target: RWTexture3D<float4>
 
-    /// The volume it reads: the medium, then the scattering. Sampled by both of these passes.
+    /// What is in the air, or what light it sends.
     var source: Texture3D
-
-    /// How the volumes are read. Point-equivalent at texel centres, which is where every read lands.
     var volumeSampler: Sampler
 
-    /// The camera's half-angle tangents, which turn a grid UV into a view ray.
-    ///
-    /// ⚠ Not derivable here. The projection matrix is not bound and inverting one to recover two
-    /// numbers the host already has is two derivations of one quantity — `ClusterGrid.UvOf` states
-    /// the same rule about the same pair.
-    var tanHalfFov: float2 = float2(1f, 1f)
-
-    /// Where the grid's first slice begins, in metres of view depth.
-    ///
-    /// ⚠ Not zero and not the camera's near plane by accident: `SliceDepth` is a ratio raised to a
-    /// power, so a near of zero makes every slice zero and a near of a millimetre spends a third of
-    /// the grid inside the camera.
-    var fogNear: float = 0.5f
-
-    /// Where its last slice ends. The volume covers nothing beyond this; the composite falls back.
-    var fogFar: float = 64f
-
-    /// Which way the light travels, and what it carries.
-    var sunDirection: float3 = float3(0f, -1f, 0f)
-    var sunColour: float3 = float3(1f, 0.9f, 0.7f)
-
-    /// Henyey–Greenstein anisotropy. Air's forward peak is what makes a sunbeam a sunbeam.
-    var phaseG: float = 0.7f
-
-    /// What arrives from the whole sky.
-    ///
-    /// ⚠ **Without it a valley with the sun behind the viewer is a hole in the world**, which is the
-    /// failure `WaterShading.AmbientInScatter` records at length and for the same reason: a phase
-    /// function is normalised over the sphere, so one directional light contributes almost nothing
-    /// outside its forward peak. Light arriving uniformly from everywhere is scattered uniformly
-    /// whatever `phaseG` is, because the phase integrates to one — so this term has no phase factor.
-    var ambientColour: float3 = float3(0.35f, 0.42f, 0.55f)
-
-    // --- The sun's shadow, as the scene pass already published it ------------------
-
-    /// View to world, for putting a froxel where the cascades were fitted.
-    ///
-    /// ⚠ The same matrix `VolumetricFogInject` was given, from the same host derivation. Two
-    /// inversions of one camera is a lighting pass shadowing froxels the injection put elsewhere.
-    var inverseView: mat4
-
-    /// The sun's cascades, tile folded in — `ShadowMapRenderer.Publish`'s matrices verbatim.
-    ///
-    /// ⚠ **Four, fixed, with the tail padded degenerate**, on `FrameLit.rvn`'s contract: a struct
-    /// function's array parameter cannot be sized by a permutation, and a zero matrix fails
-    /// `FrameShadow.Containing`'s `clip.w > 0` test, so a padded slot can never be selected.
-    var cascades: ShadowCascade[4]
-
-    /// The cascade atlas the frame's shadow node rendered.
-    var shadowMap: Texture2D
-
-    /// How it is read. Unfiltered and clamped — the compare in `Lighting.ShadowTap` is a compare,
-    /// and a filtered depth is the average of two casters, which is a depth nothing is at.
-    var shadowSampler: Sampler
-
-    /// The *atlas's* texel, not a tile's. The taps step in coordinates the tile transform made
-    /// atlas-wide, so a tile-sized texel would spread a 3×3 filter across four cascades.
-    var shadowTexelSize: float2 = float2(1f, 1f)
-
-    var shadowConstantBias: float = 0.008f
-    var shadowSlopeBias: float = 0.01f
-    var shadowFadeRange: float = 10f
-
-    // --- The frame's lamps, as the culling pass already binned them ----------------
-
-    /// Where the *cluster* grid begins and ends, in metres of view depth.
-    ///
-    /// ⚠ **The camera's planes and not `fogNear`/`fogFar`.** These two numbers index a grid this
-    /// shader does not own: the culler cut the frustum from the camera's near plane to its far one and
-    /// wrote its lists against that split. Handing it the fog's own range instead would look entirely
-    /// reasonable and would read slice 24's list for a froxel in slice 3 — every lamp in the wrong
-    /// place, and smoothly so.
-    var clusterNear: float = 0.1f
-    var clusterFar: float = 1000f
-
-    /// The frame's lights, and a bit for each of them and each cluster — see `FrameClusters`.
-    var lights: Buffer<PunctualLight>
-    var clusters: Buffer<uint>
-
-    /// How many words a cluster has.
-    var lightWords: int = 1
-
-    // --- The previous frame's volume, and where this one sat in it -----------------
-
-    /// The scattering volume as pass 0 left it last frame. Read through `volumeSampler`.
-    ///
-    /// ⚠ A separate binding from `source`, and never the same texture: this pass reads the medium and
-    /// writes the scattering, so the volume it is averaging against is the *other* half of a pair the
-    /// host alternates. Pointing both at one image is a dispatch reading what it is writing.
+    /// What the cells sent a frame ago.
     var history: Texture3D
 
-    /// World to clip, as the camera was last frame — `ViewConstants.PreviousViewProjection`.
-    ///
-    /// ⚠ Only `w` and `xy/w` are read from what this produces, and never `z`. `w` is the previous
-    /// *view depth* for any perspective projection, which is exactly what the grid's Z distribution is
-    /// cut by — so this reprojection is untouched by reverse-Z, by an infinite far plane, and by
-    /// whatever the projection's third row is doing. A version that linearised `ndc.z` instead would
-    /// need the previous frame's two planes as well and would be wrong the frame either changed.
+    var tanHalfFovOfGrid: float2 = float2(1f, 1f)
+    var fogNear: float = 0.5f
+    var fogFar: float = 64f
+    var inverseView: mat4
+    var phaseG: float = 0.7f
     var previousViewProjection: mat4
 
-    /// How much of the reprojected history survives. Zero is "no history", not "no reprojection".
-    ///
-    /// ⚠ The first frame after a resize or a cut passes zero, and the branch on it is load-bearing
-    /// rather than an optimisation: a freshly allocated volume holds whatever was in that memory, and
-    /// `lerp` against a NaN at a weight of zero is still a NaN.
+    /// How much of the last frame is kept; 0 without one.
     var historyBlend: float = 0f
-
-    /// Where inside its froxel this frame samples, in froxels. `VolumetricFogInject`'s own value.
-    ///
-    /// ⚠ **Pass 0 uses it and pass 1 does not**, which is not an oversight. The blend above averages
-    /// the offsets back out, so an offset sample is a finer grid paid for over several frames; the
-    /// march runs *after* that blend and nothing averages it, so a jittered ray scale there would be a
-    /// wobble in the finished picture rather than detail in it.
     var jitter: float3
+
+    // As `ClusteredShading` has them.
+    [PerFrame] var lightDirection: float3
+    [PerFrame] var lightColor: float3
+    [PerFrame] var lights: Buffer<PunctualLight>
+    [PerFrame] var clusters: Buffer<uint>
+    [PerFrame] var lightWords: int = 1
+    [PerFrame] var tanHalfFov: float2 = float2(1f, 0.5625f)
+    [PerFrame] var nearPlane: float = 0.1f
+    [PerFrame] var farPlane: float = 1000f
+    [PerFrame] var cascades: ShadowCascade[FrameShadow.Cascades]
+    [PerFrame] var shadowFadeRange: float = 10f
+    [PerFrame] var shadowMap: Texture2D
+    [PerFrame] var shadowSampler: Sampler
+    [PerFrame] var shadowTexelSize: float2 = float2(0.0009765625f, 0.0009765625f)
+    [PerFrame] var shadowConstantBias: float = 0.008f
+    [PerFrame] var shadowSlopeBias: float = 0.01f
+    [PerFrame] var ambientIntensity: float = 1f
+    [PerFrame] var environmentSh: ShCoefficients
 
     [ComputeShader(8, 8, 1)]
     func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
-        val x = int(id.x)
-        val y = int(id.y)
-
-        if (x >= GridX || y >= GridY) {
+        val cell = int3(int(id.x), int(id.y), int(id.z))
+        if (cell.x >= GridX || cell.y >= GridY || cell.z >= GridZ) {
             return
         }
 
         if (Pass == 1) {
-            Integrate(x, y)
+            Integrate(cell.x, cell.y)
             return
         }
 
-        val z = int(id.z)
-
-        if (z >= GridZ) {
-            return
-        }
-
-        Scatter(x, y, z)
+        Scatter(cell)
     }
 
-    /// The grid UV a froxel's sample sits at, with this variant's dimensions filled in.
-    func GridUv(x: int, y: int): float2 => FroxelGrid.Uv(x, y, GridX, GridY, jitter.xy)
+    func Grid(): int3 => int3(GridX, GridY, GridZ)
 
-    /// The same, at the exact centre — what the march wants and what `jitter`'s note explains.
-    func CentreUv(x: int, y: int): float2 => FroxelGrid.Uv(x, y, GridX, GridY, float2(0f, 0f))
-
-    /// The texel-centre UVW of a froxel, for a read of one of the volumes.
-    func VolumeUvw(x: int, y: int, z: int): float3 {
-        return float3(
-            (float(x) + 0.5f) / float(GridX),
-            (float(y) + 0.5f) / float(GridY),
-            (float(z) + 0.5f) / float(GridZ)
-        )
-    }
-
-    // --- Pass 0: what the medium does with the light --------------------------------
-
-    /// Writes the radiance scattered toward the camera from one froxel, and carries the extinction.
-    ///
-    /// A radiance *density* and not a path integral: the marching is `Integrate`'s, and doing it here
-    /// too would count the same slab twice.
-    func Scatter(x: int, y: int, z: int) {
-        val medium = source.SampleLevel(volumeSampler, VolumeUvw(x, y, z), 0f)
-        val scattering = medium.rgb
-        val extinction = medium.a
-
-        // ⚠ Derived once and handed on. `FroxelGrid.Centre`'s own note is about the injection and
-        // this pass agreeing; the same argument holds *within* this pass, where the cascade lookup,
-        // the cluster lookup and the reprojection must ask about one point rather than three.
-        val positionVS = FroxelGrid.Centre(x, y, z, GridX, GridY, GridZ, fogNear, fogFar, tanHalfFov, jitter)
+    func Scatter(cell: int3) {
+        val medium = source.SampleLevel(volumeSampler, FroxelGrid.Uvw(cell, Grid()), 0f)
+        val positionVS = FroxelGrid.Point(cell, Grid(), fogNear, fogFar, tanHalfFovOfGrid, jitter)
         val world = Math.TransformPoint(inverseView, positionVS)
 
-        // From the froxel toward the camera, which is the direction the scattered light leaves in.
-        val toCamera = -Math.SafeNormalize(FroxelGrid.Ray(GridUv(x, y), tanHalfFov))
-        val toSun = Math.SafeNormalize(-sunDirection)
+        // The way the camera looks. Light goes on forward where that is towards
+        // where it comes from.
+        val eye = Math.TransformPoint(inverseView, float3(0f, 0f, 0f))
+        val way = Math.SafeNormalize(world - eye)
+        val toSun = -Math.SafeNormalize(lightDirection)
 
-        // The angle between where the light came *from* and where it is going. `PhaseFunction.HenyeyGreenstein`
-        // takes it in exactly these terms.
-        val cosTheta = dot(toCamera, toSun)
+        var light = lightColor * PhaseFunction.HenyeyGreenstein(dot(way, toSun), phaseG) * SunVisibility(world, toSun, positionVS)
+        light += Lamps(world, positionVS, way)
+        light += Sky(way)
 
-        // ⚠ **On the direct term only.** The ambient is what arrives from the whole sky, and a
-        // froxel the sun cannot reach still sees most of it — multiplying both by one visibility
-        // makes every shadowed pocket of air black, which is the hole `ambientColour` exists to stop.
-        val direct = sunColour * PhaseFunction.HenyeyGreenstein(cosTheta, phaseG) * SunVisibility(world, positionVS)
-        val inscatter = scattering * (direct + Punctual(world, positionVS, toCamera) + ambientColour)
-
-        // ⚠ The in-scatter is averaged and the extinction is not. Extinction is what the medium *is*,
-        // and the injection wrote it for this froxel this frame from a closed form — averaging it with
-        // where the medium was last frame would smear a cellar's cleared air out into the valley over
-        // several frames, which is a volume boundary that lags behind the geometry making it.
-        target.Store(int3(x, y, z), float4(Reprojected(world, inscatter), extinction))
+        // As much as the format holds.
+        val now = float4(min(medium.rgb * light, float3(65000f)), medium.a)
+        target.Store(cell, Steadied(world, now))
     }
 
-    /// This frame's in-scatter blended with where the same world point sat in the last grid.
-    ///
-    /// ⚠ **Reprojected in the volume's coordinates, not the screen's.** A froxel's world point is
-    /// pushed through the previous view-projection and the answer is read back as a *grid* position —
-    /// tile from `xy/w`, slice from the grid's own logarithmic distribution applied to `w`. A screen
-    /// reprojection would find where the point's pixel was and know nothing about which slice it was
-    /// in, which is the axis a shaft's edge actually lives on.
-    ///
-    /// ⚠ **Falls back to the current frame rather than clamping**, at either end of the volume, off
-    /// the sides, and behind the camera. A froxel that has just entered the frustum has no history —
-    /// clamping to the volume's edge would drag the border's answer inward and leave a bright rim that
-    /// sweeps across the screen whenever the camera turns, which is worse than the crawl this is for.
-    func Reprojected(world: float3, inscatter: float3): float3 {
-        if (!Reproject || historyBlend <= 0f) {
-            return inscatter
-        }
-
-        val clip = previousViewProjection * float4(world, 1f)
-
-        // `w` is the previous view depth. Behind the camera it is not positive, and the divide below
-        // would then wrap the point round to the other side of the frame.
-        if (clip.w <= 0f) {
-            return inscatter
-        }
-
-        val depth = clip.w
-
-        if (depth < fogNear || depth > fogFar) {
-            return inscatter
-        }
-
-        // ⚠ No y flip, for `FroxelGrid.Uv`'s reason: this is the grid's own coordinate, and the ray
-        // the last frame's grid was built from used `ndc.y` with this sense.
-        val uv = (clip.xy / depth) * 0.5f + 0.5f
-
-        if (uv.x < 0f || uv.x > 1f || uv.y < 0f || uv.y > 1f) {
-            return inscatter
-        }
-
-        // `SliceOf` counts slices and the texel centres are at `(z + 0.5) / GridZ`, which is where
-        // `CentreDepth` put them — so the ratio *is* the w coordinate, with no half-texel correction.
-        // `Fog.rvn`'s composite reads the marched volume the same way.
-        val w = FroxelGrid.SliceOf(depth, GridZ, fogNear, fogFar) / float(GridZ)
-        val previous = history.SampleLevel(volumeSampler, float3(uv.x, uv.y, w), 0f)
-
-        return lerp(inscatter, previous.rgb, historyBlend)
+    /// The light of the sky that goes on this way: more is of what is ahead, by
+    /// as much as light goes on forward.
+    func Sky(way: float3): float3 {
+        var ahead = environmentSh.l1m1 * way.y
+        ahead += environmentSh.l10 * way.z
+        ahead += environmentSh.l11 * way.x
+        return max(environmentSh.l00 * 0.282095f + ahead * (0.488603f * phaseG), float3(0f)) * ambientIntensity
     }
 
-    /// Every clustered lamp that reaches a froxel, phase-weighted and unshadowed.
-    ///
-    /// `TerrainLit.Punctual`'s loop over a medium instead of a surface, which changes two lines and
-    /// nothing else. There is no `NdotL`, because a volume of air has no face to be oblique to — what
-    /// replaces the cosine is the phase function, which is what a medium's "which way does it send
-    /// light" actually is. And the BRDF is gone with it: a froxel's albedo is already in `scattering`,
-    /// which the caller multiplies this by.
-    ///
-    /// ⚠ **Unshadowed, and visibly so.** The punctual shadow atlas is a composed feature of the scene
-    /// pass and this shader composes nothing, so a lamp behind a wall lights the air on both sides of
-    /// it. `TerrainLit` records the same debt for the same reason; the sun, which is what a shaft is
-    /// made of, is the shadowed one.
-    func Punctual(world: float3, positionVS: float3, toCamera: float3): float3 {
+    /// The lamps that reach the cell.
+    func Lamps(world: float3, positionVS: float3, way: float3): float3 {
         var total = float3(0f, 0f, 0f)
-
-        val first = FrameClusters.Of(positionVS, tanHalfFov, clusterNear, clusterFar) * lightWords
-
+        val first = FrameClusters.Of(positionVS, tanHalfFov, nearPlane, farPlane) * lightWords
         for (word in 0 .. FrameClusters.MaxWords - 1) {
             if (word >= lightWords) {
                 break
             }
 
             var bits = clusters[first + word]
-
             for (turn in 0 .. 31) {
                 if (bits == 0u) {
                     break
                 }
 
-                // ⚠ `alpha` is 1 and `reflected` is where the scattered light goes, and neither is a
-                // stand-in. A shaped light finds a representative point along the ray a surface would
-                // reflect the viewer down; a froxel reflects nothing, and the only axis it privileges
-                // is the phase function's forward peak — which points the way the light continues,
-                // away from the camera. Fully rough is the honest roughness for a medium, and it is
-                // what makes `Resolve`'s lobe widening vanish.
-                val sample = Lighting.Resolve(lights[word * 32 + Math.FirstBit(bits)], world, 1f, -toCamera)
+                val light = lights[word * 32 + Math.FirstBit(bits)]
+                val sample = Lighting.Resolve(light, world, 1f, way)
+                var seen = 1f
+                if (Shadowed) {
+                    seen = punctualShadow.Visibility(light, world, sample.l, 1f)
+                }
 
-                total += sample.radiance * PhaseFunction.HenyeyGreenstein(dot(toCamera, sample.l), phaseG)
-
+                total += sample.radiance * (PhaseFunction.HenyeyGreenstein(dot(way, sample.l), phaseG) * seen)
                 bits = bits & (bits - 1u)
             }
         }
@@ -550,86 +217,64 @@ shader VolumetricFog {
         return total
     }
 
-    /// How much of the sun reaches a froxel: 1 in the open, 0 behind a caster.
-    ///
-    /// ⚠ **`NdotL` is 1, and that is the physics rather than a shortcut.** `FrameShadow.Term`'s two
-    /// normal-derived corrections both exist to fight self-shadowing on a *surface*: the slope bias
-    /// grows where a face is oblique to the light, and the normal offset walks the sample point off
-    /// the face it sits on. A froxel is a volume of air with no face to be oblique to and no surface
-    /// to lift off, so both must vanish — and at `NdotL == 1` they do, exactly and by their own
-    /// arithmetic (`sqrt(1 − 1) == 0` and `saturate(1 − 1) == 0`). What is left is the constant bias
-    /// scaled by the cascade's depth scale, which is the only one a medium wants. Passing a real
-    /// normal here would bias the air by a slope it does not have.
-    ///
-    /// Reverse-Z throughout: `Lighting.ShadowTap` holds the `depth >= stored` compare and the bias is
-    /// ADDED, because a larger depth is nearer the light.
-    ///
-    /// Everything else `Term` does is wanted unchanged — containment selection, the blend across the
-    /// last tenth of a cascade, and the fade to unshadowed at the shadow distance. A shaft that ended
-    /// in a hard line at a cascade seam is the artefact that rule was written for.
-    func SunVisibility(world: float3, positionVS: float3): float {
+    func SunVisibility(world: float3, toSun: float3, positionVS: float3): float {
         if (!Shadowed) {
             return 1f
         }
 
+        val paged = directionalShadow.Sample(world, toSun, 1f, length(positionVS))
+        if (paged.found > 0f) {
+            return paged.visibility
+        }
+
         return FrameShadow.Term(
-            shadowMap,
-            shadowSampler,
-            cascades,
-            world,
-            float3(0f, 1f, 0f),
-            1f,
-            FroxelGrid.DepthOf(positionVS),
-            shadowTexelSize,
-            shadowConstantBias,
-            shadowSlopeBias,
-            shadowFadeRange
+            shadowMap, shadowSampler, cascades, world, toSun, 1f, -positionVS.z,
+            shadowTexelSize, shadowConstantBias, shadowSlopeBias, shadowFadeRange
         )
     }
 
-    // --- Pass 1: the march ---------------------------------------------------
+    /// Joined with what was there a frame ago, which looked at other points of
+    /// the cells. What was not in view then has nothing to be joined with.
+    func Steadied(world: float3, now: float4): float4 {
+        if (historyBlend <= 0f) {
+            return now
+        }
 
-    /// Marches one column of froxels front to back, accumulating in-scatter and transmittance.
+        val clip = previousViewProjection * float4(world, 1f)
+        if (clip.w < fogNear || clip.w > fogFar) {
+            return now
+        }
+
+        val uv = Transform.NdcToUv(clip.xyz / clip.w)
+        if (uv.x < 0f || uv.x > 1f || uv.y < 0f || uv.y > 1f) {
+            return now
+        }
+
+        val slice = FroxelGrid.SliceOf(clip.w, GridZ, fogNear, fogFar) / float(GridZ)
+        return lerp(now, history.SampleLevel(volumeSampler, float3(uv.x, uv.y, slice), 0f), historyBlend)
+    }
+
+    /// Each slice gets what reaches the camera of all up to its far end.
     ///
-    /// Serial in `z` and one invocation per column, which is why this pass dispatches a flat grid: the
-    /// accumulation is a prefix sum along the ray, and every froxel's answer depends on every froxel
-    /// in front of it. A parallel scan would be correct and would cost more than the sixty-four steps
-    /// it replaced.
-    ///
-    /// ⚠ **The in-scatter is integrated over the slab rather than multiplied by its length.** For a
-    /// slab of constant extinction the integral of `S · exp(−σt · s)` from zero to `d` is
-    /// `S · (1 − exp(−σt · d)) / σt`, and the difference from `S · d` is the whole reason a dense fog
-    /// does not glow: past a few extinction lengths a thicker slab scatters no more light toward the
-    /// camera, because what it scatters in at the far end it absorbs again on the way out.
-    /// `WaterVolume.InScatter`'s remarks are the same observation for a lake.
+    /// The light of a slice is taken over it exactly, as it is lost on the way
+    /// through (Hillaire, "Physically Based and Unified Volumetric Rendering in
+    /// Frostbite"), so that thick fog in deep slices is not too bright.
     func Integrate(x: int, y: int) {
-        // How much further a metre along the ray is than a metre of view depth. `Ray`'s z is −1, so
-        // its length is exactly that ratio — and without it every froxel off the screen's centre
-        // integrates a slab shorter than the one the light crossed, which reads as fog that thins
-        // toward the corners.
-        val rayScale = length(FroxelGrid.Ray(CentreUv(x, y), tanHalfFov))
-
-        var accumulated = float3(0f, 0f, 0f)
-        var transmittance = 1f
-
+        val uv = (float2(float(x), float(y)) + 0.5f) / float2(float(GridX), float(GridY))
+        val slant = length(FroxelGrid.Ray(uv, tanHalfFovOfGrid))
+        var sent = float3(0f, 0f, 0f)
+        var through = 1f
         for (z in 0 .. GridZ - 1) {
-            val slab = source.SampleLevel(volumeSampler, VolumeUvw(x, y, z), 0f)
+            val slab = source.SampleLevel(volumeSampler, FroxelGrid.Uvw(int3(x, y, z), Grid()), 0f)
             val extinction = max(slab.a, 0f)
-
             val near = FroxelGrid.SliceDepth(z, GridZ, fogNear, fogFar)
             val far = FroxelGrid.SliceDepth(z + 1, GridZ, fogNear, fogFar)
-            val step = max(far - near, 0f) * rayScale
-
-            val stepTransmittance = exp(-extinction * step)
-
-            // The closed form above, with the `σt → 0` limit written out: an empty froxel's integral
-            // is `S · d`, and the quotient would be zero over zero.
-            val integral = extinction > Const.Epsilon ? (1f - stepTransmittance) / extinction : step
-
-            accumulated = accumulated + transmittance * slab.rgb * integral
-            transmittance = transmittance * stepTransmittance
-
-            target.Store(int3(x, y, z), float4(accumulated, transmittance))
+            val step = max(far - near, 0f) * slant
+            val passed = exp(-extinction * step)
+            val lit = extinction > Const.Epsilon ? (1f - passed) / extinction : step
+            sent += slab.rgb * (through * lit)
+            through *= passed
+            target.Store(int3(x, y, z), float4(sent, through))
         }
     }
 }

@@ -1,0 +1,126 @@
+module FogRendererTests
+
+import PostEffects
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestImage
+
+fn number(_ parameters: ParameterCollection, _ name: String) -> F32 => parameters.get(ParameterKey(name))
+
+fn vector(_ parameters: ParameterCollection, _ name: String) -> Vector3 => parameters.get(ParameterKey(name))
+
+// Fog of a scene with a sun, drawn into a texture that is there.
+struct Foggy {
+    let frame: ImageFrame
+    let lighting: SceneLighting = SceneLighting()
+    let node: FogRenderer
+
+    init(marched: MarchedFogAsset? = none, density: F32 = 0.02, hasOutput: Bool = true) throws {
+        frame = ImageFrame()
+        try frame.texture("Scene")
+        try frame.texture("Depth", .Depth32Float)
+        if hasOutput {
+            try frame.texture("Fogged")
+        }
+
+        lighting.lights.lights = [.directional(Vector3(0, -1, 0), colour: Vector3(1, 0.5, 0.25), intensity: 1000)]
+        let asset = FogAsset(source: "Scene", depth: "Depth", output: "Fogged", view: "Camera", density: density, albedo: Vector3(0.5, 1, 1), marched: marched)
+        node = FogRenderer(frame.resources, asset, frame.post, frame.view)
+    }
+
+    fn draw() throws {
+        try frame.draw(SceneRendererSequence([frame.lit(lighting), node]))
+    }
+}
+
+@test
+fn theFogIsLitByTheScenesSun() throws {
+    let foggy = try Foggy()
+    try foggy.draw()
+    let parameters = foggy.node.pass.parameters
+    expect(foggy.node.degraded == none && !foggy.node.isClear && foggy.frame.passes == ["Fog"])
+    expect(vector(parameters, "Fog.sunDirection") == Vector3(0, -1, 0) && vector(parameters, "Fog.sunColour") == Vector3(500, 500, 250))
+    // There is no sky.
+    expect(vector(parameters, "Fog.fogColour") == .zero)
+    foggy.node.asset.colour = Vector3(1, 2, 3)
+    try foggy.draw()
+    expect(vector(parameters, "Fog.fogColour") == Vector3(1, 2, 3))
+    foggy.frame.view.camera = none
+    expectThrows(FrameError.self) { try foggy.draw() }
+}
+
+@test
+fn clearAirIsNotDrawn() throws {
+    let foggy = try Foggy(marched: MarchedFogAsset(columns: 16, rows: 9, slices: 8), density: 0, hasOutput: false)
+    try foggy.frame.texture("Screen")
+    let last = SharpenRenderer(foggy.frame.resources, SharpenAsset(source: "Fogged", output: "Screen"))
+    let whole = SceneRendererSequence([foggy.frame.lit(foggy.lighting), foggy.node, last])
+    try foggy.frame.draw(whole)
+    expect(foggy.node.isClear && foggy.node.volume == none && foggy.frame.passes == ["Sharpen"])
+    // Mist that is near alone.
+    foggy.frame.post.overlay.add(changed { $0.volumetricDensity = 0.1 })
+    try foggy.frame.draw(whole)
+    expect(!foggy.node.isClear && number(foggy.node.pass.parameters, "Fog.density") == 0 && foggy.node.volume?.density == 0.1 && foggy.frame.passes == ["Fog", "Sharpen"])
+}
+
+@test
+fn aVolumeOfTheWorldChangesTheFog() throws {
+    let foggy = try Foggy()
+    foggy.frame.post.overlay.add(changed { $0.fogDensity = 0.1 }, weight: 0.5)
+    foggy.frame.post.overlay.add(changed { $0.fogHeightFalloff = false })
+    foggy.frame.post.overlay.add(changed { $0.fogSunScattering = false })
+    foggy.frame.post.overlay.add(changed { $0.volumetricPhaseG = 0.2 })
+    try foggy.draw()
+    let parameters = foggy.node.pass.parameters
+    expectClose(number(parameters, "Fog.density"), 0.06, within: 0.00001)
+    expectClose(number(parameters, "Fog.sunAnisotropy"), 0.2, within: 0.00001)
+    expect(!parameters.get(PermutationKey("Fog.HeightFalloff", default: true)) && !parameters.get(PermutationKey("Fog.SunScattering", default: true)))
+}
+
+@test
+fn theAirIsMarchedByItsCells() throws {
+    let foggy = try Foggy(marched: MarchedFogAsset(columns: 20, rows: 9, slices: 12))
+    try foggy.draw()
+    let volume = foggy.node.volume!
+    expect(foggy.node.degraded == none && !volume.steps.contains(where: { $0.degraded != none }), "\(foggy.node.degraded ?? "")")
+    // The clusters are the first.
+    let groups = foggy.frame.dispatches[1...]
+    expect(groups.map { $0.0 } == [3, 3, 3] && groups.map { $0.1 } == [2, 2, 2] && groups.map { $0.2 } == [12, 12, 1], "\(foggy.frame.dispatches)")
+    // The rest of the fog has the numbers of the cells.
+    let parameters = foggy.node.pass.parameters
+    expect(number(parameters, "Fog.MarchedFog.volumeSlices") == 12 && number(parameters, "Fog.MarchedFog.volumeFar") == 64)
+    let light = volume.steps[1].parameters
+    expect(volume.hasHistory && number(light, "VolumetricFog.historyBlend") == 0)
+    let first = vector(light, "VolumetricFog.jitter")
+    try foggy.draw()
+    expectClose(number(light, "VolumetricFog.historyBlend"), 0.9, within: 0.0001)
+    expect(vector(light, "VolumetricFog.jitter") != first && vector(volume.steps[0].parameters, "VolumetricFogInject.jitter") == vector(light, "VolumetricFog.jitter"))
+    foggy.node.reset()
+    expect(!volume.hasHistory)
+    try foggy.draw()
+    foggy.frame.post.isCut = true
+    try foggy.draw()
+    expect(number(light, "VolumetricFog.historyBlend") == 0)
+}
+
+@test
+fn withNoLightTheAirIsNotMarched() throws {
+    let foggy = try Foggy(marched: MarchedFogAsset())
+    try foggy.frame.draw(foggy.node)
+    expect(foggy.node.degraded?.contains("lights/Clusters") == true && foggy.frame.passes == ["Fog"] && foggy.frame.dispatches.isEmpty)
+}
+
+@test
+fn aCellIsLookedAtAllOver() {
+    let points = (0..<32).map { VolumetricFogRenderer.jitter($0) }
+    var sum = Vector3.zero
+    for point in points {
+        expect(point.x.abs() <= 0.5 && point.y.abs() <= 0.5 && point.z.abs() <= 0.5)
+        sum += point
+    }
+
+    expect((sum / 32).length < 0.06 && points[0] != points[1])
+}

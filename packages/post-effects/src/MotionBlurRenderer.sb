@@ -1,0 +1,117 @@
+module PostEffects
+
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+
+/// Smears what moves (`MotionBlurAsset`): finds the longest motion of each tile
+/// of the image, that of it and those about it, and looks along that.
+public final class MotionBlurRenderer: SceneRenderer {
+    let post: PostProcessing
+
+    public var asset: MotionBlurAsset
+
+    public let view: RenderView
+
+    /// What finds the motion of the tiles, that near them, and the image.
+    public let passes: FullScreenRenderer[]
+
+    /// How much of the time between frames the shutter was open in the last one;
+    /// 0 where nothing was smeared.
+    public private(set) var shutter: F32 = 0
+
+    public init(_ resources: RenderResources, _ asset: MotionBlurAsset, _ post: PostProcessing, _ view: RenderView) {
+        self.asset = asset
+        self.post = post
+        self.view = view
+        passes = (0..<3).map { mode in
+            let pass = FullScreenRenderer(resources, "MotionBlur")
+            pass.permutationKeys = [MotionBlurKeys.mode.any, MotionBlurKeys.samples.any]
+            pass.parameters.set(MotionBlurKeys.mode, I32(mode))
+            return pass
+        }
+
+        super.init()
+    }
+
+    override fn unnamed() -> String => "MotionBlur"
+
+    var tiles: String => "\(description()).Tiles"
+    var nearby: String => "\(description()).Nearby"
+
+    // Where a shutter is open longer than a frame lasts, the frame is all there
+    // is to smear.
+    fn open(_ lens: RenderLens?) -> F32 {
+        if post.isCut || post.deltaTime <= 0 {
+            return 0
+        }
+
+        return (lens.map { $0.shutterTime / post.deltaTime } ?? asset.shutterFraction).max(other: 0).min(other: 1)
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        let size = try frame.textureSize(asset.source, for: self)
+        let most = asset.maximumLength * (size.y as F32) / 1080
+        shutter = most < 1 ? 0 : open(view.camera?.lens)
+        if shutter == 0 {
+            if try frame.passOn(asset.source, as: asset.output, for: self) {
+                return
+            }
+        }
+
+        try frame.makeOutput(asset.output, like: asset.source, for: self)
+        // Nothing is smeared further than to the next tile.
+        let tile = I32((most / 2).ceiling()).max(other: 1).min(other: 64)
+        let count = Int2((size.x + tile - 1) / tile, (size.y + tile - 1) / tile)
+        for name in [tiles, nearby] {
+            try frame.make(name, count, .Rg16Float, for: self)
+        }
+
+        bind()
+        for pass in passes {
+            pass.parameters.set(MotionBlurKeys.samples, I32(asset.samples.max(other: 1).min(other: 32)))
+            pass.parameters.set(MotionBlurKeys.texelSize, texel(size))
+            pass.parameters.set(MotionBlurKeys.tileTexelSize, texel(count))
+            pass.parameters.set(MotionBlurKeys.tileSize, tile)
+            pass.parameters.set(MotionBlurKeys.shutter, shutter)
+            pass.parameters.set(MotionBlurKeys.maximumLength, most)
+            pass.parameters.set(MotionBlurKeys.jitterMotion, view.jitterMotion)
+            pass.parameters.set(MotionBlurKeys.reprojection, view.reprojection)
+            try pass.build(compositor, frame)
+            degraded = degraded ?? pass.degraded
+        }
+    }
+
+    // By the node's name, which it has by now.
+    fn bind() {
+        if !passes[0].reads.isEmpty {
+            return
+        }
+
+        for (index, name) in ["Tiles", "Nearby", "Image"].enumerated() {
+            let pass = passes[index]
+            pass.name = "\(description()).\(name)"
+            pass.colourTargets = [index == 0 ? tiles : index == 1 ? nearby : asset.output]
+            pass.read("source", asset.source)
+            pass.read("motionVectors", asset.motion)
+            pass.read("depthBuffer", asset.depth)
+            // The first has no tiles to read, and every variant has the binding.
+            pass.read("tiles", index == 0 ? asset.motion : index == 1 ? tiles : nearby)
+            pass.sample("sourceSampler")
+            pass.sample("pointSampler", .pointClamp)
+        }
+    }
+}
+
+enum MotionBlurKeys {
+    static let mode: PermutationKey<I32> = PermutationKey("MotionBlur.Mode", default: 2)
+    static let samples: PermutationKey<I32> = PermutationKey("MotionBlur.Samples", default: 8)
+    static let texelSize: ParameterKey<Vector2> = ParameterKey("MotionBlur.texelSize")
+    static let tileTexelSize: ParameterKey<Vector2> = ParameterKey("MotionBlur.tileTexelSize")
+    static let tileSize: ParameterKey<I32> = ParameterKey("MotionBlur.tileSize")
+    static let shutter: ParameterKey<F32> = ParameterKey("MotionBlur.shutterFraction")
+    static let maximumLength: ParameterKey<F32> = ParameterKey("MotionBlur.maxLength")
+    static let jitterMotion: ParameterKey<Vector2> = ParameterKey("MotionBlur.jitterMotion")
+    static let reprojection: ParameterKey<Matrix4x4> = ParameterKey("MotionBlur.reprojection")
+}
