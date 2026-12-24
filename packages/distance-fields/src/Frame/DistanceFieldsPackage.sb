@@ -1,0 +1,107 @@
+module DistanceFields.Frame
+
+import DistanceFields
+import Rendering
+import Rendering.Lights
+
+/// Adds a distance field about the camera and the probes that rays through it
+/// fill: their nodes for a document, what fills the slots `distanceField` and
+/// `irradiance` of the shaders, and their part of the standard frame, by the
+/// section `distance-fields` (`DistanceFieldQuality`).
+///
+/// It is listed after `LightsPackage`, and has the same lighting.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Rendering
+/// import Rendering.Lights
+///
+/// fn renderer(_ device: any GraphicsDevice, _ lighting: SceneLighting, _ scene: DistanceFieldScene) throws(FrameError) -> RenderSetup {
+///     return try RenderSetup(device, [LightsPackage(lighting), DistanceFieldsPackage(scene, lighting)])
+/// }
+/// ```
+public struct DistanceFieldsPackage: RenderPackage {
+    static const kind = "distance-fields"
+
+    /// What stands in the world, and the probes in it.
+    public let scene: DistanceFieldScene
+
+    public let lighting: SceneLighting
+
+    public init(_ scene: DistanceFieldScene, _ lighting: SceneLighting) {
+        self.scene = scene
+        self.lighting = lighting
+    }
+
+    public var name: String => DistanceFieldsPackage.kind
+
+    public fn register(in setup: RenderSetup) throws(FrameError) {
+        let (scene, lighting) = (scene, lighting)
+        let made = LastField()
+        try setup.compose("distanceField", "GlobalDistanceField")
+        try setup.compose("irradiance", "IrradianceFieldProbes")
+        try setup.node("Field", GlobalDistanceFieldAsset.self) { asset, context in
+            if asset.resolution < 0 || asset.resolution == 1 || asset.resolution > 256 || asset.finestExtent <= 0 {
+                throw .BadNode(node: context.asset.name, kind: context.asset.kind, reason: "\(asset.resolution) samples in \(asset.finestExtent) m are no level: it has 2 to 256, or 0 for no field")
+            }
+
+            // One without any still says so, in as little as there can be.
+            let isOn = asset.resolution > 0
+            let field = GlobalDistanceField(resolution: isOn ? asset.resolution : 2, finestExtent: asset.finestExtent, levelCount: GlobalDistanceFieldTexture.levelCount)
+            let texture = GlobalDistanceFieldTexture(context.resources, field)
+            let node = GlobalDistanceFieldRenderer(texture, isOn ? scene : DistanceFieldScene(), try context.view(asset.view))
+            node.slicesPerFrame = asset.slicesPerFrame
+            made.field = isOn ? field : none
+            return node
+        }
+
+        try setup.node("Probes", IrradianceFieldAsset.self) { asset, context in
+            if asset.rayCount < 1 || asset.maxDistance <= 0 || asset.hysteresis < 0 || asset.hysteresis > 1 {
+                throw .BadNode(node: context.asset.name, kind: context.asset.kind, reason: "a probe cannot look along \(asset.rayCount) rays of \(asset.maxDistance) m and keep \(asset.hysteresis) of itself")
+            }
+
+            let node = IrradianceFieldRenderer(context.resources, scene, lighting)
+            node.distances = made.field
+            // Without a field all rays would reach the sky.
+            node.bricksPerFrame = made.field == none ? 0 : asset.bricksPerFrame
+            node.rayCount = asset.rayCount
+            node.hysteresis = asset.hysteresis
+            node.maxDistance = asset.maxDistance
+            return node
+        }
+
+        try setup.node("Occlusion", DistanceFieldAoAsset.self) { asset, context in DistanceFieldAoRenderer(context.resources, asset, try context.view(asset.view), lighting) }
+        try setup.node("IndirectDiffuse", IndirectDiffuseAsset.self) { asset, context in IndirectDiffuseRenderer(context.resources, asset, try context.view(asset.view)) }
+        setup.part(at: .Shadows) { frame in try DistanceFieldsPackage.addFields(to: frame) }
+        setup.part(at: .Lighting) { frame in try DistanceFieldsPackage.addLighting(to: frame) }
+    }
+
+    static fn addFields(to frame: StandardFrame) throws(FrameError) {
+        let quality = try frame.settings { DistanceFieldQuality.of($0) }
+        try frame.add("DistanceField", "\(kind)/Field", GlobalDistanceFieldAsset(
+            view: frame.view, resolution: quality.resolution, finestExtent: quality.finestExtent, slicesPerFrame: quality.slicesPerFrame))
+        try frame.add("Probes", "\(kind)/Probes", IrradianceFieldAsset(bricksPerFrame: quality.bricksPerFrame, rayCount: quality.rayCount))
+    }
+
+    static fn addLighting(to frame: StandardFrame) throws(FrameError) {
+        let quality = try frame.settings { DistanceFieldQuality.of($0) }
+        if quality.occlusion && quality.resolution > 0 {
+            frame.declare(RenderResourceAsset(name: "SceneEnclosure", format: Spelled(.Rgba8UNorm), scale: frame.renderScale * quality.occlusionScale))
+            try frame.add("Enclosure", "\(kind)/Occlusion", DistanceFieldAoAsset(
+                depth: frame.needs(.Depth), normals: frame.needs(.Normals), output: "SceneEnclosure", view: frame.view, samples: quality.occlusionSamples))
+            try frame.light(.Occlusion, "SceneEnclosure")
+        }
+
+        if quality.irradiance {
+            frame.declare(RenderResourceAsset(name: "SceneIndirect", format: Spelled(.Rgba16Float), scale: frame.renderScale))
+            try frame.add("Indirect", "\(kind)/IndirectDiffuse", IndirectDiffuseAsset(
+                depth: frame.needs(.Depth), normals: frame.needs(.Normals), output: "SceneIndirect", view: frame.view))
+            try frame.light(.Irradiance, "SceneIndirect")
+        }
+    }
+}
+
+// The field of the document that is being made, for the node of the probes.
+final class LastField {
+    weak var field: GlobalDistanceField? = none
+}

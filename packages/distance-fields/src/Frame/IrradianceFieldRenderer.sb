@@ -1,0 +1,129 @@
+module DistanceFields.Frame
+
+import DistanceFields
+import DistanceFields.Irradiance
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Textures.Environment
+
+/// Has the shaders after it read the probes of a scene, and fills some of them
+/// each frame.
+///
+/// It goes after `GlobalDistanceFieldRenderer`, whose field the rays go through.
+/// A scene without probes has the shaders find none, which is no light of
+/// theirs.
+public final class IrradianceFieldRenderer: SceneRenderer {
+    let resources: RenderResources
+
+    public let scene: DistanceFieldScene
+
+    public let lighting: SceneLighting
+
+    /// The field the rays go through; probes that are not all in it are left as
+    /// they are. None for all.
+    public var distances: GlobalDistanceField? = none
+
+    /// How many bricks a frame fills, besides those that are new; 0 for none at
+    /// all.
+    public var bricksPerFrame: Int = 8
+
+    public var rayCount: Int = 64
+
+    /// How much of what a probe had it keeps.
+    public var hysteresis: F32 = 0.9
+
+    /// How far a ray goes, in metres.
+    public var maxDistance: F32 = 100
+
+    /// How many bricks the last frame filled.
+    public private(set) var filledCount: Int = 0
+
+    /// The probes as they are on the device; none until there was a frame.
+    public private(set) var texture: IrradianceFieldTexture? = none
+
+    var fill: IrradianceFieldFill? = none
+
+    // The field of a scene that has none.
+    let nothing: IrradianceField = IrradianceField(bounds: BoundingBox(.zero, .one), cells: .one)
+
+    // What the bricks are small about.
+    var version: Int = -1
+
+    public init(_ resources: RenderResources, _ scene: DistanceFieldScene, _ lighting: SceneLighting) {
+        self.resources = resources
+        self.scene = scene
+        self.lighting = lighting
+        super.init("The probes")
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        filledCount = 0
+        let isFilling = scene.irradiance != none && !scene.isBaked && bricksPerFrame > 0
+        let byDevice = isFilling && resources.device.features.hasCompute
+        if isFilling && !byDevice {
+            degraded = "the device runs no compute, so that no probe is filled"
+        }
+
+        refine()
+        // What a shader reads is bound whole, so that there is a field also
+        // where there is none.
+        let field = scene.irradiance ?? nothing
+        if texture == none || texture!.field !== field || texture!.isFilledByDevice != byDevice {
+            let made = IrradianceFieldTexture(resources, field, isFilledByDevice: byDevice)
+            texture = made
+            fill = byDevice ? IrradianceFieldFill(made) : none
+        }
+
+        let texture = texture!
+        do {
+            try texture.publish()
+        } catch {
+            throw .Device(node: description(), reason: error.message)
+        }
+
+        if fill == none && !texture.isOutdated {
+            return
+        }
+
+        let composition = compositor.system.composition
+        try frame.addPass(for: self, { pass in
+            pass.kind = fill == none ? .Transfer : .Compute
+            // The textures are none of the graph's.
+            pass.sideEffect()
+        }, { graph in
+            if texture.isOutdated {
+                try texture.upload(graph.commandList)
+            }
+
+            guard let fill = self.fill else {
+                return
+            }
+
+            let box = self.distances.map { $0.bounds(of: $0.levelCount - 1) }
+            let filled = try fill.record(graph.commandList, atMost: self.bricksPerFrame, self.settings(), sky: self.sky(), within: box, composition: composition)
+            self.filledCount = filled ?? 0
+            if filled == none {
+                self.degraded = "no probe is filled until the shaders for it are there, and the field that rays go through"
+            }
+        })
+    }
+
+    fn refine() {
+        guard let field = scene.irradiance, let refinement = scene.refinement, version != scene.version else {
+            return
+        }
+
+        version = scene.version
+        refinement.apply(to: field, about: scene.instances.map { $0.bounds })
+    }
+
+    fn settings() -> IrradianceFillSettings {
+        let sun = lighting.lights.sun
+        return IrradianceFillSettings(rayCount: rayCount, maxDistance: maxDistance, hysteresis: hysteresis, sunDirection: sun.map { $0.direction * -1 })
+    }
+
+    // The same as a surface has that no probe is near of.
+    fn sky() -> SphericalHarmonicsL2 => lighting.environment.map { $0.irradiance * $0.intensity } ?? SphericalHarmonicsL2()
+}

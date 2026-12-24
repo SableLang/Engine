@@ -1,0 +1,171 @@
+module DistanceFields.Frame
+
+import DistanceFields.Irradiance
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+
+/// An `IrradianceField` on the device: its probes in four volumes, and one that
+/// says which brick each cell is in, all of which the shader
+/// `IrradianceFieldProbes` reads.
+///
+/// ```sable
+/// import DistanceFields.Irradiance
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Sable.Math.Geometry
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let field = IrradianceField(bounds: BoundingBox(Vector3.zero, Vector3.one), cells: .one)
+/// let texture = IrradianceFieldTexture(RenderResources(device, EffectSystem(EffectLoader(device))), field, isFilledByDevice: false)
+/// assert(texture.isOutdated)
+/// ```
+public final class IrradianceFieldTexture {
+    // As the shaders write them and read them while they do.
+    static let writing: ResourceState = [.ShaderRead, .ShaderWrite]
+
+    // By half floats, which count to it without a gap.
+    static const most: I32 = 2048
+
+    public let resources: RenderResources
+
+    public let field: IrradianceField
+
+    /// Whether its probes are the device's. Those of `field` are then sent to
+    /// begin with, if it was given any, and after that only where its bricks
+    /// are.
+    public let isFilledByDevice: Bool
+
+    var pool: VolumeTexture[] = []
+    var indirection: VolumeTexture? = none
+
+    // Whether the device began with the probes of the host.
+    var isSeeded: Bool = false
+
+    // Which of the field the device has.
+    var version: Int = -1
+    var revision: Int = -1
+
+    public init(_ resources: RenderResources, _ field: IrradianceField, isFilledByDevice: Bool) {
+        let size = field.pool.resolution
+        precondition(size.x <= IrradianceFieldTexture.most && size.y <= IrradianceFieldTexture.most && size.z <= IrradianceFieldTexture.most, "a pool of \(size.debugDescription()) texels is more than \(IrradianceFieldTexture.most) along an axis")
+        self.resources = resources
+        self.field = field
+        self.isFilledByDevice = isFilledByDevice
+    }
+
+    /// Whether the field has something the device does not.
+    public var isOutdated: Bool => version != self.field.version || (!isFilledByDevice && revision != self.field.revision)
+
+    /// The texture of where the bricks are, and the four of the probes. None
+    /// until there was an `upload`.
+    public var textures: TextureHandle[] {
+        get {
+            var all = pool.map { $0.texture }
+            if let indirection {
+                all.insert(indirection.texture, at: 0)
+            }
+
+            return all
+        }
+    }
+
+    /// Sends what is another than the device has.
+    public fn upload(_ commands: any CommandList) throws(GraphicsError) {
+        try reserve()
+        if isFilledByDevice && (version >= 0 || field.revision == 0) {
+            for one in pool where one.state == .Undefined {
+                one.turn(commands, .ShaderRead)
+            }
+        } else if version != field.version || revision != field.revision {
+            let texels = field.pool.texels
+            for (channel, one) in pool.enumerated() {
+                var numbers: U16[] = []
+                numbers.reserveCapacity(texels.count * 4)
+                for probe in texels {
+                    for number in IrradianceFieldTexture.texel(probe, channel) {
+                        numbers.append((number as F16).bits)
+                    }
+                }
+
+                try one.send(commands, numbers)
+            }
+        }
+
+        isSeeded = isSeeded || (version < 0 && field.revision > 0)
+        if version != field.version {
+            let size = field.indirection.resolution
+            var numbers: U16[] = []
+            numbers.reserveCapacity(field.indirection.count * 4)
+            for z in 0..<Int(size.z) {
+                for y in 0..<Int(size.y) {
+                    for x in 0..<Int(size.x) {
+                        let brick = field.indirection[Int3(I32(x), I32(y), I32(z))]
+                        let origin = brick.map { field.pool.origin(of: $0.slot) } ?? .zero
+                        for number in [origin.x, origin.y, origin.z, I32(brick?.size ?? 0)] {
+                            numbers.append((number as F16).bits)
+                        }
+                    }
+                }
+            }
+
+            try indirection!.send(commands, numbers)
+        }
+
+        version = field.version
+        revision = field.revision
+    }
+
+    // What one of the four volumes has of a probe: what comes from everywhere,
+    // and then for each colour its three slopes.
+    static fn texel(_ probe: IrradianceProbe, _ channel: Int) -> F32[4] {
+        let light = probe.radiance.coefficients
+        return match channel {
+            case 0  => [light[0].x, light[0].y, light[0].z, probe.validity]
+            case 1  => [light[1].x, light[2].x, light[3].x, probe.sunShadow]
+            case 2  => [light[1].y, light[2].y, light[3].y, 0]
+            default => [light[1].z, light[2].z, light[3].z, 0]
+        }
+    }
+
+    fn turnPool(_ commands: any CommandList, _ next: ResourceState) {
+        for one in pool {
+            one.turn(commands, next)
+        }
+    }
+
+    // Tells the shaders of the field, which `upload` is to send before they read
+    // it.
+    fn publish() throws(GraphicsError) {
+        try reserve()
+        let scene = resources.scene
+        let samplers = resources.samplers
+        scene.resources.set(FieldKeys.pointSampler, try samplers.getOrCreate(.pointClamp))
+        scene.resources.set(FieldKeys.probeSampler, try samplers.getOrCreate(.linearClamp))
+        scene.resources.set(FieldKeys.indirection, indirection!.view)
+        for (index, one) in pool.enumerated() {
+            scene.resources.set(FieldKeys.pool[index], one.view)
+        }
+
+        let (cells, texels) = (field.indirection.resolution, field.pool.resolution)
+        scene.parameters.set(FieldKeys.minimum, field.bounds.minimum)
+        scene.parameters.set(FieldKeys.maximum, field.bounds.maximum)
+        scene.parameters.set(FieldKeys.inverseCellSize, Vector3.one / field.indirection.cellSize)
+        scene.parameters.set(FieldKeys.resolution, Vector3(F32(cells.x), F32(cells.y), F32(cells.z)))
+        scene.parameters.set(FieldKeys.inversePoolSize, Vector3.one / Vector3(F32(texels.x), F32(texels.y), F32(texels.z)))
+        scene.parameters.set(FieldKeys.normalBias, field.normalBias)
+        scene.parameters.set(FieldKeys.viewBias, field.viewBias)
+    }
+
+    fn reserve() throws(GraphicsError) {
+        while pool.count < 4 {
+            pool.append(try VolumeTexture(resources.device, .Rgba16Float, field.pool.resolution, "IrradianceField.\(pool.count)", isWritten: isFilledByDevice))
+        }
+
+        if indirection == none {
+            indirection = try VolumeTexture(resources.device, .Rgba16Float, field.indirection.resolution, "IrradianceField.Indirection")
+        }
+    }
+}

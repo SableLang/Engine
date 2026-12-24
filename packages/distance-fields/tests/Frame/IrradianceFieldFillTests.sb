@@ -1,0 +1,233 @@
+module IrradianceFieldFillTests
+
+import DistanceFields
+import DistanceFields.Frame
+import DistanceFields.Irradiance
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFields
+import TestFrame
+import TestProbes
+import Textures.Environment
+
+// The light of the sky, as the shader has it.
+struct HarmonicSky: RadianceSource {
+    let light: SphericalHarmonicsL2
+
+    fn sky(_ direction: Vector3) -> Vector3 {
+        let basis = SphericalHarmonicsL2.basis(direction)
+        return (0..<9).reduce(Vector3.zero) { $0 + light.coefficients[$1] * basis[$1] }.max(.zero)
+    }
+
+    fn surface(_ position: Vector3, normal: Vector3, direction: Vector3) -> Vector3 => .zero
+}
+
+fn sky() -> SphericalHarmonicsL2 {
+    var light = SphericalHarmonicsL2()
+    light.coefficients[0] = Vector3(4, 5, 6)
+    light.coefficients[1] = Vector3(1, 0.5, 2)
+    light.coefficients[6] = Vector3(0.4, 0.8, 0.2)
+    light.coefficients[8] = Vector3(0.7, 0.1, 0.3)
+    return light
+}
+
+// A ball over a floor, which goes out of what the probes are in.
+fn ground() -> GlobalDistanceField {
+    let field = GlobalDistanceField(resolution: 48, finestExtent: 5)
+    field.update(about: .zero, [
+        DistanceFieldInstance(bakedBall(), position: Vector3(0.3, 1, 0)), DistanceFieldInstance(bakedBox(Vector3(6, 1.5, 6)), position: Vector3(0, -2.5, 0)),
+    ])
+    return field
+}
+
+fn bricks() -> IrradianceField {
+    let field = IrradianceField(bounds: cube(-3, 3), cells: Int3(4, 4, 4))
+    field.allocate(size: 2)
+    field.refine(about: cube(-1, -0.5))
+    return field
+}
+
+let composition = ShaderComposition([NamedValue("distanceField", "GlobalDistanceField")])
+
+fn index(_ field: IrradianceField, _ brick: IrradianceBrick, _ x: Int, _ y: Int, _ z: Int) -> Int {
+    let at = field.pool.origin(of: brick.slot) + Int3(I32(x), I32(y), I32(z))
+    let size = field.pool.resolution
+    return Int(at.x + size.x * (at.y + size.y * at.z))
+}
+
+// Has the shaders find the field, and what fills the probes.
+fn begin(_ frame: TestFrame, _ distances: GlobalDistanceField, _ field: IrradianceField) throws -> IrradianceFieldFill {
+    let node = GlobalDistanceFieldRenderer(GlobalDistanceFieldTexture(frame.resources, distances), DistanceFieldScene(), frame.view)
+    distances.update(about: frame.view.position, [])
+    try frame.draw([node])
+    return IrradianceFieldFill(IrradianceFieldTexture(frame.resources, field, isFilledByDevice: true))
+}
+
+fn far(_ a: IrradianceProbe, _ b: IrradianceProbe) -> F32 {
+    let light = (0..<4).map { a.radiance.coefficients[$0].distance(to: b.radiance.coefficients[$0]) }.max()!
+    return light.max(other: (a.validity - b.validity).abs()).max(other: (a.sunShadow - b.sunShadow).abs())
+}
+
+@test
+fn theNewAreFirstAndTheOthersInTurn() throws {
+    let frame = TestFrame()
+    let field = bricks()
+    let fill = try begin(frame, GlobalDistanceField(resolution: 9), field)
+    let texture = fill.texture
+    fn record(_ most: Int, within: BoundingBox? = none) throws -> Int? {
+        var found: Int? = none
+        try frame.submit { commands in
+            try texture.upload(commands)
+            found = try fill.record(commands, atMost: most, IrradianceFillSettings(), sky: sky(), within: within, composition: composition)
+        }
+
+        return found
+    }
+
+    // Seven of two cells and eight of one: four times what is asked for.
+    expect(field.bricks.count == 15 && try record(2) == 8)
+    // The rest is emptied in the same dispatch; then two to dilate, and three
+    // for the edges of each size.
+    let groups = (frame.device as! NullDevice).recorder!.ofKind(.Dispatch).map { $0.c }
+    expect(groups.count == 9 && groups[0] == 15 && groups[1] == groups[2] && groups[3] == 7 && groups[8] == 8, "\(groups)")
+    expect(try record(2) == 7 && try record(2) == 2 && fill.filledCount == 17)
+    expect(try record(2, within: cube(-100, -50)) == 0 && frame.count(.Dispatch) == 0)
+}
+
+@test
+fn nothingIsFilledWithoutTheShaders() throws {
+    let frame = TestFrame(hasShaders: false)
+    let fill = IrradianceFieldFill(IrradianceFieldTexture(frame.resources, bricks(), isFilledByDevice: true))
+    try frame.submit { commands in
+        try fill.texture.upload(commands)
+        expect(try fill.record(commands, atMost: 4, IrradianceFillSettings(), sky: sky()) == none && !(try fill.repair(commands)))
+    }
+
+    expect(fill.filledCount == 0 && frame.count(.Dispatch) == 0)
+}
+
+@test(traps: "are those of the host")
+fn probesOfTheHostAreNotFilled() {
+    _ = IrradianceFieldFill(IrradianceFieldTexture(TestFrame().resources, bricks(), isFilledByDevice: false))
+}
+
+@test(tags: ["nightly"])
+fn theDeviceSeesWhatThisSideDoes() throws {
+    try VulkanTestDevice.run { device in
+        let frame = TestFrame(device)
+        let distances = ground()
+        let (here, there) = (bricks(), bricks())
+        let texture = GlobalDistanceFieldTexture(frame.resources, distances)
+        let node = GlobalDistanceFieldRenderer(texture, still(distances, frame), frame.view)
+        try frame.draw([node])
+        let settings = IrradianceFillSettings(maxDistance: 30, sunDirection: Vector3(1, 2, 0.5).normalized())
+        TracedIrradianceFiller(distances, HarmonicSky(light: sky()), settings).fill(here)
+        let fill = IrradianceFieldFill(IrradianceFieldTexture(frame.resources, there, isFilledByDevice: true))
+        fill.dilationPasses = 0
+        try frame.submit { commands in
+            try fill.texture.upload(commands)
+            expect(try fill.record(commands, atMost: 100, settings, sky: sky(), composition: composition) == 15)
+        }
+
+        let found = try frame.probes(fill.texture)
+        var (sum, worst, lit) = (0 as F32, 0 as F32, 0)
+        for brick in here.bricks {
+            for i in 0..<64 {
+                let (x, y, z) = (i % 4, i / 4 % 4, i / 16)
+                let one = far(found[index(there, brick, x, y, z)], here[brick, x, y, z])
+                sum += one
+                if one > 0.3 && i % 13 == 0 { print("DBG \(there.probePosition(brick, x, y, z)) \(found[index(there, brick, x, y, z)]) \(here[brick, x, y, z])") }
+                worst = worst.max(other: one)
+                lit += here[brick, x, y, z].validity > 0 ? 1 : 0
+            }
+        }
+
+        // Some of them are in the floor.
+        expect(lit > 300 && lit < 900 && sum / 960 < 0.005 && worst < 0.1, "\(sum / 960) \(worst) \(lit)")
+    }
+}
+
+// A scene of nothing, at the same place, so that the node leaves the field.
+fn still(_ distances: GlobalDistanceField, _ frame: TestFrame) -> DistanceFieldScene {
+    let scene = DistanceFieldScene()
+    frame.view.camera = RenderCamera(position: distances.viewPosition, aspectRatio: 1)
+    _ = scene.add(DistanceFieldInstance(bakedBall(), position: Vector3(0.3, 1, 0)))
+    _ = scene.add(DistanceFieldInstance(bakedBox(Vector3(6, 1.5, 6)), position: Vector3(0, -2.5, 0)))
+    return scene
+}
+
+@test(arguments: [0, 1, 2], tags: ["nightly"])
+fn theDeviceRepairsAsThisSideDoes(_ passes: Int) throws {
+    try VulkanTestDevice.run { device in
+        let frame = TestFrame(device)
+        let field = mixed(isSynced: false)
+        for (number, brick) in field.bricks.enumerated() {
+            for i in 0..<64 where (i * 7 + number) % 5 < 2 || (number % 4 == 0 && i % 4 > 1) {
+                field[brick, i % 4, i / 4 % 4, i / 16] = .empty
+            }
+        }
+
+        let fill = IrradianceFieldFill(IrradianceFieldTexture(frame.resources, field, isFilledByDevice: true))
+        fill.dilationPasses = passes
+        try frame.submit { commands in
+            try fill.texture.upload(commands)
+            expect(try fill.repair(commands))
+        }
+
+        let found = try frame.probes(fill.texture)
+        field.dilate(passes: passes)
+        field.syncBorders()
+        for brick in field.bricks {
+            for i in 0..<125 {
+                let (x, y, z) = (i % 5, i / 5 % 5, i / 25)
+                let one = found[index(field, brick, x, y, z)]
+                expect(far(one, field.pool[brick.slot, x, y, z]) < 0.3, "\(brick.slot) \(x) \(y) \(z): \(value(one)) and \(value(field.pool[brick.slot, x, y, z]))")
+            }
+        }
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatIsNewIsEmptyUntilItsTurnAndThenHasNoPast() throws {
+    try VulkanTestDevice.run { device in
+        let frame = TestFrame(device)
+        let field = IrradianceField(bounds: cube(-3, 3), cells: Int3(2, 1, 1))
+        field.allocate(size: 1)
+        fill(field) { _ in probe(50) }
+        let fill = try begin(frame, GlobalDistanceField(resolution: 9), field)
+        fill.dilationPasses = 0
+        fn first() throws -> IrradianceProbe[] {
+            let all = try frame.probes(fill.texture)
+            return field.bricks.map { all[index(field, $0, 1, 1, 1)] }
+        }
+
+        fn record(_ most: Int) throws {
+            try frame.submit { commands in
+                try fill.texture.upload(commands)
+                try fill.record(commands, atMost: most, IrradianceFillSettings(hysteresis: 0.5), sky: sky(), composition: composition)
+            }
+        }
+
+        // It was baked, and goes half of the way at a time.
+        let open = value(TracedIrradianceFiller(Nothing(), HarmonicSky(light: sky())).trace(from: .zero))
+        try record(2)
+        for one in try first() {
+            expectClose(value(one), (50 + open) / 2, within: 0.2)
+        }
+
+        // Another in the place of the first.
+        field.release(.zero)
+        field.allocate(size: 1)
+        try record(0)
+        expect(try first().map { $0.validity } == [0, 1])
+        try record(1)
+        let last = try first()
+        expectClose(value(last[0]), open, within: 0.1)
+        expect(last[0].validity == 1 && last[0].sunShadow == 1)
+    }
+}

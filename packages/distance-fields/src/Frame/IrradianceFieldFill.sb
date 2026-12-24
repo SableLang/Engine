@@ -1,0 +1,281 @@
+module DistanceFields.Frame
+
+import DistanceFields
+import DistanceFields.Irradiance
+import Platform.Graphics
+import Rendering
+import Sable.Collections
+import Sable.Math.Geometry
+import Shaders
+import Textures.Environment
+
+/// Fills the probes of a field on the device, by rays through the distance
+/// field, and repairs what it filled (`IrradianceField.dilate`, `syncBorders`).
+///
+/// The rays go through whatever is in the slot `distanceField` of the renderer,
+/// and what they hit gives back what the slot `surfaceCache` says: nothing,
+/// where nothing is in it.
+///
+/// ```sable
+/// import DistanceFields.Irradiance
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Sable.Math.Geometry
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let field = IrradianceField(bounds: BoundingBox(Vector3.zero, Vector3.one), cells: .one)
+/// let fill = IrradianceFieldFill(IrradianceFieldTexture(resources, field, isFilledByDevice: true))
+/// assert(fill.filledCount == 0 && fill.dilationPasses == 1)
+/// ```
+public final class IrradianceFieldFill {
+    static const fillShader = "IrradianceFill"
+    static const repairShader = "IrradianceRepair"
+
+    // So many jobs are as long as any device wants from one place in a buffer to
+    // the next.
+    static const jobAlignment = 8
+
+    // How many times what is filled for its turn may be filled for being new.
+    static const newShare = 4
+
+    public let texture: IrradianceFieldTexture
+
+    /// How far the light goes into what is filled with nothing: a probe each.
+    public var dilationPasses: Int = 1
+
+    /// How many bricks were filled so far.
+    public private(set) var filledCount: Int = 0
+
+    let fillJobs: UploadBuffer<IrradianceFillJob>
+    let repairJobs: UploadBuffer<IrradianceRepairJob>
+    let parameters: ParameterCollection = ParameterCollection()
+    let given: ResourceParameters = ResourceParameters()
+    let repairParameters: ParameterCollection = ParameterCollection()
+    let repairGiven: ResourceParameters = ResourceParameters()
+    var cursor: IrradianceBrickCursor = IrradianceBrickCursor()
+
+    // How many frames had it fill, by which the rays go other ways.
+    var turn: Int = 0
+
+    var composition: ShaderComposition = .empty
+    var filling: FieldDispatch? = none
+    var dilating: FieldDispatch? = none
+    var promoting: FieldDispatch? = none
+    var bordering: FieldDispatch[] = []
+
+    public init(_ texture: IrradianceFieldTexture) {
+        precondition(texture.isFilledByDevice, "the probes of the texture are those of the host")
+        self.texture = texture
+        fillJobs = UploadBuffer(texture.resources.device, "IrradianceFill.Jobs")
+        repairJobs = UploadBuffer(texture.resources.device, "IrradianceRepair.Jobs")
+    }
+
+    /// Records the filling of so many bricks, those that are new first and more
+    /// of them, and of none that is not all in a box. How many it were, or none
+    /// where a shader or something it reads is not there yet.
+    ///
+    /// What the texture has is read by shaders before and after.
+    @discardable
+    public fn record(
+        _ commands: any CommandList, atMost most: Int, _ settings: IrradianceFillSettings, sky: SphericalHarmonicsL2, within box: BoundingBox? = none,
+        composition: ShaderComposition = .empty
+    ) throws -> Int? {
+        precondition(settings.isValid, "a field cannot be filled by \(settings)")
+        guard try resolve(composition), let filling else {
+            return none
+        }
+
+        // Before a brick has its turn, which it would lose.
+        commands.bindPipeline(filling.pipeline)
+        if !(try filling.bindScene(commands)) {
+            return none
+        }
+
+        let field = texture.field
+        if turn == 0 && texture.isSeeded {
+            cursor.skipNew(field)
+        }
+
+        var turns = cursor.take(field, most, within: box)
+        // Whoever stands beside a new brick sees the sky through the wall.
+        if most > 0 && turns.count == most && turns.last!.isNew {
+            turns.append(contentsOf: cursor.take(field, most * (IrradianceFieldFill.newShare - 1), within: box).filter { $0.isNew })
+        }
+
+        let waiting = cursor.waiting(field)
+        if turns.isEmpty && waiting.isEmpty {
+            return 0
+        }
+
+        fillJobs.begin()
+        for (brick, isNew) in turns {
+            _ = fillJobs.add(job(brick, isNew ? 0 : settings.hysteresis))
+        }
+
+        for brick in waiting {
+            _ = fillJobs.add(job(brick, -1))
+        }
+
+        try fillJobs.upload()
+        set(settings, sky)
+        texture.turnPool(commands, IrradianceFieldTexture.writing)
+        try filling.dispatch(commands, parameters, given, jobs: fillJobs.count)
+        try mend(commands)
+        texture.turnPool(commands, .ShaderRead)
+        filledCount += turns.count
+        turn += 1
+        return turns.count
+    }
+
+    fn job(_ brick: IrradianceBrick, _ hysteresis: F32) -> IrradianceFillJob {
+        let field = texture.field
+        return IrradianceFillJob(
+            origin: field.pool.origin(of: brick.slot), hysteresis: hysteresis, position: field.probePosition(brick, 0, 0, 0), spacing: field.probeSpacing(of: brick.size))
+    }
+
+    fn set(_ settings: IrradianceFillSettings, _ sky: SphericalHarmonicsL2) {
+        parameters.set(FillKeys.rayCount, I32(settings.rayCount))
+        parameters.set(FillKeys.maxDistance, settings.maxDistance)
+        parameters.set(FillKeys.maxSteps, I32(settings.maxSteps))
+        parameters.set(FillKeys.surfaceThreshold, settings.surfaceThreshold)
+        parameters.set(FillKeys.stepScale, DistanceFieldTraceSettings().stepScale)
+        parameters.set(FillKeys.shadowBias, settings.surfaceThreshold)
+        parameters.set(FillKeys.sunDirection, settings.sunDirection ?? .unitY)
+        parameters.set(FillKeys.sunDistance, settings.sunDirection == none ? 0 : settings.maxDistance)
+        parameters.set(FillKeys.sunSoftness, settings.sunSoftness)
+        for (index, key) in FillKeys.sky.enumerated() {
+            parameters.set(key, sky.coefficients[index])
+        }
+
+        // By ratios whose multiples are never close to each other. A probe that
+        // keeps nothing would only flicker by it.
+        let count = settings.hysteresis > 0 ? F32(turn % 1024) : 0
+        parameters.set(FillKeys.turn, IrradianceFieldFill.fraction(count * 0.618034) * 2 * F32.pi)
+        parameters.set(FillKeys.shift, IrradianceFieldFill.fraction(0.5 + count * 0.754878))
+        given.set(FillKeys.jobs, fillJobs.buffer, offset: fillJobs.offset, size: fillJobs.count * MemoryLayout<IrradianceFillJob>.stride)
+        for (index, one) in texture.pool.enumerated() {
+            given.set(FillKeys.pool[index], one.view)
+        }
+    }
+
+    static fn fraction(_ number: F32) -> F32 => number - number.floor()
+
+    // ---- What is owed after it -------------------------------------------
+
+    /// Records the repair alone, of all there is, for probes that the host gave.
+    /// False where a shader is not there yet.
+    public fn repair(_ commands: any CommandList) throws -> Bool {
+        guard try resolve(composition) else {
+            return false
+        }
+
+        texture.turnPool(commands, IrradianceFieldTexture.writing)
+        try mend(commands)
+        texture.turnPool(commands, .ShaderRead)
+        return true
+    }
+
+    // All the bricks, for what one was filled with is at the edges of others.
+    // The large ones first, whose probes the small ones read between.
+    fn mend(_ commands: any CommandList) throws {
+        let field = texture.field
+        let bricks = field.bricks
+        repairJobs.begin()
+        var groups: (first: Int, count: Int)[] = []
+        for size in Set(bricks.map { $0.size }).sorted().reversed() {
+            while repairJobs.count % IrradianceFieldFill.jobAlignment != 0 {
+                _ = repairJobs.add(IrradianceRepairJob())
+            }
+
+            let first = repairJobs.count
+            for brick in bricks where brick.size == size {
+                _ = repairJobs.add(IrradianceRepairJob(origin: field.pool.origin(of: brick.slot), size: I32(size), cell: brick.cell))
+            }
+
+            groups.append((first: first, count: repairJobs.count - first))
+        }
+
+        try repairJobs.upload()
+        let cells = field.indirection.resolution
+        repairParameters.set(RepairKeys.gridResolution, Vector3(F32(cells.x), F32(cells.y), F32(cells.z)))
+        repairGiven.set(RepairKeys.indirection, texture.indirection!.view)
+        repairGiven.set(RepairKeys.sampler, try texture.resources.samplers.getOrCreate(.pointClamp))
+        for (index, one) in texture.pool.enumerated() {
+            repairGiven.set(RepairKeys.pool[index], one.view)
+        }
+
+        for _ in 0..<dilationPasses {
+            try dispatch(commands, dilating!, 0, repairJobs.count)
+            try dispatch(commands, promoting!, 0, repairJobs.count)
+        }
+
+        for (first, count) in groups {
+            for step in bordering {
+                try dispatch(commands, step, first, count)
+            }
+        }
+    }
+
+    fn dispatch(_ commands: any CommandList, _ step: FieldDispatch, _ first: Int, _ count: Int) throws {
+        // It reads what the last one wrote.
+        texture.turnPool(commands, IrradianceFieldTexture.writing)
+        let stride = MemoryLayout<IrradianceRepairJob>.stride
+        repairGiven.set(RepairKeys.jobs, repairJobs.buffer, offset: repairJobs.offset + first * stride, size: count * stride)
+        commands.bindPipeline(step.pipeline)
+        try step.dispatch(commands, repairParameters, repairGiven, jobs: count)
+    }
+
+    // ---- The shaders -----------------------------------------------------
+
+    fn resolve(_ composition: ShaderComposition) throws(GraphicsError) -> Bool {
+        let resources = texture.resources
+        if filling == none || self.composition != composition {
+            self.composition = composition
+            filling = try FieldDispatch.make(resources, EffectKey(IrradianceFieldFill.fillShader, composition: composition))
+        }
+
+        dilating = try dilating ?? step(false, 1, false)
+        promoting = try promoting ?? step(false, 1, true)
+        while bordering.count < 3 {
+            guard let one = try step(true, bordering.count + 1, false) else {
+                return false
+            }
+
+            bordering.append(one)
+        }
+
+        return filling != none && dilating != none && promoting != none
+    }
+
+    fn step(_ borders: Bool, _ rank: Int, _ promote: Bool) throws(GraphicsError) -> FieldDispatch? {
+        let values = [NamedValue("Borders", "\(borders)"), NamedValue("Rank", "\(rank)"), NamedValue("Promote", "\(promote)")]
+        return try FieldDispatch.make(texture.resources, EffectKey(IrradianceFieldFill.repairShader, values[0...]))
+    }
+}
+
+enum FillKeys {
+    static let rayCount: ParameterKey<I32> = ParameterKey("IrradianceFill.rayCount")
+    static let maxDistance: ParameterKey<F32> = ParameterKey("IrradianceFill.maxDistance")
+    static let maxSteps: ParameterKey<I32> = ParameterKey("IrradianceFill.maxSteps")
+    static let surfaceThreshold: ParameterKey<F32> = ParameterKey("IrradianceFill.surfaceThreshold")
+    static let stepScale: ParameterKey<F32> = ParameterKey("IrradianceFill.stepScale")
+    static let shadowBias: ParameterKey<F32> = ParameterKey("IrradianceFill.shadowBias")
+    static let sunDirection: ParameterKey<Vector3> = ParameterKey("IrradianceFill.sunDirection")
+    static let sunDistance: ParameterKey<F32> = ParameterKey("IrradianceFill.sunDistance")
+    static let sunSoftness: ParameterKey<F32> = ParameterKey("IrradianceFill.sunSoftness")
+    static let turn: ParameterKey<F32> = ParameterKey("IrradianceFill.turn")
+    static let shift: ParameterKey<F32> = ParameterKey("IrradianceFill.shift")
+    static let sky: ParameterKey<Vector3>[] = ["l00", "l1m1", "l10", "l11", "l2m2", "l2m1", "l20", "l21", "l22"].map { ParameterKey("IrradianceFill.sky.\($0)") }
+    static let jobs: ParameterKey<BufferHandle> = ParameterKey("IrradianceFill.jobs")
+    static let pool: ParameterKey<TextureViewHandle>[] = ["L0", "L1R", "L1G", "L1B"].map { ParameterKey("IrradianceFill.fill\($0)") }
+}
+
+enum RepairKeys {
+    static let gridResolution: ParameterKey<Vector3> = ParameterKey("IrradianceRepair.gridResolution")
+    static let indirection: ParameterKey<TextureViewHandle> = ParameterKey("IrradianceRepair.irradianceIndirection")
+    static let sampler: ParameterKey<SamplerHandle> = ParameterKey("IrradianceRepair.irradiancePointSampler")
+    static let jobs: ParameterKey<BufferHandle> = ParameterKey("IrradianceRepair.jobs")
+    static let pool: ParameterKey<TextureViewHandle>[] = ["L0", "L1R", "L1G", "L1B"].map { ParameterKey("IrradianceRepair.repair\($0)") }
+}

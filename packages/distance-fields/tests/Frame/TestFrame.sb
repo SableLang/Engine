@@ -1,0 +1,171 @@
+module TestFrame
+
+import DistanceFields.Frame
+import DistanceFields.Irradiance
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Shaders
+import TestShaders
+import Textures.Environment
+
+// A device with the shaders as they are, and frames of it.
+public final class TestFrame {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+    public let compositor: GraphicsCompositor
+    public let view: RenderView = RenderView("Camera")
+
+    let graph: RenderGraph
+
+    public static const side = 32
+
+    public init(_ device: any GraphicsDevice = NullDevice(NullDeviceOptions(record: true)), hasShaders: Bool = true) {
+        self.device = device
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        if hasShaders {
+            resources.effects.add(ShaderSources())
+        }
+
+        // For its shaders to be in the slots.
+        let setup = try! RenderSetup(device, [DistanceFieldsPackage(DistanceFieldScene(), SceneLighting())], threads: 1)
+        compositor = GraphicsCompositor(setup.system, resources)
+        compositor.frameSize = Int2(repeating: I32(TestFrame.side))
+        view.camera = RenderCamera(position: Vector3(0, 6, 0), forward: Vector3(0, -1, 0.001), aspectRatio: 1)
+        graph = RenderGraph(device)
+    }
+
+    /// The recorder then knows of this frame alone.
+    public fn submit(_ body: (any CommandList) throws -> Void) throws {
+        (device as? NullDevice)?.recorder?.clear()
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    public fn draw(_ nodes: SceneRenderer[], with other: GraphicsCompositor? = none) throws {
+        let compositor = other ?? compositor
+        if other == none {
+            compositor.game = SceneRendererSequence(nodes)
+        }
+
+        try submit { commands in
+            graph.reset()
+            compositor.collect()
+            let frame = try compositor.build(graph)
+            try frame.execute(commands)
+        }
+    }
+
+    public fn count(_ kind: RecordedCommandKind) -> Int => (device as! NullDevice).recorder!.ofKind(kind).count
+
+    // ---- On a device that draws ------------------------------------------
+
+    /// A picture that a shader reads, or that is drawn into and then copied.
+    public fn picture(_ name: String, _ pixel: ((Int, Int) -> Vector4)? = none) throws {
+        let side = TestFrame.side
+        let description = TextureDescription(
+            format: .Rgba32Float, width: side, height: side, usage: [.ColourTarget, .Sampled, .CopySource, .CopyDestination], name: name)
+        let texture = try device.createTexture(description)
+        var made = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+        if let pixel {
+            let pixels = (0..<side * side).map { pixel($0 % side, $0 / side) }
+            let upload = try device.createBuffer(BufferDescription(size: pixels.count * 16, usage: .CopySource, access: .HostUpload, name: "Pixels"))
+            try device.write(upload, offset: 0, pixels[0...].bytes)
+            try submit { commands in
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .CopyDestination)]))
+                commands.copyBufferToTexture(upload, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(I32(side), I32(side), 1))
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .ShaderRead)]))
+            }
+
+            device.destroy(upload)
+            made.entry = .ShaderRead
+            made.exit = .ShaderRead
+        }
+
+        compositor.imports[name] = made
+    }
+
+    /// Has the pictures "Depth" and "Normals" show a floor, and says where of it
+    /// each pixel is.
+    public fn floor(at height: F32) throws -> Vector3[] {
+        let camera = view.camera!
+        let inverse = camera.viewProjection.inverted()!
+        let points = (0..<TestFrame.side * TestFrame.side).map { index in
+            let (u, v) = ((F32(index % TestFrame.side) + 0.5) / F32(TestFrame.side), (F32(index / TestFrame.side) + 0.5) / F32(TestFrame.side))
+            let (near, along) = (inverse.transformPosition(Vector3(u * 2 - 1, 1 - v * 2, 1)), inverse.transformPosition(Vector3(u * 2 - 1, 1 - v * 2, 0.01)))
+            return near + (along - near) * ((height - near.y) / (along.y - near.y))
+        }
+
+        try picture("Depth") { x, y in
+            let depth = camera.viewProjection.transformPosition(points[x + y * TestFrame.side]).z
+            return Vector4(depth, 0, 0, 0)
+        }
+
+        try picture("Normals") { _, _ in Vector4(0, 1, 0, 0) }
+        return points
+    }
+
+    public fn pixels(_ name: String) throws -> Vector4[] {
+        let side = TestFrame.side
+        let numbers = try read(compositor.imports[name]!.texture, Int3(I32(side), I32(side), 1), .Rgba32Float, .CopySource) { $0.readF32(at: $1, endian: .Little) }
+        return (0..<side * side).map { Vector4(numbers[$0 * 4], numbers[$0 * 4 + 1], numbers[$0 * 4 + 2], numbers[$0 * 4 + 3]) }
+    }
+
+    /// The half floats of a volume that shaders read.
+    public fn halves(_ texture: TextureHandle, _ size: Int3, channels: Int) throws -> F32[] => try read(texture, size, channels == 1 ? .R16Float : .Rgba16Float, .ShaderRead) { $0.readF16(at: $1, endian: .Little) as F32 }
+
+    /// The probes on the device, as those of the pool are.
+    public fn probes(_ texture: IrradianceFieldTexture) throws -> IrradianceProbe[] {
+        let size = texture.field.pool.resolution
+        let all = try texture.textures[1...].map { try halves($0, size, channels: 4) }
+        return (0..<Int(size.volume)).map { index in
+            let at = index * 4
+            var light = SphericalHarmonicsL1()
+            light.coefficients[0] = Vector3(all[0][at], all[0][at + 1], all[0][at + 2])
+            for one in 0..<3 {
+                light.coefficients[one + 1] = Vector3(all[1][at + one], all[2][at + one], all[3][at + one])
+            }
+
+            return IrradianceProbe(light, validity: all[0][at + 3], sunShadow: all[1][at + 3])
+        }
+    }
+
+    fn read(_ texture: TextureHandle, _ size: Int3, _ format: PixelFormat, _ state: ResourceState, _ number: (U8[:], Int) -> F32) throws -> F32[] {
+        let layout = format.copyLayout(width: Int(size.x), height: Int(size.y), depth: Int(size.z))
+        let rows = layout.rowsPerImage * layout.imageCount
+        let buffer = try device.createBuffer(BufferDescription(size: layout.rowPitch * rows, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try submit { commands in
+            if state != .CopySource {
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: state, after: .CopySource)]))
+            }
+
+            commands.copyTextureToBuffer(TextureRegion(texture: texture), size: size, to: buffer, destinationOffset: 0)
+            if state != .CopySource {
+                commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopySource, after: state)]))
+            }
+        }
+
+        var bytes = U8[](repeating: 0, count: layout.rowPitch * rows)
+        try device.read(buffer, offset: 0, into: &bytes[0...])
+        device.destroy(buffer)
+        let channels = format == .R16Float ? 1 : 4
+        let step = layout.blockSize / channels
+        var numbers: F32[] = []
+        for row in 0..<rows {
+            for index in 0..<Int(size.x) * channels {
+                numbers.append(number(bytes[0...], row * layout.rowPitch + index * step))
+            }
+        }
+
+        return numbers
+    }
+}
