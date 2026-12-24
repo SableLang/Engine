@@ -1,7 +1,10 @@
 module Audio
 
+import Audio.Parameters
 import Audio.Signal
+import Audio.Spatial
 import Platform.Audio
+import Sable.Math
 
 // One of the sounds that play at once. Whose it is, its state says: the game's
 // while it is free or finished, and the callback's otherwise. What crosses
@@ -17,6 +20,15 @@ final class Voice {
     var priority: Int = 0
     var control: VoiceControl = VoiceControl()
     var fade: Fade? = none
+    var sheet: AudioParameterSheet? = none
+    var values: SIMD<F32, 8> = .zero
+    var targets: SIMD<F32, 8> = .zero
+
+    // How much it is held back, how much it was last found to be, and at which
+    // question.
+    var occlusion: F32 = 0
+    var occluded: F32? = none
+    var askedAt: Int = -1
 
     init() { }
 
@@ -30,14 +42,17 @@ final class Voice {
 
     // ---- The game's ----
 
-    fn play(_ source: any AudioSampleProvider, _ control: VoiceControl, priority: Int, paused: Bool, on format: AudioFormat) {
+    fn play(_ source: any AudioSampleProvider, _ control: VoiceControl, priority: Int, paused: Bool, at place: SpatialResult, on format: AudioFormat) {
         self.priority = priority
         self.control = control
         fade = none
+        (sheet, occlusion, occluded) = (none, 0, none)
         generation += 1
         controls.write(control)
         // Neither thread has it yet, so the report may be written here.
-        reports.write(VoiceReport())
+        var report = VoiceReport()
+        report.spatial = place
+        reports.write(report)
         playback.begin(source, on: format)
         state.store((paused ? VoiceState.Paused : .Playing) as U8, ordering: .Release)
     }
@@ -45,6 +60,58 @@ final class Voice {
     fn change(_ body: (inout VoiceControl) -> ()) {
         body(&control)
         controls.write(control)
+    }
+
+    // Whether it is heard somewhere in the world.
+    var isInWorld: Bool => control.isSpatial && !control.isVirtual && now == .Playing
+
+    fn attach(_ sheet: AudioParameterSheet) {
+        self.sheet = sheet
+        (values, targets) = (sheet.initial, sheet.initial)
+    }
+
+    // Moves its parameters on, and has them and what holds it back be heard.
+    fn step(_ held: AudioOcclusion, _ seconds: F32) {
+        var result = AudioParameterResult()
+        if let sheet {
+            for (index, parameter) in sheet.parameters.enumerated() {
+                if parameter.source != .Game {
+                    targets[index] = parameter.range.clamp(follow(parameter.source))
+                }
+
+                values[index] = parameter.range.moved(from: values[index], towards: targets[index], seconds: seconds)
+            }
+
+            result = sheet.evaluate(values)
+        }
+
+        var (gain, low) = (result.decibels == 0 ? 1 : Decibels.gain(of: result.decibels), result.lowPass)
+        if occlusion > 0 && !(sheet?.follows(.Occlusion) ?? false) {
+            gain *= 1 + (held.gain - 1) * occlusion
+            low = low > 0 ? low.minimum(held.cutoff(occlusion)) : held.cutoff(occlusion)
+        }
+
+        let pitch = result.semitones == 0 ? 1 as F32 : .pow(2, result.semitones / 12)
+        if control.parameterGain != gain || control.parameterPitch != pitch || control.lowPass != low || control.highPass != result.highPass {
+            change {
+                ($0.parameterGain, $0.parameterPitch, $0.lowPass, $0.highPass) = (gain, pitch, low, result.highPass)
+            }
+        }
+    }
+
+    fn follow(_ source: AudioParameterSource) -> F32 {
+        if !control.isSpatial {
+            return 0
+        }
+
+        return match source {
+            case .Game      => 0
+            case .Distance  => report.spatial.distance
+            case .Direction => report.spatial.azimuth
+            case .Elevation => report.spatial.elevation
+            case .Speed     => report.spatial.speed
+            case .Occlusion => occlusion
+        }
     }
 
     var report: VoiceReport {
@@ -70,7 +137,7 @@ final class Voice {
     fn collect() {
         playback.source?.close()
         playback.source = none
-        fade = none
+        (fade, sheet) = (none, none)
         state.store(VoiceState.Free as U8, ordering: .Relaxed)
     }
 }

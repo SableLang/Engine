@@ -1,0 +1,182 @@
+module Audio.Events
+
+import Audio
+import Audio.Signal
+import Sable.Math
+
+/// A kind of sound that a game plays: a step, a shot, a door. `AudioEvents`
+/// makes them.
+///
+/// ```sable
+/// import Audio
+/// import Platform.Audio
+/// import Platform.Audio.Null
+///
+/// let engine = try! AudioEngine.open([NullAudioBackend()])
+/// let steps = (0..<4).map { _ in AudioEventVariant(AudioClip(F32[](repeating: 0.5, count: 4800), .mono48k)) }
+/// var description = AudioEventDescription("Step", steps.toArray())
+/// description.semitonesVariance = 1
+/// let step = AudioEvents(engine).add(description)
+/// assert(step.play().isValid && step.instances == 1)
+/// ```
+public final class AudioEvent {
+    unowned let events: AudioEvents
+    var selector: VariantSelector
+    var random: SeededRandomNumberGenerator
+    var playing: VoiceHandle[] = []
+
+    /// What it plays, and how.
+    public let description: AudioEventDescription
+
+    /// How loud the last one was, all but the caller's own gain counted.
+    public private(set) var lastGain: F32 = 1
+
+    /// How many times as fast the last one was, in the same way.
+    public private(set) var lastPitch: F32 = 1
+
+    /// How many times it was ever played.
+    public private(set) var plays: Int = 0
+
+    init(_ events: AudioEvents, _ description: AudioEventDescription) {
+        self.events = events
+        self.description = description
+        selector = VariantSelector(description.variants.map { $0.weight }, description.selection, seed: description.seed)
+        // Not the selector's numbers, or how loud one is would go with which it is.
+        random = SeededRandomNumberGenerator(seed: ~description.seed)
+    }
+
+    public var name: String => description.name
+
+    /// Which of its variants was played last, if any.
+    public var lastVariant: Int? => selector.last
+
+    /// How many of it play now.
+    public var instances: Int {
+        get {
+            let engine = events.engine
+            playing.removeAll { handle in
+                let state = engine.state(of: handle)
+                return state != .Playing && state != .Paused
+            }
+
+            return playing.count
+        }
+    }
+
+    /// Plays it. No handle is given back if it plays as often as it may and
+    /// stops none for it, if no voice is free for it, or if it is only layers.
+    @discardable
+    public fn play(_ playback: AudioEventPlayback = AudioEventPlayback()) -> VoiceHandle => play(none, playback)
+
+    /// Plays something else as this event would play one of its own: a voice
+    /// that is spoken now, or a file that is read as it is played.
+    @discardable
+    public fn play(_ source: any AudioSampleProvider, _ playback: AudioEventPlayback = AudioEventPlayback()) -> VoiceHandle {
+        return play(source as (any AudioSampleProvider)?, playback)
+    }
+
+    fn play(_ source: (any AudioSampleProvider)?, _ playback: AudioEventPlayback) -> VoiceHandle {
+        if source == none && description.variants.isEmpty {
+            playLayers(playback)
+            return .nothing
+        }
+
+        if description.maxInstances > 0 && instances >= description.maxInstances && !makeRoom() {
+            source?.close()
+            return .nothing
+        }
+
+        let chosen = source == none ? description.variants[selector.next()!] : none
+        lastGain = Decibels.gain(of: description.decibels + (chosen?.decibels ?? 0) + varied(description.decibelsVariance))
+        lastPitch = AudioEvent.pitch(description.semitones + (chosen?.semitones ?? 0) + varied(description.semitonesVariance))
+
+        var settings = PlaybackSettings(gain: lastGain * playback.gain)
+        settings.pitch = lastPitch * playback.pitch
+        settings.bus = description.bus
+        settings.sendBus = description.sendBus
+        settings.sendLevel = description.sendLevel
+        settings.loops = description.loops
+        settings.priority = description.priority
+        settings.startsPaused = playback.startsPaused
+        settings.startFrame = playback.startFrame
+        settings.parameters = description.parameters
+        settings.spatial = description.spatial.map { playback.place($0) }
+
+        let handle = chosen == none ? events.engine.play(source!, settings) : events.engine.play(chosen!.clip, settings)
+        if handle.isValid {
+            _ = instances
+            playing.append(handle)
+            plays += 1
+        }
+
+        // Also if there was no voice for it: they may matter more.
+        playLayers(playback)
+        return handle
+    }
+
+    fn varied(_ by: F32) -> F32 => by == 0 ? 0 : by.abs() * F32.random(in: (-1 as F32)...1, using: &random)
+
+    static fn pitch(_ semitones: F32) -> F32 => semitones == 0 ? 1 : .pow(2, semitones / 12)
+
+    fn playLayers(_ playback: AudioEventPlayback) {
+        for layer in description.layers {
+            if layer.probability < 1 && F32.random(in: (0 as F32)..<1, using: &random) >= layer.probability {
+                continue
+            }
+
+            var passed = playback
+            passed.gain *= Decibels.gain(of: layer.decibels)
+            passed.pitch *= AudioEvent.pitch(layer.semitones)
+            if layer.delay <= 0 {
+                layer.event.play(passed)
+            } else {
+                events.play(layer.event, passed, after: layer.delay)
+            }
+        }
+    }
+
+    // Stops one of it, and says whether there was one to stop.
+    fn makeRoom() -> Bool {
+        let engine = events.engine
+        let found = match description.steal {
+            case .None     => none as Int?
+            case .Oldest   => 0
+            case .Newest   => playing.count - 1
+            case .Quietest => (0..<playing.count).min { engine.audibility(of: playing[$0]) < engine.audibility(of: playing[$1]) }
+        }
+
+        guard let gone = found else {
+            return false
+        }
+
+        engine.stop(playing.remove(at: gone))
+        return true
+    }
+
+    /// Stops all of it that plays, and of its layers, and those still to come.
+    public fn stopAll() {
+        for handle in playing {
+            events.engine.stop(handle)
+        }
+
+        playing.removeAll(keepingCapacity: true)
+        for layer in description.layers {
+            events.cancel(layer.event)
+            layer.event.stopAll()
+        }
+    }
+
+    /// The same, over so many seconds. What goes no longer counts among those
+    /// that play.
+    public fn fadeOutAll(over seconds: F32, _ curve: AudioFadeCurve = .Decibel) {
+        for handle in playing {
+            events.engine.fadeOut(handle, over: seconds, curve)
+        }
+
+        playing.removeAll(keepingCapacity: true)
+        for layer in description.layers {
+            events.cancel(layer.event)
+            layer.event.fadeOutAll(over: seconds, curve)
+        }
+    }
+}

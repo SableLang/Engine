@@ -1,6 +1,7 @@
 module Audio
 
 import Audio.Effects
+import Audio.Parameters
 import Audio.Signal
 import Audio.Spatial
 import Platform.Audio
@@ -85,6 +86,22 @@ public final class AudioEngine {
     /// The limiter on it, if the options asked for one.
     public private(set) var limiter: LimiterEffect? = none
 
+    /// What holds sounds back that are behind something.
+    public let occlusion: AudioOcclusion = AudioOcclusion()
+
+    /// The zones of the world, which move the mixer's parameters.
+    public let zones: AudioReverbZones = AudioReverbZones()
+
+    /// The mixer's parameters, if it has any.
+    public var parameters: MixerParameters? = none {
+        didSet {
+            if oldValue !== parameters {
+                oldValue?.release()
+                parameters?.apply()
+            }
+        }
+    }
+
     /// How many sounds may play at once.
     public var voiceCapacity: Int => options.voices
 
@@ -160,7 +177,7 @@ public final class AudioEngine {
             return .nothing
         }
 
-        var control = VoiceControl()
+        var (control, place) = (VoiceControl(), SpatialResult())
         control.bus = settings.bus?.index ?? 0
         control.sendBus = settings.sendBus?.index ?? -1
         control.sendLevel = settings.sendLevel.maximum(0)
@@ -171,10 +188,17 @@ public final class AudioEngine {
         if let spatial = settings.spatial {
             control.isSpatial = true
             control.spatial = spatial
+            // Known from the start, not only once a block was played.
+            place = Spatializer.evaluate(spatial, for: listeners, on: mixer.renderer.speakers)
         }
 
-        voices[index].play(source, control, priority: settings.priority, paused: settings.startsPaused, on: mixer.format)
-        return VoiceHandle(index, voices[index].generation)
+        voices[index].play(source, control, priority: settings.priority, paused: settings.startsPaused, at: place, on: mixer.format)
+        let handle = VoiceHandle(index, voices[index].generation)
+        if let sheet = settings.parameters {
+            attach(sheet, to: handle)
+        }
+
+        return handle
     }
 
     // A free voice, and one less that plays if there are too many.
@@ -340,7 +364,64 @@ public final class AudioEngine {
     /// Whether a sound's gain is on its way.
     public fn isFading(_ handle: VoiceHandle) -> Bool => voice(handle)?.fade != none
 
+    /// Has a sound go to silence from a frame of `renderedFrames` on, over so
+    /// many seconds, and be over, with no update needed in between.
+    public fn end(_ handle: VoiceHandle, at frame: Int, over seconds: F32) {
+        voice(handle)?.change {
+            $0.endFrame = frame
+            $0.endFrames = (Int(seconds.maximum(0) * F32(mixer.format.sampleRate))).max(other: 1)
+        }
+    }
+
+    /// Has a sound go on that was to end, if it hasn't.
+    public fn cancelEnd(_ handle: VoiceHandle) {
+        voice(handle)?.change { $0.endFrame = .max }
+    }
+
+    // ---- Parameters ----
+
+    /// Gives a sound parameters, each as it is at first. Says whether there is
+    /// such a sound.
+    @discardable
+    public fn attach(_ sheet: AudioParameterSheet, to handle: VoiceHandle) -> Bool {
+        guard let voice = voice(handle) else {
+            return false
+        }
+
+        voice.attach(sheet)
+        voice.step(occlusion, 0)
+        return true
+    }
+
+    /// The parameters a sound has.
+    public fn parameters(of handle: VoiceHandle) -> AudioParameterSheet? => voice(handle)?.sheet
+
+    /// Says what a parameter of a sound is to be. It gets there as fast as its
+    /// range allows. No if there is no such sound or parameter, or if it
+    /// follows something else than the game.
+    @discardable
+    public fn setParameter(_ handle: VoiceHandle, _ name: String, _ value: F32) -> Bool {
+        guard let voice = voice(handle), let sheet = voice.sheet, let index = sheet.index(of: name), sheet.parameters[index].source == .Game else {
+            return false
+        }
+
+        voice.targets[index] = sheet.parameters[index].range.clamp(value)
+        return true
+    }
+
+    /// Where a parameter of a sound is now.
+    public fn parameter(_ handle: VoiceHandle, _ name: String) -> F32? {
+        guard let voice = voice(handle), let index = voice.sheet?.index(of: name) else {
+            return none
+        }
+
+        return voice.values[index]
+    }
+
     // ---- Asking about what plays ----
+
+    /// How much a sound is held back by what is between, from 0 to 1.
+    public fn occlusion(of handle: VoiceHandle) -> F32 => voice(handle)?.occlusion ?? 0
 
     /// How loud a sound is, all that is known of it counted: by this the voices
     /// are ranked.
@@ -374,6 +455,8 @@ public final class AudioEngine {
     /// Moves everything on by so many seconds: fades, what was added, and which
     /// voices are heard.
     public fn update(_ seconds: F32) {
+        zones.update(listeners, parameters)
+        parameters?.step(seconds)
         for bus in mixer.buses {
             bus.step(seconds)
         }
@@ -389,6 +472,11 @@ public final class AudioEngine {
             if fade.isOver && fade.stops {
                 silence(voice)
             }
+        }
+
+        occlusion.update(voices, listeners, seconds)
+        for voice in voices where voice.sheet != none || voice.occlusion > 0 || voice.control.lowPass > 0 {
+            voice.step(occlusion, seconds)
         }
 
         for controller in controllers {

@@ -1,0 +1,262 @@
+module AudioEventTests
+
+import Audio
+import Audio.Events
+import Audio.Parameters
+import Audio.Spatial
+import AudioTestData
+import Platform.Audio.Null
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn variants(_ count: Int, frames: Int = 4800) -> AudioEventVariant[] => (0..<count).map { _ in AudioEventVariant(steady(frames: frames)) }.toArray()
+
+fn described(_ count: Int = 1, frames: Int = 48000, max: Int = 0, _ steal: AudioEventSteal = .Oldest, layers: AudioEventLayer[] = []) -> AudioEventDescription {
+    var description = AudioEventDescription("", variants(count, frames: frames), layers: layers)
+    (description.maxInstances, description.steal) = (max, steal)
+    return description
+}
+
+// ---- One play ----
+
+@test
+fn itIsPlayedLikeAnyOtherSound() throws {
+    let rig = try Rig()
+    let voice = AudioEvents(rig.engine).add(described(3)).play()
+    expect(rig.engine.isPlaying(voice) && peak(rig.render(16)) == 1)
+}
+
+@test
+fn oneWithNothingToPlayIsSilent() throws {
+    let rig = try Rig()
+    let event = AudioEvents(rig.engine).add(AudioEventDescription("Empty"))
+    expect(event.play() == .nothing && event.plays == 0 && event.name == "Empty")
+}
+
+@test
+fn notTwoAreAlikeAndNoneIsFurtherOffThanItMayBe() throws {
+    let rig = try Rig()
+    var description = described()
+    (description.decibelsVariance, description.semitonesVariance, description.seed) = (3, 2, 5)
+    let event = AudioEvents(rig.engine).add(description)
+    var (gains, pitches) = (F32[](), F32[]())
+    for _ in 0..<32 {
+        event.play()
+        gains.append(event.lastGain)
+        pitches.append(event.lastPitch)
+        rig.engine.stopAll()
+        rig.render(128)
+        rig.engine.update(0)
+    }
+
+    expect(gains.allSatisfy { $0 > 0.7 && $0 < 1.42 } && pitches.allSatisfy { $0 > 0.89 && $0 < 1.13 })
+    expect(gains.max()! - gains.min()! > 0.3 && pitches.max()! - pitches.min()! > 0.1)
+}
+
+@test
+fn withNoVarianceAllAreAlike() throws {
+    let rig = try Rig()
+    var description = described()
+    description.decibels = -20
+    let event = AudioEvents(rig.engine).add(description)
+    for _ in 0..<4 {
+        event.play()
+        expect(near(event.lastGain, 0.1) && event.lastPitch == 1)
+    }
+}
+
+@test
+fn aVariantIsSetRightAndSoIsAPlay() throws {
+    let rig = try Rig()
+    let description = AudioEventDescription("", [AudioEventVariant(steady(), decibels: -20, semitones: 12)])
+    let event = AudioEvents(rig.engine).add(description)
+    let voice = event.play(AudioEventPlayback(gain: 0.5, pitch: 0.25))
+    expect(near(event.lastGain, 0.1) && near(event.lastPitch, 2))
+    expect(near(rig.engine.gain(of: voice), 0.05) && near(rig.engine.pitch(of: voice), 0.5))
+}
+
+@test
+fn itIsWhereItIsPlayed() throws {
+    let rig = try Rig()
+    var spatial = SpatialSettings()
+    (spatial.minDistance, spatial.maxDistance, spatial.attenuation) = (3, 40, .Linear)
+    var there = AudioEventPlayback(at: Vector3(1, 2, 3))
+    let placed = there.place(spatial)
+    expect(placed.position == Vector3(1, 2, 3) && placed.maxDistance == 40 && placed.coneDirection == .forward)
+    there.coneDirection = .up
+    expect(there.place(spatial).coneDirection == .up)
+
+    var description = described()
+    description.spatial = spatial
+    let voice = AudioEvents(rig.engine).add(description).play(AudioEventPlayback(at: Vector3(0, 0, 40)))
+    expect(rig.engine.spatial(of: voice)?.distance == 40)
+}
+
+@test
+fn eachHasTheEventsParameters() throws {
+    let rig = try Rig()
+    var description = described()
+    description.parameters = AudioParameterSheet([AudioParameterDefinition("Damage", automation: [AudioAutomation(.Decibels, .ramp(0, -20))])])
+    let voice = AudioEvents(rig.engine).add(description).play()
+    expect(rig.engine.setParameter(voice, "Damage", 1))
+    rig.engine.update(0)
+    expect(near(peak(rig.render(16)), 0.1))
+}
+
+@test
+fn someOfItGoesToASecondBus() throws {
+    let rig = try Rig()
+    let hall = try rig.engine.mixer.createBus("Hall")
+    var description = described()
+    (description.sendBus, description.sendLevel) = (hall, 0.25)
+    AudioEvents(rig.engine).add(description).play()
+    rig.render(64)
+    expect(hall.peak == 0.25)
+}
+
+@test
+fn itPlaysWhatItIsGivenAsItsOwn() throws {
+    let rig = try Rig()
+    var description = described(0, max: 1, .None)
+    description.decibels = -20
+    let event = AudioEvents(rig.engine).add(description)
+    let microphone = NullAudioCaptureDevice()
+    let voice = event.play(CaptureSampleProvider(microphone))
+    expect(near(rig.engine.gain(of: voice), 0.1) && event.instances == 1 && event.lastVariant == none)
+    expect(!event.play(CaptureSampleProvider(microphone)).isValid)
+}
+
+// ---- So many at once ----
+
+@test
+fn oneThatStopsNoneIsNotPlayed() throws {
+    let rig = try Rig()
+    let event = AudioEvents(rig.engine).add(described(4, max: 2, .None))
+    expect(event.play().isValid && event.play().isValid)
+    let last = event.lastVariant
+    expect(!event.play().isValid && event.instances == 2)
+    // Nor does it take one out of the shuffle.
+    expect(event.lastVariant == last)
+}
+
+@test(arguments: [(AudioEventSteal.Oldest, 0), (.Newest, 1)])
+fn oneIsStoppedForTheNext(_ steal: AudioEventSteal, _ gone: Int) throws {
+    let rig = try Rig()
+    let event = AudioEvents(rig.engine).add(described(max: 2, steal))
+    let voices = [event.play(), event.play()]
+    expect(event.play().isValid && event.instances == 2)
+    expect(rig.engine.state(of: voices[gone]) == .Stopping && rig.engine.state(of: voices[1 - gone]) == .Playing)
+}
+
+@test
+fn theOneHeardTheLeastIsStopped() throws {
+    let rig = try Rig()
+    var description = described(max: 2, .Quietest)
+    description.spatial = SpatialSettings()
+    let event = AudioEvents(rig.engine).add(description)
+    let nearby = event.play(AudioEventPlayback(at: Vector3(0, 0, 2)))
+    let far = event.play(AudioEventPlayback(at: Vector3(0, 0, 300)))
+    expect(event.play(AudioEventPlayback(at: Vector3(0, 0, 2))).isValid)
+    expect(rig.engine.state(of: far) == .Stopping && rig.engine.state(of: nearby) == .Playing)
+}
+
+@test
+fn oneThatIsOverNoLongerCounts() throws {
+    let rig = try Rig()
+    let event = AudioEvents(rig.engine).add(described(frames: 32, max: 1, .None))
+    expect(event.play().isValid && !event.play().isValid)
+    rig.render(128)
+    rig.engine.update(0)
+    expect(event.instances == 0 && event.play().isValid)
+}
+
+@test
+fn allOfItIsStoppedOrGoes() throws {
+    let rig = try Rig()
+    let event = AudioEvents(rig.engine).add(described())
+    let voices = [event.play(), event.play()]
+    event.stopAll()
+    expect(event.instances == 0 && voices.allSatisfy { rig.engine.state(of: $0) == .Stopping })
+    let last = event.play()
+    event.fadeOutAll(over: 2)
+    expect(event.instances == 0 && rig.engine.isFading(last) && rig.engine.state(of: last) == .Playing)
+}
+
+// ---- Layers ----
+
+@test
+fn aLayerIsPlayedWithIt() throws {
+    let rig = try Rig()
+    let events = AudioEvents(rig.engine)
+    let third = events.add(described())
+    let second = events.add(described(layers: [AudioEventLayer(third)]))
+    events.add(described(layers: [AudioEventLayer(second)])).play()
+    expect(second.instances == 1 && third.instances == 1)
+    // Also of one that is only layers.
+    expect(!events.add(AudioEventDescription(layers: [AudioEventLayer(second)])).play().isValid)
+    expect(second.instances == 2)
+}
+
+@test
+fn aLayerIsAsLoudAsItIsToldAndItsEventToo() throws {
+    let rig = try Rig()
+    let tails = try rig.engine.mixer.createBus("Tails")
+    let events = AudioEvents(rig.engine)
+    var description = described()
+    (description.bus, description.decibels) = (tails, -20)
+    let tail = events.add(description)
+    events.add(described(layers: [AudioEventLayer(tail, decibels: -20, semitones: 12)])).play()
+    rig.render(64)
+    expect(near(tail.lastGain, 0.1) && near(tails.peak, 0.01))
+}
+
+@test
+fn oneThatIsRareIsPlayedAsOftenAsItSays() throws {
+    let rig = try Rig()
+    let events = AudioEvents(rig.engine)
+    let (rare, never, always) = (events.add(described()), events.add(described()), events.add(described()))
+    var description = described(layers: [AudioEventLayer(rare, probability: 0.25), AudioEventLayer(never, probability: 0), AudioEventLayer(always)])
+    description.seed = 21
+    let hit = events.add(description)
+    for _ in 0..<400 {
+        hit.play()
+        rig.engine.stopAll()
+        rig.render(128)
+        rig.engine.update(0)
+    }
+
+    expect((75...125).contains(rare.plays) && never.plays == 0 && always.plays == 400)
+}
+
+@test
+fn layersStopWithIt() throws {
+    let rig = try Rig()
+    let events = AudioEvents(rig.engine)
+    let (now, later) = (events.add(described()), events.add(described()))
+    let shot = events.add(described(layers: [AudioEventLayer(now), AudioEventLayer(later, delay: 0.5)]))
+    shot.play()
+    expect(now.instances == 1 && events.waiting == 1)
+    shot.stopAll()
+    expect(now.instances == 0 && events.waiting == 0)
+    shot.play()
+    shot.fadeOutAll(over: 1)
+    expect(now.instances == 0 && events.waiting == 0)
+}
+
+@test
+fn layersAreNotPlayedIfItMayNotButAreIfThereIsNoVoice() throws {
+    let rig = try Rig(voices: 2)
+    let events = AudioEvents(rig.engine)
+    var important = described()
+    important.priority = 200
+    let tail = events.add(important)
+    let refused = events.add(described(max: 1, .None, layers: [AudioEventLayer(tail)]))
+    refused.play()
+    refused.play()
+    expect(tail.plays == 1)
+
+    var unimportant = described(layers: [AudioEventLayer(tail)])
+    unimportant.priority = -10
+    expect(!events.add(unimportant).play().isValid && tail.plays == 2)
+}

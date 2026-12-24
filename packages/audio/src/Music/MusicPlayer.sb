@@ -1,0 +1,368 @@
+module Audio.Music
+
+import Audio
+import Audio.Signal
+
+/// Plays the segments of a game's music, one after the other, and goes from one
+/// to another when the music allows it.
+///
+/// What is to begin is given to the mixer ahead of time, with the frame it
+/// begins at, and what is to go with the frame it goes at. So how even the
+/// game's frames are is not heard.
+///
+/// ```sable
+/// import Audio
+/// import Platform.Audio
+/// import Platform.Audio.Null
+///
+/// let engine = try! AudioEngine.open([NullAudioBackend()])
+/// let bar = AudioClip(F32[](repeating: 0.1, count: 96000), .mono48k)
+/// let music = MusicPlayer(engine)
+/// music.add(MusicSegment("Explore", bar))
+/// music.add(MusicSegment("Combat", bar))
+/// music.play("Explore")
+/// music.go(to: "Combat", .Segment)
+/// assert(music.current?.name == "Explore" && music.queued?.name == "Combat")
+/// ```
+public final class MusicPlayer: AudioController {
+    // How long before a segment is through the next is handed over, in seconds.
+    static const lead: F32 = 1
+
+    unowned let engine: AudioEngine
+    var segments: MusicSegment[] = []
+    var transitions: MusicTransition[] = []
+    var playing: PlayingSegment? = none
+    var waiting: WaitingSegment? = none
+    var isReleased: Bool = false
+
+    // The last frame that was told of, and the last beat, bar and marker.
+    var told: Int = 0
+    var beat: Int = -1
+    var bar: Int = -1
+
+    /// The bus it is played on, or the master.
+    public let bus: AudioBus?
+
+    /// Its beats and bars.
+    public private(set) var transport: MusicTransport
+
+    /// How many seconds a segment takes to go once another begins.
+    public var crossfade: F32 = 0.04
+
+    /// Is told of what happens, on the game's thread.
+    public var listener: ((MusicEvent) -> ())? = none
+
+    /// One of an engine, which keeps it until it is closed.
+    public init(_ engine: AudioEngine, on bus: AudioBus? = none) {
+        self.engine = engine
+        self.bus = bus
+        transport = MusicTransport(sampleRate: engine.device.format.sampleRate)
+        engine.add(self)
+    }
+
+    /// Stops it, and has the engine keep it no longer.
+    public fn close() {
+        stop()
+        engine.remove(self)
+    }
+
+    // ---- What there is ----
+
+    public fn add(_ segment: MusicSegment) {
+        segments.append(segment)
+    }
+
+    /// Has the music go on by itself. Of several that may, the first counts.
+    public fn add(_ transition: MusicTransition) {
+        transitions.append(transition)
+    }
+
+    /// The segment of a name.
+    public subscript(name: String) -> MusicSegment? {
+        get {
+            return segments.first { $0.name == name }
+        }
+    }
+
+    /// What plays.
+    public var current: MusicSegment? => playing?.segment
+
+    /// What is to follow.
+    public var queued: MusicSegment? => waiting?.segment
+
+    /// The frame it follows at, unless it waits for a release.
+    public var queuedFrame: Int? => waiting?.frame
+
+    public var isPlaying: Bool => playing != none
+
+    /// Whether it goes on until it is released.
+    public var isSustaining: Bool => playing?.segment.sustains == true && !isReleased
+
+    // ---- What is to be ----
+
+    /// Plays a segment from now on. Says whether there is one of that name.
+    @discardable
+    public fn play(_ name: String) -> Bool => go(to: name, .Immediate)
+
+    /// Goes on to a segment when the music allows it, though no later than the
+    /// one that plays is through. If that is held, it is once it was released.
+    @discardable
+    public fn go(to name: String, _ quantize: MusicQuantize = .Bar) -> Bool {
+        guard let segment = self[name] else {
+            return false
+        }
+
+        // To begin now is to end what is held, too.
+        if quantize == .Immediate {
+            isReleased = true
+        }
+
+        queue(segment, quantize, isAsked: true)
+        update(at: now)
+        return true
+    }
+
+    /// Lets go of a segment that is held. What waited follows, or else what
+    /// comes next, once it is through. Says whether one was held.
+    @discardable
+    public fn release() -> Bool {
+        if !isSustaining {
+            return false
+        }
+
+        isReleased = true
+        playing!.end = playing!.segment.next == "" && playing!.segment.loops < 0 ? none : transport.next(.Segment, from: now)
+        if let held = waiting {
+            queue(held.segment, held.quantize, isAsked: true)
+        } else {
+            timeEnd()
+        }
+
+        return true
+    }
+
+    /// Stops the music when it allows it.
+    public fn stop(_ quantize: MusicQuantize = .Immediate) {
+        cancel()
+        if playing != none {
+            isReleased = true
+            playing!.isLast = true
+            playing!.end = transport.next(quantize, from: now)
+            timeEnd()
+            update(at: now)
+        }
+    }
+
+    /// Plays a clip over the music, on the beat.
+    @discardable
+    public fn playStinger(_ clip: AudioClip, _ quantize: MusicQuantize = .Beat, decibels: F32 = 0) -> VoiceHandle {
+        let frame = playing == none ? now : transport.next(quantize, from: now)
+        return start(MusicStem(clip, decibels: decibels), at: frame, loops: false, priority: .max - 1)
+    }
+
+    // ---- How it gets there ----
+
+    var now: Int => engine.renderedFrames
+
+    fn start(_ stem: MusicStem, at frame: Int, loops: Bool, priority: Int = .max) -> VoiceHandle {
+        var settings = PlaybackSettings(gain: Decibels.gain(of: stem.decibels))
+        settings.bus = stem.bus ?? bus
+        settings.loops = loops
+        settings.priority = priority
+        settings.startFrame = frame
+        return engine.play(stem.clip, settings)
+    }
+
+    fn queue(_ segment: MusicSegment, _ quantize: MusicQuantize, isAsked: Bool) {
+        cancel()
+        if isSustaining {
+            waiting = WaitingSegment(segment, quantize, isAsked: isAsked)
+            return
+        }
+
+        playing?.isLast = false
+        var frame = playing == none ? now : transport.next(quantize, from: now)
+        if let end = playing?.end {
+            frame = frame.min(other: end).max(other: now)
+        }
+
+        let loops = segment.loops != 0 || segment.sustains
+        waiting = WaitingSegment(segment, quantize, isAsked: isAsked)
+        waiting!.frame = frame
+        waiting!.voices = segment.stems.map { start($0, at: frame, loops: loops) }
+        timeEnd()
+    }
+
+    fn cancel() {
+        for voice in waiting?.voices ?? [] {
+            engine.stop(voice)
+        }
+
+        waiting = none
+    }
+
+    // Has the mixer end what plays where it is to, or not at all.
+    fn timeEnd() {
+        guard let playing else {
+            return
+        }
+
+        var end = waiting?.frame
+        if end == none && (playing.isLast || playing.segment.loops != 0 || playing.segment.sustains) {
+            // With nothing to follow it is gone by then, or its first beat would
+            // be heard once more.
+            end = playing.end.map { ($0 - Int(crossfade * F32(transport.sampleRate))).max(other: now) }
+        }
+
+        for voice in playing.voices {
+            if let end {
+                engine.end(voice, at: end, over: crossfade)
+            } else {
+                engine.cancelEnd(voice)
+            }
+        }
+    }
+
+    public fn update(_ engine: AudioEngine, seconds: F32) {
+        update(at: now)
+        if let playing, !playing.isLast {
+            followOn(playing)
+            consider()
+        }
+    }
+
+    // Does what was to happen until a frame.
+    fn update(at now: Int) {
+        while true {
+            if let next = waiting, let frame = next.frame, frame <= now {
+                tell(until: frame - 1)
+                begin(next, at: frame)
+            } else if let end = playing?.end, end <= now, waiting?.frame == none {
+                tell(until: end - 1)
+                if let playing, !playing.isLast, let next = self[playing.segment.next] {
+                    // The game stood still for longer than it was looked ahead.
+                    queue(next, .Immediate, isAsked: false)
+                } else {
+                    playing = none
+                    listener?(.Ended)
+                }
+            } else {
+                break
+            }
+        }
+
+        tell(until: now)
+    }
+
+    fn begin(_ next: WaitingSegment, at frame: Int) {
+        let segment = next.segment
+        let frames = segment.frames(at: transport.sampleRate)
+        waiting = none
+        isReleased = false
+        var begun = PlayingSegment(segment, next.voices)
+        if segment.loops >= 0 && frames > 0 && !segment.sustains {
+            begun.end = frame + frames * (segment.loops + 1)
+        }
+
+        playing = begun
+        transport.start(at: frame, MusicTempoMap(segment.tempo, segment.changes, sampleRate: transport.sampleRate), length: frames)
+        (told, beat, bar) = (frame - 1, -1, -1)
+        timeEnd()
+        listener?(.Started(segment.name))
+    }
+
+    // Hands over what comes next, shortly before.
+    fn followOn(_ playing: PlayingSegment) {
+        guard waiting == none, let end = playing.end, let next = self[playing.segment.next] else {
+            return
+        }
+
+        if end - now <= Int(MusicPlayer.lead * F32(transport.sampleRate)) {
+            queue(next, .Segment, isAsked: false)
+        }
+    }
+
+    // Goes where the first transition says that may.
+    fn consider() {
+        guard let parameters = engine.parameters, let current, waiting?.isAsked != true else {
+            return
+        }
+
+        for transition in transitions where transition.target != current.name && (transition.origin == "" || transition.origin == current.name) {
+            guard let value = parameters.value(of: transition.parameter), value >= transition.minimum && value <= transition.maximum else {
+                continue
+            }
+
+            if go(to: transition.target, transition.quantize) {
+                return
+            }
+        }
+    }
+
+    // Tells of every beat, bar and marker until a frame.
+    fn tell(until frame: Int) {
+        guard let listener, let playing, frame > told else {
+            return
+        }
+
+        let (firstBeat, lastBeat) = (beat + 1, transport.beat(at: frame))
+        let (firstBar, lastBar) = (bar + 1, transport.bar(at: frame))
+        let (from, until) = (told, frame)
+        (told, beat, bar) = (frame, lastBeat, lastBar)
+        for index in firstBeat..<(lastBeat + 1).max(other: firstBeat) {
+            listener(.Beat(index))
+        }
+
+        for index in firstBar..<(lastBar + 1).max(other: firstBar) {
+            listener(.Bar(index))
+        }
+
+        if playing.segment.markers.isEmpty {
+            return
+        }
+
+        for pass in transport.pass(at: from.max(other: transport.origin))...transport.pass(at: until) {
+            for marker in playing.segment.markers {
+                let (whole, rest) = (Int(marker.beat), marker.beat - F32(Int(marker.beat)))
+                let (first, second) = (transport.map.frame(ofBeat: whole), transport.map.frame(ofBeat: whole + 1))
+                let within = first + Int(F32(second - first) * rest)
+                let place = transport.origin + pass * transport.length + within
+                if place > from && place <= until && (transport.length == 0 || within < transport.length) {
+                    listener(.Marker(marker.name))
+                }
+            }
+        }
+    }
+}
+
+struct PlayingSegment {
+    let segment: MusicSegment
+    let voices: VoiceHandle[]
+
+    // The frame it is through at, if it ever is, and whether none follows then.
+    var end: Int? = none
+    var isLast: Bool = false
+
+    init(_ segment: MusicSegment, _ voices: VoiceHandle[]) {
+        self.segment = segment
+        self.voices = voices
+    }
+}
+
+struct WaitingSegment {
+    let segment: MusicSegment
+    let quantize: MusicQuantize
+
+    // Whether a game wants it, or it only comes next.
+    let isAsked: Bool
+
+    // None while what plays is held.
+    var frame: Int? = none
+    var voices: VoiceHandle[] = []
+
+    init(_ segment: MusicSegment, _ quantize: MusicQuantize, isAsked: Bool) {
+        self.segment = segment
+        self.quantize = quantize
+        self.isAsked = isAsked
+    }
+}
