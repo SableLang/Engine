@@ -1,0 +1,259 @@
+module Rendering.Lights
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Textures.Environment
+
+/// Draws the shadows of the lamps: a picture for a spot, and six for any other.
+///
+/// There is room for so many (`capacity`). They go to the lights that are the
+/// brightest to the camera, and the rest shine through walls, which
+/// `droppedCount` tells. A lamp keeps its place from frame to frame, and also
+/// while the camera looks away and nobody else needs it, so that its shadow is
+/// drawn again only when it or a caster near it moves.
+///
+/// It goes after the light clusters, and the passes after it find the shadows,
+/// if the slot `punctualShadow` of their shaders has `PunctualShadowAtlas`.
+public final class PunctualShadowRenderer: SceneRenderer {
+    let resources: RenderResources
+    let casters: ShadowCasters
+
+    public let lighting: SceneLighting
+
+    public let view: RenderView
+
+    /// How many pictures are side by side; 0 for no shadows.
+    public var tilesPerSide: Int = 4
+
+    /// How many texels each has on a side.
+    public var resolution: Int = 512
+
+    /// How far a surface is moved towards the light, as a part of the depth, so
+    /// that it casts no shadow on itself; and how much further where the light
+    /// grazes it.
+    public var constantBias: F32 = 0.0015
+    public var slopeBias: F32 = 0.004
+
+    /// As `ShadowMapRenderer.casterVersion`.
+    public var casterVersion: Int = 0
+
+    /// How many lights in view have no shadow, for want of room.
+    public private(set) var droppedCount: Int = 0
+
+    var atlas: ShadowAtlas? = none
+
+    // By place in the picture, whose it is, in this frame or an earlier one; and
+    // for each of those lamps its first place.
+    var owners: LampKey?[] = []
+    var homes: [LampKey: Int] = [:]
+    var isTaken: Bool[] = []
+    var used: Int[] = []
+
+    public init(_ resources: RenderResources, _ lighting: SceneLighting, _ view: RenderView, _ casters: ShadowCasters) {
+        self.resources = resources
+        self.lighting = lighting
+        self.view = view
+        self.casters = casters
+        super.init()
+    }
+
+    override fn unnamed() -> String => "the shadows of the lamps"
+
+    /// How many pictures there is room for.
+    public var capacity: Int => tilesPerSide * tilesPerSide
+
+    /// Which of `SceneLights.lights` have a shadow, and the first of its places.
+    public private(set) var shadowed: (light: Int, tile: Int)[] = []
+
+    /// How many pictures the last frame drew, or drew what stands still of.
+    public var drawnCount: Int => atlas?.drawnCount ?? 0
+
+    /// How many were copied, with what moves drawn over them.
+    public var copiedCount: Int => atlas?.copiedCount ?? 0
+
+    /// How many are as they were.
+    public var leftCount: Int => atlas?.leftCount ?? 0
+
+    public override fn collect(_ compositor: GraphicsCompositor) {
+        degraded = none
+        droppedCount = 0
+        shadowed.removeAll(keepingCapacity: true)
+        used.removeAll(keepingCapacity: true)
+        if capacity == 0 || view.camera == none {
+            return
+        }
+
+        let lights = lighting.lights
+        var asking: LampRequest[] = []
+        var alike: [LampKey: Int] = [:]
+        for (place, index) in lights.selected.enumerated() {
+            let light = lights.lights[index]
+            let count = ShadowProjections.tileCount(light.kind)
+            if light.castsShadows && count > 0 && light.range > ShadowProjections.near {
+                var key = LampKey(light)
+                let copy = alike[key, default: 0]
+                alike[key] = copy + 1
+                key.copy = copy
+                asking.append(LampRequest(place: place, light: index, count: count, key: key, score: lights.score(light, from: view.position)))
+            }
+        }
+
+        if asking.isEmpty {
+            return
+        }
+
+        if let reason = lighting.refusal(resources, casters) {
+            degraded = reason
+            return
+        }
+
+        if atlas?.resolution != resolution || atlas?.side != tilesPerSide {
+            atlas = ShadowAtlas(resources, description(), casters, side: tilesPerSide, resolution: resolution)
+            owners = LampKey?[](repeating: none, count: capacity)
+            homes = [:]
+        }
+
+        // Those there is room for, the brightest first.
+        asking.sort { $0.score != $1.score ? $0.score > $1.score : $0.light < $1.light }
+        var room = capacity
+        asking = asking.filter { one in
+            if one.count > room {
+                droppedCount += 1
+                return false
+            }
+
+            room -= one.count
+            return true
+        }
+
+        if !place(asking) {
+            // There is room, and not in one piece. Large before small, all fit.
+            owners = LampKey?[](repeating: none, count: capacity)
+            homes = [:]
+            shadowed.removeAll(keepingCapacity: true)
+            var ordered = asking.filter { $0.count > 1 }
+            ordered.append(contentsOf: asking.filter { $0.count == 1 })
+            _ = place(ordered)
+        }
+
+        var tiles: PunctualShadowTile[] = []
+        for one in shadowed {
+            let light = lights.lights[one.light]
+            for face in 0..<ShadowProjections.tileCount(light.kind) {
+                let slot = one.tile + face
+                let projection = light.kind == .Spot ? ShadowProjections.spot(light.position, light.direction, outerAngle: light.outerAngle, range: light.range)
+                    : ShadowProjections.cube(light.position, CubeFace.all[face], range: light.range, resolution: resolution)
+                atlas!.use(slot, projection, from: light.position, compositor)
+                used.append(slot)
+                while tiles.count <= slot {
+                    tiles.append(PunctualShadowTile())
+                }
+
+                let scale = 1 / (tilesPerSide as F32)
+                let offset = Vector2((slot % tilesPerSide) as F32 * scale, (slot / tilesPerSide) as F32 * scale)
+                tiles[slot] = PunctualShadowTile(viewProjection: ShadowProjections.tile(projection, scale: Vector2(scale, scale), offset: offset), scale: Vector2(scale, scale), offset: offset)
+            }
+        }
+
+        lighting.lampShadows = LampShadows(tiles: tiles, texelSize: 1 / (atlas!.size as F32), constantBias: constantBias, slopeBias: slopeBias)
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        if used.isEmpty {
+            return
+        }
+
+        frame.publish("PunctualShadowAtlas.atlas", try atlas!.build(compositor, frame, for: self, used, version: casterVersion))
+    }
+
+    // Gives each its places: those it has, or free ones. False where there are
+    // not so many next to each other.
+    fn place(_ asking: LampRequest[]) -> Bool {
+        isTaken = Bool[](repeating: false, count: capacity)
+        var others: LampRequest[] = []
+        for one in asking {
+            if let home = homes[one.key], !isTaken[home] {
+                take(one, home)
+            } else {
+                others.append(one)
+            }
+        }
+
+        for one in others {
+            // Rather one that is nobody's than that of a lamp out of view.
+            guard let slot = run(one.count, ownerless: true) ?? run(one.count, ownerless: false) else {
+                return false
+            }
+
+            for place in slot..<slot + one.count {
+                if let owner = owners[place] {
+                    homes[owner] = none
+                    for i in 0..<owners.count where owners[i] == owner {
+                        owners[i] = none
+                    }
+                }
+            }
+
+            for place in slot..<slot + one.count {
+                owners[place] = one.key
+            }
+
+            homes[one.key] = slot
+            take(one, slot)
+        }
+
+        return true
+    }
+
+    fn take(_ one: LampRequest, _ slot: Int) {
+        for place in slot..<slot + one.count {
+            isTaken[place] = true
+        }
+
+        shadowed.append((light: one.light, tile: slot))
+        lighting.lights.shadowTiles[one.place] = slot
+    }
+
+    fn run(_ count: Int, ownerless: Bool) -> Int? {
+        var length = 0
+        for slot in 0..<capacity {
+            length = isTaken[slot] || ownerless && owners[slot] != none ? 0 : length + 1
+            if length == count {
+                return slot - count + 1
+            }
+        }
+
+        return none
+    }
+}
+
+// A light that is to have a shadow.
+struct LampRequest {
+    // In `SceneLights.selected` and in `SceneLights.lights`.
+    let place: Int
+    let light: Int
+    let count: Int
+    let key: LampKey
+    let score: F32
+}
+
+// What the pictures of a lamp depend on, and which it is of those alike: each
+// has its own.
+@derive(Equatable, Hashable)
+struct LampKey {
+    let kind: LightKind
+    let position: Vector3
+    let direction: Vector3
+    let range: F32
+    let outerAngle: F32
+    var copy: Int = 0
+
+    init(_ light: RenderLight) {
+        kind = light.kind
+        position = light.position
+        direction = light.kind == .Spot ? light.direction : .zero
+        range = light.range
+        outerAngle = light.kind == .Spot ? light.outerAngle : 0
+    }
+}

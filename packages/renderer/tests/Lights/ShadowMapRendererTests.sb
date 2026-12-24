@@ -1,0 +1,203 @@
+module ShadowMapRendererTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+import TestShadows
+
+// The sun, and something in the first cascade alone.
+fn sunny() throws -> ShadowFrame {
+    let shadows = try ShadowFrame()
+    shadows.light(.directional(Vector3(-0.4, -1, -0.3)))
+    shadows.add(Vector3(0, 0, 3))
+    return shadows
+}
+
+fn look(_ shadows: ShadowFrame, from position: Vector3) {
+    shadows.frame.view.camera = RenderCamera(position: position, forward: Vector3(0, 0, 1))
+}
+
+@test
+fn fourCascadesAreDrawnInOnePassTheFirstTime() throws {
+    let shadows = try sunny()
+    try shadows.draw()
+    expect(shadows.sun.cascades.count == 4 && shadows.sun.splits[3] == 150 && shadows.sun.degraded == none)
+    expect(shadows.areas("Sun") == [[0, 0, 0]])
+    expect(rectangles(shadows.device, .SetViewport) == [[256, 256, 0, 0], [256, 256, 256, 0], [256, 256, 0, 256], [256, 256, 256, 256]])
+    expect(shadows.sun.drawnCount == 4 && shadows.sun.leftCount == 0)
+    // No colour, and depth.
+    let pass = commands(shadows.device, .BeginRenderPass)[0]
+    expect(pass.a == 0 && pass.b == 1)
+}
+
+@test
+fn whatStandsStillIsDrawnOnce() throws {
+    let shadows = try sunny()
+    try shadows.draw()
+    expect(!commands(shadows.device, .Draw).isEmpty)
+    for _ in 0..<3 {
+        try shadows.draw()
+        expect(passes(shadows.device).isEmpty && shadows.sun.leftCount == 4 && shadows.sun.drawnCount == 0)
+    }
+}
+
+@test
+fn aCasterThatWasMovedRedrawsWhereItIs() throws {
+    let shadows = try sunny()
+    let far = shadows.add(Vector3(0, 0, 140))
+    try shadows.draw()
+    shadows.move(far, to: Vector3(0, 1, 140))
+    try shadows.draw()
+    // The last alone, and no other is cleared.
+    expect(shadows.areas("Sun") == [[256, 256, 256]] && shadows.sun.drawnCount == 1 && shadows.sun.leftCount == 3)
+    // One more, and one fewer. What is near the camera is in the last too.
+    let another = shadows.add(Vector3(1, 0, 140))
+    try shadows.draw()
+    expect(shadows.sun.drawnCount == 1 && commands(shadows.device, .Draw).count == 3)
+    shadows.frame.system.objects.remove(another)
+    try shadows.draw()
+    expect(shadows.sun.drawnCount == 1 && commands(shadows.device, .Draw).count == 2)
+}
+
+@test
+fn whatMovesIsDrawnOverACopyOfTheRest() throws {
+    let shadows = try sunny()
+    for x in 0..<5 {
+        shadows.add(Vector3(x as F32 * 0.1, 0, 140))
+    }
+
+    let runner = shadows.add(Vector3(0, 0, 141), moves: true)
+    try shadows.draw()
+    expect(shadows.sun.drawnCount == 4)
+    // Now that it is known to stand still, the rest is kept.
+    shadows.move(runner, to: Vector3(0, 0, 142))
+    try shadows.draw()
+    expect(shadows.areas("Sun.Still") == [[256, 256, 256]] && commands(shadows.device, .Draw).count == 7)
+    expect(commands(shadows.device, .CopyTexture).count == 1 && shadows.sun.drawnCount == 1 && shadows.sun.copiedCount == 1 && shadows.sun.leftCount == 3)
+    // And from here on only the runner is drawn.
+    try shadows.draw()
+    expect(commands(shadows.device, .Draw).count == 1 && commands(shadows.device, .CopyTexture).count == 1)
+    expect(shadows.areas("Sun.Still").isEmpty && shadows.areas("Sun") == [[256, 256, 256]] && shadows.sun.drawnCount == 0)
+    // Once it is gone, what was under it is copied, and all rests.
+    shadows.frame.system.objects.remove(runner)
+    try shadows.draw()
+    expect(commands(shadows.device, .Draw).isEmpty && commands(shadows.device, .CopyTexture).count == 1)
+    try shadows.draw()
+    expect(commands(shadows.device, .CopyTexture).isEmpty && shadows.sun.leftCount == 4)
+}
+
+@test
+fn whatMovesAloneKeepsNothing() throws {
+    let shadows = try ShadowFrame()
+    shadows.light(.directional(Vector3(-0.4, -1, -0.3)))
+    shadows.add(Vector3(0, 0, 140), moves: true)
+    for _ in 0..<3 {
+        try shadows.draw()
+        expect(commands(shadows.device, .CopyTexture).isEmpty && commands(shadows.device, .Draw).count == 1)
+    }
+}
+
+@test
+fn aCameraThatMovesALittleKeepsTheCascades() throws {
+    let shadows = try sunny()
+    try shadows.draw()
+    let fitted = shadows.sun.cascades
+    look(shadows, from: Vector3(0.05, 0, 0))
+    try shadows.draw()
+    expect(shadows.sun.cascades == fitted && passes(shadows.device).isEmpty)
+    // Far enough for the near ones, and not for the last.
+    look(shadows, from: Vector3(5, 0, 0))
+    try shadows.draw()
+    expect(shadows.sun.cascades[0] != fitted[0] && shadows.sun.cascades[3] == fitted[3] && shadows.sun.leftCount > 0)
+}
+
+@test
+fn aSunThatMovesRedrawsAll() throws {
+    let shadows = try sunny()
+    try shadows.draw()
+    shadows.light(.directional(Vector3(-0.3, -1, -0.3)))
+    try shadows.draw()
+    expect(shadows.sun.drawnCount == 4)
+    shadows.sun.casterVersion += 1
+    try shadows.draw()
+    expect(shadows.sun.drawnCount == 4)
+}
+
+@test
+fn theShadersAreToldOfEachCascade() throws {
+    let shadows = try sunny()
+    shadows.sun.cascadeCount = 2
+    try shadows.draw()
+    let scene = shadows.frame.resources.scene.parameters
+    fn number(_ name: String) -> F32 => scene.get(ParameterKey("Scene.\(name)"))
+    fn matrix(_ index: Int) -> Matrix4x4 => scene.get(ParameterKey("Scene.cascades[\(index)].viewProjection"))
+    let cascades = shadows.sun.cascades
+    expect(cascades.count == 2 && number("cascades[0].split") == shadows.sun.splits[0])
+    expect(matrix(1) == ShadowCascades.atlasProjection(cascades[1], 1) && number("cascades[1].depthScale") == 1 / cascades[1].depth)
+    // Those there are not are like the last, so that it is they that end.
+    expect(matrix(2) == matrix(1) && matrix(3) == matrix(1) && number("cascades[3].split") == 150)
+    expect(scene.get(SceneKeys.shadowTexelSize) == Vector2(1 / 512, 1 / 512) && scene.get(SceneKeys.shadowFadeRange) == 10)
+    expect(scene.get(SceneKeys.shadowConstantBias) == 0.008 && scene.get(SceneKeys.shadowSlopeBias) == 0.01)
+}
+
+@test
+fn withNoSunThereIsNoShadow() throws {
+    let shadows = try sunny()
+    try shadows.draw()
+    shadows.lighting.lights.lights[0].castsShadows = false
+    try shadows.draw()
+    let split: ParameterKey<F32> = ParameterKey("Scene.cascades[3].split")
+    expect(shadows.sun.cascades.isEmpty && passes(shadows.device).isEmpty && shadows.frame.resources.scene.parameters.get(split) == 0)
+    shadows.lighting.lights.lights = []
+    try shadows.draw()
+    expect(shadows.sun.degraded == none && passes(shadows.device).isEmpty)
+    shadows.light(.directional(Vector3(0, -1, 0)))
+    shadows.sun.cascadeCount = 0
+    try shadows.draw()
+    expect(shadows.sun.cascades.isEmpty)
+}
+
+@test
+fn itGoesAfterTheClusters() throws {
+    let shadows = try sunny()
+    shadows.compositor.game = shadows.sun
+    try shadows.draw()
+    expect(shadows.sun.degraded?.contains("goes after 'lights/Clusters'") == true && passes(shadows.device).isEmpty)
+}
+
+@test
+fn anotherResolutionIsAnotherPicture() throws {
+    let shadows = try sunny()
+    try shadows.draw()
+    shadows.sun.resolution = 128
+    try shadows.draw()
+    expect(shadows.areas("Sun") == [[0, 0, 0]] && rectangles(shadows.device, .SetViewport)[3] == [128, 128, 128, 128])
+}
+
+@test
+fn aDeviceThatClearsNoPartDrawsThemAll() throws {
+    var features = NullDevice().features
+    features.shaderDialects = .Wgsl
+    let shadows = try ShadowFrame(features: features)
+    shadows.light(.directional(Vector3(-0.4, -1, -0.3)))
+    let far = shadows.add(Vector3(0, 0, 140))
+    let runner = shadows.add(Vector3(0, 0, 141), moves: true)
+    for _ in 0..<3 {
+        try shadows.draw()
+        expect(shadows.areas("Sun") == [[0, 0, 0]] && commands(shadows.device, .CopyTexture).isEmpty)
+        expect(commands(shadows.device, .Draw).count == 2)
+        shadows.move(runner, to: Vector3(0, 0, 142))
+        shadows.move(far, to: Vector3(0, 0.5, 140))
+    }
+
+    shadows.frame.system.objects.remove(runner)
+    try shadows.draw()
+    expect(shadows.areas("Sun") == [[0, 0, 0]] && commands(shadows.device, .Draw).count == 1)
+    try shadows.draw()
+    expect(passes(shadows.device).isEmpty && shadows.sun.leftCount == 4)
+}

@@ -1,0 +1,141 @@
+module ShadowCascadesTests
+
+import Rendering
+import Rendering.Lights
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestShadows
+
+let light: Vector3 = Vector3(-0.4, -1, -0.3).normalized()
+
+fn camera(_ position: Vector3 = .zero, _ forward: Vector3 = Vector3(0, 0, -1), up: Vector3 = .up) -> RenderCamera => RenderCamera(position: position, forward: forward.normalized(), up: up)
+
+fn fit(_ camera: RenderCamera, near: F32 = 1, far: F32 = 50, slack: F32 = 0) -> ShadowCascade => ShadowCascades.fit(ShadowCascades.sphere(camera, near: near, far: far), light: light, resolution: 1024, slack: slack)
+
+// The corners of what a camera sees at a depth.
+fn corners(_ camera: RenderCamera, _ depth: F32) -> Vector3[] {
+    let right = camera.forward.cross(camera.up).normalized()
+    let up = right.cross(camera.forward)
+    let tan = F32.tan(camera.fieldOfView / 2)
+    var found: Vector3[] = []
+    for corner in [Vector2(-1, -1), Vector2(1, -1), Vector2(-1, 1), Vector2(1, 1)] {
+        found.append(camera.position + (camera.forward + right * (corner.x * tan * camera.aspectRatio) + up * (corner.y * tan)) * depth)
+    }
+
+    return found
+}
+
+@test(arguments: [0 as F32, 0.5, 0.75, 1, 3])
+fn splitsAscendToTheDistance(_ lambda: F32) {
+    let splits = ShadowCascades.split(near: 0.1, far: 150, count: 4, lambda: lambda)
+    expect(splits.count == 4 && splits[3] == 150 && splits[0] > 0.1)
+    for i in 1..<4 {
+        expect(splits[i] > splits[i - 1])
+    }
+}
+
+@test
+fn splitsAreEvenOrByTimes() {
+    let even = ShadowCascades.split(near: 1, far: 101, count: 4, lambda: 0)
+    let times = ShadowCascades.split(near: 1, far: 10000, count: 4, lambda: 1)
+    for i in 0..<4 {
+        expect((even[i] - [26 as F32, 51, 76, 101][i]).abs() < 1e-3)
+        expect((times[i] / [10 as F32, 100, 1000, 10000][i] - 1).abs() < 1e-3)
+    }
+
+    expect(ShadowCascades.split(near: 1, far: 5, count: 1, lambda: 0.5) == [5])
+}
+
+@test
+fn anImpossibleCutIsATrap() {
+    expectPanic("nothing to cut") { _ = ShadowCascades.split(near: 5, far: 5, count: 2, lambda: 0) }
+    expectPanic("1 to 4 cascades") { _ = ShadowCascades.split(near: 1, far: 5, count: 5, lambda: 0) }
+    expectPanic("nothing in it") { _ = ShadowCascades.fit(BoundingSphere(.zero, 0), light: light, resolution: 64) }
+    expectPanic("no cascade 4") { _ = ShadowCascades.tile(4) }
+}
+
+@test
+fn turningTheCameraResizesNothing() {
+    let radius = fit(camera()).radius
+    for i in 0..<12 {
+        let angle = i as F32 * F32.pi / 6
+        expect((fit(camera(.zero, Vector3(.sin(angle), F32.cos(angle) / 2, .cos(angle)))).radius - radius).abs() < 1e-3)
+    }
+
+    let level = camera(.zero, Vector3(0.3, -0.2, 1))
+    expect(fit(camera(.zero, Vector3(0.3, -0.2, 1), up: Vector3(1, 0.4, 0))) == fit(level))
+}
+
+@test
+fn aCascadeMovesByWholeTexels() {
+    let first = fit(camera())
+    let texel = 2 * first.radius / 1024
+    expect(fit(camera(Vector3(texel * 0.01, 0, 0))) == first)
+    let moved = fit(camera(Vector3(texel * 40, 0, 0)))
+    expect(moved.center != first.center)
+    // A point is as far into its texel as it was.
+    let point = Vector3(3, 1, -20)
+    let (was, now) = (place(first.viewProjection, point) * 1024, place(moved.viewProjection, point) * 1024)
+    let x = (now.x - was.x).abs()
+    let y = (now.y - was.y).abs()
+    expect((x - x.rounded()).abs() < 0.02 && (y - y.rounded()).abs() < 0.02, "\(x) \(y)")
+}
+
+@test(arguments: [(0.1 as F32, 15 as F32), (15, 40), (40, 150), (1, 1000)])
+fn allTheCameraSeesIsInTheCascade(_ near: F32, _ far: F32) {
+    let camera = camera(Vector3(3, 12, -7), Vector3(0.3, -0.2, -1))
+    let cascade = fit(camera, near: near, far: far)
+    let frustum = BoundingFrustum(cascade.viewProjection)
+    for depth in [near, (near + far) / 2, far] {
+        for corner in corners(camera, depth) {
+            expect(frustum.contains(corner))
+            let seen = place(cascade.viewProjection, corner)
+            // And as far from the side as the filter reads.
+            expect(seen.x * 1024 >= 0.9 && seen.x * 1024 <= 1023.1 && seen.y * 1024 >= 0.9 && seen.y * 1024 <= 1023.1, "\(seen)")
+        }
+    }
+}
+
+@test
+fn aCasterTowardsTheSunIsInIt() {
+    let cascade = fit(camera())
+    let above = cascade.center - light * (cascade.radius + 40)
+    expect(BoundingFrustum(cascade.viewProjection).contains(above))
+    // Nearer the sun is nearer 1.
+    expect(place(cascade.viewProjection, above).z > place(cascade.viewProjection, cascade.center).z)
+    expect((cascade.depth - (2 * cascade.radius * (1 + 4 / 1024) + 50)).abs() < 1e-2)
+}
+
+@test
+fn theSunMayBeStraightAbove() {
+    let cascade = ShadowCascades.fit(BoundingSphere(Vector3(5, 0, 5), 10), light: Vector3(0, -1, 0), resolution: 512)
+    let seen = place(cascade.viewProjection, cascade.center)
+    expect((seen.x - 0.5).abs() < 1e-3 && (seen.y - 0.5).abs() < 1e-3)
+}
+
+@test
+fn slackIsWhatACameraMayMove() {
+    let still = camera()
+    let sphere = ShadowCascades.sphere(still, near: 1, far: 50)
+    let cascade = fit(still, slack: 0.1)
+    expect((cascade.radius - sphere.radius * 1.1).abs() < 1e-3)
+    expect(ShadowCascades.covers(cascade, sphere, slack: 0.1))
+    let moved = BoundingSphere(sphere.center + Vector3(sphere.radius * 0.09, 0, 0), sphere.radius)
+    expect(ShadowCascades.covers(cascade, moved, slack: 0.1))
+    expect(!ShadowCascades.covers(cascade, BoundingSphere(sphere.center + Vector3(sphere.radius * 0.2, 0, 0), sphere.radius), slack: 0.1))
+    // Of one that sees half as much, half the texels would be wasted.
+    expect(!ShadowCascades.covers(cascade, BoundingSphere(sphere.center, sphere.radius / 2), slack: 0.1))
+}
+
+@test
+fn eachCascadeHasAQuarterOfThePicture() {
+    let cascade = fit(camera())
+    for i in 0..<ShadowCascades.capacity {
+        let (scale, offset) = ShadowCascades.tile(i)
+        expect(scale == Vector2(0.5, 0.5) && offset == Vector2((i % 2) as F32 * 0.5, (i / 2) as F32 * 0.5))
+        let point = cascade.center + Vector3(cascade.radius * 0.3, -cascade.radius * 0.7, 1)
+        let (whole, part) = (place(cascade.viewProjection, point), place(ShadowCascades.atlasProjection(cascade, i), point))
+        expect((part - Vector3(offset.x + whole.x / 2, offset.y + whole.y / 2, whole.z)).length < 1e-4)
+    }
+}

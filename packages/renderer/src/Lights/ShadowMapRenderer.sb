@@ -1,0 +1,147 @@
+module Rendering.Lights
+
+import Rendering
+import Sable.Math.Geometry
+
+/// Draws the shadows of the sun: what the camera sees up to `distance`, in as
+/// many parts as there are cascades (`ShadowCascades`).
+///
+/// It goes after the light clusters, and the passes after it find the shadows.
+/// A cascade is drawn again when the camera has left what it covers, when the
+/// sun moves, or when a caster in it does.
+public final class ShadowMapRenderer: SceneRenderer {
+    let resources: RenderResources
+    let casters: ShadowCasters
+
+    public let lighting: SceneLighting
+
+    public let view: RenderView
+
+    /// 1 to `ShadowCascades.capacity`, or 0 for no shadows.
+    public var cascadeCount: Int = 4
+
+    /// How many texels a cascade has on each side.
+    public var resolution: Int = 1024
+
+    /// How far from the camera there are shadows, in metres.
+    public var distance: F32 = 150
+
+    /// How the distance is cut up (`ShadowCascades.split`).
+    public var splitLambda: F32 = 0.75
+
+    /// How far towards the sun something still casts a shadow, in metres.
+    public var extrusion: F32 = 50
+
+    /// How much larger a cascade is than what it is for, so that it is good for
+    /// longer: a tenth is 10% fewer texels to a metre.
+    public var slack: F32 = 0.1
+
+    /// How far a surface is moved towards the sun, in metres, so that it casts
+    /// no shadow on itself; and how much further where the sun grazes it.
+    public var constantBias: F32 = 0.008
+    public var slopeBias: F32 = 0.01
+
+    /// Over how many metres the shadows go away at the far end.
+    public var fadeRange: F32 = 10
+
+    /// To be another when a caster that stands still is to be drawn again for a
+    /// reason that is not in its bounds, its mesh or its material.
+    public var casterVersion: Int = 0
+
+    /// Those of the last frame, near first.
+    public private(set) var cascades: ShadowCascade[] = []
+
+    /// Where each ends.
+    public private(set) var splits: F32[] = []
+
+    // What the cascades were fitted for, besides the camera.
+    var fitted: CascadeBasis? = none
+    var atlas: ShadowAtlas? = none
+
+    public init(_ resources: RenderResources, _ lighting: SceneLighting, _ view: RenderView, _ casters: ShadowCasters) {
+        self.resources = resources
+        self.lighting = lighting
+        self.view = view
+        self.casters = casters
+        super.init()
+    }
+
+    override fn unnamed() -> String => "the shadows of the sun"
+
+    /// How many cascades the last frame drew, or drew what stands still of.
+    public var drawnCount: Int => atlas?.drawnCount ?? 0
+
+    /// How many were copied, with what moves drawn over them.
+    public var copiedCount: Int => atlas?.copiedCount ?? 0
+
+    /// How many are as they were.
+    public var leftCount: Int => atlas?.leftCount ?? 0
+
+    public override fn collect(_ compositor: GraphicsCompositor) {
+        degraded = none
+        splits = []
+        guard cascadeCount > 0, let sun = lighting.lights.sun, sun.castsShadows && sun.intensity > 0, let camera = view.camera, camera.near < distance else {
+            cascades = []
+            fitted = none
+            return
+        }
+
+        if let reason = lighting.refusal(resources, casters) {
+            degraded = reason
+            return
+        }
+
+        let count = cascadeCount.min(other: ShadowCascades.capacity)
+        let basis = CascadeBasis(light: sun.direction, count: count, resolution: resolution, extrusion: extrusion, slack: slack)
+        if fitted != basis {
+            fitted = basis
+            cascades = []
+        }
+
+        if atlas?.resolution != resolution {
+            atlas = ShadowAtlas(resources, description(), casters, side: ShadowCascades.side, resolution: resolution)
+        }
+
+        splits = ShadowCascades.split(near: camera.near, far: distance, count: count, lambda: splitLambda)
+        var near = camera.near
+        for (i, split) in splits.enumerated() {
+            let sphere = ShadowCascades.sphere(camera, near: near, far: split)
+            near = split
+            if i >= cascades.count || !ShadowCascades.covers(cascades[i], sphere, slack: slack) {
+                let made = ShadowCascades.fit(sphere, light: sun.direction, resolution: resolution, extrusion: extrusion, slack: slack)
+                if i < cascades.count {
+                    cascades[i] = made
+                } else {
+                    cascades.append(made)
+                }
+            }
+
+            atlas!.use(i, cascades[i].viewProjection, from: cascades[i].center - sun.direction * cascades[i].radius, compositor)
+        }
+
+        // The shaders always look at all: one more like the last is in a part
+        // of the picture where no point of it is.
+        let places = (0..<ShadowCascades.capacity).map { $0.min(other: count - 1) }
+        lighting.sunShadow = SunShadow(
+            projections: places.map { ShadowCascades.atlasProjection(cascades[$0], $0) }, splits: places.map { splits[$0] }, depthScales: places.map { 1 / cascades[$0].depth },
+            texelSize: 1 / (atlas!.size as F32), constantBias: constantBias, slopeBias: slopeBias, fadeRange: fadeRange)
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        if splits.isEmpty {
+            return
+        }
+
+        frame.publish("shadowMap", try atlas!.build(compositor, frame, for: self, (0..<cascades.count).toArray(), version: casterVersion))
+    }
+}
+
+// A cascade fitted for other than this is no good.
+@derive(Equatable)
+struct CascadeBasis {
+    let light: Vector3
+    let count: Int
+    let resolution: Int
+    let extrusion: F32
+    let slack: F32
+}

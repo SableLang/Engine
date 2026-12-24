@@ -1,0 +1,303 @@
+module Rendering.Lights
+
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Sable.Math.Geometry
+
+// Pictures of shadows, square and side by side in one depth texture, which
+// stays from frame to frame. A picture is drawn again only when it would be
+// another: when its view or a caster in it changed.
+//
+// Where something moves in front of much that stands still, the still part has
+// a texture of its own that it is copied from, so that only what moves is drawn.
+final class ShadowAtlas {
+    static const format: PixelFormat = .Depth32Float
+
+    let resources: RenderResources
+    let name: String
+    let casters: ShadowCasters
+
+    // How many pictures are side by side, and one below another; and how large
+    // one is.
+    let side: Int
+    let resolution: Int
+
+    // Whether a pass may clear a part of a texture. WebGPU clears all of one,
+    // and copies all of a depth texture: Engine#67.
+    let drawsParts: Bool
+
+    // By place.
+    let views: RenderView[]
+    var slots: ShadowSlot[]
+
+    var shown: DepthPlane? = none
+    var kept: DepthPlane? = none
+
+    // Whether what was last built was drawn too.
+    var isDrawn: Bool = true
+
+    // In the last frame: drawn, drawn over a copy of what stands still, and
+    // left as they were.
+    private(set) var drawnCount: Int = 0
+    private(set) var copiedCount: Int = 0
+    private(set) var leftCount: Int = 0
+
+    init(_ resources: RenderResources, _ name: String, _ casters: ShadowCasters, side: Int, resolution: Int) {
+        self.resources = resources
+        self.name = name
+        self.casters = casters
+        self.side = side
+        self.resolution = resolution
+        let dialects = resources.device.features.shaderDialects
+        drawsParts = !dialects.contains(.Wgsl) || dialects == .All
+        views = (0..<side * side).map { RenderView("\(name)[\($0)]") }
+        slots = ShadowSlot[](repeating: ShadowSlot(), count: side * side)
+    }
+
+    deinit {
+        for view in views {
+            resources.views.forget(view)
+        }
+    }
+
+    // In texels, on each side.
+    var size: Int => side * resolution
+
+    // Has a place show the casters in a view, in this frame.
+    fn use(_ slot: Int, _ viewProjection: Matrix4x4, from position: Vector3, _ compositor: GraphicsCompositor) {
+        let view = views[slot]
+        view.viewProjection = viewProjection
+        view.position = position
+        compositor.use(view, casters.still)
+        compositor.use(view, casters.moving)
+    }
+
+    // Adds what draws the places that need it, all of which are in use, and
+    // gives the texture. `version` is another when the casters are to be drawn
+    // again for a reason that cannot be seen.
+    fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame, for node: SceneRenderer, _ used: Int[], version: Int) throws(FrameError) -> GraphTexture {
+        if !isDrawn {
+            // The last frame was given up, and what is there is not known.
+            slots = ShadowSlot[](repeating: ShadowSlot(), count: slots.count)
+            isDrawn = true
+        }
+
+        let shown = try plane(shown, name, TextureUsage.DepthStencilTarget | .Sampled | .CopyDestination, for: node)
+        self.shown = shown
+        let target = try shown.imported(frame, .ShaderRead, for: node)
+        let system = compositor.system
+        var refreshed: Int[] = []
+        var copied: Int[] = []
+        var drawn: ShadowDraw[] = []
+        leftCount = 0
+        for slot in used {
+            var key = system.fingerprint(views[slot], casters.still)
+            key.add(views[slot].viewProjection)
+            key.add(U64(version))
+            key.add(U64(casters.still.parameters.version) << 32 | U64(casters.moving.parameters.version))
+            let moves = !system.nodes(views[slot], casters.moving).isEmpty
+            let was = slots[slot]
+            slots[slot].last = key
+            if was.shown == key && !was.hasMoving && !moves {
+                leftCount += 1
+                continue
+            }
+
+            slots[slot].shown = key
+            slots[slot].hasMoving = moves
+            // To keep it is worth it once it has stood still for a frame.
+            let isWorthIt = moves && was.last == key && !system.nodes(views[slot], casters.still).isEmpty
+            if !drawsParts || was.kept != key && !isWorthIt {
+                drawn.append(ShadowDraw(slot: slot, isOverCopy: false))
+                continue
+            }
+
+            if was.kept != key {
+                refreshed.append(slot)
+                slots[slot].kept = key
+            }
+
+            copied.append(slot)
+            if moves {
+                drawn.append(ShadowDraw(slot: slot, isOverCopy: true))
+            }
+        }
+
+        drawnCount = drawn.count(where: { !$0.isOverCopy }) + refreshed.count
+        copiedCount = copied.count
+        if !shown.isReady || !drawsParts {
+            if !shown.isReady || !drawn.isEmpty {
+                try drawAll(compositor, frame, for: node, used, shown, target)
+            }
+
+            return target
+        }
+
+        if !copied.isEmpty {
+            try copy(compositor, frame, for: node, refreshed, copied, target)
+        }
+
+        if !drawn.isEmpty {
+            isDrawn = false
+            try frame.addPass(for: node, { pass in
+                try pass.writes(target, state: .DepthStencilWrite)
+                pass.sideEffect()
+            }, { graph in
+                for one in drawn {
+                    try self.part(compositor, graph.commandList, self.name, graph.view(target), one.slot, clears: !one.isOverCopy, one.isOverCopy ? [self.casters.moving] : [self.casters.still, self.casters.moving])
+                }
+
+                self.isDrawn = true
+            })
+        }
+
+        return target
+    }
+
+    // All of them in one pass, over nothing.
+    fn drawAll(_ compositor: GraphicsCompositor, _ frame: CompositorFrame, for node: SceneRenderer, _ used: Int[], _ plane: DepthPlane, _ target: GraphTexture) throws(FrameError) {
+        for slot in 0..<slots.count where !used.contains(slot) {
+            slots[slot] = ShadowSlot()
+        }
+
+        drawnCount = used.count
+        leftCount = 0
+        isDrawn = false
+        try frame.addPass(for: node, { pass in
+            try pass.writes(target, state: .DepthStencilWrite)
+            pass.sideEffect()
+        }, { graph in
+            let commands = graph.commandList
+            commands.beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: graph.view(target)), name: self.name))
+            for slot in used {
+                try self.record(compositor, commands, slot, [self.casters.still, self.casters.moving])
+            }
+
+            commands.endRenderPass()
+            plane.isReady = true
+            self.isDrawn = true
+        })
+    }
+
+    // Draws what stands still in some places where it is kept, and copies some
+    // from there.
+    fn copy(_ compositor: GraphicsCompositor, _ frame: CompositorFrame, for node: SceneRenderer, _ refreshed: Int[], _ copied: Int[], _ target: GraphTexture) throws(FrameError) {
+        let plane = try plane(kept, "\(name).Still", TextureUsage.DepthStencilTarget | .CopySource, for: node)
+        kept = plane
+        let source = try plane.imported(frame, .CopySource, for: node)
+        isDrawn = false
+        if !refreshed.isEmpty {
+            try frame.addPass(for: node, { pass in
+                try pass.writes(source, state: .DepthStencilWrite)
+                pass.sideEffect()
+            }, { graph in
+                for slot in refreshed {
+                    try self.part(compositor, graph.commandList, "\(self.name).Still", graph.view(source), slot, clears: true, [self.casters.still])
+                }
+
+                plane.isReady = true
+            })
+        }
+
+        try frame.addPass(for: node, { pass in
+            try pass.reads(source, state: .CopySource)
+            try pass.writes(target, state: .CopyDestination)
+            pass.sideEffect()
+        }, { graph in
+            for slot in copied {
+                let area = self.area(slot)
+                let corner = Int3(I32(area.x), I32(area.y), 0)
+                graph.commandList.copyTexture(
+                    TextureRegion(texture: graph.texture(source), origin: corner), to: TextureRegion(texture: graph.texture(target), origin: corner), size: Int3(I32(area.width), I32(area.height), 1))
+            }
+
+            self.isDrawn = true
+        })
+    }
+
+    // One place in a pass of its own, which clears no other.
+    fn part(_ compositor: GraphicsCompositor, _ commands: any CommandList, _ name: String, _ target: TextureViewHandle, _ slot: Int, clears: Bool, _ stages: RenderStage[]) throws {
+        let depth = DepthStencilAttachment(view: target, depthLoad: clears ? .Clear : .Load)
+        commands.beginRenderPass(RenderPassDescription(depthStencil: depth, name: name, renderArea: area(slot)))
+        try record(compositor, commands, slot, stages)
+        commands.endRenderPass()
+    }
+
+    fn record(_ compositor: GraphicsCompositor, _ commands: any CommandList, _ slot: Int, _ stages: RenderStage[]) throws {
+        let area = area(slot)
+        let context = RenderDrawContext(commands, resources)
+        context.output = RenderOutput([], depth: ShadowAtlas.format)
+        context.viewport = Viewport(x: area.x as F32, y: area.y as F32, width: area.width as F32, height: area.height as F32)
+        commands.setWhole(context.viewport)
+        for stage in stages {
+            try compositor.system.record(views[slot], stage, context)
+        }
+    }
+
+    fn area(_ slot: Int) -> ScissorRect => ScissorRect(x: slot % side * resolution, y: slot / side * resolution, width: resolution, height: resolution)
+
+    fn plane(_ made: DepthPlane?, _ name: String, _ usage: TextureUsage, for node: SceneRenderer) throws(FrameError) -> DepthPlane {
+        if let made {
+            return made
+        }
+
+        do {
+            return try DepthPlane(resources.device, TextureDescription(format: ShadowAtlas.format, width: size, height: size, usage: usage, name: name))
+        } catch {
+            throw .Device(node: node.description(), reason: error.message)
+        }
+    }
+}
+
+struct ShadowDraw {
+    let slot: Int
+
+    // Whether what stands still is there already.
+    let isOverCopy: Bool
+}
+
+// What a place has in it, where that is known.
+struct ShadowSlot {
+    // What stands still in the picture, and whether something that moves is in
+    // it too.
+    var shown: Fingerprint? = none
+    var hasMoving: Bool = false
+
+    // What stands still in the other texture.
+    var kept: Fingerprint? = none
+
+    // What stood still in the last frame it was used.
+    var last: Fingerprint? = none
+}
+
+final class DepthPlane {
+    let device: any GraphicsDevice
+    let description: TextureDescription
+    let texture: TextureHandle
+    let view: TextureViewHandle
+
+    // Whether something was drawn into it.
+    var isReady: Bool = false
+
+    init(_ device: any GraphicsDevice, _ description: TextureDescription) throws(GraphicsError) {
+        self.device = device
+        self.description = description
+        texture = try device.createTexture(description)
+        view = try device.createTextureView(texture)
+    }
+
+    deinit {
+        device.destroy(view)
+        device.destroy(texture)
+    }
+
+    // It is left in `state` by each frame.
+    fn imported(_ frame: CompositorFrame, _ state: ResourceState, for node: SceneRenderer) throws(FrameError) -> GraphTexture {
+        do {
+            return try frame.graph.importTexture(texture, view: view, description, entry: isReady ? state : .Undefined, exit: state)
+        } catch {
+            throw .Graph(node: node.description(), reason: error.message)
+        }
+    }
+}

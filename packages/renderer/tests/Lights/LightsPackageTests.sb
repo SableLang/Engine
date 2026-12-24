@@ -4,16 +4,20 @@ import Platform.Graphics
 import Platform.Graphics.Null
 import Rendering
 import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
 import Sable.Math.Geometry
 import Sable.Testing
+import Shaders
 import TestFrames
+import TestShaders
 
 @test
 fn theStandardFrameFindsItsLightsFirst() throws {
     let lighting = SceneLighting()
     let frame = try TestFrame([LightsPackage(lighting)])
     let whole = try frame.builder.expand(GraphicsCompositorAsset(game: try SceneRendererAsset("Frame", "StandardFrame", StandardFrameAsset())))
-    expect(whole.game!.children.map { $0.name }[..<2].toArray() == ["LightClusters", "Main"])
+    expect(whole.game!.children.map { $0.name }[..<4].toArray() == ["LightClusters", "SunShadows", "LampShadows", "Main"])
     _ = try frame.builder.build(whole)
     let node = require(frame.builder.node("LightClusters", LightClusterRenderer.self))
     expect(node.lighting === lighting && node.view === frame.view)
@@ -24,4 +28,167 @@ fn aNodeOfAViewThatIsNotThereIsRefused() throws {
     let frame = try TestFrame([LightsPackage(SceneLighting())])
     let asset = try GraphicsCompositorAsset.parse("game: {kind: lights/Clusters, name: Lights, view: Mirror}")
     expect(expectThrows(FrameError.self) { _ = try frame.builder.build(asset) }?.description().contains("Mirror") == true)
+}
+
+// The standard frame of a renderer with no optional package, with the shaders
+// as they are: a floor, a crate on it that stands still or moves, the sun and a
+// lamp.
+final class Scene {
+    let frame: TestFrame
+    let lighting: SceneLighting = SceneLighting()
+    let meshes: MeshRenderFeature
+    let transforms: TransformRenderFeature
+    let materials: MaterialRenderFeature
+    let compositor: GraphicsCompositor
+
+    init(_ asset: StandardFrameAsset = StandardFrameAsset(quality: .Low)) throws {
+        frame = try TestFrame([LightsPackage(lighting)])
+        frame.resources.effects.add(ShaderSources())
+        frame.view.camera = RenderCamera(position: Vector3(0, 2, -5), forward: Vector3(0, 0, 1))
+        meshes = frame.system.add(MeshRenderFeature(frame.resources))
+        transforms = TransformRenderFeature(frame.resources)
+        materials = MaterialRenderFeature(frame.resources)
+        meshes.add(transforms)
+        meshes.add(materials)
+        transforms.enableRecords(PermutationKey("ForwardPlus.UseTransformRecords", default: false), materials)
+        compositor = try frame.builder.build(GraphicsCompositorAsset(game: try SceneRendererAsset("Frame", "StandardFrame", asset)))
+        compositor.frameSize = Int2(64, 64)
+        compositor.imports["SceneColour"] = try frame.imported("SceneColour", .Bgra8UNormSrgb, size: 64)
+        let sun = RenderLight.directional(Vector3(-0.4, -1, 0.3), intensity: 100_000)
+        var lamp = RenderLight.point(Vector3(1, 2, 1), range: 6, intensity: 800)
+        lamp.unit = .Lumen
+        lamp.castsShadows = true
+        lighting.lights.lights = [sun, lamp]
+    }
+
+    @discardable
+    fn add(_ position: Vector3, moves: Bool = false) throws -> RenderObjectId {
+        let traits: RenderObjectTraits = moves ? [.Opaque, .CastsShadow, .Moves] : [.Opaque, .CastsShadow]
+        let id = frame.system.objects.add(RenderObject(BoundingSphere(position, 1), stages: frame.system.stages(for: traits), featureIndex: meshes.index))
+        let buffer = try frame.device.createBuffer(BufferDescription(size: 4096, usage: BufferUsage.Vertex | .Index))
+        meshes.draws[id.index] = MeshDraw(vertexBuffer: buffer, indexBuffer: buffer, indexFormat: .UInt16, count: 36)
+        transforms.world[id.index] = Matrix4x4(translation: position)
+        materials.assign(id, MaterialCompiler.compile(MaterialDescriptor(), indexesTextures: false).material!)
+        return id
+    }
+
+    fn draw() throws {
+        frame.device.recorder!.clear()
+        try frame.draw(compositor)
+    }
+
+    // How often something is drawn, by the pass it is in.
+    fn draws() -> [String: Int] {
+        var pass = ""
+        var found: [String: Int] = [:]
+        for command in frame.device.recorder!.all {
+            if command.kind == .BeginRenderPass {
+                pass = command.text ?? ""
+            } else if command.kind == .DrawIndexed {
+                found[pass] = found[pass, default: 0] + 1
+            }
+        }
+
+        return found
+    }
+}
+
+@test
+fn aSceneIsLitAndShadowed() throws {
+    let scene = try Scene()
+    try scene.add(.zero)
+    // What the frame asks for is compiled once it has asked.
+    for _ in 0..<3 {
+        try scene.draw()
+        scene.frame.resources.effects.pump()
+    }
+
+    let effects = scene.frame.resources.effects
+    expect(effects.misses.isEmpty, "\(effects.misses.map { $0.description() }) \(effects.misses.map { effects.failure(for: $0) })")
+    expect(scene.compositor.degradations.isEmpty, "\(scene.compositor.degradations.map { $0.reason })")
+    expect(scene.meshes.degraded == none, "\(scene.meshes.degraded ?? "")")
+    try scene.draw()
+    // The shadows rest, and are read.
+    expect(scene.draws() == ["Main": 1])
+    expect(scene.frame.resources.scene.missing.isEmpty)
+}
+
+@test
+fn aShadowIsDrawnOnceItsShaderIsThere() throws {
+    let scene = try Scene()
+    try scene.add(.zero)
+    let runner = try scene.add(Vector3(2, 0, 2), moves: true)
+    try scene.draw()
+    scene.frame.resources.effects.pump()
+    try scene.draw()
+    let first = scene.draws()
+    expect(first["Main"] == 2 && first["SunShadows", default: 0] >= 2 && first["LampShadows", default: 0] >= 2, "\(first)")
+    // From then on what moves is, alone.
+    try scene.draw()
+    try scene.draw()
+    let sun = require(scene.frame.builder.node("SunShadows", ShadowMapRenderer.self))
+    let lamps = require(scene.frame.builder.node("LampShadows", PunctualShadowRenderer.self))
+    expect(sun.drawnCount == 0 && sun.copiedCount > 0 && lamps.copiedCount > 0)
+    // It turns where it stands, and so does its shadow. What stands still is
+    // known to have turned by where it is alone.
+    scene.frame.system.objects.remove(runner)
+    try scene.draw()
+    try scene.draw()
+    expect(sun.leftCount == 2)
+    scene.transforms.world[0] = Matrix4x4(rotationY: 1)
+    try scene.draw()
+    expect(sun.drawnCount > 0 && lamps.drawnCount > 0)
+}
+
+@test
+fn aTierSaysWhatShadowsCost() throws {
+    let scene = try Scene()
+    let sun = require(scene.frame.builder.node("SunShadows", ShadowMapRenderer.self))
+    let lamps = require(scene.frame.builder.node("LampShadows", PunctualShadowRenderer.self))
+    let low = LightQuality.of(.Low)
+    expect(sun.cascadeCount == low.cascadeCount && sun.resolution == low.cascadeResolution && sun.distance == low.shadowDistance)
+    expect(lamps.tilesPerSide == low.lampTilesPerSide && lamps.resolution == low.lampResolution)
+    for tier in QualityTier.all {
+        let quality = LightQuality.of(tier)
+        // The largest texture every device has.
+        expect(quality.cascadeResolution * 2 <= 4096 && quality.lampResolution * quality.lampTilesPerSide <= 4096)
+    }
+
+    // None at all, and no stage for them.
+    let frame = try TestFrame([LightsPackage(SceneLighting())])
+    let document = try GraphicsCompositorAsset.parse("game: {kind: StandardFrame, name: Frame, settings: {lights: {cascadeCount: 0, lampTilesPerSide: 0}}}")
+    let whole = try frame.builder.expand(document)
+    expect(whole.game!.children.map { $0.name }[..<2].toArray() == ["LightClusters", "Main"] && !whole.stages.contains(where: { $0.name == "ShadowCaster" }))
+}
+
+@test
+fn anotherMaterialIsAnotherShadow() throws {
+    let scene = try Scene()
+    let crate = try scene.add(.zero)
+    for _ in 0..<3 {
+        try scene.draw()
+        scene.frame.resources.effects.pump()
+    }
+
+    try scene.draw()
+    let sun = require(scene.frame.builder.node("SunShadows", ShadowMapRenderer.self))
+    expect(sun.drawnCount == 0)
+    scene.materials.assign(crate, MaterialCompiler.compile(MaterialDescriptor(), indexesTextures: false).material!)
+    try scene.draw()
+    expect(sun.drawnCount > 0)
+    // And another mesh.
+    try scene.draw()
+    scene.meshes.draws[crate.index].count = 30
+    try scene.draw()
+    expect(sun.drawnCount > 0)
+}
+
+@test
+fn aCasterThatMovesIsDrawnByOneStage() throws {
+    let frame = try TestFrame([LightsPackage(SceneLighting())])
+    _ = try frame.builder.build(GraphicsCompositorAsset(game: try SceneRendererAsset("Frame", "StandardFrame", StandardFrameAsset())))
+    let (still, moving) = (frame.stage("ShadowCaster").mask, frame.stage("ShadowMover").mask)
+    expect(frame.system.stages(for: .CastsShadow) == still)
+    expect(frame.system.stages(for: [.CastsShadow, .Moves]) == moving)
+    expect(frame.system.stages(for: .Moves).isEmpty)
 }
