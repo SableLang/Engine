@@ -1,0 +1,244 @@
+module TerrainRendering
+
+import Platform.Graphics
+import Sable.Math
+import Sable.Math.Geometry
+import Terrain
+
+// The paint of a terrain on the device. A tile has a page for every four layers
+// that are in it: a small one always, and one with every sample while it is
+// among the nearest that there is room for.
+final class DevicePaint {
+    // As the shader has none: no whole page, and no layers.
+    static const nothing: U32 = 0xFFFF_FFFF
+
+    // The most pages a tile may have.
+    static const pagesPerTile = 8
+
+    let device: any GraphicsDevice
+    let shape: TerrainDescription
+
+    // How many bytes the whole pages may take.
+    let budget: Int
+    let records: DeviceWords
+
+    // By tile.
+    var tiles: PaintTile[]
+
+    // How many small pages each tile has a place for.
+    var perTile: Int = 0
+    private(set) var small: PagePlane
+    private(set) var whole: PagePlane
+    var free: Int[] = []
+
+    // How many whole pages there may be.
+    var room: Int = 0
+
+    var hasLoaded: Bool = false
+    var isSettled: Bool = false
+    var eye: Vector2 = .zero
+
+    // How many tiles have whole pages.
+    private(set) var wholeCount: Int = 0
+
+    init(_ device: any GraphicsDevice, _ map: TerrainMap, budget: Int) throws(GraphicsError) {
+        self.device = device
+        self.budget = budget
+        shape = map.description
+        tiles = PaintTile[](repeating: PaintTile(), count: shape.tileCount)
+        records = try DeviceWords(device, "Terrain.Pages", bytes: shape.tileCount * DevicePaint.pagesPerTile * 8)
+        small = try PagePlane(device, "Terrain.SmallPaint", PageShape(side: 4, across: 1, down: 1))
+        whole = try PagePlane(device, "Terrain.Paint", PageShape(side: 4, across: 1, down: 1))
+    }
+
+    // A small page's side: a quarter of a tile's, as 64 texels are at most.
+    var smallSide: Int => (shape.tileSamples / 4).clamped(to: 4...64)
+
+    // Whether all of it was there once: before, it is not to be drawn.
+    var isReady: Bool => hasLoaded
+
+    // `eye` is where it is looked at from, in samples.
+    fn send(_ map: TerrainMap, from eye: Vector2, _ uploads: inout TerrainUploads) throws(GraphicsError) {
+        let needed = ((map.weights.count + 3) / 4).max(other: 1)
+        let isNew = needed != perTile
+        if isNew {
+            try make(needed)
+            uploads.empty.append(small.texture)
+            uploads.empty.append(whole.texture)
+        }
+
+        var isWaiting = false
+        for z in 0..<shape.tilesZ {
+            for x in 0..<shape.tilesX {
+                let tile = z * shape.tilesX + x
+                if tiles[tile].sent == map.revision(ofTile: x, z) {
+                    continue
+                }
+
+                // With other textures, nothing of the old ones is any good.
+                if !uploads.hasRoom && !(isNew && hasLoaded) {
+                    isWaiting = true
+                    break
+                }
+
+                load(map, tile, x, z, &uploads)
+            }
+        }
+
+        hasLoaded = hasLoaded || !isWaiting
+        if hasLoaded && (!isSettled || (eye - self.eye).length > shape.tileQuads as F32 / 4) {
+            isSettled = settle(map, eye, &uploads)
+            self.eye = eye
+        }
+    }
+
+    fn make(_ needed: Int) throws(GraphicsError) {
+        let most = device.features.maxTextureSize
+        let all = needed * shape.tileCount
+        small = try PagePlane(device, "Terrain.SmallPaint", PageShape(side: smallSide, pages: all, mostTexels: most))
+        let one = PageShape(side: shape.tileSamples, across: 1, down: 1).bytes
+        let pages = (budget / one).min(other: all)
+        whole = try PagePlane(device, "Terrain.Paint", PageShape(side: shape.tileSamples, pages: pages.max(other: 1), mostTexels: most))
+        room = pages == 0 ? 0 : whole.shape.count
+        free = (0..<room).reversed().toArray()
+        perTile = needed
+        tiles = PaintTile[](repeating: PaintTile(), count: tiles.count)
+        wholeCount = 0
+        isSettled = false
+    }
+
+    // Sends the small pages of a tile, and its whole ones where it has those.
+    fn load(_ map: TerrainMap, _ tile: Int, _ x: Int, _ z: Int, _ uploads: inout TerrainUploads) {
+        let rect = shape.samples(ofTile: x, z)
+        let layers = DevicePaint.pages(map.weights, rect)
+        if layers.count != tiles[tile].layers.count {
+            // Of another size: it is given others.
+            release(tile)
+            isSettled = false
+        }
+
+        tiles[tile].layers = layers
+        tiles[tile].sent = map.revision(ofTile: x, z)
+        for (index, four) in layers.enumerated() {
+            let texels = PaintPage.whole(map.weights, rect, four)
+            small.send(PaintPage.small(texels, from: shape.tileSamples, to: smallSide), to: tile * perTile + index, &uploads)
+            if index < tiles[tile].whole.count {
+                whole.send(texels, to: tiles[tile].whole[index], &uploads)
+            }
+        }
+
+        record(tile, &uploads)
+    }
+
+    // The layers that are in a tile, four to a word.
+    static fn pages(_ weights: TerrainWeights, _ rect: TerrainRect) -> U32[] {
+        var pages: U32[] = []
+        var count = 0
+        for layer in 0..<weights.count {
+            let channel = weights.channel(layer)
+            let isThere = (rect.z..<rect.endZ).contains(where: { z in
+                let first = channel.startIndex + z * weights.description.samplesX + rect.x
+                return channel[first..<(first + rect.width)].contains(where: { $0 != 0 })
+            })
+
+            if !isThere {
+                continue
+            }
+
+            if count % 4 == 0 {
+                pages.append(nothing)
+            }
+
+            let shift = (count % 4 * 8) as U32
+            pages[count / 4] = (pages[count / 4] & ~(255 << shift)) | (layer as U32) << shift
+            count += 1
+        }
+
+        return pages
+    }
+
+    // Has the nearest tiles be whole, and says whether all that are to be are.
+    // One further away loses its pages only when one nearer needs them.
+    fn settle(_ map: TerrainMap, _ eye: Vector2, _ uploads: inout TerrainUploads) -> Bool {
+        let order = (0..<tiles.count).map { (tile: $0, away: distance(to: $0, eye)) }.sorted { $0.away != $1.away ? $0.away < $1.away : $0.tile < $1.tile }
+        var left = room
+        var wanted = 0
+        while wanted < order.count && tiles[order[wanted].tile].layers.count <= left {
+            left -= tiles[order[wanted].tile].layers.count
+            wanted += 1
+        }
+
+        var last = order.count - 1
+        for place in 0..<wanted {
+            let tile = order[place].tile
+            let needed = tiles[tile].layers.count
+            if tiles[tile].whole.count == needed {
+                continue
+            }
+
+            if !uploads.hasRoom {
+                return false
+            }
+
+            while free.count < needed && last >= wanted {
+                if !tiles[order[last].tile].whole.isEmpty {
+                    release(order[last].tile)
+                    record(order[last].tile, &uploads)
+                }
+
+                last -= 1
+            }
+
+            let rect = shape.samples(ofTile: tile % shape.tilesX, tile / shape.tilesX)
+            for four in tiles[tile].layers {
+                let page = free.removeLast()
+                tiles[tile].whole.append(page)
+                whole.send(PaintPage.whole(map.weights, rect, four), to: page, &uploads)
+            }
+
+            wholeCount += 1
+            record(tile, &uploads)
+        }
+
+        return true
+    }
+
+    fn distance(to tile: Int, _ eye: Vector2) -> F32 {
+        let quads = shape.tileQuads as F32
+        let (x, z) = ((tile % shape.tilesX) as F32 * quads, (tile / shape.tilesX) as F32 * quads)
+        return Vector2(eye.x - eye.x.maximum(x).minimum(x + quads), eye.y - eye.y.maximum(z).minimum(z + quads)).length
+    }
+
+    fn release(_ tile: Int) {
+        if !tiles[tile].whole.isEmpty {
+            free.append(contentsOf: tiles[tile].whole)
+            tiles[tile].whole = []
+            wholeCount -= 1
+        }
+    }
+
+    // Tells the shader where the pages of a tile are.
+    fn record(_ tile: Int, _ uploads: inout TerrainUploads) {
+        var words: U32[] = []
+        for index in 0..<DevicePaint.pagesPerTile {
+            if index < tiles[tile].layers.count {
+                words.append(index < tiles[tile].whole.count ? tiles[tile].whole[index] as U32 : DevicePaint.nothing)
+                words.append(tiles[tile].layers[index])
+            } else {
+                words.append(DevicePaint.nothing)
+                words.append(DevicePaint.nothing)
+            }
+        }
+
+        uploads.add(words[0...].bytes, to: records, at: tile * DevicePaint.pagesPerTile * 8)
+    }
+}
+
+struct PaintTile {
+    // The revision that was sent, or 0.
+    var sent: U32 = 0
+
+    // Four to a word, and for each word its whole page, if there are any.
+    var layers: U32[] = []
+    var whole: Int[] = []
+}

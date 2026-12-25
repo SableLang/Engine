@@ -1,0 +1,280 @@
+module TerrainRendering
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+import Terrain.Levels
+
+/// Draws terrains: each as patches of one grid, near ones with every height and
+/// those further away with ever fewer.
+///
+/// A terrain is an object as a mesh is, in the stages for what it is
+/// (`RenderSystem.stages(for:)`), and is given to it by `setTerrain`.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let system = RenderSystem()
+/// let terrains = system.add(TerrainRenderFeature(RenderResources(device, EffectSystem(EffectLoader(device)))))
+/// assert(terrains.patchCount == 0 && terrains.uploadBudget == 8 << 20)
+/// ```
+public final class TerrainRenderFeature: RootRenderFeature {
+    /// How many quads a side of a patch has.
+    public static const grid: Int = 16
+
+    // How many texels a quad is wide in a view with parallel lines.
+    static const texelsPerQuad: F32 = 4
+
+    // Those of such a view that nobody said.
+    static const usualTexels = 1024
+
+    let resources: RenderResources
+    let pipelines: SchemaPipelines
+    let instances: UploadBuffer<PatchInstance>
+    var indices: BufferHandle = .null
+    var indexCount: Int = 0
+    var patches: Patch[] = []
+
+    // By object; and for each and then each view its patches in this frame.
+    var terrains: DrawnTerrain?[] = []
+    var draws: PatchRun[] = []
+
+    /// Compiles what the terrains are drawn with.
+    public let materials: MaterialRenderFeature
+
+    /// How many bytes of heights and paint a frame sends to the device at most;
+    /// what is over is sent in the next ones.
+    public var uploadBudget: Int = 8 << 20
+
+    /// How many were sent in the last frame.
+    public private(set) var uploadedBytes: Int = 0
+
+    /// How many patches the frame's views have together.
+    public private(set) var patchCount: Int = 0
+
+    /// How many draws the last frame recorded.
+    public private(set) var drawCount: Int = 0
+
+    /// What else is to be said with what isn't drawn, as by whoever has the
+    /// terrains.
+    public var note: String? = none
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        pipelines = SchemaPipelines(resources)
+        instances = UploadBuffer(resources.device, "Terrain.Patches", usage: .Vertex)
+        materials = MaterialRenderFeature(resources)
+        super.init("Terrain")
+        materials.register(PermutationKey("TerrainLit.SplitOutputs", default: false).any)
+        add(materials)
+        add(TerrainNote(self))
+    }
+
+    deinit {
+        if indices.isValid {
+            resources.device.destroy(indices)
+        }
+    }
+
+    /// Has an object be a terrain, or nothing.
+    public fn setTerrain(_ object: RenderObjectId, _ terrain: DrawnTerrain?) {
+        while terrains.count <= object.index {
+            terrains.append(none)
+        }
+
+        terrains[object.index] = terrain
+        if let terrain {
+            materials.assign(object, terrain.material)
+        } else {
+            materials.unassign(object)
+        }
+    }
+
+    public fn terrain(of object: RenderObjectId) -> DrawnTerrain? => object.index < terrains.count ? terrains[object.index] : none
+
+    public override fn sortGroups(in stage: RenderStage) -> RenderDataKey<U32>? => materials.sortGroups(in: stage)
+
+    public override fn work(_ system: RenderSystem, _ commands: any CommandList) throws {
+        var uploads = TerrainUploads(resources.device, budget: uploadBudget)
+        for (index, terrain) in terrains.enumerated() {
+            if let terrain {
+                let stages = system.objects[RenderObjectId(index)].stages
+                let eyes = system.views.filter { $0.camera != none && $0.stages.intersects(stages) }.map { $0.position }
+                try terrain.send(from: eyes, &uploads)
+            }
+        }
+
+        uploadedBytes = try uploads.record(commands)
+    }
+
+    public override fn prepare(_ system: RenderSystem) throws {
+        instances.begin()
+        draws.removeAll(keepingCapacity: true)
+        (patchCount, drawCount) = (0, 0)
+        for (index, terrain) in terrains.enumerated() {
+            for view in system.views {
+                var run = PatchRun(first: instances.count, count: 0)
+                if let terrain, terrain.isReady && system.visibility.isVisible(RenderObjectId(index), in: view.index) {
+                    run.count = select(terrain, view)
+                }
+
+                patchCount += run.count
+                draws.append(run)
+            }
+        }
+
+        try instances.upload()
+        if patchCount > 0 && !indices.isValid {
+            let list = PatchGrid.indices(quads: TerrainRenderFeature.grid)
+            indices = try resources.device.createBuffer(BufferDescription(size: list[0...].bytes.count, usage: .Index, access: .HostUpload, name: "Terrain.Indices"))
+            try resources.device.write(indices, offset: 0, list[0...].bytes)
+            indexCount = list.count
+        }
+    }
+
+    // Adds the patches a view has of a terrain, and gives how many.
+    fn select(_ terrain: DrawnTerrain, _ view: RenderView) -> Int {
+        patches.removeAll(keepingCapacity: true)
+        let scale = terrain.map.description.metresPerQuad
+        // As if the terrain's corner were the world's.
+        let frustum = BoundingFrustum(Matrix4x4(translation: terrain.origin) * view.viewProjection)
+        let tree = TerrainLodTree(terrain.map, terrain.ranges(view), grid: TerrainRenderFeature.grid)
+        let grid = TerrainRenderFeature.grid
+        if let texel = TerrainRenderFeature.texelSize(view) {
+            // Nothing in it is further away, and so nothing moves.
+            let quads = texel * TerrainRenderFeature.texelsPerQuad / scale
+            let level = quads < 2 ? 0 : 63 - (quads.minimum(1e6) as Int).leadingZeroCount
+            tree.select(level: level, within: frustum, into: &patches)
+            for patch in patches {
+                add(patch, grid, .zero, Vector2(1e30, 0))
+            }
+        } else {
+            let eye = view.position - terrain.origin
+            let seen = Vector3(eye.x, PatchSelector.rise(from: eye, tree.heights), eye.z)
+            let ranges = tree.selector.ranges
+            tree.select(from: eye, within: frustum, into: &patches)
+            for patch in patches {
+                // The coarsest has nothing to become.
+                let start = ranges.morphStart(of: patch.level)
+                add(patch, grid, seen, patch.level >= ranges.levels - 1 ? Vector2(1e30, 0) : Vector2(start, 1 / (ranges.end(of: patch.level) - start)))
+            }
+        }
+
+        return patches.count
+    }
+
+    fn add(_ patch: Patch, _ grid: Int, _ eye: Vector3, _ morph: Vector2) {
+        _ = instances.add(PatchInstance(patch: Vector4(patch.x as F32, patch.z as F32, patch.step(grid: grid) as F32, patch.level as F32), eye: eye, morph: morph))
+    }
+
+    // How many metres a texel is wide, in a view with parallel lines.
+    static fn texelSize(_ view: RenderView) -> F32? {
+        let matrix = view.viewProjection
+        if matrix.m14 != 0 || matrix.m24 != 0 || matrix.m34 != 0 {
+            return none
+        }
+
+        let texels = view.texelWidth > 0 ? view.texelWidth : usualTexels
+        return 2 / (Vector3(matrix.m11, matrix.m21, matrix.m31).length * texels as F32).maximum(1e-20)
+    }
+
+    public override fn draw(_ system: RenderSystem, _ context: RenderDrawContext, _ nodes: RenderNode[:]) throws {
+        guard let stage = context.stage, let view = context.view else {
+            return
+        }
+
+        let commands = context.commands
+        let binder = MaterialBinder(resources, materials, context)
+        var pipeline = PipelineHandle.null
+        var isBound = false
+        for node in nodes {
+            let place = node.object.index * system.views.count + view.index
+            if place >= draws.count || draws[place].count == 0 {
+                continue
+            }
+
+            let isOther = binder.use(materials.number(of: node.object, in: stage))
+            guard let variant = binder.variant else {
+                continue
+            }
+
+            if isOther {
+                let made = try pipelines.get(variant, stage, context.output, [PatchInstance.schema], 0)
+                if made != pipeline {
+                    context.bindPipeline(made)
+                    pipeline = made
+                }
+            }
+
+            if !(try binder.bind()) {
+                continue
+            }
+
+            if !isBound {
+                isBound = true
+                // The first has nothing of a vertex, as its number says it all.
+                commands.bindVertexBuffer(0, instances.buffer, offset: instances.offset)
+                commands.bindVertexBuffer(1, instances.buffer, offset: instances.offset)
+                commands.bindIndexBuffer(indices, format: .UInt16, offset: 0)
+            }
+
+            commands.drawIndexed(indexCount, instanceCount: draws[place].count, firstIndex: 0, vertexOffset: 0, firstInstance: draws[place].first)
+            drawCount += 1
+        }
+    }
+
+    // ---- For shadows that are kept -------------------------------------------
+
+    public override fn fingerprint(of nodes: RenderNode[:], in stage: RenderStage) -> Fingerprint {
+        var all = Fingerprint()
+        all.add(U64(materials.generation))
+        for node in nodes {
+            all.add(terrain(of: node.object)?.shapeVersion.value ?? 0)
+            let number = materials.number(of: node.object, in: stage)
+            all.add(U64(number))
+            materials.drawing(number)?.trace(into: &all)
+        }
+
+        return all
+    }
+
+    public override fn look(of object: RenderObjectId) -> Fingerprint? => terrain(of: object)?.shapeVersion ?? Fingerprint()
+
+    public override fn leavesOut(_ nodes: RenderNode[:], in stage: RenderStage) -> Bool {
+        return nodes.contains(where: { terrain(of: $0.object)?.isReady != true || materials.variant(of: $0.object, in: stage)?.isPlaceholder != false })
+    }
+}
+
+// The patches a view has of a terrain, among those of the frame.
+struct PatchRun {
+    let first: Int
+    var count: Int
+}
+
+// Joins what is to be said to what the materials say, which they do before.
+final class TerrainNote: SubRenderFeature {
+    weak var feature: TerrainRenderFeature?
+
+    init(_ feature: TerrainRenderFeature) {
+        self.feature = feature
+        super.init("Note")
+    }
+
+    override fn prepare(_ _system: RenderSystem) throws {
+        guard let feature else {
+            return
+        }
+
+        let plain = feature.resources.textures == none && feature.terrains.contains(where: { $0 != none })
+            ? "Terrains have no layers: this device has no table of textures to find theirs in." : none
+        let said = [feature.degraded, plain, feature.note].compactMap { $0 }
+        feature.degraded = said.isEmpty ? none : said.joined(separator: " ")
+    }
+}

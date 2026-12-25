@@ -1,0 +1,118 @@
+module TerrainPictureTests
+
+// What a GPU draws.
+
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Terrain
+import TerrainRendering
+import TestTerrains
+
+fn hill(_ x: Int, _ z: Int) -> F32 => 14 * F32.sin(x as F32 * 0.05) * F32.cos(z as F32 * 0.07) + 3 * F32.sin(x as F32 * 0.31)
+
+// Where on flat ground a texel looks, from straight above: x to the left.
+fn texel(_ scene: Scene, _ picture: Int3[], _ x: F32, _ z: F32, eye: Vector3) -> Int3 {
+    let reach = eye.y * F32.tan(F32.pi / 6)
+    let (across, down) = ((x - eye.x) / reach, (z - eye.z) / reach)
+    let side = scene.side as F32
+    // Which way is right on the screen depends on the camera; found by the caller's marks.
+    return picture[(((1 - down) * 0.5 * side) as Int) * scene.side + ((1 - across) * 0.5 * side) as Int]
+}
+
+fn isRed(_ color: Int3) -> Bool => color.x > color.y * 2 && color.x > 40
+fn isGreen(_ color: Int3) -> Bool => color.y > color.x * 2 && color.y > 40
+
+@test(tags: ["nightly"])
+fn aTileHasThePaintAndTheHolesItWasGiven() throws {
+    try VulkanTestDevice.run { device in
+        for budget in [64 << 20, 1] {
+            let scene = try Scene(device, side: 128, clear: Vector4(0, 0, 1, 1))
+            let map = ground(32, 2, layers: ["grass", "rock"])
+            fill(map, 1, TerrainRect(x: 40, z: 10, width: 12, depth: 12))
+            for z in 40..<50 {
+                for x in 10..<20 {
+                    map.holes.set(true, x, z)
+                }
+            }
+
+            map.invalidateAll()
+            map.resolve()
+            let (_, drawn) = try scene.add(map, paintBudget: budget)
+            try drawn.setTextures([TerrainLayerTextures(albedo: try scene.texture(Int4(0, 255, 0, 255))), TerrainLayerTextures(albedo: try scene.texture(Int4(255, 0, 0, 255)))])
+            let eye = Vector3(31, 60, 31)
+            scene.look(from: eye, at: Vector3(31, 0, 31.001))
+            try scene.draw(2)
+            expect(scene.complaints == "" && drawn.paintedTileCount == (budget == 1 ? 0 : 4), scene.complaints)
+            let picture = try scene.picture()
+            expect(isRed(texel(scene, picture, 46, 16, eye: eye)), "\(texel(scene, picture, 46, 16, eye: eye))")
+            for (x, z) in [(16, 16), (46, 46), (31, 31), (56, 16), (46, 28)] as (F32, F32)[] {
+                expect(isGreen(texel(scene, picture, x, z, eye: eye)), "\(texel(scene, picture, x, z, eye: eye)) at \(x), \(z)")
+            }
+
+            let hole = texel(scene, picture, 15, 45, eye: eye)
+            expect(hole.z > 200 && hole.y < 10, "\(hole)")
+        }
+
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn thereIsNoGapBetweenPatchesOfAnyLevel() throws {
+    try VulkanTestDevice.run { device in
+        // Seen from above over many levels, all is ground: nothing of the background.
+        let scene = try Scene(device, side: 256, clear: Vector4(1, 0, 1, 1))
+        let (_, drawn) = try scene.add(ground(64, 8, hill))
+        drawn.nearRange = 1
+        for (x, z) in [(100, 90), (250, 260), (333, 171)] as (F32, F32)[] {
+            scene.look(from: Vector3(x, 60, z), at: Vector3(x + 20, 0, z + 30))
+            try scene.draw(2)
+            let gaps = try scene.picture().count(where: { $0.x > 200 && $0.y < 20 })
+            expect(gaps == 0, "\(gaps) texels of nothing from \(x), \(z)")
+        }
+
+        expect(scene.complaints == "", scene.complaints)
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn groundIsNotInItsOwnShadow() throws {
+    try VulkanTestDevice.run { device in
+        for quality in [QualityTier.Low, QualityTier.Epic] {
+            let scene = try Scene(device, quality, side: 256)
+            try scene.add(ground(64, 6) { x, z in (x + z) as F32 * 0.1 })
+            scene.look(from: Vector3(40, 50, 10), at: Vector3(150, 20, 200))
+            scene.light(Vector3(0.6, -0.5, 0.2), shadows: false)
+            try scene.draw(4)
+            let open = try scene.picture()
+            scene.light(Vector3(0.6, -0.5, 0.2), shadows: true)
+            try scene.draw(4)
+            let shaded = try scene.picture()
+            let darker = (0..<open.count).filter { shaded[$0].y < open[$0].y - 12 }.count
+            expect(darker < open.count / 500, "\(darker) texels are darker at \(quality)")
+        }
+
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aWallThrowsAShadowAwayFromTheSun() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, .Epic, side: 128)
+        try scene.add(ground(64, 2) { x, _ in x >= 60 && x <= 64 ? 12 : 0 })
+        let eye = Vector3(62, 100, 62)
+        scene.look(from: eye, at: Vector3(62, 0, 62.001))
+        scene.light(Vector3(1, -1, 0), shadows: true)
+        try scene.draw(4)
+        let picture = try scene.picture()
+        let (lit, dark) = (texel(scene, picture, 50, 62, eye: eye), texel(scene, picture, 70, 62, eye: eye))
+        expect(lit.y > 40 && dark.y * 3 < lit.y && texel(scene, picture, 90, 62, eye: eye).y > 40, "\(lit) \(dark)")
+        device.waitIdle()
+    }
+}

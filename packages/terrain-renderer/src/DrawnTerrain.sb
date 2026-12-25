@@ -1,0 +1,276 @@
+module TerrainRendering
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+import Terrain
+import Terrain.Levels
+
+/// A terrain as a `TerrainRenderFeature` draws it: where it is, how it looks, and
+/// what the device has of it. What is sculpted, painted or cut into its map is
+/// sent once the map is resolved, tile by tile.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+/// import Terrain
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let ground = try! DrawnTerrain(resources, TerrainMap(TerrainDescription()))
+/// assert(!ground.isReady && ground.bounds.radius > 100)
+/// ```
+public final class DrawnTerrain {
+    // The shaders its parameters are set for.
+    static let shaders: String[] = ["TerrainLit", "TerrainCaster", "TerrainMotion"]
+    static let hasHoles: PermutationKey<Bool> = PermutationKey("TerrainLit.HasHoles", default: false)
+    static let isHeightBlended: PermutationKey<Bool> = PermutationKey("TerrainLit.HeightBlended", default: false)
+
+    let resources: RenderResources
+    let heights: DeviceHeights
+    let holes: DeviceHoles
+    let paint: DevicePaint
+    let layers: DeviceWords
+    var records: LayerRecord[] = []
+
+    // Those in the table, in the order of the layers.
+    var textures: TerrainLayerTextures[] = []
+    var indices: LayerRecord[] = []
+
+    public let map: TerrainMap
+
+    /// What it is drawn with.
+    public let material: Material
+
+    /// Where its corner is, with 0 of its heights at the same height.
+    public var origin: Vector3 = .zero {
+        didSet { place() }
+    }
+
+    /// How far every sample is drawn, seen with `usualLens`; twice as far, every
+    /// other, and so on. A longer lens sees as far as it makes larger.
+    public var nearRange: F32 = 96
+
+    /// `RenderView.screenHeightScale` of a view of 60 degrees.
+    public static const usualLens: F32 = 1.7320508
+
+    /// `paintBudget` is how many bytes its paint may take besides the small
+    /// pages, which are always there. Fails for one that is larger than a texture
+    /// of the device may be.
+    public init(_ resources: RenderResources, _ map: TerrainMap, paintBudget: Int = 64 << 20) throws(GraphicsError) {
+        if let problem = DrawnTerrain.problem(map, resources.device) {
+            throw .Unsupported(problem)
+        }
+
+        self.resources = resources
+        self.map = map
+        heights = try DeviceHeights(resources.device, map)
+        holes = try DeviceHoles(resources.device, map)
+        paint = try DevicePaint(resources.device, map, budget: paintBudget)
+        layers = try DeviceWords(resources.device, "Terrain.Layers", bytes: TerrainWeights.most * MemoryLayout<LayerRecord>.stride)
+        // Without a table of textures there are none to have, and no layers to tell apart.
+        let surface = resources.textures == none ? "MetalRoughnessSurface" : "TerrainSurface"
+        material = Material(
+            "TerrainLit", ShaderComposition([NamedValue("surface", surface)]).merged(with: MaterialCompiler.passComposition),
+            passes: ["ShadowCaster": "TerrainCaster", "MotionVectors": "TerrainMotion"])
+        material.parameters.set(DrawnTerrain.hasHoles, false)
+        material.parameters.set(DrawnTerrain.isHeightBlended, false)
+        describe()
+        try sample()
+        place()
+    }
+
+    deinit {
+        for one in textures {
+            for view in [one.albedo, one.normal, one.surface] where view.isValid {
+                try? resources.textures?.remove(view)
+            }
+        }
+    }
+
+    // Why it can't be drawn on a device, if it can't.
+    static fn problem(_ map: TerrainMap, _ device: any GraphicsDevice) -> String? {
+        let atlas = TerrainAtlas(map.description)
+        let most = device.features.maxTextureSize
+        if atlas.width > most || atlas.height > most {
+            return "the terrain's heights are \(atlas.width) by \(atlas.height) texels, and a texture of this device has \(most) at most: give it fewer tiles, or a larger quad"
+        }
+
+        return none
+    }
+
+    /// Whether all of it was sent once. Before that it isn't drawn.
+    public var isReady: Bool => heights.missing == 0 && paint.isReady
+
+    /// How many of its tiles have all their paint on the device.
+    public var paintedTileCount: Int => paint.wholeCount
+
+    /// All of it, at any height it has now.
+    public var bounds: BoundingSphere {
+        get {
+            let shape = map.description
+            let range = map.heightRange(of: shape.bounds)
+            let half = Vector3(shape.width, range.high - range.low, shape.depth) * 0.5
+            return BoundingSphere(origin + Vector3(half.x, range.low + half.y, half.z), half.length)
+        }
+    }
+
+    /// The textures of its layers, in their order. Those of a layer beyond the
+    /// last are taken as none.
+    public fn setTextures(_ views: TerrainLayerTextures[]) throws(GraphicsError) {
+        guard let table = resources.textures, views != textures else {
+            return
+        }
+
+        var now: LayerRecord[] = []
+        for one in views {
+            var record = LayerRecord()
+            record.albedo = one.albedo.isValid ? try table.add(one.albedo) : 0
+            record.normal = one.normal.isValid ? try table.add(one.normal) : 0
+            record.surface = one.surface.isValid ? try table.add(one.surface) : 0
+            now.append(record)
+        }
+
+        // After those that are the same were counted again.
+        for one in textures {
+            for view in [one.albedo, one.normal, one.surface] where view.isValid {
+                try table.remove(view)
+            }
+        }
+
+        textures = views
+        indices = now
+    }
+
+    // ---- What it depends on ------------------------------------------------
+
+    // Another when its shape on the device is.
+    var shapeVersion: Fingerprint {
+        get {
+            var all = Fingerprint()
+            all.add(heights.version)
+            all.add(holes.version)
+            all.add(Vector4(origin.x, origin.y, origin.z, isReady ? 1 : 0))
+            return all
+        }
+    }
+
+    // Where vertices are given levels from in a view, and the levels' ranges.
+    fn ranges(_ view: RenderView) -> LodRanges => LodRanges(near: nearRange * (view.screenHeightScale / DrawnTerrain.usualLens).maximum(1))
+
+    // ---- To the device -------------------------------------------------------
+
+    fn send(from eyes: Vector3[], _ uploads: inout TerrainUploads) throws(GraphicsError) {
+        heights.send(map, &uploads)
+        let hadHoles = holes.hasAny
+        try holes.send(map, &uploads)
+        if holes.hasAny != hadHoles {
+            material.parameters.set(DrawnTerrain.hasHoles, true)
+            bind("TerrainGround.holes", holes.buffer)
+        }
+
+        let (small, whole) = (paint.small, paint.whole)
+        let from = eyes.first.map { ($0 - origin) * (1 / map.description.metresPerQuad) } ?? Vector3(map.description.samplesX as F32 / 2, 0, map.description.samplesZ as F32 / 2)
+        try paint.send(map, from: Vector2(from.x, from.z), &uploads)
+        if paint.small !== small || paint.whole !== whole {
+            describePaint()
+        }
+
+        sendLayers(&uploads)
+    }
+
+    fn sendLayers(_ uploads: inout TerrainUploads) {
+        var now: LayerRecord[] = []
+        var blends = false
+        for (index, layer) in map.weights.layers.enumerated() {
+            var record = index < indices.count ? indices[index] : LayerRecord()
+            // By a height it can't read, it blends as any other.
+            let isHigh = layer.blend == .Height && record.surface != 0
+            blends = blends || isHigh
+            record.blend = isHigh ? 1 : layer.blend == .Alpha && record.albedo != 0 ? 2 : 0
+            record.perMetre = 1 / layer.tiling
+            record.contrast = layer.heightContrast.maximum(0.001)
+            record.offset = layer.offset
+            now.append(record)
+        }
+
+        if now[0...].bytes != records[0...].bytes {
+            records = now
+            if !now.isEmpty {
+                uploads.add(now[0...].bytes, to: layers, at: 0)
+            }
+        }
+
+        material.parameters.set(DrawnTerrain.isHeightBlended, blends)
+    }
+
+    // ---- What the shaders are given --------------------------------------------
+
+    fn set<T: ShaderValue>(_ name: String, _ value: T) {
+        for shader in DrawnTerrain.shaders {
+            material.parameters.set(ParameterKey("\(shader).\(name)", default: value), value)
+        }
+    }
+
+    fn bind(_ name: String, _ words: DeviceWords) {
+        for shader in DrawnTerrain.shaders {
+            material.resources.set(ParameterKey("\(shader).\(name)"), words.handle)
+        }
+    }
+
+    fn bind(_ name: String, _ texture: DeviceTexture) {
+        for shader in DrawnTerrain.shaders {
+            material.resources.set(ParameterKey("\(shader).\(name)"), texture.view)
+        }
+    }
+
+    fn sample() throws(GraphicsError) {
+        let sampler = try resources.samplers.getOrCreate(.linearClamp)
+        for shader in DrawnTerrain.shaders {
+            for name in ["TerrainGround.heightSampler", "TerrainSurface.paintSampler"] {
+                material.resources.set(ParameterKey("\(shader).\(name)"), sampler)
+            }
+        }
+    }
+
+    fn place() {
+        set("TerrainGround.origin", origin)
+    }
+
+    fn describe() {
+        let shape = map.description
+        for part in ["TerrainGround", "TerrainSurface"] {
+            set("\(part).metresPerQuad", shape.metresPerQuad)
+            set("\(part).tileSamples", shape.tileSamples as F32)
+            set("\(part).tileQuads", shape.tileQuads as F32)
+            set("\(part).tiles", Vector2(shape.tilesX as F32, shape.tilesZ as F32))
+        }
+
+        set("TerrainGround.heights", Vector2(shape.minHeight, shape.heightRange))
+        set("TerrainGround.last", Vector2((shape.samplesX - 1) as F32, (shape.samplesZ - 1) as F32))
+        // What there is where there are no layers.
+        set("MetalRoughnessSurface.baseColor", Vector3(0.5, 0.5, 0.5))
+        set("MetalRoughnessSurface.roughness", 1 as F32)
+        bind("TerrainGround.heightMap", heights.texture)
+        bind("TerrainGround.holes", holes.buffer)
+        bind("TerrainSurface.pages", paint.records)
+        bind("TerrainSurface.layers", layers)
+        describePaint()
+    }
+
+    fn describePaint() {
+        let (small, whole) = (paint.small.shape, paint.whole.shape)
+        bind("TerrainSurface.smallPaint", paint.small.texture)
+        bind("TerrainSurface.wholePaint", paint.whole.texture)
+        set("TerrainSurface.smallPages", Vector2(small.across as F32, small.down as F32))
+        set("TerrainSurface.wholePages", Vector2(whole.across as F32, whole.down as F32))
+        set("TerrainSurface.pagesPerTile", I32(paint.perTile))
+        set("TerrainSurface.smallSide", small.side as F32)
+        set("TerrainSurface.smallScale", map.description.tileQuads as F32 / (small.side - 1) as F32)
+        set("TerrainSurface.lastLevels", Vector2((small.levels - 1) as F32, (whole.levels - 1) as F32))
+    }
+}

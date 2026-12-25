@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package TerrainRenderer
+
+import Shaders.Core
+import Shaders.Geometry
+import Shaders.Shading
+import Renderer.Material
+
+// What the ground is of: layers, as much of each as was painted.
+//
+// A terrain may have 32 layers and a tile of it has few, so a tile has pages only for those that are
+// in it, four layers to a page: one of the few pages with all the paint, while it is near, and always a
+// small one.
+
+/// Four layers of a tile.
+struct TerrainPage {
+    /// Where the whole one is, or 4294967295 for none. The small one is at the tile's own place.
+    var place: uint
+
+    /// A byte for each layer, 255 for none. All of them, and there are no more pages.
+    var layers: uint
+}
+
+/// A layer. A texture it hasn't is 0.
+struct TerrainLayerData {
+    var albedo: uint
+    var normal: uint
+
+    /// Occlusion, roughness, metalness and height.
+    var surface: uint
+
+    /// How it goes over the others: by its weight, by its height too, or by its texture's alpha.
+    var blend: uint
+
+    var perMetre: float
+    var contrast: float
+    var offset: float2
+}
+
+shader TerrainSurface : MaterialTextures, IMaterialSurface {
+    /// Whether a layer goes over others by its height, which is read before all else.
+    [Permutation] val HeightBlended: bool = false
+
+    var metresPerQuad: float
+    var tileSamples: float
+    var tileQuads: float
+
+    /// How many tiles there are, and how many pages lie side by side in each texture.
+    var tiles: float2
+    var smallPages: float2
+    var wholePages: float2
+
+    /// How many small pages each tile has a place for.
+    var pagesPerTile: int
+
+    /// A small page's side in texels, and how many samples there are from one to the next. Its first
+    /// and last are at the tile's borders, so that both tiles have the same there.
+    var smallSide: float
+    var smallScale: float
+
+    /// The coarsest level of a small page and of a whole one.
+    var lastLevels: float2
+
+    var smallPaint: Texture2D
+    var wholePaint: Texture2D
+    var paintSampler: Sampler
+
+    var pages: Buffer<TerrainPage>
+    var layers: Buffer<TerrainLayerData>
+
+    /// The weights of a page's four layers. `place` is from the tile's corner, in samples.
+    func Weights(whole: uint, page: int, place: float2, level: float): float4 {
+        if (whole != 4294967295u) {
+            val lod = min(level, lastLevels.y)
+            return wholePaint.SampleLevel(paintSampler, PageUv(whole, place, tileSamples, wholePages, lod), lod)
+        }
+
+        val lod = clamp(level - log2(smallScale), 0f, lastLevels.x)
+        return smallPaint.SampleLevel(paintSampler, PageUv(uint(page), place / smallScale, smallSide, smallPages, lod), lod)
+    }
+
+    /// Where a texel of a page is, as far from its border as the level needs to read no other page.
+    func PageUv(page: uint, texel: float2, side: float, across: float2, level: float): float2 {
+        val margin = 0.5f * exp2(ceil(level))
+        val inside = clamp(texel + float2(0.5f, 0.5f), float2(margin, margin), float2(side - margin, side - margin))
+        val row = floor((float(page) + 0.5f) / across.x)
+        val column = float(page) - row * across.x
+        return (float2(column, row) * side + inside) / (across * side)
+    }
+
+    func Channel(weights: float4, channel: int): float {
+        if (channel == 0) {
+            return weights.x
+        }
+
+        if (channel == 1) {
+            return weights.y
+        }
+
+        if (channel == 2) {
+            return weights.z
+        }
+
+        return weights.w
+    }
+
+    /// `d.uv` is where on the terrain it is, in samples.
+    func Compute(inout d: MaterialData) {
+        val sample = d.uv
+        val dx = ddx(sample)
+        val dy = ddy(sample)
+        val level = log2(max(max(length(dx), length(dy)), 1f))
+        val tile = clamp(floor(sample / tileQuads), float2(0f, 0f), tiles - float2(1f, 1f))
+        val place = sample - tile * tileQuads
+        val number = int(tile.y) * int(tiles.x) + int(tile.x)
+        val first = number * 8
+        val firstSmall = number * pagesPerTile
+
+        var peak = 0f
+        if (HeightBlended) {
+            for (i in 0 .. 7) {
+                val page = pages[first + i]
+                if (page.layers == 4294967295u) {
+                    break
+                }
+
+                val weights = Weights(page.place, firstSmall + i, place, level)
+                for (channel in 0 .. 3) {
+                    val index = (page.layers >> (channel * 8)) & 255u
+                    val weight = Channel(weights, channel)
+                    if (index != 255u && weight > 0.002f) {
+                        peak = max(peak, weight + SurfaceOf(layers[int(index)], sample, dx, dy).a)
+                    }
+                }
+            }
+        }
+
+        var colour = float3(0f, 0f, 0f)
+        var normal = float3(0f, 0f, 0f)
+        var matter = float3(0f, 0f, 0f)
+        var total = 0f
+        for (i in 0 .. 7) {
+            val page = pages[first + i]
+            if (page.layers == 4294967295u) {
+                break
+            }
+
+            val weights = Weights(page.place, firstSmall + i, place, level)
+            for (channel in 0 .. 3) {
+                val index = (page.layers >> (channel * 8)) & 255u
+                var weight = Channel(weights, channel)
+                if (index != 255u && weight > 0.002f) {
+                    val layer = layers[int(index)]
+                    val surface = SurfaceOf(layer, sample, dx, dy)
+                    var albedo = float4(0.5f, 0.5f, 0.5f, 1f)
+                    if (layer.albedo != 0u) {
+                        albedo = Texel(layer.albedo, layer, sample, dx, dy)
+                    }
+
+                    if (HeightBlended && layer.blend == 1u) {
+                        weight = weight * saturate((weight + surface.a - peak + layer.contrast) / layer.contrast)
+                    }
+
+                    if (layer.blend == 2u) {
+                        weight = weight * albedo.a
+                    }
+
+                    var bump = float3(0f, 0f, 1f)
+                    if (layer.normal != 0u) {
+                        bump = Normals.Decode(Texel(layer.normal, layer, sample, dx, dy).rgb, 1f)
+                    }
+
+                    colour += albedo.rgb * weight
+                    normal += bump * weight
+                    matter += surface.rgb * weight
+                    total += weight
+                }
+            }
+        }
+
+        if (total <= 0f) {
+            colour = float3(0.5f, 0.5f, 0.5f)
+            normal = float3(0f, 0f, 1f)
+            matter = float3(1f, 1f, 0f)
+            total = 1f
+        }
+
+        colour = colour / total
+        matter = matter / total
+        d.diffuseColor = colour * (1f - matter.b)
+        d.f0 = Brdf.F0FromMetalness(colour, matter.b, MaterialDefaults.DielectricF0)
+        d.occlusion = d.occlusion * matter.r
+        d.perceptualRoughness = saturate(matter.g)
+        d.normalWS = Normals.ToWorld(d.tangentFrame, Math.SafeNormalize(normal))
+    }
+
+    func Texel(index: uint, layer: TerrainLayerData, sample: float2, dx: float2, dy: float2): float4 {
+        val scale = metresPerQuad * layer.perMetre
+        return SampleMapGrad(index, sample * scale + layer.offset, dx * scale, dy * scale)
+    }
+
+    func SurfaceOf(layer: TerrainLayerData, sample: float2, dx: float2, dy: float2): float4 {
+        if (layer.surface == 0u) {
+            return float4(1f, 1f, 0f, 0.5f)
+        }
+
+        return Texel(layer.surface, layer, sample, dx, dy)
+    }
+}

@@ -1,0 +1,207 @@
+module TerrainRendering
+
+import Content
+import Ecs
+import Engine
+import Platform.Graphics
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Terrain
+import Terrain.Systems
+import WorldRendering
+
+@query
+struct GroundsDrawn {
+    let entity: Entity
+    let ground: TerrainGround
+    let instance: TerrainInstance
+    let world: WorldTransform
+}
+
+/// Has the terrains of a world drawn: those `TerrainSystem` has made of the
+/// `TerrainGround`s, or that somebody else gave an entity. A terrain is where its
+/// entity is, and isn't turned or made larger with it, as what stands on it
+/// isn't either.
+///
+/// ```sable
+/// import Engine
+/// import Platform.Graphics.Null
+/// import Shaders
+/// import Terrain.Systems
+/// import WorldRendering
+///
+/// let device = NullDevice()
+/// let renderer = try! WorldRenderer(device, EffectSystem(EffectLoader(device)))
+/// var loop = EngineLoop()
+/// loop.add(TransformSystem())
+/// loop.add(TerrainSystem())
+/// renderer.register(in: &loop)
+/// let grounds = TerrainExtractionSystem(renderer)
+/// loop.add(grounds)
+/// loop.frame(.milliseconds(16))
+/// assert(grounds.count == 0)
+/// ```
+@system(.PreRender, after: [TerrainSystem.self, CameraExtractionSystem.self])
+public final class TerrainExtractionSystem {
+    let renderer: WorldRenderer
+    var shown: [Entity: ShownTerrain] = [:]
+    var turn: Int = 0
+
+    /// Draws them.
+    public let terrains: TerrainRenderFeature
+
+    /// How many bytes the paint of each may take besides its small pages.
+    public var paintBudget: Int = 64 << 20
+
+    /// Gives a layer's texture, for who has those of their own. Without it they
+    /// are the assets', as those of materials are.
+    public var textures: ((AssetReference) -> TextureViewHandle?)? = none
+
+    /// How many are drawn, and how many of those are still being sent.
+    public private(set) var count: Int = 0
+    public private(set) var waitingCount: Int = 0
+
+    public init(_ renderer: WorldRenderer) {
+        self.renderer = renderer
+        terrains = renderer.system.add(TerrainRenderFeature(renderer.resources))
+    }
+
+    /// What an entity's terrain is drawn as, if it is.
+    public fn object(of entity: Entity) -> RenderObjectId? => shown[entity]?.object
+
+    /// Draws none of them any more.
+    public fn clear() {
+        for (_, one) in shown {
+            remove(one)
+        }
+
+        shown.removeAll()
+    }
+
+    fn update(_ grounds: Query<GroundsDrawn>) {
+        turn += 1
+        (count, waitingCount) = (0, 0)
+        var refused: String? = none
+        grounds.forEach { entity, ground, instance, world in
+            guard let one = show(entity, instance.map, &refused), let drawn = one.drawn else {
+                return
+            }
+
+            if drawn.origin != world.position {
+                drawn.origin = world.position
+            }
+
+            drawn.nearRange = ground.nearRange
+            dress(drawn)
+            let traits = ground.castsShadows ? RenderObjectTraits.Opaque | .CastsShadow : .Opaque
+            renderer.system.objects[one.object].bounds = drawn.bounds
+            renderer.system.objects[one.object].stages = renderer.system.stages(for: traits)
+            count += 1
+            waitingCount += drawn.isReady ? 0 : 1
+        }
+
+        if shown.contains(where: { $0.1.turn != turn }) {
+            for (entity, one) in shown where one.turn != turn {
+                remove(one)
+                shown.remove(entity)
+            }
+        }
+
+        terrains.note = refused
+    }
+
+    // An entity's, made when it has another map. One the device refuses is tried
+    // once.
+    fn show(_ entity: Entity, _ map: TerrainMap, _ refused: inout String?) -> ShownTerrain? {
+        if let there = shown[entity] {
+            if there.map === map {
+                there.turn = turn
+                refused = refused ?? there.problem
+                return there
+            }
+
+            remove(there)
+        }
+
+        let object = renderer.system.objects.add(RenderObject(BoundingSphere(.zero, 0), stages: .empty, featureIndex: terrains.index))
+        let one = ShownTerrain(object, map)
+        one.turn = turn
+        do {
+            let drawn = try DrawnTerrain(renderer.resources, map, paintBudget: paintBudget)
+            terrains.setTerrain(object, drawn)
+            one.drawn = drawn
+        } catch {
+            one.problem = "Not drawn: \(error)."
+            refused = refused ?? one.problem
+        }
+
+        shown[entity] = one
+        return one
+    }
+
+    fn remove(_ one: ShownTerrain) {
+        terrains.setTerrain(one.object, none)
+        renderer.system.objects.remove(one.object)
+    }
+
+    // ---- What its layers look like -----------------------------------------------
+
+    fn dress(_ drawn: DrawnTerrain) {
+        let source = renderer.materialSource?.textures
+        let layers = drawn.map.weights.layers
+        if layers.isEmpty || (textures == none && source == none) {
+            return
+        }
+
+        let metre = textures == none ? texels(perMetreOf: drawn) : 0
+        var views: TerrainLayerTextures[] = []
+        for layer in layers {
+            let width = (layer.tiling * metre).minimum(65536) as Int
+            views.append(TerrainLayerTextures(albedo: view(layer.albedo, width, source), normal: view(layer.normal, width, source), surface: view(layer.surface, width, source)))
+        }
+
+        // A table that is full leaves it as it was.
+        try? drawn.setTextures(views)
+    }
+
+    fn view(_ reference: AssetReference?, _ width: Int, _ source: AssetTextureSource?) -> TextureViewHandle {
+        guard let reference else {
+            return .null
+        }
+
+        if let textures {
+            return textures(reference) ?? .null
+        }
+
+        source?.want(reference, width: width)
+        return source?.view(for: reference) ?? .null
+    }
+
+    // How many texels a metre of the nearest ground is wide on the screen.
+    fn texels(perMetreOf drawn: DrawnTerrain) -> F32 {
+        let shape = drawn.map.description
+        let eye = renderer.view.position - drawn.origin
+        let (x, z) = (eye.x.maximum(0).minimum(shape.width), eye.z.maximum(0).minimum(shape.depth))
+        let away = Vector3(eye.x - x, eye.y - drawn.map.height(at: x, z), eye.z - z).length.maximum(0.5)
+        let scale = renderer.view.screenHeightScale > 0 ? renderer.view.screenHeightScale : 1
+        return renderer.frameSize.y as F32 * 0.5 * scale / away
+    }
+}
+
+final class ShownTerrain {
+    let object: RenderObjectId
+    let map: TerrainMap
+    var drawn: DrawnTerrain? = none
+
+    // Why it isn't drawn, if it can't be.
+    var problem: String? = none
+
+    // The last update that had it.
+    var turn: Int = 0
+
+    init(_ object: RenderObjectId, _ map: TerrainMap) {
+        self.object = object
+        self.map = map
+    }
+}

@@ -1,0 +1,315 @@
+module TerrainRenderFeatureTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Terrain
+import TerrainRendering
+import TestTerrains
+
+fn device(_ features: GraphicsDeviceFeatures? = none) -> NullDevice => NullDevice(NullDeviceOptions(record: true, features: features))
+
+// The draws of each pass, by its name.
+fn draws(_ device: NullDevice) -> [String: Int] {
+    var pass = ""
+    var found: [String: Int] = [:]
+    for command in device.recorder!.all {
+        if command.kind == .BeginRenderPass {
+            pass = command.text ?? ""
+        } else if command.kind == .DrawIndexed {
+            found[pass] = found[pass, default: 0] + 1
+        }
+    }
+
+    return found
+}
+
+@test
+fn allOfATerrainIsOneDraw() throws {
+    let null = device()
+    let scene = try Scene(null)
+    let (id, drawn) = try scene.add(ground(32, 4))
+    expect(!drawn.isReady && scene.terrains.terrain(of: id) === drawn && scene.terrains.terrain(of: RenderObjectId(99)) == none)
+    try scene.draw(2)
+    expect(scene.complaints == "", scene.complaints)
+    expect(drawn.isReady && draws(null) == ["Main": 1, "Velocity": 1] && scene.terrains.drawCount == 2)
+    let draw = null.recorder!.ofKind(.DrawIndexed)[0]
+    expect(draw.a == 16 * 16 * 6 && draw.b == scene.terrains.patchCount && draw.b > 1)
+}
+
+@test
+fn aSmallBudgetTakesSeveralFrames() throws {
+    let scene = try Scene(device())
+    let (_, drawn) = try scene.add(ground(32, 4, layers: ["grass"]))
+    scene.terrains.uploadBudget = 20000
+    var frames = 0
+    while !drawn.isReady {
+        try scene.draw()
+        frames += 1
+        expect(scene.terrains.uploadedBytes > 0 && scene.terrains.uploadedBytes < 60000)
+        expect(drawn.isReady || scene.terrains.patchCount == 0)
+        require(frames < 100)
+    }
+
+    expect(frames > 3)
+    // And then nothing, once the paint is there.
+    try scene.draw(60)
+    expect(scene.terrains.uploadedBytes == 0 && drawn.paintedTileCount == 16)
+}
+
+@test
+fn onlyTheTilesThatChangedAreSentAgain() throws {
+    let scene = try Scene(device())
+    let map = ground(32, 4, layers: ["grass", "rock"])
+    try scene.add(map)
+    try scene.draw()
+    let all = scene.terrains.uploadedBytes
+    try scene.draw()
+    expect(all > 0 && scene.terrains.uploadedBytes == 0)
+    fill(map, 1, TerrainRect(x: 5, z: 5, width: 4, depth: 4))
+    try scene.draw()
+    expect(scene.terrains.uploadedBytes > 0 && scene.terrains.uploadedBytes < all / 8)
+}
+
+// Not one test with the next, until https://github.com/SableLang/Engine/issues/99 is done.
+@test
+fn whatIsTakenAwayIsNotDrawn() throws {
+    let null = device()
+    let scene = try Scene(null)
+    let (id, _) = try scene.add(ground())
+    try scene.draw(2)
+    expect(draws(null) == ["Main": 1, "Velocity": 1])
+    scene.terrains.setTerrain(id, none)
+    try scene.draw()
+    expect(draws(null).isEmpty)
+}
+
+@test
+fn whatNobodySeesIsNotDrawn() throws {
+    let null = device()
+    let scene = try Scene(null)
+    try scene.add(ground())
+    scene.look(from: Vector3(0, 50, 0), at: Vector3(0, 100, 1))
+    try scene.draw(2)
+    expect(draws(null).isEmpty && scene.terrains.patchCount == 0)
+    scene.look(from: Vector3(31, 40, 31), at: Vector3(31, 0, 32))
+    try scene.draw()
+    expect(draws(null) == ["Main": 1, "Velocity": 1])
+}
+
+@test
+fn eachIsWhereItsCornerIs() throws {
+    let scene = try Scene(device())
+    let (id, drawn) = try scene.add(ground(32, 2) { _, _ in 10 })
+    expect((drawn.bounds.center - Vector3(31, 10, 31)).length < 0.01 && (drawn.bounds.radius - 43.8).abs() < 0.1)
+    drawn.origin = Vector3(1000, 0, 0)
+    scene.setup.system.objects[id].bounds = drawn.bounds
+    try scene.draw(2)
+    expect(scene.terrains.patchCount == 0)
+    scene.look(from: Vector3(1031, 40, 31), at: Vector3(1031, 0, 32))
+    try scene.draw()
+    expect(scene.terrains.patchCount > 0)
+}
+
+@test
+fn aLongerLensSeesMoreOfIt() throws {
+    let scene = try Scene(device())
+    let (_, drawn) = try scene.add(ground(64, 8))
+    drawn.nearRange = 80
+    scene.look(from: Vector3(250, 30, 0), at: Vector3(250, 0, 500), fieldOfView: 0.2)
+    try scene.draw(2)
+    let zoomed = scene.terrains.patchCount
+    // The same with no word of how large things are.
+    scene.view.screenHeightScale = 0
+    try scene.draw()
+    expect(zoomed > scene.terrains.patchCount && scene.terrains.patchCount > 0)
+}
+
+@test
+fn itIsInTheShadowsAndTheMotionOfAFrameThatHasThem() throws {
+    let null = device()
+    let scene = try Scene(null, .Epic)
+    try scene.add(ground())
+    scene.light(Vector3(0.4, -1, 0.2), shadows: true)
+    try scene.draw(2)
+    expect(scene.complaints == "", scene.complaints)
+    let found = draws(null)
+    expect(found["Main"] == 1 && found["Velocity"] == 1, "\(found)")
+    try scene.draw()
+    // The shadow of what stands still is kept.
+    expect(draws(null) == ["Main": 1, "Velocity": 1], "\(draws(null))")
+}
+
+@test
+fn aShadowIsDrawnAgainOnceTheGroundIsAnother() throws {
+    let null = device()
+    let scene = try Scene(null, .Epic)
+    let map = ground()
+    let (id, _) = try scene.add(map)
+    scene.light(Vector3(0.4, -1, 0.2), shadows: true)
+    try scene.draw(3)
+    let kept = draws(null).count
+    let look = scene.terrains.look(of: id)
+    try scene.draw()
+    expect(scene.terrains.look(of: id) == look)
+    map.base[20, 20] = map.description.stored(30)
+    map.invalidate(TerrainRect(x: 20, z: 20, width: 1, depth: 1))
+    map.resolve()
+    try scene.draw()
+    expect(scene.terrains.look(of: id) != look && draws(null).count > kept)
+    // Paint casts none.
+    let after = scene.terrains.look(of: id)
+    try scene.draw()
+    expect(scene.terrains.look(of: id) == after)
+}
+
+@test
+fn oneThatCastsNoneIsInNoShadow() throws {
+    let null = device()
+    let scene = try Scene(null, .Epic)
+    try scene.add(ground(), castsShadows: false)
+    scene.light(Vector3(0.4, -1, 0.2), shadows: true)
+    try scene.draw(2)
+    try scene.draw()
+    // The first frame that has it is the third, and it has no more passes than others.
+    expect(draws(null) == ["Main": 1, "Velocity": 1], "\(draws(null))")
+    // While one that casts has.
+    let (other, _) = try scene.add(ground())
+    try scene.draw()
+    expect(draws(null)["SunShadows"] != none && scene.terrains.terrain(of: other)?.isReady == true, "\(draws(null))")
+}
+
+@test
+fn aHoleHasAShaderOfItsOwn() throws {
+    let scene = try Scene(device(), .Epic)
+    let map = ground()
+    let (id, _) = try scene.add(map)
+    try scene.draw(2)
+    let main = require(scene.setup.system.stage(named: "Opaque"))
+    let motion = require(scene.setup.system.stage(named: "Motion"))
+    let before = require(scene.terrains.materials.variant(of: id, in: main))
+    map.holes.set(true, 10, 10)
+    map.invalidate(TerrainRect(x: 10, z: 10, width: 1, depth: 1))
+    map.resolve()
+    try scene.draw(2)
+    let after = require(scene.terrains.materials.variant(of: id, in: main))
+    expect(before !== after && after.key.description().contains("HasHoles"), after.key.description())
+    // As in every pass.
+    let moved = require(scene.terrains.materials.variant(of: id, in: motion))
+    expect(moved.key.shaderName == "TerrainMotion" && moved.data.permutations.contains(where: { $0.name.hasSuffix("HasHoles") && $0.value == "true" }), "\(moved.data.permutations.map { "\($0.name)=\($0.value)" })")
+    expect(scene.complaints == "", scene.complaints)
+}
+
+@test
+fn paintIsWholeWhereItIsNear() throws {
+    let scene = try Scene(device())
+    // A page of 64 texels has 21760 bytes, and there is room for four.
+    let (_, drawn) = try scene.add(ground(64, 4, layers: ["grass"]), paintBudget: 90000)
+    scene.look(from: Vector3(5, 20, 5), at: Vector3(60, 0, 60))
+    try scene.draw(3)
+    expect(drawn.paintedTileCount == 4 && scene.terrains.uploadedBytes == 0)
+    // A step is no reason for others.
+    scene.look(from: Vector3(8, 20, 5), at: Vector3(60, 0, 60))
+    try scene.draw()
+    expect(scene.terrains.uploadedBytes == 0)
+    scene.look(from: Vector3(240, 20, 240), at: Vector3(60, 0, 60))
+    try scene.draw()
+    expect(drawn.paintedTileCount == 4 && scene.terrains.uploadedBytes > 4 * 21760)
+    expect(scene.complaints == "", scene.complaints)
+}
+
+@test
+fn moreLayersHaveMorePages() throws {
+    let scene = try Scene(device())
+    let map = ground(32, 2, layers: ["a", "b", "c", "d"])
+    let (_, drawn) = try scene.add(map)
+    try scene.draw(2)
+    map.weights.add(TerrainLayer("e"))
+    for layer in 1..<5 {
+        fill(map, layer, TerrainRect(x: layer * 2, z: 0, width: 2, depth: 2))
+    }
+
+    scene.terrains.uploadBudget = 1
+    try scene.draw()
+    // All that is small at once, as the old textures are gone.
+    expect(drawn.isReady && scene.complaints == "", scene.complaints)
+    scene.terrains.uploadBudget = 1 << 20
+    try scene.draw(2)
+    expect(drawn.paintedTileCount == 4)
+}
+
+@test
+fn texturesAreInTheTableWhileALayerHasThem() throws {
+    let scene = try Scene(device())
+    let map = ground(32, 2, layers: ["a", "b"])
+    let table = require(scene.resources.textures)
+    let first = table.count
+    do {
+        let (id, drawn) = try scene.add(map)
+        let (red, blue) = (try scene.texture(Int4(255, 0, 0, 255)), try scene.texture(Int4(0, 0, 255, 255)))
+        try drawn.setTextures([TerrainLayerTextures(albedo: red, normal: blue, surface: blue), TerrainLayerTextures(albedo: red)])
+        expect(table.count == first + 2)
+        try scene.draw()
+        expect(scene.complaints == "", scene.complaints)
+        try drawn.setTextures([TerrainLayerTextures(albedo: red)])
+        expect(table.count == first + 1)
+        scene.terrains.setTerrain(id, none)
+    }
+
+    expect(table.count >= first)
+}
+
+@test
+fn layersBlendByHeightWhereTheyHaveOne() throws {
+    let scene = try Scene(device())
+    let map = ground(32, 2, layers: ["a", "b"])
+    var layer = TerrainLayer("b")
+    layer.blend = .Height
+    map.weights.set(layer, 1)
+    let (id, drawn) = try scene.add(map)
+    let main = require(scene.setup.system.stage(named: "Opaque"))
+    try scene.draw()
+    let plain = require(scene.terrains.materials.variant(of: id, in: main))
+    try drawn.setTextures([TerrainLayerTextures(), TerrainLayerTextures(surface: try scene.texture(Int4(255, 255, 0, 128)))])
+    try scene.draw(2)
+    expect(scene.terrains.materials.variant(of: id, in: main) !== plain && scene.complaints == "", scene.complaints)
+}
+
+@test
+fn withoutATableThereAreNoLayersAndItSaysSo() throws {
+    let null = device()
+    let scene = try Scene(null, hasTextures: false)
+    let (_, drawn) = try scene.add(ground(32, 2, layers: ["grass"]))
+    try drawn.setTextures([TerrainLayerTextures()])
+    scene.terrains.note = "And more."
+    try scene.draw(2)
+    expect(draws(null) == ["Main": 1, "Velocity": 1])
+    expect(require(scene.terrains.degraded).hasPrefix("Terrains have no layers") && scene.terrains.degraded!.hasSuffix("And more."))
+}
+
+@test
+fn oneLargerThanATextureIsRefused() throws {
+    var features = device().features
+    features.maxTextureSize = 1024
+    let scene = try Scene(device(features))
+    let error = expectThrows(GraphicsError.self) { try scene.add(ground(128, 9)) }
+    expect(error.map { "\($0)" }?.contains("1152 by 1152") == true, "\(error:?)")
+    try scene.add(ground(128, 8))
+}
+
+@test
+fn whatWaitsForItsShaderIsLeftOut() throws {
+    let scene = try Scene(device(), .Epic)
+    let (_, drawn) = try scene.add(ground())
+    let main = require(scene.setup.system.stage(named: "Opaque"))
+    scene.terrains.uploadBudget = 1
+    try scene.draw()
+    expect(!drawn.isReady && scene.setup.system.leavesOut(scene.view, main))
+    scene.terrains.uploadBudget = 1 << 20
+    try scene.draw(2)
+    expect(!scene.setup.system.leavesOut(scene.view, main))
+}

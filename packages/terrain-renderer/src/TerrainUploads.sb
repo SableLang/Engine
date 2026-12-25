@@ -1,0 +1,121 @@
+module TerrainRendering
+
+import Platform.Graphics
+import Sable.Math.Geometry
+
+// What a frame sends to the device: gathered in one piece, and copied to where
+// it belongs in the order it was added.
+struct TerrainUploads {
+    let device: any GraphicsDevice
+
+    // How many bytes may be sent before the rest is left to the next frame.
+    let budget: Int
+    var bytes: U8[] = []
+    var tiles: TileCopy[] = []
+    var words: WordCopy[] = []
+
+    // Those that may be read with nothing in them.
+    var empty: DeviceTexture[] = []
+
+    init(_ device: any GraphicsDevice, budget: Int) {
+        self.device = device
+        self.budget = budget
+    }
+
+    // At least one thing is sent in each, however small the budget is.
+    var hasRoom: Bool => bytes.count < budget || bytes.isEmpty
+
+    // Texels of a square of a texture's level, row by row.
+    mutating fn add(_ texels: U8[:], to texture: DeviceTexture, level: Int, x: Int, z: Int, side: Int) {
+        let pitch = texture.format.copyLayout(width: side, height: side).rowPitch
+        let row = texels.count / side
+        tiles.append(TileCopy(texture: texture, level: level, x: x, z: z, side: side, offset: bytes.count))
+        for z in 0..<side {
+            bytes.append(contentsOf: texels[(texels.startIndex + z * row)..<(texels.startIndex + (z + 1) * row)])
+            bytes.append(contentsOf: TerrainUploads.nothing[0..<(pitch - row)])
+        }
+    }
+
+    // A row is a multiple of 256 bytes, and has at most so many too many.
+    static let nothing: U8[] = U8[](repeating: 0, count: 256)
+
+    mutating fn add(_ data: U8[:], to buffer: DeviceWords, at offset: Int) {
+        words.append(WordCopy(buffer: buffer, target: offset, offset: bytes.count, size: data.count))
+        bytes.append(contentsOf: data)
+        let over = bytes.count % 256
+        if over > 0 {
+            bytes.append(contentsOf: TerrainUploads.nothing[0..<(256 - over)])
+        }
+    }
+
+    // Records the copies, and gives how many bytes they are.
+    mutating fn record(_ commands: any CommandList) throws(GraphicsError) -> Int {
+        if bytes.isEmpty {
+            settle(commands)
+            return 0
+        }
+
+        let staging = try device.createBuffer(BufferDescription(size: bytes.count, usage: .CopySource, access: .HostUpload, name: "Terrain.Staging"))
+        // It is kept for as long as the device copies from it.
+        defer {
+            device.destroy(staging)
+        }
+
+        try device.write(staging, offset: 0, bytes[0...])
+        move(to: .CopyDestination, commands)
+        for copy in tiles {
+            commands.copyBufferToTexture(
+                staging, sourceOffset: copy.offset, to: TextureRegion(texture: copy.texture.handle, mipLevel: copy.level, origin: Int3(copy.x as I32, copy.z as I32, 0)),
+                size: Int3(copy.side as I32, copy.side as I32, 1))
+        }
+
+        for copy in words {
+            commands.copyBuffer(staging, sourceOffset: copy.offset, to: copy.buffer.handle, destinationOffset: copy.target, size: copy.size)
+        }
+
+        move(to: .ShaderRead, commands)
+        settle(commands)
+        return bytes.count
+    }
+
+    // Has what was never written be read all the same: a shader is given it,
+    // though it looks at none of it.
+    fn settle(_ commands: any CommandList) {
+        for texture in empty where texture.state == .Undefined {
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture.handle, before: .Undefined, after: .ShaderRead)]))
+            texture.state = .ShaderRead
+        }
+    }
+
+    fn move(to state: ResourceState, _ commands: any CommandList) {
+        var textures: TextureBarrier[] = []
+        var buffers: BufferBarrier[] = []
+        for copy in tiles where copy.texture.state != state {
+            textures.append(TextureBarrier(texture: copy.texture.handle, before: copy.texture.state, after: state))
+            copy.texture.state = state
+        }
+
+        for copy in words where copy.buffer.state != state {
+            buffers.append(BufferBarrier(buffer: copy.buffer.handle, before: copy.buffer.state, after: state))
+            copy.buffer.state = state
+        }
+
+        commands.barrier(BarrierGroup(buffers: buffers, textures: textures))
+    }
+}
+
+struct TileCopy {
+    let texture: DeviceTexture
+    let level: Int
+    let x: Int
+    let z: Int
+    let side: Int
+    let offset: Int
+}
+
+struct WordCopy {
+    let buffer: DeviceWords
+    let target: Int
+    let offset: Int
+    let size: Int
+}

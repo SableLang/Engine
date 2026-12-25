@@ -1,0 +1,159 @@
+module TerrainExtractionSystemTests
+
+import Content
+import Ecs
+import Engine
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import Terrain
+import Terrain.Systems
+import TerrainRendering
+import TestShaders
+import TestTerrains
+import WorldRendering
+
+fn reference(_ number: U64) -> AssetReference => AssetReference(AssetId(UUID(high: 1, low: number)))
+
+final class Game {
+    let device: NullDevice
+    let renderer: WorldRenderer
+    let grounds: TerrainExtractionSystem
+    var loop: EngineLoop = EngineLoop(threads: 1)
+
+    init(_ features: GraphicsDeviceFeatures? = none) throws {
+        device = NullDevice(NullDeviceOptions(record: true, features: features))
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), vertexCapacity: 4096, indexCapacity: 8192, threads: 1)
+        loop.add(TransformSystem())
+        loop.add(TerrainSystem())
+        renderer.register(in: &loop)
+        grounds = TerrainExtractionSystem(renderer)
+        loop.add(grounds)
+        renderer.frameSize = Int2(64, 64)
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: 64, height: 64, usage: TextureUsage.ColourTarget | .Sampled, name: "Window")
+        let texture = try device.createTexture(description)
+        renderer.imports["SceneColour"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description)
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: Epic }"))
+        let eye = Hierarchy.createTransform(LocalTransform(position: Vector3(31, 5, -20), rotation: Quaternion(axis: .unitY, angle: 3.14159)), in: &loop.world)
+        loop.world.add(Camera(), to: eye)
+    }
+
+    fn add(_ map: TerrainMap, at position: Vector3 = .zero) -> Entity {
+        let made = Hierarchy.createTransform(LocalTransform(position: position), in: &loop.world)
+        loop.world.add(TerrainGround(), to: made)
+        loop.world.add(TerrainInstance(map), to: made)
+        return made
+    }
+
+    fn frame() throws {
+        loop.frame(.milliseconds(16))
+        device.recorder!.clear()
+        device.beginFrame()
+        let list = device.beginCommandList()
+        try renderer.draw(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+    }
+
+    // Draws until every shader is there, which no frame waits for.
+    fn load() async throws {
+        for _ in 0..<20 {
+            try frame()
+            if !renderer.isLoading {
+                return
+            }
+
+            await renderer.finishLoading()
+        }
+
+        expect(false, "it loads for ever")
+    }
+
+    fn drawn(_ entity: Entity) -> DrawnTerrain? => grounds.object(of: entity).flatMap { grounds.terrains.terrain(of: $0) }
+}
+
+@test
+fn aWorldsTerrainIsDrawnWhereItIs() async throws {
+    let game = try Game()
+    let entity = game.add(ground(), at: Vector3(3, 1, 2))
+    try game.frame()
+    expect(game.grounds.count == 1 && game.grounds.waitingCount == 1)
+    try await game.load()
+    let drawn = require(game.drawn(entity))
+    expect(drawn.origin == Vector3(3, 1, 2) && drawn.nearRange == 96 && game.grounds.waitingCount == 0)
+    expect(game.grounds.terrains.drawCount >= 1 && game.grounds.terrains.degraded == none, game.grounds.terrains.degraded ?? "")
+    // It follows its entity, and the settings of it.
+    game.loop.world.modify(LocalTransform.self, of: entity) { $0.position = Vector3(5, 0, 0) }
+    game.loop.world.modify(TerrainGround.self, of: entity) {
+        $0.nearRange = 200
+        $0.castsShadows = false
+    }
+
+    try game.frame()
+    expect(game.drawn(entity) === drawn && drawn.origin == Vector3(5, 0, 0) && drawn.nearRange == 200)
+    let system = game.renderer.system
+    expect(system.objects[game.grounds.object(of: entity)!].stages == system.stages(for: .Opaque))
+}
+
+@test
+fn anotherMapIsAnotherTerrain() throws {
+    let game = try Game()
+    let entity = game.add(ground())
+    try game.frame()
+    let first = game.drawn(entity)
+    game.loop.world.set(TerrainInstance(ground(32, 1)), on: entity)
+    try game.frame()
+    expect(game.drawn(entity) !== first && game.renderer.system.objects.liveCount == 1)
+}
+
+@test
+fn whatIsGoneIsNotDrawn() throws {
+    let game = try Game()
+    let entity = game.add(ground())
+    _ = game.add(ground(), at: Vector3(100, 0, 0))
+    try game.frame()
+    expect(game.renderer.system.objects.liveCount == 2)
+    game.loop.world.destroy(entity)
+    try game.frame()
+    expect(game.grounds.count == 1 && game.grounds.object(of: entity) == none && game.renderer.system.objects.liveCount == 1)
+    game.grounds.clear()
+    expect(game.renderer.system.objects.liveCount == 0)
+}
+
+@test
+fn itsLayersHaveTheTexturesTheyName() throws {
+    let game = try Game()
+    let map = ground(32, 2, layers: ["grass", "rock"])
+    var layer = TerrainLayer("rock")
+    layer.albedo = reference(1)
+    layer.surface = reference(2)
+    map.weights.set(layer, 1)
+    _ = game.add(map)
+    let picture = try UploadedTexture(game.device, plain(Int4(9, 9, 9, 255)), "Rock")
+    var asked: AssetReference[] = []
+    let before = require(game.renderer.resources.textures).count
+    game.grounds.textures = { which in
+        asked.append(which)
+        return which == reference(1) ? picture.view : none
+    }
+
+    try game.frame()
+    expect(asked == [reference(1), reference(2)] && game.renderer.resources.textures!.count == before + 1)
+}
+
+@test
+fn oneThatCannotBeDrawnIsSaidOnce() throws {
+    var features = NullDevice().features
+    features.maxTextureSize = 256
+    let game = try Game(features)
+    let entity = game.add(ground(128, 3))
+    for _ in 0..<2 {
+        try game.frame()
+        expect(game.grounds.count == 0 && game.drawn(entity) == none)
+        expect(game.grounds.terrains.degraded?.contains("fewer tiles") == true, game.grounds.terrains.degraded ?? "")
+    }
+}
