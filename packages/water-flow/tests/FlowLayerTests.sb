@@ -1,0 +1,192 @@
+module FlowLayerTests
+
+import Engine
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Water
+import WaterFlow
+
+struct Land: WaterGround {
+    let rule: (Vector2) -> F32?
+
+    fn height(at x: F32, _ z: F32) -> F32? => rule(Vector2(x, z))
+}
+
+// 64 m by one.
+fn settings() -> FlowSettings {
+    var settings = FlowSettings()
+    (settings.side, settings.samples) = (64, 64)
+    return settings
+}
+
+fn zone(_ bodies: WaterBody[], _ ground: any WaterGround) -> WaterZoneState {
+    let state = WaterZoneState(WaterZone(side: 256, samples: 257))
+    state.set(bodies)
+    state.update(about: .zero, on: ground)
+    return state
+}
+
+// Along Z, from one place to another, on land of a slope that ends in its level.
+fn river(_ from: F32, _ to: F32, slope: F32 = 0.005, speed: F32 = 1.5) -> WaterBody {
+    let points = [Vector3(0, -from * slope, from), Vector3(0, -to * slope, to)]
+    return WaterBody(.River, Spline(through: points), WaterProfile(halfWidth: 5, depth: 1.5, speed: speed), ramp: 2)
+}
+
+fn run(_ layer: FlowLayer, _ state: WaterZoneState, _ seconds: F32, about eye: Vector2 = .zero) {
+    // Four steps at once.
+    for _ in 0..<((seconds * 15) as Int) {
+        layer.update(state, about: eye, 4.0 / 60)
+    }
+}
+
+@test
+fn aRiverGoesOnAsItIsWritten() {
+    // It is as fast as its bed lets it: sqrt(9.81 x 0.005 x 1.5 / 0.01) is 2.7 m/s.
+    let state = zone([river(-120, 120, speed: 2.5)], Land { 1 - $0.y * 0.005 })
+    let layer = FlowLayer(settings())
+    run(layer, state, 30)
+    for z in [-20, 0, 20] as F32[] {
+        let there = state.field.sample(at: Vector2(0, z))
+        expect((there.surface + z * 0.005).abs() < 0.25 && there.flow.y > 1.8 && there.flow.y < 3.2 && there.flow.x.abs() < 0.1, "\(z) \(there)")
+    }
+
+    // Beside it is land.
+    expect(state.field.sample(at: Vector2(12, 0)).coverage == 0)
+}
+
+@test
+fn anOceanStaysAsHighAndTakesWhatComes() {
+    let round = Spline(through: [Vector3(-500, 0, 5), Vector3(500, 0, 5), Vector3(500, 0, 900), Vector3(-500, 0, 900)], isClosed: true, tension: 1)
+    let ocean = WaterBody(.Ocean, round, WaterProfile(depth: 0), surface: 0)
+    let state = zone([ocean], Land { 0.6 - $0.y * 0.1 })
+    let layer = FlowLayer(settings())
+    run(layer, state, 20)
+    let before = layer.simulation!.volume
+    expect(layer.simulation!.isStill && state.field.sample(at: Vector2(3, 25)).surface.abs() < 0.01)
+    layer.sources = [FlowSource(Vector2(0, -20), radius: 2, rate: 5)]
+    run(layer, state, 40)
+    // 200 m³ came, and are there only as far as they are still on their way.
+    expect((layer.simulation!.volume - before).abs() < 90 && state.field.sample(at: Vector2(0, 25)).surface.abs() < 0.03, "\(before) \(layer.simulation!.volume)")
+    // They run down to it.
+    expect(state.field.sample(at: Vector2(0, -8)).coverage > 0)
+}
+
+@test
+fn aRiverThatBeginsHereIsFedThere() {
+    let state = zone([river(-20, 120)], Land { 1 - $0.y * 0.005 })
+    let layer = FlowLayer(settings())
+    run(layer, state, 1)
+    let springs = layer.simulation!.sources
+    // Its cross-section is 1.5 m by 10 m, less 2 m for its sloping sides.
+    expect(springs.count == 1 && (springs[0].rate - 1.5 * 1.5 * 8).abs() < 0.2 && springs[0].place == Vector2(0, -20), "\(springs)")
+    run(layer, state, 40)
+    expect(state.field.sample(at: Vector2(0, 10)).flow.y > 1)
+    // From a lake it needs none.
+    let round = Spline(through: [Vector3(-9, 0, -29), Vector3(9, 0, -29), Vector3(9, 0, -15), Vector3(-9, 0, -15)], isClosed: true, tension: 1)
+    let lake = WaterBody(.Lake, round, WaterProfile(depth: 2), surface: 0.1)
+    state.set([river(-20, 120), lake])
+    state.update(about: .zero, on: state.ground)
+    layer.update(state, about: .zero, 1.0 / 60)
+    expect(layer.simulation!.sources.isEmpty)
+    // One that stands has nothing to feed it.
+    state.set([river(-20, 120, speed: 0)])
+    state.update(about: .zero, on: state.ground)
+    layer.update(state, about: .zero, 1.0 / 60)
+    expect(layer.simulation!.sources.isEmpty)
+}
+
+@test
+fn whereABankIsLowItFloodsTheLandAndABodyDoesNot() {
+    // The bank is 1 m over the water but for 6 m of it, and the land behind lies lower.
+    fn land(_ gap: F32) -> Land => Land { place in
+        place.x < 3 || (place.x < 9 && place.y.abs() > 3) ? 1 - place.y * 0.005 : place.x < 9 ? gap : -1
+    }
+
+    let (low, high) = (zone([river(-120, 120)], land(-0.5)), zone([river(-120, 120)], land(1)))
+    expect(low.field.sample(at: Vector2(16, 0)).coverage == 0)
+    for state in [low, high] {
+        run(FlowLayer(settings()), state, 30)
+    }
+
+    let flooded = low.field.sample(at: Vector2(16, 0))
+    expect(flooded.coverage == 1 && flooded.depth > 0.1 && high.field.sample(at: Vector2(16, 0)).coverage == 0, "\(flooded)")
+    // What floats asks there.
+    expect(low.surface(.still).sample(at: Vector2(16, 0)).isWet)
+}
+
+@test
+fn whatIsLaidEndsWithoutAStep() {
+    let state = zone([river(-120, 120)], Land { 1 - $0.y * 0.005 })
+    let layer = FlowLayer(settings())
+    run(layer, state, 10)
+    var last = state.field.sample(at: Vector2(0, -60)).surface
+    for index in -59...60 {
+        let next = state.field.sample(at: Vector2(0, index as F32)).surface
+        expect((next - last).abs() < 0.08, "\(index) \(last) \(next)")
+        last = next
+    }
+
+    // It is the bodies' again once it is taken away.
+    state.uncover()
+    expect((state.field.sample(at: Vector2(0, 4)).surface + 0.02).abs() < 0.0001)
+}
+
+@test
+fn itFollowsWhoeverLooksAndTheZone() {
+    let state = zone([river(-120, 120)], Land { 1 - $0.y * 0.005 })
+    let layer = FlowLayer(settings())
+    run(layer, state, 5)
+    let (origin, there) = (layer.simulation!.origin, layer.simulation!.sample(at: Vector2(0.2, 8)))
+    layer.update(state, about: Vector2(0, 3), 0)
+    expect(layer.simulation!.origin == origin)
+    layer.update(state, about: Vector2(0, 6), 0)
+    let now = layer.simulation!.sample(at: Vector2(0.2, 8))
+    expect(layer.simulation!.origin.y == origin.y + 6 && (now.surface - there.surface).abs() < 0.0001 && (now.flow - there.flow).length < 0.0001)
+    // Where it was the river is as it is written.
+    expect((state.field.sample(at: Vector2(0, -30)).surface - 0.15).abs() < 0.0001)
+    // Far off, all of it is new.
+    layer.update(state, about: Vector2(0, 100), 0)
+    expect((layer.simulation!.sample(at: Vector2(0, 100)).surface + 0.5).abs() < 0.02)
+    state.update(about: Vector2(0, 100), on: state.ground)
+    layer.update(state, about: Vector2(0, 100), 1)
+    expect(state.field.sample(at: Vector2(0, 100)).flow.y > 0)
+}
+
+@test
+fn groundThatIsDugKeepsTheWaterThereIs() {
+    let round = Spline(through: [Vector3(-20, 0, -9), Vector3(-1, 0, -9), Vector3(-1, 0, 9), Vector3(-20, 0, 9)], isClosed: true, tension: 1)
+    let lake = WaterBody(.Lake, round, WaterProfile(depth: 2), surface: 0, shore: 0, ramp: 0)
+    let state = zone([lake], Land { $0.x < 0 || $0.x > 28 || $0.y.abs() > 28 ? 1 : $0.x < 4 ? 1 : -3 })
+    let layer = FlowLayer(settings())
+    run(layer, state, 3)
+    let before = layer.simulation!.volume
+    expect(before > 600)
+    state.invalidate()
+    state.update(about: .zero, on: Land { $0.x > 28 || $0.y.abs() > 28 || ($0.x < 4 && ($0.y.abs() > 2 || $0.x < -1)) ? 1 : -3 })
+    run(layer, state, 20)
+    expect((layer.simulation!.volume - before).abs() < before * 0.001 && state.field.sample(at: Vector2(10, 0)).depth > 0.2, "\(before) \(layer.simulation!.volume)")
+}
+
+@test
+fn aLongFrameHasOnlySoManySteps() {
+    let state = zone([], Land { _ in 0 })
+    let layer = FlowLayer(settings())
+    layer.rain = 0.01
+    layer.update(state, about: .zero, 10)
+    // Four of them, on 64 m by 64 m.
+    expect((layer.simulation!.volume - 64 * 64 * 0.04 / 60).abs() < 0.01, "\(layer.simulation!.volume)")
+    // Nothing goes on by nothing, and nothing is laid again.
+    let revision = state.revision
+    layer.update(state, about: .zero, 0)
+    expect(state.revision == revision)
+}
+
+@test
+fn whereThereIsNoGroundIsNoWater() {
+    let state = zone([river(-120, 120)], FlatGround())
+    let layer = FlowLayer(settings())
+    run(layer, state, 5)
+    // The river has a bed of its own.
+    expect(state.field.sample(at: .zero).flow.y > 0.5 && !layer.simulation!.sample(at: Vector2(20, 0)).isWet)
+}

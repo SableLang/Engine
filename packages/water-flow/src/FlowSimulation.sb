@@ -49,6 +49,10 @@ public final class FlowSimulation {
     /// last step. Where that is not 0 for long the steps are too long for the cells.
     public private(set) var heldBack: F32 = 0
 
+    // How fast water comes in on each side of the square, cell by cell: where X is least
+    // and most, and where Z is.
+    var streams: (left: F32[], right: F32[], near: F32[], far: F32[])
+
     // How high the ground is and how deep the water, cell by cell. There are eight more
     // before and after each row, and two rows more at both ends: the one beside the grid
     // is what is past its edge, all others are wall.
@@ -95,6 +99,8 @@ public final class FlowSimulation {
         flows = (empty, empty)
         room = (empty, empty, empty, empty)
         shares = F32[](repeating: 1, count: count)
+        let still = F32[](repeating: 0, count: settings.samples)
+        streams = (still, still, still, still)
         origin = FlowSimulation.corner(settings, centre)
         shape(on: ground)
     }
@@ -180,12 +186,20 @@ public final class FlowSimulation {
     /// what is new has water as high as this says.
     public fn follow(_ centre: Vector2, on ground: some WaterGround, _ surface: (Vector2) -> F32? = { _ in none }) {
         let next = FlowSimulation.corner(settings, centre)
-        let by = (next - origin) / settings.step
-        if by == .zero {
+        if next == origin {
             return
         }
 
+        let (x, z) = shift(to: next)
         origin = next
+        shape(on: ground)
+        let samples = settings.samples
+        fill(surface) { column, row in column + x < 0 || column + x >= samples || row + z < 0 || row + z >= samples }
+    }
+
+    // Moves all to where it is once the corner is there, and says by how many cells.
+    fn shift(to next: Vector2) -> (Int, Int) {
+        let by = (next - origin) / settings.step
         let samples = settings.samples
         let most = samples as F32
         // Further than all of it, as far as it takes for nothing to be left.
@@ -193,8 +207,7 @@ public final class FlowSimulation {
         depths = moved(depths, x, z)
         speeds = (moved(speeds.x, x, z), moved(speeds.z, x, z))
         flows = (moved(flows.x, x, z), moved(flows.z, x, z))
-        shape(on: ground)
-        fill(surface) { column, row in column + x < 0 || column + x >= samples || row + z < 0 || row + z >= samples }
+        return (x, z)
     }
 
     fn moved(_ values: F32[], _ x: Int, _ z: Int) -> F32[] {
@@ -209,8 +222,60 @@ public final class FlowSimulation {
         return result
     }
 
+    // What a field has to have for `take`: a sample for each cell, and one beside.
+    package static fn window(_ settings: FlowSettings, about centre: Vector2) -> WaterWindow {
+        let half = settings.step * 0.5
+        return WaterWindow(from: corner(settings, centre) - Vector2(half, half), side: settings.step * (settings.samples + 1) as F32, samples: settings.samples + 2)
+    }
+
+    // Has the ground be that of a field, and beside the square the water it has there.
+    // Cells that are new have its water, or all of them.
+    package fn take(_ field: WaterField, on ground: any WaterGround, all: Bool) {
+        let (step, samples) = (settings.step, settings.samples)
+        let next = field.window.origin + Vector2(step * 0.5, step * 0.5)
+        let (x, z) = all ? (samples, samples) : shift(to: next)
+        origin = next
+        for row in -1...samples {
+            for column in -1...samples {
+                let index = index(column, row)
+                let there = field[column + 1, row + 1]
+                let isInside = column >= 0 && column < samples && row >= 0 && row < samples
+                let isCorner = (column < 0 || column == samples) && (row < 0 || row == samples)
+                let place = self.place(column, row)
+                // A field has ground of 0 where there is none.
+                if isCorner || (there.coverage == 0 && there.ground == 0 && ground.height(at: place.x, place.y) == none) {
+                    self.ground[index] = FlowSimulation.wall
+                    depths[index] = 0
+                    continue
+                }
+
+                self.ground[index] = there.ground
+                let isNew = column + x < 0 || column + x >= samples || row + z < 0 || row + z >= samples
+                if !isInside || isNew {
+                    depths[index] = there.depth
+                    speeds.x[index] = there.flow.x
+                    speeds.z[index] = there.flow.y
+                }
+            }
+        }
+
+        for along in 0..<samples {
+            streams.left[along] = field[0, along + 1].flow.x
+            streams.right[along] = -field[samples + 1, along + 1].flow.x
+            streams.near[along] = field[along + 1, 0].flow.y
+            streams.far[along] = -field[along + 1, samples + 1].flow.y
+        }
+
+        wake()
+        revision += 1
+    }
+
     // What is past the edge: beside each cell there one as high.
     fn surround() {
+        streams.left.fill(0)
+        streams.right.fill(0)
+        streams.near.fill(0)
+        streams.far.fill(0)
         let last = settings.samples - 1
         for along in 0...last {
             beside(index(0, along), index(-1, along))
@@ -247,6 +312,7 @@ public final class FlowSimulation {
         room = (speeds.x, speeds.z, flows.x, flows.z)
         speeds = (x, z)
         (x, z) = ([], [])
+        release(&speeds, &alongX, &alongZ)
         hold(&alongX, &alongZ)
         settle(alongX, alongZ)
         flows = (alongX, alongZ)
@@ -353,6 +419,35 @@ public final class FlowSimulation {
         }
 
         return most.reduceMax()
+    }
+
+    // At the edge, where there is water past it: as much goes by as there, and what the
+    // surface here is higher goes out as the wave that it is (Flather, 1976). Held at a
+    // level alone it would come back.
+    fn release(_ speeds: inout (x: F32[], z: F32[]), _ alongX: inout F32[], _ alongZ: inout F32[]) {
+        let last = settings.samples - 1
+        for along in 0...last {
+            release(&speeds.x, &alongX, index(0, along), index(-1, along), streams.left[along], isLow: true)
+            release(&speeds.x, &alongX, index(last, along), index(last + 1, along), streams.right[along], isLow: false)
+            release(&speeds.z, &alongZ, index(along, 0), index(along, -1), streams.near[along], isLow: true)
+            release(&speeds.z, &alongZ, index(along, last), index(along, last + 1), streams.far[along], isLow: false)
+        }
+    }
+
+    // `stream` is how fast it comes in.
+    fn release(_ speeds: inout F32[], _ flows: inout F32[], _ inner: Int, _ outer: Int, _ stream: F32, isLow: Bool) {
+        if !(depths[outer] > FlowSimulation.thin) || ground[inner] >= FlowSimulation.wall {
+            return
+        }
+
+        let higher = (ground[outer] - ground[inner]) + (depths[outer] - depths[inner])
+        let mean = ((depths[inner] + depths[outer]) * 0.5).minimum(settings.deepest)
+        let speed = (stream + higher * (FlowSettings.gravity / mean).squareRoot()).maximum(-settings.fastest).minimum(settings.fastest)
+        let from = speed > 0 ? outer : inner
+        let over = depths[from] - (ground[inner].maximum(ground[outer]) - ground[from])
+        let (face, way) = (isLow ? outer : inner, isLow ? speed : -speed)
+        speeds[face] = over > FlowSimulation.thin ? way : 0
+        flows[face] = over > FlowSimulation.thin ? way * over.minimum(settings.deepest) : 0
     }
 
     // Lets no more out of a cell than there is in it.

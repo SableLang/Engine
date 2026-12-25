@@ -1,0 +1,172 @@
+module WaterFlow
+
+import Sable.Math
+import Sable.Math.Geometry
+import Water
+
+/// Water of a zone that flows by itself about whoever looks.
+///
+/// It begins as the zone's bodies are. From then on a river is fed where it comes into
+/// the square, or where it begins, and an ocean or a lake that goes on past the edge stays
+/// as high there. What comes of that is laid over the zone's field, so that whoever asks
+/// for its water, to draw it or to float on it, gets this one. Where the square moves on,
+/// water goes back to what its bodies say.
+///
+/// ```sable
+/// import Engine
+/// import Sable.Math.Geometry
+/// import Water
+///
+/// // A river that is as high as the land beside it.
+/// let points = [Vector3(0, 0, -100), Vector3(0, 0, 100)]
+/// let river = WaterBody(.River, Spline(through: points), WaterProfile(halfWidth: 4, depth: 1, speed: 1), surface: 0)
+/// let state = WaterZoneState(WaterZone())
+/// state.set([river])
+/// state.update(about: .zero, on: FlatGround(0))
+/// let layer = FlowLayer(FlowSettings())
+/// layer.update(state, about: .zero, 1.0 / 30)
+/// assert(layer.simulation!.volume > 500 && state.field.sample(at: .zero).depth > 0.5)
+/// ```
+public final class FlowLayer {
+    /// The grid it flows on.
+    public let settings: FlowSettings
+
+    /// The water in it, once there was a zone.
+    public private(set) var simulation: FlowSimulation? = none
+
+    /// Where water comes from besides the bodies.
+    public var sources: FlowSource[] = []
+
+    /// How much it rains, in metres a second.
+    public var rain: F32 = 0
+
+    // What the bodies are on that grid.
+    var field: WaterField? = none
+    var bodies: WaterBody[] = []
+    var springs: FlowSource[] = []
+    var remakes: Int = -1
+    var centre: Vector2 = .zero
+
+    // What was laid over the zone last.
+    var laid: (state: WaterZoneState, revision: Int, own: Int)? = none
+
+    // How long it has still to go on, in seconds.
+    var owed: F32 = 0
+
+    // How many steps there are at most at once. A frame that took longer has the water
+    // be slower, and not the next one later still.
+    static const most: Int = 4
+
+    // How far whoever looks goes before it follows, as a part of its side, and over how
+    // much at its edge it becomes that of the bodies.
+    static const slack: F32 = 0.0625
+    static const rim: F32 = 0.0625
+
+    // How deep water is that covers all of a place, in metres.
+    static const full: F32 = 0.03
+
+    /// With no water yet.
+    public init(_ settings: FlowSettings) {
+        precondition(settings.problem == none, settings.problem ?? "")
+        self.settings = settings
+    }
+
+    /// Has it be about a place, some seconds later, in a zone that has been updated.
+    public fn update(_ state: WaterZoneState, about eye: Vector2, _ seconds: F32) {
+        let simulation = follow(state, eye)
+        var all = springs
+        all.append(contentsOf: sources)
+        if simulation.sources != all {
+            simulation.sources = all
+        }
+
+        if simulation.rain != rain {
+            simulation.rain = rain
+        }
+
+        owed = (owed + seconds.maximum(0)).minimum(settings.seconds * FlowLayer.most as F32)
+        // A frame as long as a step has one, whatever is left of the last.
+        while owed >= settings.seconds * 0.999 {
+            simulation.advance()
+            owed = (owed - settings.seconds).maximum(0)
+        }
+
+        lay(simulation, over: state)
+    }
+
+    fn follow(_ state: WaterZoneState, _ eye: Vector2) -> FlowSimulation {
+        let isOther = bodies.count != state.bodies.count || (0..<bodies.count).contains(where: { bodies[$0] !== state.bodies[$0] })
+        let isRemade = remakes != state.remakes || (laid != none && laid!.state !== state)
+        let isFar = (eye - centre).lengthSquared >= (settings.side * FlowLayer.slack) * (settings.side * FlowLayer.slack)
+        if let simulation, !isOther && !isRemade && !isFar {
+            return simulation
+        }
+
+        let window = FlowSimulation.window(settings, about: eye)
+        let isNew = isOther || isRemade || self.field == none
+        let field = isNew ? WaterField(window) : self.field!
+        if isNew {
+            field.fill(with: state.bodies, on: state.ground)
+        } else {
+            field.move(to: window, with: state.bodies, on: state.ground)
+        }
+
+        let one = simulation ?? FlowSimulation(settings, about: eye, on: FlatGround(), edge: .Wall)
+        // Ground that was dug keeps the water it has.
+        one.take(field, on: state.ground, all: simulation == none || isOther)
+        (simulation, self.field, bodies, remakes, centre) = (one, field, state.bodies, state.remakes, eye)
+        springs = bodies.compactMap { FlowLayer.spring($0, among: bodies, in: window) }.toArray()
+        return one
+    }
+
+    // What feeds a river that begins in the square, unless that is in other water.
+    static fn spring(_ river: WaterBody, among bodies: WaterBody[], in window: WaterWindow) -> FlowSource? {
+        if river.kind != .River {
+            return none
+        }
+
+        let start = river.spline.point(at: 0)
+        let place = Vector2(start.x, start.z)
+        if !window.contains(place) || bodies.contains(where: { $0 !== river && $0.kind != .Island && $0.share(at: place).coverage > 0 }) {
+            return none
+        }
+
+        // As much as goes through it, by how deep it is from side to side.
+        let profile = river.profile(at: 0)
+        var area: F32 = 0
+        for part in 0..<16 {
+            let inside = profile.halfWidth * (part as F32 + 0.5) / 16
+            let much = river.ramp > 0 ? (inside / river.ramp).minimum(1) : 1
+            area += profile.depth * much * much * (3 - 2 * much) * profile.halfWidth / 8
+        }
+
+        return profile.speed * area > 0 ? FlowSource(place, radius: profile.halfWidth * 0.7, rate: profile.speed * area) : none
+    }
+
+    fn lay(_ simulation: FlowSimulation, over state: WaterZoneState) {
+        if let laid, laid.state === state && laid.revision == state.revision && laid.own == simulation.revision {
+            return
+        }
+
+        let window = WaterWindow(from: simulation.origin, side: settings.side, samples: settings.samples + 1)
+        let rim = settings.side * FlowLayer.rim
+        state.lay(over: window) { place, was in
+            let there = simulation.sample(at: place)
+            let near = place - simulation.origin
+            let far = simulation.origin + Vector2(settings.side, settings.side) - place
+            let inside = (near.x.minimum(near.y).minimum(far.x).minimum(far.y) / rim).maximum(0).minimum(1)
+            let much = inside * inside * (3 - 2 * inside)
+            let wet = (there.depth / FlowLayer.full).minimum(1)
+            let covered = was.coverage + (wet - was.coverage) * much
+            if !(covered > 0) {
+                return WaterFieldSample(coverage: 0, surface: was.ground, flow: .zero, ground: was.ground)
+            }
+
+            // One that is dry has no surface to go to.
+            let surface = !there.isWet ? was.surface + (was.ground.minimum(was.surface) - was.surface) * much : was.coverage > 0 ? was.surface + (there.surface - was.surface) * much : there.surface
+            return WaterFieldSample(coverage: covered, surface: surface, flow: was.flow + (there.flow - was.flow) * much, ground: was.ground)
+        }
+
+        laid = (state, state.revision, simulation.revision)
+    }
+}
