@@ -1,0 +1,175 @@
+module Foliage
+
+import Sable.Math
+import Sable.Math.Geometry
+
+// A forest while it grows: all plants, by squares as wide as one of them reaches,
+// so that those that matter to a seed are in nine.
+struct GrowingForest {
+    let growth: FoliageGrowth
+    let types: FoliageType[]
+    let sites: FoliageSite[]
+    let surface: any FoliageSurface
+    var result: FoliageGrowthResult = FoliageGrowthResult()
+    var plants: GrowingPlant[] = []
+
+    let side: F32
+    let across: Int
+    let down: Int
+
+    // The last plant in each square, or -1.
+    var squares: Int[]
+    var alive: Int = 0
+
+    init(_ growth: FoliageGrowth, _ types: FoliageType[], _ surface: any FoliageSurface) {
+        self.growth = growth
+        self.types = types
+        self.surface = surface
+        sites = types.map { FoliageSite($0, surface) }
+        var reach: F32 = 0.5
+        for type in types {
+            reach = reach.maximum(type.radius).maximum(type.ecology.shadeRadius)
+        }
+
+        // No more than a million, however far it goes.
+        side = reach.maximum((growth.size.x * growth.size.y / 1_000_000).squareRoot())
+        across = (growth.size.x / side) as Int + 1
+        down = (growth.size.y / side) as Int + 1
+        squares = Int[](repeating: -1, count: across * down)
+    }
+
+    fn square(_ x: F32, _ z: F32) -> (x: Int, z: Int) {
+        return (((x - growth.corner.x) / side).floor() as Int, ((z - growth.corner.y) / side).floor() as Int)
+    }
+
+    mutating fn insert(_ plant: GrowingPlant) {
+        let at = square(plant.x, plant.z)
+        // One that somebody planted may be just outside.
+        let index = at.z.clamped(to: 0...(down - 1)) * across + at.x.clamped(to: 0...(across - 1))
+        var own = plant
+        own.next = squares[index]
+        squares[index] = plants.count
+        plants.append(own)
+        alive += 1
+    }
+
+    mutating fn sow() {
+        var seeds: GrowingPlant[] = []
+        for (type, settings) in types.enumerated() where settings.ecology.isSown {
+            let count = (settings.ecology.seedDensity * growth.size.x * growth.size.y).rounded() as Int
+            let seed = FoliageHash.of(growth.seed, type)
+            for index in 0..<count {
+                let hash = FoliageHash.of(seed, index)
+                seeds.append(GrowingPlant(type, growth.corner.x + FoliageHash.unit(hash, .X) * growth.size.x, growth.corner.y + FoliageHash.unit(hash, .Z) * growth.size.y, hash))
+            }
+        }
+
+        result.sown = seeds.count
+        settle(seeds)
+    }
+
+    mutating fn step(_ number: Int) {
+        var seeds: GrowingPlant[] = []
+        for index in 0..<plants.count where plants[index].isAlive {
+            plants[index].age += 1
+            let parent = plants[index]
+            let ecology = types[parent.type].ecology
+            if !ecology.spreads || ecology.maturity(parent.age) < 1 {
+                continue
+            }
+
+            let seed = FoliageHash.of(parent.hash, number)
+            for index in 0..<ecology.seedsPerStep {
+                let hash = FoliageHash.of(seed, index)
+                let (sin, cos) = FoliageMath.turn(FoliageHash.unit(hash, .Bearing))
+                let away = ecology.spreadDistance * FoliageHash.unit(hash, .Distance).squareRoot()
+                seeds.append(GrowingPlant(parent.type, parent.x + cos * away, parent.z + sin * away, hash))
+            }
+        }
+
+        result.spread += seeds.count
+        settle(seeds)
+    }
+
+    // Has seeds become plants where they can. They come in the order of their
+    // hashes, or a type would win for being earlier in the palette.
+    mutating fn settle(_ seeds: GrowingPlant[]) {
+        for index in (0..<seeds.count).sorted(by: { seeds[$0].hash != seeds[$1].hash ? seeds[$0].hash < seeds[$1].hash : $0 < $1 }) {
+            var seed = seeds[index]
+            guard growth.contains(seed.x, seed.z), let ground = surface.ground(at: seed.x, seed.z, layer: sites[seed.type].layer), sites[seed.type].refusal(ground) == none else {
+                result.unsuited += 1
+                continue
+            }
+
+            if growth.blockers.contains(where: { $0.contains(ground.position) }) {
+                result.blocked += 1
+                continue
+            }
+
+            seed.ground = ground
+            if !holds(seed) {
+                continue
+            }
+
+            if alive >= growth.mostPlants {
+                result.capped += 1
+                continue
+            }
+
+            insert(seed)
+        }
+    }
+
+    // Whether a seed holds its ground against those that are there. If so, the
+    // weaker ones that are too close are gone.
+    mutating fn holds(_ seed: GrowingPlant) -> Bool {
+        let mine = types[seed.type]
+        var weaker: Int[] = []
+        var shade: F32 = 0
+        let at = square(seed.x, seed.z)
+        for z in (at.z - 1).max(other: 0)...(at.z + 1).min(other: down - 1) {
+            for x in (at.x - 1).max(other: 0)...(at.x + 1).min(other: across - 1) {
+                var index = squares[z * across + x]
+                while index >= 0 {
+                    let other = plants[index]
+                    let own = index
+                    index = other.next
+                    if !other.isAlive {
+                        continue
+                    }
+
+                    let theirs = types[other.type]
+                    let (dx, dz) = (other.x - seed.x, other.z - seed.z)
+                    let away = (dx * dx + dz * dz).squareRoot()
+                    if away < mine.radius.maximum(theirs.radius) {
+                        if other.isPlanted || mine.ecology.priority <= theirs.ecology.priority {
+                            result.crowded += 1
+                            return false
+                        }
+
+                        weaker.append(own)
+                        continue
+                    }
+
+                    let reach = theirs.ecology.shadeRadius * (other.isPlanted ? 1 : theirs.ecology.maturity(other.age))
+                    if away < reach {
+                        shade += 1 - away / reach
+                    }
+                }
+            }
+        }
+
+        if shade.minimum(1) > mine.ecology.shadeTolerance {
+            result.shaded += 1
+            return false
+        }
+
+        for index in weaker {
+            plants[index].isAlive = false
+        }
+
+        alive -= weaker.count
+        result.displaced += weaker.count
+        return true
+    }
+}
