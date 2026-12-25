@@ -41,6 +41,9 @@ shader WaterView : Surroundings {
     /// `WaterTargets.surface`.
     var surface: Texture2D
 
+    /// The light that waves gather, as `WaterCaustics.amounts` has it, one water's after another's.
+    var caustics: Buffer<float>
+
     var pointSampler: Sampler
     var linearSampler: Sampler
 
@@ -51,6 +54,9 @@ shader WaterView : Surroundings {
     var near: float
     var far: float
     var time: float
+
+    /// Which part of the picture's height a pixel is.
+    var pixelHeight: float
 
     /// Where the surface above or below the camera is, and its normal.
     var level: float3
@@ -138,6 +144,51 @@ shader WaterView : Surroundings {
         )
     }
 
+    const val CausticSamples = 64
+    const val CausticDepths = 6
+    const val CausticFirst = 0.125f
+
+    /// The light at a place in a square that repeats, so many of its sides deep.
+    func Light(spot: float2, deep: float, square: int): float {
+        val level = clamp(log2(max(deep, 0.0001f) / CausticFirst), 0f, float(CausticDepths - 1))
+        val first = min(int(level), CausticDepths - 2)
+        val places = square * CausticDepths + first
+        val share = level - float(first)
+        val found = lerp(Slice(spot, places), Slice(spot, places + 1), share)
+        // Right under the surface nothing is gathered yet.
+        return lerp(1f, found, saturate(deep / CausticFirst))
+    }
+
+    func Slice(spot: float2, slice: int): float {
+        val at = frac(spot) * float(CausticSamples) + float2(float(CausticSamples) - 0.5f)
+        val low = floor(at)
+        val along = at - low
+        val x = int(low.x) & (CausticSamples - 1)
+        val z = int(low.y) & (CausticSamples - 1)
+        val right = (x + 1) & (CausticSamples - 1)
+        val near = (slice * CausticSamples + z) * CausticSamples
+        val back = (slice * CausticSamples + ((z + 1) & (CausticSamples - 1))) * CausticSamples
+        return lerp(lerp(caustics[near + x], caustics[near + right], along.x), lerp(caustics[back + x], caustics[back + right], along.x), along.y)
+    }
+
+    /// What is gathered at a place, for a pixel that is so wide there.
+    func Caustic(from: float2, depth: float, medium: WaterMedium, wide: float): float {
+        if (medium.tile.x <= 0f) {
+            return WaterVolume.Caustic(from, time)
+        }
+
+        // Of the short waves, and of those the shader has beside them, that are smaller and turned
+        // (`WaterSurface`). What is finer than a pixel comes to 1.
+        val square = int(medium.tile.z)
+        val scale = medium.tile.x
+        val finer = scale * WaterSurface.Smaller
+        val texels = float(CausticSamples) * wide
+        val one = Light(from * scale, depth * scale * medium.tile.y, square)
+        val turned = float2(from.x * WaterSurface.TurnCos - from.y * WaterSurface.TurnSin, from.x * WaterSurface.TurnSin + from.y * WaterSurface.TurnCos)
+        val other = Light(turned * finer, depth * finer * medium.tile.y, square)
+        return lerp(1f, one, saturate(2f - texels * scale)) * lerp(1f, other, saturate(2f - texels * finer))
+    }
+
     /// The ground's light at a place under so much water, with what the waves gather of it.
     func Gathered(light: float3, place: float3, height: float, medium: WaterMedium): float3 {
         val depth = height - place.y
@@ -146,10 +197,19 @@ shader WaterView : Surroundings {
         }
 
         val toSun = -Math.SafeNormalize(lightDirection)
-        // Where the light came through the surface. It is sharp a little below that, and gone further down.
+        // What is scattered on the way is no longer in lines.
+        val seen = medium.caustics * exp(-depth * 0.15f) * saturate(toSun.y * 4f)
+        if (seen < 0.01f) {
+            return light
+        }
+
+        // Only the sun's light is gathered: not what comes from all of the sky, and none in a shadow.
+        val sun = Math.MaxComponent(lightColor) * max(toSun.y, 0f) * Const.InvPi * SunVisibility(place, float3(0f, 1f, 0f), saturate(toSun.y))
+        val share = seen * sun / max(sun + Math.MaxComponent(Sky()), Const.Epsilon)
+        // Where the light came through the surface.
         val from = place.xz + toSun.xz * (depth / max(toSun.y, 0.2f) * 0.75f)
-        val share = medium.caustics * saturate(depth * 2f) * exp(-depth * 0.15f) * saturate(toSun.y * 4f)
-        return light * lerp(1f, WaterVolume.Caustic(from, time), share)
+        val wide = length(place - eye) * tanHalfFov.y * 2f * pixelHeight
+        return light * lerp(1f, Caustic(from, depth, medium, wide), share)
     }
 
     // ---- From above ------------------------------------------------------------------------------
@@ -269,7 +329,7 @@ shader WaterView : Surroundings {
 
         val h = Math.SafeNormalize(v + toSun)
         val lobe = Brdf.DistributionGgx(saturate(dot(n, h)), alpha) / max(4f * dot(v, h), 0.05f)
-        val wide = away * tanHalfFov.y * 2f * abs(ddy(uv.y))
+        val wide = away * tanHalfFov.y * 2f * pixelHeight
         val toEye = v.xz / max(length(v.xz), 0.001f)
         return lerp(1f, WaterGlitter.Of(position.xz, toEye, abs(v.y), wide, lobe, time), medium.glitter)
     }
