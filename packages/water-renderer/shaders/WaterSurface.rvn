@@ -13,8 +13,8 @@ import Shaders.Core
 
 /// What is known of the surface at a pixel.
 struct WaterTargets {
-    /// The normal along x and z, how much foam there is, and which look it has, counted from 1, with
-    /// how rough it is added. Nothing where there is no water.
+    /// The normal along x and z; how much foam there is, with 31 times how much air is under it added;
+    /// and which look it has, counted from 1, with how rough it is added. Nothing where there is no water.
     var surface: float4
 
     /// How far it moved since the last frame.
@@ -28,6 +28,9 @@ struct WaterSlope {
 
     /// How far sideways changes: along x by x, along x by z, along z by z.
     var sideways: float3
+
+    /// How much foam broken waves have left.
+    var white: float
 
     /// Of the slopes that are too small for a pixel, the variance.
     var lost: float
@@ -56,6 +59,9 @@ shader WaterSurface {
     /// By sample, how high ripples are.
     var ripples: Buffer<float>
 
+    /// By sample, how much foam lies on it, which goes with the current.
+    var foam: Buffer<float>
+
     /// How far waves move water, which is what a `WaveSquare` has: of the long ones and the short ones,
     /// now and in the last frame.
     var moves0: Texture2D
@@ -68,6 +74,9 @@ shader WaterSurface {
     var slopes1: Texture2D
     var waveSampler: Sampler
 
+    /// How much foam waves have left that broke: the long ones first, then the short.
+    var crests: Texture2D
+
     /// From the window's corner, where the water of this pixel is while it rests.
     stream var at: float2
 
@@ -78,7 +87,7 @@ shader WaterSurface {
 
     /// Of a square its scale, where the window's corner is in it and how wide a texel is, and then by
     /// level what slopes it has lost, with the next level's.
-    const val FirstSquare = 5
+    const val FirstSquare = 6
     const val SquareWords = 9
 
     /// How much smaller waves are that only the shader has, as `WaterSea.ratio`, and how they are turned.
@@ -145,6 +154,26 @@ shader WaterSurface {
         return float3(lerp(near, back, along.y), lerp(b - a, d - c, along.y) / step, (back - near) / step)
     }
 
+    /// As `WaterFoam.amount(at:)`.
+    func Drifting(place: float2): float {
+        val samples = int(numbers[5].w)
+        if (samples == 0) {
+            return 0f
+        }
+
+        val spot = (place - numbers[5].xy) / numbers[5].z
+        val last = float(samples - 1)
+        if (spot.x < 0f || spot.y < 0f || spot.x > last || spot.y > last) {
+            return 0f
+        }
+
+        val x = min(int(spot.x), samples - 2)
+        val z = min(int(spot.y), samples - 2)
+        val along = spot - float2(float(x), float(z))
+        val first = z * samples + x
+        return lerp(lerp(foam[first], foam[first + 1], along.x), lerp(foam[first + samples], foam[first + samples + 1], along.x), along.y)
+    }
+
     /// How much waves are damped in water so deep, at a place. They end before the window does where
     /// the sea goes on beyond it, which is flat.
     func Damping(depth: float, place: float2): float {
@@ -203,6 +232,7 @@ shader WaterSurface {
         slope.up = float2(0f)
         slope.sideways = float3(0f)
         slope.lost = 0f
+        slope.white = 0f
         if (numbers[3].x == 0f) {
             return slope
         }
@@ -214,7 +244,8 @@ shader WaterSurface {
         val firstLevel = Level(dx * firstScale, dy * firstScale)
         val secondLevel = Level(dx * secondScale, dy * secondScale)
         val both = slopes0.SampleGrad(waveSampler, first, dx * firstScale, dy * firstScale) + slopes1.SampleGrad(waveSampler, second, dx * secondScale, dy * secondScale)
-        val across = moves0.SampleLevel(waveSampler, first, firstLevel).w + moves1.SampleLevel(waveSampler, second, secondLevel).w
+        val long = moves0.SampleLevel(waveSampler, first, firstLevel)
+        val across = long.w + moves1.SampleLevel(waveSampler, second, secondLevel).w
         slope.lost = Lost(0, firstLevel) + Lost(1, secondLevel)
 
         // Waves shorter than any the host has are as steep as those, and so are the same once more, but
@@ -223,6 +254,10 @@ shader WaterSurface {
         val dySmall = Turned(dy) * secondScale * Smaller
         val small = slopes1.SampleGrad(waveSampler, Turned(place) * secondScale * Smaller, dxSmall, dySmall).xy
         slope.lost += Lost(1, Level(dxSmall, dySmall))
+        // Short waves break where a long one carries them up.
+        val broken = crests.SampleGrad(waveSampler, first, dx * firstScale, dy * firstScale).r
+        val little = crests.SampleGrad(waveSampler, second, dx * secondScale, dy * secondScale).g
+        slope.white = max(broken, little * Smooth(-0.2f, 0.8f, long.y * numbers[3].w))
         slope.up = both.xy + float2(small.x * TurnCos + small.y * TurnSin, small.y * TurnCos - small.x * TurnSin)
         slope.sideways = float3(both.z, across, both.w)
         return slope
@@ -295,6 +330,24 @@ shader WaterSurface {
 
     // ---- What it is like -------------------------------------------------------------------------
 
+    /// How much of a pixel that is so wide is white, with so much foam. It has holes and veins of three
+    /// sizes, and those that are smaller than the pixel are only how much of it they leave.
+    func Film(froth: float, place: float2, drift: float2, wide: float): float {
+        val huge = WaterNoise.At((place - drift * 0.1f) * 0.11f).x
+        val large = WaterNoise.At((place - drift * 0.15f) * 0.37f).x
+        val middle = WaterNoise.At((place - drift * 0.2f) * 1.3f).x
+        val small = WaterNoise.At((place + drift * 0.1f) * 4.1f).x
+        val middleSeen = saturate(1.5f - wide * 2.6f)
+        val smallSeen = saturate(1.5f - wide * 8.2f)
+        // A fresh sheet is torn, and what is old is thin anyway.
+        val much = froth * (1.75f - 1.2f * froth * lerp(huge, large, 0.5f))
+        val veins = abs(middle * 2f - 1f) * 0.55f + lerp(0.5f, abs(small * 2f - 1f), smallSeen) * 0.45f
+        // From afar it is the mean of all there is between two veins. And a sheet is not as white
+        // everywhere: there are fewer bubbles between them.
+        val near = saturate((much - veins) * 2.5f) * (1f - 0.3f * veins)
+        return lerp(Smooth(0f, 1.2f, much) * 0.85f, near, middleSeen)
+    }
+
     [FragmentShader]
     func Fragment(): WaterTargets {
         val dx = ddx(at)
@@ -334,23 +387,25 @@ shader WaterSurface {
 
         val normal = normalize(float3(-slope.x, 1f, -slope.y))
 
-        // Where it is shallow, and where a crest folds over. It comes in flecks.
-        var foam = 0f
-        if (!isFar && numbers[3].y > 0f) {
-            foam = 1f - Smooth(0f, numbers[3].y, depth)
+        // Where it is shallow, where waves broke, and where something went through or it goes too fast.
+        var froth = waves.white * damping
+        if (!isFar) {
+            froth = max(froth, Drifting(at))
+            if (numbers[3].y > 0f) {
+                froth = max(froth, 1f - Smooth(0f, numbers[3].y, depth))
+            }
         }
 
-        foam = max(foam, saturate((numbers[3].z - fold) / max(numbers[3].z, Const.Epsilon)) * damping)
-        if (foam > 0f) {
-            val drift = rest.zw * numbers[4].w
-            val flecks = WaterNoise.At((at - drift * 0.2f) * 1.7f).x * 0.6f + WaterNoise.At((at + drift * 0.1f) * 5.3f).x * 0.4f
-            foam = saturate((foam * 1.7f - flecks) * 2.5f)
+        // Much of it is a sheet, and what is left later a net that gets thinner.
+        var film = 0f
+        if (froth > 0f) {
+            film = Film(froth, at, rest.zw * numbers[4].w, max(length(dx), length(dy)))
         }
 
         val roughness = sqrt(sqrt(saturate(numbers[4].z * numbers[4].z + 2f * lost)))
 
         var targets: WaterTargets
-        targets.surface = float4(normal.x, normal.z, foam, numbers[1].w + min(roughness, 0.98f))
+        targets.surface = float4(normal.x, normal.z, floor(saturate(froth) * 31f) + min(film, 0.98f), numbers[1].w + min(roughness, 0.98f))
         if (WritesMotion) {
             val here = currentClip.xy / max(currentClip.w, Const.Epsilon)
             val there = previousClip.xy / max(previousClip.w, Const.Epsilon)

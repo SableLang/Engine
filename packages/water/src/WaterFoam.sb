@@ -1,0 +1,248 @@
+module Water
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Foam on water about a place, that stays behind what made it: wakes, splashes and
+/// rapids. It goes where the water flows, and there is less and less of it.
+///
+/// The foam of waves that break is not in it, as there is no end of them: whoever
+/// draws a sea has that.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let foam = WaterFoam(WaterFoamSettings(), about: .zero)
+/// foam.add(.zero, radius: 2, 1)
+/// let fresh = foam.amount(at: .zero)
+/// foam.advance(by: 1)
+/// assert(foam.amount(at: .zero) < fresh && foam.amount(at: .zero) > 0)
+/// ```
+public final class WaterFoam {
+    /// What it is like.
+    public let settings: WaterFoamSettings
+
+    /// The corner of its square of the least X and Z.
+    public private(set) var origin: Vector2
+
+    // How much there is at each sample, from 0 to 1, row by row.
+    package private(set) var amounts: F32[]
+
+    // Another after each time they changed.
+    package private(set) var revision: Int = 0
+
+    // Whether there is any.
+    var isAny: Bool = false
+
+    // By sample how many samples a second water goes, and how much foam there always
+    // is, as it is rough there. None where no water flows.
+    var currents: SIMD<F32, 4>[] = []
+    var known: (field: WaterField, revision: Int, origin: Vector2)? = none
+
+    // Water breaks where it goes nearly as fast as waves do in water so deep, and faster:
+    // from which part of that on, and where there is nothing but foam.
+    static const rapid: (F32, F32) = (0.7, 1.8)
+
+    /// Water without any, about a place.
+    public init(_ settings: WaterFoamSettings, about centre: Vector2) {
+        precondition(settings.problem == none, settings.problem ?? "")
+        self.settings = settings
+        amounts = F32[](repeating: 0, count: settings.samples * settings.samples)
+        origin = WaterFoam.corner(settings, centre)
+    }
+
+    static fn corner(_ settings: WaterFoamSettings, _ centre: Vector2) -> Vector2 {
+        let low = (centre - Vector2(settings.side * 0.5, settings.side * 0.5)) / settings.step
+        return Vector2(low.x.floor(), low.y.floor()) * settings.step
+    }
+
+    /// Takes all of it away.
+    public fn clear() {
+        if isAny {
+            amounts.fill(0)
+            isAny = false
+            revision += 1
+        }
+    }
+
+    /// Has its square be about another place. It stays where it is in the world.
+    public fn follow(_ centre: Vector2) {
+        let next = WaterFoam.corner(settings, centre)
+        let by = (next - origin) / settings.step
+        if by == .zero {
+            return
+        }
+
+        origin = next
+        let samples = settings.samples
+        if !isAny || !(by.x.abs() < samples as F32) || !(by.y.abs() < samples as F32) {
+            clear()
+            return
+        }
+
+        let (x, z) = (by.x.rounded() as Int, by.y.rounded() as Int)
+        var moved = F32[](repeating: 0, count: amounts.count)
+        for to in (-z).max(other: 0)..<(samples - z).min(other: samples) {
+            for at in (-x).max(other: 0)..<(samples - x).min(other: samples) {
+                moved[to * samples + at] = amounts[(to + z) * samples + at + x]
+            }
+        }
+
+        amounts = moved
+        revision += 1
+    }
+
+    /// Has there be at least so much in the middle of a circle, from 0 to 1, and less
+    /// towards its rim.
+    public fn add(_ place: Vector2, radius: F32, _ amount: F32) {
+        let step = settings.step
+        let reach = radius.maximum(step)
+        let last = (settings.samples - 1) as F32
+        let (low, high) = ((place - Vector2(reach, reach) - origin) / step, (place + Vector2(reach, reach) - origin) / step)
+        if !(amount > 0) || !(high.x >= 0) || !(high.y >= 0) || !(low.x <= last) || !(low.y <= last) {
+            return
+        }
+
+        for z in (low.y.ceiling().maximum(0) as Int)...(high.y.minimum(last) as Int) {
+            for x in (low.x.ceiling().maximum(0) as Int)...(high.x.minimum(last) as Int) {
+                let away = (origin + Vector2(x as F32, z as F32) * step - place).length
+                let at = z * settings.samples + x
+                amounts[at] = amounts[at].maximum(amount.minimum(1) * (1 - WaterMath.smooth(0, reach, away)))
+            }
+        }
+
+        isAny = true
+        revision += 1
+    }
+
+    /// Has what moved through the water leave some: the faster, the more.
+    public fn add(_ disturbances: WaterDisturbances) {
+        for one in disturbances.all {
+            add(one.place, radius: one.radius * 1.5, one.speed.abs() / settings.full)
+        }
+    }
+
+    /// Goes on by so many seconds, on the water of a zone if there is one.
+    public fn advance(by seconds: F32, on state: WaterZoneState? = none) {
+        if let state {
+            learn(state.field, state.revision)
+        }
+
+        let kept = WaterMath.exp((-seconds / settings.life) as F64) as F32
+        if !currents.isEmpty {
+            flow(seconds, kept)
+        } else if isAny {
+            var most = SIMD<F32, 8>.zero
+            var at = 0
+            while at + 8 <= amounts.count {
+                let left = SIMD<F32, 8>.load(from: amounts, at: at) * kept
+                most = most.maximum(left)
+                amounts.store(left, at: at)
+                at += 8
+            }
+
+            var high = most.reduceMax()
+            while at < amounts.count {
+                amounts[at] *= kept
+                high = high.maximum(amounts[at])
+                at += 1
+            }
+
+            revision += 1
+            end(high)
+        }
+    }
+
+    // What nobody sees any more is none.
+    fn end(_ most: F32) {
+        if most < 0.004 {
+            clear()
+        }
+    }
+
+    // Each sample has what was where its water comes from.
+    fn flow(_ seconds: F32, _ kept: F32) {
+        let samples = settings.samples
+        let last = (samples - 1) as F32
+        var next = F32[](repeating: 0, count: amounts.count)
+        var most: F32 = 0
+        for z in 0..<samples {
+            for x in 0..<samples {
+                let at = z * samples + x
+                let current = currents[at]
+                let (fromX, fromZ) = (x as F32 - current[0] * seconds, z as F32 - current[1] * seconds)
+                var amount: F32 = 0
+                if fromX >= 0 && fromZ >= 0 && fromX <= last && fromZ <= last {
+                    let (column, row) = ((fromX as Int).min(other: samples - 2), (fromZ as Int).min(other: samples - 2))
+                    let (alongX, alongZ) = (fromX - column as F32, fromZ - row as F32)
+                    let first = row * samples + column
+                    let near = amounts[first] + (amounts[first + 1] - amounts[first]) * alongX
+                    let far = amounts[first + samples] + (amounts[first + samples + 1] - amounts[first + samples]) * alongX
+                    amount = (near + (far - near) * alongZ) * kept
+                }
+
+                amount = amount.maximum(current[2])
+                most = most.maximum(amount)
+                next[at] = amount
+            }
+        }
+
+        if isAny || most > 0 {
+            amounts = next
+            isAny = true
+            revision += 1
+            end(most)
+        }
+    }
+
+    // How water flows here, if it isn't known.
+    fn learn(_ field: WaterField, _ revision: Int) {
+        if let known, known.field === field && known.revision == revision && known.origin == origin {
+            return
+        }
+
+        known = (field, revision, origin)
+        currents.removeAll(keepingCapacity: true)
+        if field.texels.allSatisfy({ $0.z == 0 && $0.w == 0 }) {
+            return
+        }
+
+        let (samples, step) = (settings.samples, settings.step)
+        currents.reserveCapacity(samples * samples)
+        for z in 0..<samples {
+            for x in 0..<samples {
+                let place = origin + Vector2(x as F32, z as F32) * step
+                if !field.window.contains(place) {
+                    currents.append(.zero)
+                    continue
+                }
+
+                let there = field.sample(at: place)
+                if !(there.coverage > 0) {
+                    currents.append(.zero)
+                    continue
+                }
+
+                let wave = (WaterSpectrum.gravity as F32 * there.depth).squareRoot().maximum(0.1)
+                let rough = WaterMath.smooth(WaterFoam.rapid.0, WaterFoam.rapid.1, there.flow.length / wave)
+                currents.append(Vector4(there.flow.x / step, there.flow.y / step, rough, 0).simd)
+            }
+        }
+    }
+
+    /// How much there is at a place, from 0 to 1; 0 where it doesn't reach.
+    public fn amount(at place: Vector2) -> F32 {
+        let at = (place - origin) / settings.step
+        let last = settings.samples - 2
+        if !(at.x >= 0) || !(at.y >= 0) || !(at.x <= (last + 1) as F32) || !(at.y <= (last + 1) as F32) {
+            return 0
+        }
+
+        let (x, z) = ((at.x as Int).min(other: last), (at.y as Int).min(other: last))
+        let first = z * settings.samples + x
+        let second = first + settings.samples
+        let near = amounts[first] + (amounts[first + 1] - amounts[first]) * (at.x - x as F32)
+        let far = amounts[second] + (amounts[second + 1] - amounts[second]) * (at.x - x as F32)
+        return near + (far - near) * (at.y - z as F32)
+    }
+}
