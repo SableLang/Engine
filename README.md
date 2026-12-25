@@ -57,7 +57,7 @@ which draws it with its shadows and motion, each view of a terrain in one draw;
 for the same seed on every system, and `foliage-renderer`, which draws both in the wind,
 those that the GPU finds are seen, and as pictures where they are far;
 `water`, oceans, lakes and rivers with a sea by the wind, and one answer for how high
-they are, `water-physics`, which has bodies float on them, and `water-renderer`,
+they are, `water-physics`, which has bodies float on them and boats leave wakes, and `water-renderer`,
 which draws them from above and from below; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each

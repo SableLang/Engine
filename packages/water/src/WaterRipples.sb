@@ -3,7 +3,15 @@ module Water
 import Sable.Math
 import Sable.Math.Geometry
 
-/// Rings and wakes on water about a place: a wave equation on a grid.
+/// Rings and wakes on water about a place.
+///
+/// They are what waves on water are: long ones are faster than short ones. That is
+/// why a boat has a wake that is as wide at any speed, with waves across it that are
+/// the longer the faster it goes. All of them are taken apart by how long they are,
+/// by a Fourier transform, and each goes on as such a wave does.
+///
+/// What lies on the water (`WaterLoad`) holds it down. That is left out: the surface
+/// is as it would be without it, so that it doesn't sink into its own hollow.
 ///
 /// ```sable
 /// import Sable.Math.Geometry
@@ -27,26 +35,47 @@ public final class WaterRipples {
     public private(set) var refusedCount: Int = 0
 
     // How high each sample is and how fast it goes up, row by row.
-    package private(set) var heights: F32[]
+    package var heights: F32[]
     var speeds: F32[]
 
     // Another after each time they changed.
     package private(set) var revision: Int = 0
 
+    // Whether there are any.
+    package var isStill: Bool = true
+
+    // What lay on it in the last step.
+    var loads: WaterLoad[] = []
+
     // How fast they die near the edge, each second. It gets faster by the square of
     // the way there: a sudden end would be a wall, from which they come back.
     let ending: F32[]
 
+    // How much each wave is pulled back in steps of so many seconds, for each metre
+    // it is high, and room to take them apart in.
+    let transform: WaveTransform
+    var pulls: (seconds: F32, all: SIMD<F32, 8>[])[] = []
+    var room: SIMD<F32, 8>[][]
+
+    // How fast the longest go that the edge has to stop, in m/s.
+    static const fastest: F32 = 5
+
+    // Lower than this in metres there is nothing to see.
+    static const least: F32 = 0.0005
+
     /// Still water about a place.
     public init(_ settings: WaterRippleSettings, about centre: Vector2) {
-        precondition(settings.samples >= 3 && settings.side > 0, "ripples in \(settings.side) m with \(settings.samples) samples have nowhere to go")
+        precondition(settings.problem == none, settings.problem ?? "")
         self.settings = settings
         let samples = settings.samples
         heights = F32[](repeating: 0, count: samples * samples)
         speeds = F32[](repeating: 0, count: samples * samples)
+        transform = WaveTransform(side: samples)
+        let empty = SIMD<F32, 8>[](repeating: .zero, count: samples * samples / 8)
+        room = [empty, empty, empty, empty]
         let edge = settings.edge.maximum(settings.step)
         // A thousandth of one that goes straight there and back is left.
-        let most = 10.4 * settings.speed / edge
+        let most = 10.4 * WaterRipples.fastest / edge
         ending = (0..<samples).map { index in
             let within = (1 - index.min(other: samples - 1 - index) as F32 * settings.step / edge).maximum(0)
             return most * within * within
@@ -67,6 +96,8 @@ public final class WaterRipples {
     public fn clear() {
         heights.fill(0)
         speeds.fill(0)
+        isStill = true
+        loads.removeAll(keepingCapacity: true)
         revision += 1
         (disturbanceCount, refusedCount) = (0, 0)
     }
@@ -106,8 +137,8 @@ public final class WaterRipples {
     }
 
     /// Pushes the surface up, or down, as fast as `speed` m/s in the middle of a
-    /// circle and not at all at its rim. False once there were as many as there may
-    /// be since the last step.
+    /// circle. What goes down there comes up around it, up to twice as far. False
+    /// once there were as many as there may be since the last step.
     @discardable
     public fn disturb(_ place: Vector2, radius: F32, by speed: F32) -> Bool {
         if disturbanceCount >= settings.most {
@@ -116,19 +147,12 @@ public final class WaterRipples {
         }
 
         disturbanceCount += 1
-        let step = settings.step
-        let reach = radius.maximum(step)
-        let last = (settings.samples - 1) as F32
-        let (low, high) = ((place - Vector2(reach, reach) - origin) / step, (place + Vector2(reach, reach) - origin) / step)
-        if !(high.x >= 0) || !(high.y >= 0) || !(low.x <= last) || !(low.y <= last) {
-            return true
-        }
-
-        for z in (low.y.ceiling().maximum(0) as Int)...(high.y.minimum(last) as Int) {
-            for x in (low.x.ceiling().maximum(0) as Int)...(high.x.minimum(last) as Int) {
-                let away = (origin + Vector2(x as F32, z as F32) * step - place).length
-                speeds[z * settings.samples + x] += speed * (1 - WaterMath.smooth(0, reach, away))
-            }
+        isStill = false
+        // As much water goes up as goes down.
+        let reach = (radius * 2).maximum(settings.step * 2)
+        stamp(&speeds, place, reach) { away in
+            let square = away * away
+            return speed * (1 - square) * (1 - square) * (1 - 4 * square)
         }
 
         return true
@@ -136,55 +160,158 @@ public final class WaterRipples {
 
     /// Takes all of what moved through the water, and says how many it took.
     @discardable
-    public fn disturb(by disturbances: WaterDisturbances) -> Int => disturbances.all.filter { disturb($0.place, radius: $0.radius, by: $0.speed) }.count
+    public fn disturb(by disturbances: WaterDisturbances) -> Int => disturbances.all.filter { $0.kind != .Wash && disturb($0.place, radius: $0.radius, by: $0.speed) }.count
 
-    /// Goes on by so many seconds. Steps are to be the same length, and no longer
-    /// than `WaterRippleSettings.fastest` allows.
-    public fn advance(by seconds: F32) {
-        precondition(settings.problem(at: seconds) == none, settings.problem(at: seconds) ?? "")
-        let samples = settings.samples
-        let force = settings.speed * settings.speed / (settings.step * settings.step) * seconds
-        let kept = 1 - (settings.damping * seconds).maximum(0).minimum(1)
-        for z in 0..<samples {
-            let row = z * samples
-            let above = (z - 1).max(other: 0) * samples
-            let below = (z + 1).min(other: samples - 1) * samples
-            accelerate(row, row, row + 1, above, below, force, kept)
-            var x = 1
-            while x + 8 < samples {
-                let here = SIMD<F32, 8>.load(from: heights, at: row + x)
-                let sides = SIMD<F32, 8>.load(from: heights, at: row + x - 1) + SIMD.load(from: heights, at: row + x + 1)
-                let others = SIMD<F32, 8>.load(from: heights, at: above + x) + SIMD.load(from: heights, at: below + x)
-                let speed = SIMD<F32, 8>.load(from: speeds, at: row + x)
-                speeds.store((speed + (sides + others - here * 4) * force) * kept, at: row + x)
-                x += 8
-            }
-
-            while x < samples - 1 {
-                accelerate(row + x, row + x - 1, row + x + 1, above + x, below + x, force, kept)
-                x += 1
-            }
-
-            accelerate(row + samples - 1, row + samples - 2, row + samples - 1, above + samples - 1, below + samples - 1, force, kept)
+    /// Has these lie on the water from now on, in place of those that did.
+    public fn press(_ loads: WaterLoad[]) {
+        if loads == self.loads {
+            return
         }
 
-        revision += 1
-        let leaves = ending.map { 1 / (1 + $0 * seconds) }.toArray()
-        for z in 0..<samples {
-            for x in 0..<samples {
-                let at = z * samples + x
-                let left = leaves[x] * leaves[z]
-                heights[at] = (heights[at] + speeds[at] * seconds) * left
-                speeds[at] *= left
-            }
+        // Water comes back where one was, and goes away where one is.
+        for load in self.loads {
+            press(load, -load.head)
         }
 
-        (disturbanceCount, refusedCount) = (0, 0)
+        for load in loads {
+            press(load, load.head)
+        }
+
+        self.loads = loads
+        isStill = false
     }
 
+    fn press(_ load: WaterLoad, _ head: F32) {
+        stamp(&heights, load.place, load.radius.maximum(settings.step * 2)) { head * (1 - WaterMath.smooth(0, 1, $0)) }
+    }
+
+    // Adds to what there is in a circle, by how far it is from its middle, from 0 to 1.
     @inline(always)
-    fn accelerate(_ at: Int, _ left: Int, _ right: Int, _ above: Int, _ below: Int, _ force: F32, _ kept: F32) {
-        speeds[at] = (speeds[at] + (heights[left] + heights[right] + heights[above] + heights[below] - 4 * heights[at]) * force) * kept
+    fn stamp(_ values: inout F32[], _ place: Vector2, _ reach: F32, _ much: (F32) -> F32) {
+        let step = settings.step
+        let last = (settings.samples - 1) as F32
+        let (low, high) = ((place - Vector2(reach, reach) - origin) / step, (place + Vector2(reach, reach) - origin) / step)
+        if !(high.x >= 0) || !(high.y >= 0) || !(low.x <= last) || !(low.y <= last) {
+            return
+        }
+
+        for z in (low.y.ceiling().maximum(0) as Int)...(high.y.minimum(last) as Int) {
+            for x in (low.x.ceiling().maximum(0) as Int)...(high.x.minimum(last) as Int) {
+                let away = (origin + Vector2(x as F32, z as F32) * step - place).length / reach
+                if away < 1 {
+                    values[z * settings.samples + x] += much(away)
+                }
+            }
+        }
+    }
+
+    /// Goes on by so many seconds. A long step is as right as some short ones, but the
+    /// first of a length takes longer.
+    public fn advance(by seconds: F32) {
+        precondition(seconds > 0 && seconds.isFinite, "ripples can't go on by \(seconds) s")
+        (disturbanceCount, refusedCount) = (0, 0)
+        if isStill {
+            return
+        }
+
+        if pulls.allSatisfy({ $0.seconds != seconds }) {
+            // A frame has few steps in it, and hardly ever another number of them.
+            if pulls.count >= 4 {
+                pulls.remove(at: 0)
+            }
+
+            pulls.append((seconds, pulls(in: seconds)))
+        }
+
+        // Out of here, so that each is only one's own.
+        var own: SIMD<F32, 8>[][] = []
+        (own, room) = (room, own)
+        var (a, b, c, d) = (own[0], own[1], own[2], own[3])
+        own.removeAll()
+        for index in 0..<a.count {
+            a[index] = .load(from: heights, at: index * 8)
+            b[index] = .load(from: speeds, at: index * 8)
+        }
+
+        pull(&a, &b, &c, &d, pulls.first { $0.seconds == seconds }!.all)
+        let most = go(a, b, seconds)
+        room = [a, b, c, d]
+        revision += 1
+        if most < WaterRipples.least {
+            let still = loads
+            clear()
+            loads = still
+        }
+    }
+
+    // How much the waves of a step pull themselves back. There and back is the same
+    // transform, with both parts in the place of one another.
+    fn pull(_ a: inout SIMD<F32, 8>[], _ b: inout SIMD<F32, 8>[], _ c: inout SIMD<F32, 8>[], _ d: inout SIMD<F32, 8>[], _ all: SIMD<F32, 8>[]) {
+        transform.apply(&b, &a, &c, &d)
+        for index in 0..<a.count {
+            a[index] *= all[index]
+            b[index] *= all[index]
+        }
+
+        transform.apply(&a, &b, &c, &d)
+    }
+
+    // By how much each sample is pulled, and how much how fast it is. Says how high
+    // or fast the most is.
+    fn go(_ pulled: SIMD<F32, 8>[], _ held: SIMD<F32, 8>[], _ seconds: F32) -> F32 {
+        let (samples, width) = (settings.samples, settings.samples / 8)
+        // The same pull on how fast they are holds short ones back more than long ones.
+        let hold = 2 * settings.damping / WaterSpectrum.gravity as F32
+        let leaves = ending.map { 1 / (1 + $0 * seconds) }.toArray()
+        var most = SIMD<F32, 8>.zero
+        for z in 0..<samples {
+            for x in 0..<width {
+                let index = z * width + x
+                let left = SIMD<F32, 8>.load(from: leaves, at: x * 8) * leaves[z]
+                let speed = (SIMD<F32, 8>.load(from: speeds, at: index * 8) - (pulled[index] + held[index] * hold) * seconds) * left
+                let height = (SIMD<F32, 8>.load(from: heights, at: index * 8) + speed * seconds) * left
+                most = most.maximum(height.abs()).maximum(speed.abs())
+                speeds.store(speed, at: index * 8)
+                heights.store(height, at: index * 8)
+            }
+        }
+
+        return most.reduceMax()
+    }
+
+    // A wave goes on by `h' = 2 cos(wt) h - h''`, whatever the step is. As a pull that
+    // is `(2 - 2 cos(wt)) / t²`.
+    fn pulls(in seconds: F32) -> SIMD<F32, 8>[] {
+        let samples = settings.samples
+        let least = 6.283185307179586 / settings.side as F64
+        let time = seconds as F64
+        let scale = 2 / (time * time * (samples * samples) as F64)
+        let pull = { (square: Int) in
+            // Water that has come as a whole has to go away again.
+            let number = least * (square.max(other: 1) as F64).squareRoot()
+            let deep = number * settings.depth as F64
+            let away = deep > 20 ? 0 : WaterMath.exp(-2 * deep)
+            let rate = (WaterSpectrum.gravity * number * (1 - away) / (1 + away)).squareRoot()
+            return (scale * (1 - WaterMath.turn(rate * time / 6.283185307179586).cos)) as F32
+        }
+
+        var found: SIMD<F32, 8>[] = []
+        found.reserveCapacity(samples * samples / 8)
+        for z in 0..<samples {
+            let row = z.min(other: samples - z)
+            for first in 0..<samples / 8 {
+                var eight = SIMD<F32, 8>.zero
+                for lane in 0..<8 {
+                    let x = first * 8 + lane
+                    let column = x.min(other: samples - x)
+                    eight[lane] = pull(row * row + column * column)
+                }
+
+                found.append(eight)
+            }
+        }
+
+        return found
     }
 
     /// How much they lift the surface at a place; 0 where they don't reach.
