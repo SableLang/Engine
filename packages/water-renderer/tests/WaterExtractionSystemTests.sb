@@ -1,0 +1,165 @@
+module WaterExtractionSystemTests
+
+import Ecs
+import Engine
+import Engine.Diagnostics
+import Engine.Overlays
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestShaders
+import TestWaters
+import Water
+import Water.Systems
+import WaterRendering
+import WorldRendering
+
+final class Curves: SplineSource {
+    fn spline(named name: String) -> Spline? => name == "pond" ? square(20) : none
+}
+
+final class Game {
+    let device: NullDevice = NullDevice(NullDeviceOptions(record: true))
+    let renderer: WorldRenderer
+    let water: WaterSystem = WaterSystem()
+    let seas: WaterExtractionSystem
+    var loop: EngineLoop = EngineLoop(threads: 1)
+    let eye: Entity
+
+    init() throws {
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), [WaterPackage()], vertexCapacity: 4096, indexCapacity: 8192, threads: 1)
+        water.splines = Curves()
+        loop.add(TransformSystem())
+        loop.add(water)
+        renderer.register(in: &loop)
+        seas = WaterExtractionSystem(renderer, water)
+        loop.add(seas)
+        renderer.frameSize = Int2(64, 64)
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: 64, height: 64, usage: TextureUsage.ColourTarget | .Sampled, name: "Window")
+        let texture = try device.createTexture(description)
+        renderer.imports["SceneColour"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description)
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: Low }"))
+        // Down on it.
+        eye = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 20, 0), rotation: Quaternion(axis: .unitX, angle: -F32.pi / 2)), in: &loop.world)
+        loop.world.add(Camera(), to: eye)
+    }
+
+    fn area() -> Entity => loop.world.create(WaterArea(WaterZone(side: 128, samples: 65)))
+
+    @discardable
+    fn pond(_ kind: WaterBodyKind = .Lake) -> Entity {
+        let made = Hierarchy.createTransform(LocalTransform(position: .zero), in: &loop.world)
+        loop.world.add(WaterShape(kind, "pond"), to: made)
+        return made
+    }
+
+    fn frame() throws {
+        loop.frame(.milliseconds(16))
+        device.recorder!.clear()
+        device.beginFrame()
+        let list = device.beginCommandList()
+        try renderer.draw(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+    }
+
+    // Draws until every shader is there, which no frame waits for.
+    fn load() async throws {
+        for _ in 0..<20 {
+            try frame()
+            if !renderer.isLoading {
+                return
+            }
+
+            await renderer.finishLoading()
+        }
+
+        expect(false, "it loads for ever")
+    }
+}
+
+@test
+fn aWorldsWaterIsDrawn() async throws {
+    let game = try Game()
+    let zone = game.area()
+    game.pond()
+    try await game.load()
+    let drawn = require(game.seas.water(of: zone))
+    expect(game.seas.count == 1 && game.seas.problem == none && drawn.isReady && drawn.look == WaterLook())
+    expect(game.seas.waters.drawCount == 1 && game.seas.waters.degraded == none, game.seas.waters.degraded ?? "")
+    // It is the camera that a zone is about, and the water at it that it may be under.
+    expect(game.water.eye == Vector3(0, 20, 0))
+    let eye = require(game.seas.waters.eye)
+    expect(eye.water === drawn && eye.eye.level.y.abs() < 2 && eye.eye.level.x == 0)
+}
+
+@test
+fn itLooksAsItsEntitySays() throws {
+    let game = try Game()
+    let zone = game.area()
+    game.pond()
+    var look = WaterLook()
+    look.absorption = Vector3(1, 2, 3)
+    game.loop.world.add(look, to: zone)
+    try game.frame()
+    expect(game.seas.water(of: zone)!.look == look && game.seas.badLookCount == 0)
+    look.phase = 5
+    game.loop.world.set(look, on: zone)
+    try game.frame()
+    expect(game.seas.water(of: zone)!.look == WaterLook() && game.seas.badLookCount == 1)
+}
+
+@test
+fn whatIsGoneIsNotDrawn() throws {
+    let game = try Game()
+    let zone = game.area()
+    game.pond()
+    try game.frame()
+    expect(game.renderer.system.objects.liveCount == 1)
+    game.loop.world.destroy(zone)
+    try game.frame()
+    expect(game.seas.count == 0 && game.seas.water(of: zone) == none && game.renderer.system.objects.liveCount == 0 && game.seas.waters.eye == none)
+    _ = game.area()
+    try game.frame()
+    game.seas.clear()
+    expect(game.renderer.system.objects.liveCount == 0)
+}
+
+@test
+fn aSeaIsWhereverOneLooks() throws {
+    let game = try Game()
+    let zone = game.area()
+    game.pond(.Ocean)
+    try game.frame()
+    expect(game.seas.water(of: zone)!.horizon != none)
+    expect(game.renderer.system.objects[RenderObjectId(0)].bounds.radius == 1e6)
+}
+
+@test
+fn anOverlayShowsIt() throws {
+    let game = try Game()
+    _ = game.area()
+    game.pond()
+    try game.frame()
+    let (overlays, overlay, draw) = (DiagnosticOverlays(), WaterOverlay(game.water, game.seas), DebugDraw())
+    overlays.add(overlay)
+    overlays.draw(on: draw, viewport: Vector2(1280, 720), .zero)
+    expect(draw.lines.isEmpty && draw.screenLines.isEmpty)
+    expect(overlays.set("water") == true && overlay.isEnabled)
+    overlays.draw(on: draw, viewport: Vector2(1280, 720), .zero)
+    let usual = draw.lines.count
+    expect(usual > 0 && !draw.screenLines.isEmpty)
+    draw.clear()
+    overlay.lines.parts = .All
+    overlays.draw(on: draw, viewport: Vector2(1280, 720), .zero)
+    expect(draw.lines.count > usual)
+    // Without room for the counts there are still the lines.
+    draw.clear()
+    overlays.draw(on: draw, viewport: Vector2(50, 50), .zero)
+    expect(draw.screenLines.isEmpty && !draw.lines.isEmpty)
+}

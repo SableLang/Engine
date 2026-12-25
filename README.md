@@ -117,7 +117,7 @@ which CI fails on a package or a dependency that is not allowed.
 |---|---|---|---|
 | `terrain-renderer` | draws `terrain` | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `terrain`; Platform | [#37](https://github.com/SableLang/Engine/issues/37) |
 | `foliage-renderer` | draws `foliage`, and grass | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `foliage`, `terrain`, `terrain-renderer`; Platform | [#38](https://github.com/SableLang/Engine/issues/38) |
-| `water-renderer` | draws `water` | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `water`, `terrain`, `terrain-renderer`; Platform | [#39](https://github.com/SableLang/Engine/issues/39) |
+| `water-renderer` | draws `water` | `ecs`, `engine`, `shaders`, `renderer`, `world-renderer`, `water`, `terrain`; Platform | [#39](https://github.com/SableLang/Engine/issues/39) |
 | `vfx-renderer` | draws `vfx`, and runs it on the GPU | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `vfx`; Platform | [#35](https://github.com/SableLang/Engine/issues/35) |
 | `video-renderer` | draws `video` | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `video`; Platform | [#40](https://github.com/SableLang/Engine/issues/40) |
 

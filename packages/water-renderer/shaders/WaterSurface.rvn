@@ -1,0 +1,327 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package WaterRenderer
+
+import Shaders.Core
+
+// The surface of a water area: where its vertices are, and what each pixel of it is like. It is not
+// lit here: `WaterView` does that once for each pixel, with what is behind it.
+//
+// Where the water is comes from the same numbers the host answers with (`WaterField`, `WaveBlock`,
+// `WaterRipples`), in the same sums. So what floats is where it is drawn to float.
+
+/// What is known of the surface at a pixel.
+struct WaterTargets {
+    /// The normal along x and z, how much foam there is, and which look it has, counted from 1, with
+    /// how rough it is added. Nothing where there is no water.
+    var surface: float4
+
+    /// How far it moved since the last frame.
+    var motion: float4
+}
+
+/// What waves do at a place.
+struct WaterSlope {
+    /// How the height changes along x and z.
+    var up: float2
+
+    /// How far sideways changes: along x by x, along x by z, along z by z.
+    var sideways: float3
+
+    /// Of the slopes that are too small for a pixel, the variance.
+    var lost: float
+}
+
+shader WaterSurface {
+    [Permutation] val WritesMotion: bool = false
+
+    [PerView] var viewProjection: mat4
+
+    [PerView] var viewPosition: float3
+
+    [PerView] var view: mat4
+
+    [PerView] var previousViewProjection: mat4
+
+    /// `WaterNumbers` on the host, and then two for each wave.
+    var numbers: Buffer<float4>
+
+    /// By sample: the surface, the ground, and the flow.
+    var field: Buffer<float4>
+
+    /// By sample, how much of it is water.
+    var coverage: Buffer<float>
+
+    /// By sample, how high ripples are.
+    var ripples: Buffer<float>
+
+    /// From the window's corner, where the water of this pixel is while it rests.
+    stream var at: float2
+
+    /// 1 for the sea beyond the window.
+    stream var far: float
+    stream var currentClip: float4
+    stream var previousClip: float4
+
+    const val FirstWave = 5
+
+    // ---- What the host knows ---------------------------------------------------------------------
+
+    func Smooth(from: float, to: float, value: float): float {
+        if (to <= from) {
+            return value < from ? 0f : 1f
+        }
+
+        val t = saturate((value - from) / (to - from))
+        return t * t * (3f - 2f * t)
+    }
+
+    /// As `WaterField.sample(at:)`.
+    func Rest(place: float2): float4 {
+        val samples = int(numbers[0].w)
+        val spot = clamp(place / numbers[0].z, float2(0f), float2(float(samples - 1)))
+        val x = min(int(spot.x), samples - 2)
+        val z = min(int(spot.y), samples - 2)
+        val along = spot - float2(float(x), float(z))
+        val first = z * samples + x
+        return lerp(lerp(field[first], field[first + 1], along.x), lerp(field[first + samples], field[first + samples + 1], along.x), along.y)
+    }
+
+    func Wetness(place: float2): float {
+        val samples = int(numbers[0].w)
+        val spot = clamp(place / numbers[0].z, float2(0f), float2(float(samples - 1)))
+        val x = min(int(spot.x), samples - 2)
+        val z = min(int(spot.y), samples - 2)
+        val along = spot - float2(float(x), float(z))
+        val first = z * samples + x
+        return lerp(lerp(coverage[first], coverage[first + 1], along.x), lerp(coverage[first + samples], coverage[first + samples + 1], along.x), along.y)
+    }
+
+    /// As `WaterRipples.lift(at:)`, with how it changes along x and z.
+    func Lift(place: float2): float3 {
+        val samples = int(numbers[2].w)
+        if (samples == 0) {
+            return float3(0f)
+        }
+
+        val step = numbers[2].z
+        val spot = (place - numbers[2].xy) / step
+        val last = float(samples - 1)
+        if (spot.x < 0f || spot.y < 0f || spot.x > last || spot.y > last) {
+            return float3(0f)
+        }
+
+        val x = min(int(spot.x), samples - 2)
+        val z = min(int(spot.y), samples - 2)
+        val along = spot - float2(float(x), float(z))
+        val first = z * samples + x
+        val a = ripples[first]
+        val b = ripples[first + 1]
+        val c = ripples[first + samples]
+        val d = ripples[first + samples + 1]
+        val near = lerp(a, b, along.x)
+        val back = lerp(c, d, along.x)
+        return float3(lerp(near, back, along.y), lerp(b - a, d - c, along.y) / step, (back - near) / step)
+    }
+
+    /// How much waves are damped in water so deep, at a place. They end before the window does where
+    /// the sea goes on beyond it, which is flat.
+    func Damping(depth: float, place: float2): float {
+        val edge = numbers[1].y
+        val side = numbers[0].z * (numbers[0].w - 1f)
+        val within = min(min(place.x, place.y), min(side - place.x, side - place.y))
+        return Smooth(0f, numbers[1].x, depth) * (edge > 0f ? Smooth(0f, edge, within) : 1f)
+    }
+
+    /// The sine and cosine of so many turns, as `WaveBlock.turn` has them.
+    func Turn(turns: float): float2 {
+        val halves = turns * 2f
+        val nearest = round(halves)
+        val x = (halves - nearest) * 3.1415927f
+        val y = x * x
+        val half = nearest * 0.5f
+        val sign = 1f - (half - floor(half)) * 4f
+        val sine = x * (y * (y * (y * (y * (y * -0.000000025052108f + 0.0000027557314f) + -0.0001984127f) + 0.008333333f) + -0.16666667f) + 1f)
+        val cosine = y * (y * (y * (y * (y * -0.00000027557319f + 0.000024801587f) + -0.0013888889f) + 0.041666668f) + -0.5f) + 1f
+        return float2(sine, cosine) * sign
+    }
+
+    /// As `WaterWaves.offset(at:)`; `before` for the last frame.
+    func Offset(place: float2, before: bool): float3 {
+        var total = float3(0f)
+        val count = int(numbers[3].x)
+        for (index in 0 .. 31) {
+            if (index >= count) {
+                break
+            }
+
+            val wave = numbers[FirstWave + index * 2]
+            val along = numbers[FirstWave + index * 2 + 1]
+            val turned = Turn(wave.x * place.x + wave.y * place.y + (before ? along.z : wave.z))
+            total += float3(along.x * turned.y, wave.w * turned.x, along.y * turned.y)
+        }
+
+        return total
+    }
+
+    /// The slope of the waves for a pixel that is so wide. Those that are smaller than it are not seen
+    /// one by one but as water that is rough.
+    func Slope(place: float2, dx: float2, dy: float2): WaterSlope {
+        var slope: WaterSlope
+        slope.up = float2(0f)
+        slope.sideways = float3(0f)
+        slope.lost = 0f
+        val count = int(numbers[3].x)
+        for (index in 0 .. 31) {
+            if (index >= count) {
+                break
+            }
+
+            val wave = numbers[FirstWave + index * 2]
+            val along = numbers[FirstWave + index * 2 + 1]
+            val turned = Turn(wave.x * place.x + wave.y * place.y + wave.z)
+            val across = dot(wave.xy, dx)
+            val down = dot(wave.xy, dy)
+            val seen = exp(-4.93f * (across * across + down * down))
+            val rise = wave.xy * (wave.w * Const.TwoPi)
+            slope.up += rise * (turned.y * seen)
+            slope.sideways += float3(along.x * wave.x, along.x * wave.y, along.y * wave.y) * (Const.TwoPi * turned.x * seen)
+            slope.lost += 0.5f * dot(rise, rise) * (1f - seen * seen)
+        }
+
+        return slope
+    }
+
+    // ---- Where it is -----------------------------------------------------------------------------
+
+    /// `grid` has the vertex's column and row in a byte each. `patch` is where it begins from the
+    /// window's corner and how wide a quad of it is, in metres, and its level; -1 for the sea beyond
+    /// the window, with which side of it first, how far it goes, and how high it is. `eye` is from the
+    /// window's corner, with the rise above or below all heights for its height. `morph` is where
+    /// vertices begin to move, and one over the way to where they have.
+    [VertexShader]
+    [Semantic("SV_Position")]
+    func Vertex([Semantic("SV_VertexID")] grid: int, patch: float4, eye: float3, morph: float2): float4 {
+        if (patch.w < 0f) {
+            return Beyond(grid, patch)
+        }
+
+        val place = float2(float(grid & 255), float(grid >> 8))
+        val flat = patch.xy + place * patch.z
+        val away = length(float3(flat.x - eye.x, eye.y, flat.y - eye.z))
+        val moved = saturate((away - morph.x) * morph.y)
+        val odd = float2(float(grid & 1), float((grid >> 8) & 1))
+        val side = numbers[0].z * (numbers[0].w - 1f)
+        at = min(flat - odd * (moved * patch.z), float2(side))
+        far = 0f
+
+        val rest = Rest(at)
+        val damping = Damping(rest.x - rest.y, at)
+        val still = float3(numbers[0].x + at.x, rest.x + Lift(at).x, numbers[0].y + at.y)
+        currentClip = viewProjection * float4(still + Offset(at, false) * damping, 1f)
+        previousClip = currentClip
+        if (WritesMotion) {
+            previousClip = previousViewProjection * float4(still + Offset(at, true) * damping, 1f)
+        }
+
+        return currentClip
+    }
+
+    /// A quarter of the ring about the window, in rows that are ever further apart.
+    func Beyond(grid: int, patch: float4): float4 {
+        val place = float2(float(grid & 255), float(grid >> 8)) / 16f
+        val half = numbers[0].z * (numbers[0].w - 1f) * 0.5f
+        val out = half + patch.y * pow(place.y, 4f)
+        val along = (place.x * 2f - 1f) * out
+
+        // Turned by a quarter for each side.
+        var ring = float2(along, out)
+        if (patch.x == 1f) {
+            ring = float2(out, -along)
+        }
+
+        if (patch.x == 2f) {
+            ring = float2(-along, -out)
+        }
+
+        if (patch.x == 3f) {
+            ring = float2(-out, along)
+        }
+
+        at = ring + float2(half)
+        far = 1f
+        val position = float4(numbers[0].x + at.x, patch.z, numbers[0].y + at.y, 1f)
+        currentClip = viewProjection * position
+        previousClip = previousViewProjection * position
+        return currentClip
+    }
+
+    // ---- What it is like -------------------------------------------------------------------------
+
+    [FragmentShader]
+    func Fragment(): WaterTargets {
+        val dx = ddx(at)
+        val dy = ddy(at)
+        val isFar = far > 0.5f
+        var rest = float4(0f, -1000f, 0f, 0f)
+        var lift = float3(0f)
+        if (!isFar) {
+            if (Wetness(at) <= 0f) {
+                discard
+            }
+
+            rest = Rest(at)
+            lift = Lift(at)
+        }
+
+        val depth = max(rest.x - rest.y, 0f)
+        // The normal goes on beyond the window though the height does not: far away it is all that is seen.
+        val damping = Smooth(0f, numbers[1].x, depth)
+        val waves = Slope(at, dx, dy)
+        val up = waves.up * damping
+        val sideways = float3(1f, 0f, 1f) - float3(waves.sideways.x, -waves.sideways.y, waves.sideways.z) * damping
+        // As `WaterWaves.normal(at:damped:)`, as a slope.
+        val fold = sideways.x * sideways.z - sideways.y * sideways.y
+        var slope = float2(up.x * sideways.z + up.y * sideways.y, up.y * sideways.x + up.x * sideways.y) / max(fold, 0.05f)
+        slope += lift.yz
+
+        // Small waves, where a pixel is small enough.
+        val strength = numbers[4].x
+        val size = numbers[4].y
+        val wide = max(length(dx), length(dy)) / size
+        val seen = exp(-4.93f * wide * wide)
+        var lost = waves.lost * damping * damping + strength * strength * 0.5f * (1f - seen * seen)
+        if (strength > 0f && seen > 0.01f) {
+            slope += WaterNoise.Slope(at, rest.zw, size, numbers[4].w) * (strength * seen)
+        }
+
+        val normal = normalize(float3(-slope.x, 1f, -slope.y))
+
+        // Where it is shallow, and where a crest folds over. It comes in flecks.
+        var foam = 0f
+        if (!isFar && numbers[3].y > 0f) {
+            foam = 1f - Smooth(0f, numbers[3].y, depth)
+        }
+
+        foam = max(foam, saturate((numbers[3].z - fold) / max(numbers[3].z, Const.Epsilon)) * damping)
+        if (foam > 0f) {
+            val drift = rest.zw * numbers[4].w
+            val flecks = WaterNoise.At((at - drift * 0.2f) * 1.7f).x * 0.6f + WaterNoise.At((at + drift * 0.1f) * 5.3f).x * 0.4f
+            foam = saturate((foam * 1.7f - flecks) * 2.5f)
+        }
+
+        val roughness = sqrt(sqrt(saturate(numbers[4].z * numbers[4].z + 2f * lost)))
+
+        var targets: WaterTargets
+        targets.surface = float4(normal.x, normal.z, foam, numbers[1].w + min(roughness, 0.98f))
+        if (WritesMotion) {
+            val here = currentClip.xy / max(currentClip.w, Const.Epsilon)
+            val there = previousClip.xy / max(previousClip.w, Const.Epsilon)
+            val moved = (there - here) * float2(0.5f, -0.5f)
+            targets.motion = float4(moved.x, moved.y, 0f, 1f)
+        }
+
+        return targets
+    }
+}

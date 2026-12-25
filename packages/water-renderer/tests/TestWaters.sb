@@ -1,0 +1,233 @@
+module TestWaters
+
+// The standard frame with water and boxes, their shaders as they are: a camera,
+// the sun, and a sky of one colour.
+
+import Engine
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+import TestShaders
+import Textures.Environment
+import Water
+import WaterRendering
+
+/// A square with straight sides about a place.
+public fn square(_ half: F32, about centre: Vector3 = .zero) -> Spline => Spline(
+    through: [centre + Vector3(-half, 0, -half), centre + Vector3(half, 0, -half), centre + Vector3(half, 0, half), centre + Vector3(-half, 0, half)], isClosed: true, tension: 1)
+
+/// Water whose surface is at 0, with ground so far under it.
+public fn pool(_ kind: WaterBodyKind = .Lake, half: F32 = 20, depth: F32 = 3, side: F32 = 128, samples: Int = 129) -> WaterZoneState {
+    let state = WaterZoneState(WaterZone(side: side, samples: samples))
+    state.set([WaterBody(kind, square(half), WaterProfile(depth: depth), surface: 0)])
+    state.update(about: .zero, on: FlatGround(-depth))
+    return state
+}
+
+/// Waves of a wind, the same every time.
+public fn sea(_ height: F32 = 1, count: Int = 16) -> GerstnerWave[] {
+    var wind = WaterSpectrum()
+    wind.height = height
+    wind.count = count
+    return wind.waves()
+}
+
+/// Water with nothing on it, that light goes through as it does through air.
+public fn clear() -> WaterLook {
+    var look = WaterLook()
+    look.scattering = .zero
+    look.absorption = .zero
+    look.refraction = 0
+    look.caustics = 0
+    look.chop = 0
+    look.roughness = 0
+    look.foamDepth = 0
+    look.foamCrest = 0
+    return look
+}
+
+// Has a frame keep how each texel moved, which what smooths over time asks.
+struct MotionPackage: RenderPackage {
+    var name: String => "motion"
+
+    fn register(in setup: RenderSetup) throws(FrameError) {
+        setup.part(at: .Post) { frame in
+            let motion = frame.needs(.Motion, usage: [.CopySource])
+            // Nothing is drawn that nobody reads.
+            try frame.add("Reader", "RenderPass", RenderPassAsset(colourTargets: [frame.colour], reads: [motion], load: Spelled(.Load)))
+        }
+    }
+}
+
+public final class Scene {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+    public let lighting: SceneLighting = SceneLighting()
+    public let view: RenderView = RenderView("Camera")
+    public let setup: RenderSetup
+    public let builder: CompositorBuilder
+    public let compositor: GraphicsCompositor
+    public let waters: WaterRenderFeature
+    public let side: Int
+
+    let graph: RenderGraph
+    let meshes: MeshRenderFeature
+    let materials: MaterialRenderFeature
+    let transforms: TransformRenderFeature
+
+    public init(_ device: any GraphicsDevice, _ quality: QualityTier = .Low, side: Int = 64, hasMotion: Bool = false, _ settings: String = "") throws {
+        self.device = device
+        self.side = side
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        resources.effects.add(ShaderSources())
+        setup = try RenderSetup(device, hasMotion ? [LightsPackage(lighting), WaterPackage(), MotionPackage()] : [LightsPackage(lighting), WaterPackage()], threads: 1)
+        meshes = setup.system.add(MeshRenderFeature(resources))
+        materials = MaterialRenderFeature(resources)
+        transforms = TransformRenderFeature(resources)
+        meshes.add(materials)
+        meshes.add(transforms)
+        transforms.enableRecords(PermutationKey("ForwardPlus.UseTransformRecords", default: false), materials)
+        waters = setup.system.add(WaterRenderFeature(resources))
+        builder = CompositorBuilder(setup, resources)
+        graph = RenderGraph(device)
+        builder.views["Camera"] = view
+        compositor = try builder.build(try GraphicsCompositorAsset.parse("game: {kind: StandardFrame, name: Frame, quality: \(quality), settings: {\(settings)}}"))
+        compositor.frameSize = Int2(side as I32, side as I32)
+        try keep("SceneColour", .Bgra8UNormSrgb)
+        look(from: Vector3(0, 20, 0), at: Vector3(0, 0, 0.01))
+        light(Vector3(0, -1, 0))
+    }
+
+    /// Has a texture of the frame be one that can be read after it.
+    public fn keep(_ name: String, _ format: PixelFormat = .Rgba32Float) throws {
+        let usage = format == .Depth32Float ? TextureUsage.DepthStencilTarget | .Sampled | .CopySource : TextureUsage.ColourTarget | .Sampled | .CopySource
+        let description = TextureDescription(format: format, width: side, height: side, usage: usage, name: name)
+        let texture = try device.createTexture(description)
+        compositor.imports[name] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+    }
+
+    public fn look(from eye: Vector3, at target: Vector3, fieldOfView: F32 = F32.pi / 3) {
+        view.advance()
+        view.camera = RenderCamera(position: eye, forward: (target - eye).normalized(), fieldOfView: fieldOfView, aspectRatio: 1)
+        view.screenHeightScale = 1 / F32.tan(fieldOfView / 2)
+    }
+
+    public fn light(_ direction: Vector3, _ intensity: F32 = 3, shadows: Bool = false) {
+        var sun = RenderLight.directional(direction, intensity: intensity)
+        sun.castsShadows = shadows
+        lighting.lights.lights = [sun]
+    }
+
+    /// A sky of one colour.
+    public fn sky(_ colour: Vector3) throws {
+        lighting.environment = try EnvironmentLight(device, CubeImage(size: 4, colour), samples: 4)
+    }
+
+    @discardable
+    public fn add(_ state: WaterZoneState, _ waves: GerstnerWave[] = [], at time: F64 = 0, ripples: WaterRipples? = none, look: WaterLook = WaterLook()) throws -> (id: RenderObjectId, water: DrawnWater) {
+        let water = try DrawnWater(resources)
+        water.look = look
+        water.show(state, waves, at: time, ripples: ripples)
+        let id = setup.system.objects.add(RenderObject(BoundingSphere(.zero, 1e6), stages: setup.system.stage(named: WaterPackage.stage)!.mask, featureIndex: waters.index))
+        waters.setWater(id, water)
+        return (id: id, water: water)
+    }
+
+    /// A box of a colour.
+    public fn box(_ centre: Vector3, half: Vector3, _ colour: Vector3 = Vector3(repeating: 0.5), emissive: F32 = 0) throws {
+        var corners: SurfaceVertex[] = []
+        for axis in 0..<3 {
+            for sign in [-1, 1] as F32[] {
+                var normal = Vector3.zero
+                normal[axis] = sign
+                var (across, along) = (Vector3.zero, Vector3.zero)
+                across[(axis + 1) % 3] = 1
+                along[(axis + 2) % 3] = sign
+                for (x, y) in [(-1, -1), (1, -1), (1, 1), (-1, -1), (1, 1), (-1, 1)] as (F32, F32)[] {
+                    corners.append(SurfaceVertex(position: (normal + across * x + along * y) * half, normal: normal, tangent: Vector4(across.x, across.y, across.z, 1), texCoord: .zero))
+                }
+            }
+        }
+
+        let bytes = corners[0...].bytes
+        let buffer = try device.createBuffer(BufferDescription(size: bytes.count, usage: .Vertex, access: .HostUpload, name: "Box"))
+        try device.write(buffer, offset: 0, bytes)
+        let id = setup.system.objects.add(RenderObject(BoundingSphere(centre, half.length), stages: setup.system.stages(for: .Opaque), featureIndex: meshes.index))
+        meshes.draws[id.index] = MeshDraw(vertexBuffer: buffer, count: corners.count)
+        let features: (any MaterialFeature)[] = [MetalRoughnessFeature(baseColor: colour, roughness: 1), EmissiveFeature(colour, intensity: emissive)]
+        materials.assign(id, MaterialCompiler.compile(MaterialDescriptor(features), indexesTextures: false).material!)
+        transforms.world[id.index] = Matrix4x4(translation: centre)
+    }
+
+    /// Frames, the first of which sends what is there.
+    public fn draw(_ count: Int = 1) throws {
+        for _ in 0..<count {
+            (device as? NullDevice)?.recorder?.clear()
+            try frame { commands in
+                try setup.system.work(commands)
+                graph.reset()
+                let frame = try compositor.build(graph)
+                try frame.execute(commands)
+            }
+        }
+    }
+
+    fn frame(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    /// What a texture that is kept has, row by row from the top; a depth is in x.
+    public fn read(_ name: String) throws -> Vector4[] {
+        let kept = compositor.imports[name]!
+        let isDepth = kept.description.format == .Depth32Float
+        let bytes = side * side * (isDepth ? 4 : 16)
+        let buffer = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try frame { commands in
+            commands.copyTextureToBuffer(TextureRegion(texture: kept.texture), size: Int3(side as I32, side as I32, 1), to: buffer, destinationOffset: 0)
+        }
+
+        var all = U8[](repeating: 0, count: bytes)
+        try device.read(buffer, offset: 0, into: &all[0...])
+        device.destroy(buffer)
+        if isDepth {
+            return all[0...].reinterpreted(as: F32.self).map { Vector4($0, 0, 0, 0) }.toArray()
+        }
+
+        return all[0...].reinterpreted(as: Vector4.self).toArray()
+    }
+
+    /// Where the middle of a texel is in the world, for a depth.
+    public fn place(_ index: Int, _ depth: F32) -> Vector3 {
+        let inverse = view.camera!.viewProjection.inverted()!
+        let (u, v) = ((F32(index % side) + 0.5) / F32(side) * 2 - 1, 1 - (F32(index / side) + 0.5) / F32(side) * 2)
+        return inverse.transformPosition(Vector3(u, v, depth))
+    }
+
+    /// Which texel shows a place.
+    public fn texel(of place: Vector3) -> Int {
+        let at = view.camera!.viewProjection.transformPosition(place)
+        let x = ((at.x * 0.5 + 0.5) * F32(side)) as Int
+        let y = ((0.5 - at.y * 0.5) * F32(side)) as Int
+        return y.clamped(to: 0...side - 1) * side + x.clamped(to: 0...side - 1)
+    }
+
+    /// The names of the passes of the last frame, on a device that writes down.
+    public var passes: String[] => (device as! NullDevice).recorder!.ofKind(.BeginRenderPass).map { $0.text ?? "" }.toArray()
+
+    /// What isn't as it should be, if anything is.
+    public var complaints: String => compositor.degradations.map { "\($0.node): \($0.reason)" }.joined(separator: "\n") + (waters.degraded ?? "")
+}

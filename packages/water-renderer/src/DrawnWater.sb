@@ -1,0 +1,216 @@
+module WaterRendering
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+import Terrain.Levels
+import Water
+
+/// Water as a `WaterRenderFeature` draws it: a zone with a sea on it at a time,
+/// and what the device has of that.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+/// import Water
+///
+/// let device = NullDevice()
+/// let lake = try! DrawnWater(RenderResources(device, EffectSystem(EffectLoader(device))))
+/// lake.show(WaterZoneState(WaterZone()), [], at: 0)
+/// assert(!lake.isReady)
+/// ```
+public final class DrawnWater {
+    static const shader = "WaterSurface"
+
+    // As the shader has room for.
+    static const mostWaves = 32
+    static const headCount = 5
+
+    // How many quads there are between two samples, along each axis.
+    static const detail = 2
+
+    // How far from the window's edge waves begin to end, where the sea goes on.
+    static const edge: F32 = 32
+
+    // Times are sent as 32 bits, for what looks the same whenever it begins.
+    static const turn: F64 = 4096
+
+    let resources: RenderResources
+    let numbers: WaterWords
+    var field: WaterWords
+    var coverage: WaterWords
+    var ripples: WaterWords
+
+    // What is to be drawn, and which of it was sent.
+    var state: WaterZoneState? = none
+    var waves: WaterWaves = .still
+    var before: WaterWaves = .still
+    var moving: WaterRipples? = none
+    var shallow: F32 = 2
+    var time: F64? = none
+    var sent: (field: WaterField, revision: Int)? = none
+    var sentRipples: (ripples: WaterRipples, revision: Int)? = none
+
+    // Counted from 1 in each frame.
+    var number: Int = 0
+
+    /// What it is drawn with.
+    public let material: Material
+
+    /// What it is like.
+    public var look: WaterLook = WaterLook()
+
+    /// How far there is a vertex every half sample, seen with a lens of 60 degrees;
+    /// twice as far there are half as many, and so on.
+    public var nearRange: F32 = 40
+
+    /// Water with nothing in it yet.
+    public init(_ resources: RenderResources) throws(GraphicsError) {
+        self.resources = resources
+        let device = resources.device
+        numbers = try WaterWords(device, "Water.Numbers", bytes: (DrawnWater.headCount + DrawnWater.mostWaves * 2) * MemoryLayout<Vector4>.stride)
+        field = try WaterWords(device, "Water.Field", bytes: MemoryLayout<Vector4>.stride)
+        coverage = try WaterWords(device, "Water.Coverage", bytes: MemoryLayout<F32>.stride)
+        ripples = try WaterWords(device, "Water.Ripples", bytes: MemoryLayout<F32>.stride)
+        material = Material(DrawnWater.shader)
+        bind("numbers", numbers)
+        bind("field", field)
+        bind("coverage", coverage)
+        bind("ripples", ripples)
+    }
+
+    /// Whether it was sent once. Before that it isn't drawn.
+    public var isReady: Bool => sent != none
+
+    /// Has a zone be drawn with a sea on it, at a time in seconds. What moves in
+    /// between is known by the time that was shown before.
+    public fn show(_ state: WaterZoneState, _ sea: GerstnerWave[], at time: F64, shallow: F32 = 2, ripples: WaterRipples? = none) {
+        self.state = state
+        self.shallow = shallow
+        moving = ripples
+        let drawn = sea.count > DrawnWater.mostWaves ? sea[0..<DrawnWater.mostWaves].toArray() : sea
+        let origin = state.field.window.origin
+        waves = WaterWaves(drawn, at: time, about: origin)
+        before = WaterWaves(drawn, at: self.time ?? time, about: origin)
+        self.time = time
+    }
+
+    /// Where the water of an ocean rests that goes on beyond the zone, if one does.
+    public var horizon: F32? {
+        get {
+            guard let state else {
+                return none
+            }
+
+            let window = state.field.window
+            let end = window.origin + Vector2(window.side, window.side)
+            for body in state.bodies where body.kind == .Ocean {
+                let (low, high) = body.bounds
+                if low.x <= end.x && low.y <= end.y && high.x >= window.origin.x && high.y >= window.origin.y {
+                    return body.surface
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// All that is known of it, at any height its waves have.
+    public var bounds: BoundingSphere {
+        get {
+            guard let state else {
+                return BoundingSphere(.zero, 0)
+            }
+
+            let window = state.field.window
+            let (low, high) = mesh(LodRanges())?.heights ?? (0, 0)
+            let half = Vector3(window.side, high - low, window.side) * 0.5
+            return BoundingSphere(Vector3(window.origin.x, low, window.origin.y) + half, half.length)
+        }
+    }
+
+    // What is selected from, if there is any.
+    fn mesh(_ ranges: LodRanges) -> WaterMesh? {
+        guard let state, state.field.wetCount > 0 else {
+            return none
+        }
+
+        return WaterMesh(state.pyramid(), ranges, detail: DrawnWater.detail, grid: WaterRenderFeature.grid, amplitude: waves.amplitude + (moving?.peak ?? 0))
+    }
+
+    // ---- To the device -------------------------------------------------------
+
+    fn send(as number: Int, _ uploads: inout WaterUploads) throws(GraphicsError) {
+        self.number = number
+        guard let state else {
+            return
+        }
+
+        let field = state.field
+        if sent == none || sent!.field !== field || sent!.revision != state.revision {
+            self.field = try room(for: field.texels[0...].bytes, self.field, "Field")
+            coverage = try room(for: field.coverage[0...].bytes, coverage, "Coverage")
+            uploads.add(field.texels[0...].bytes, to: self.field)
+            uploads.add(field.coverage[0...].bytes, to: coverage)
+            sent = (field, state.revision)
+        }
+
+        if let moving {
+            if sentRipples == none || sentRipples!.ripples !== moving || sentRipples!.revision != moving.revision {
+                ripples = try room(for: moving.heights[0...].bytes, ripples, "Ripples")
+                uploads.add(moving.heights[0...].bytes, to: ripples)
+                sentRipples = (moving, moving.revision)
+            }
+        } else if ripples.state == .Undefined {
+            // A shader is given it, though it looks at none of it.
+            uploads.add([0 as F32][0...].bytes, to: ripples)
+        }
+
+        uploads.add(all(field.window)[0...].bytes, to: numbers)
+    }
+
+    // One that is as large as it has to be.
+    fn room(for bytes: U8[:], _ there: WaterWords, _ name: String) throws(GraphicsError) -> WaterWords {
+        if there.size == bytes.count {
+            return there
+        }
+
+        let made = try WaterWords(resources.device, "Water.\(name)", bytes: bytes.count)
+        bind(name.lowercased(), made)
+        return made
+    }
+
+    fn bind(_ name: String, _ words: WaterWords) {
+        material.resources.set(ParameterKey("\(DrawnWater.shader).\(name)"), words.handle)
+    }
+
+    // What the shader reads as `numbers`.
+    fn all(_ window: WaterWindow) -> Vector4[] {
+        let time = (self.time ?? 0).truncatingRemainder(dividingBy: DrawnWater.turn) as F32
+        let count = waves.blocks.count * 8
+        var found: Vector4[] = []
+        found.reserveCapacity(DrawnWater.headCount + count * 2)
+        found.append(Vector4(window.origin.x, window.origin.y, window.step, window.samples as F32))
+        found.append(Vector4(shallow, horizon == none ? 0 : DrawnWater.edge.minimum(window.side * 0.25), 0, number as F32))
+        if let moving {
+            found.append(Vector4(moving.origin.x - window.origin.x, moving.origin.y - window.origin.y, moving.settings.step, moving.settings.samples as F32))
+        } else {
+            found.append(.zero)
+        }
+
+        found.append(Vector4(count as F32, look.foamDepth, look.foamCrest, 0))
+        found.append(Vector4(look.chop, look.chopLength, look.roughness, time))
+        for (index, block) in waves.blocks.enumerated() {
+            for lane in 0..<8 {
+                found.append(Vector4(block.turnsX[lane], block.turnsZ[lane], block.phase[lane], block.amplitude[lane]))
+                found.append(Vector4(block.alongX[lane], block.alongZ[lane], before.blocks[index].phase[lane], 0))
+            }
+        }
+
+        return found
+    }
+}

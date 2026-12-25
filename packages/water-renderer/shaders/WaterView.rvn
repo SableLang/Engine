@@ -1,0 +1,397 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package WaterRenderer
+
+import Shaders.Core
+import Shaders.Geometry
+import Shaders.Shading
+import Renderer.FrameLighting
+import Renderer.Screen
+
+// The light that comes from water and through it: what is behind the surface, over how much water; what
+// it mirrors, of the picture and of the surroundings; the sun and the lamps on it; foam. And, for a
+// camera at the surface, the same from below, with the line between the two where the surface cuts the
+// picture.
+//
+// It reads the scene without water and writes one with it, so that nothing is copied.
+shader WaterView : Surroundings {
+    /// How many steps a ray takes to find in the picture what is mirrored. None looks at the surroundings alone.
+    [Permutation] val Steps: int = 24
+
+    /// Whether the camera may be under water.
+    [Permutation] val Below: bool = false
+
+    /// Whether lamps shine on it.
+    [Permutation] val Lamps: bool = true
+
+    const val Looks = 8
+
+    compose val directionalShadow: IDirectionalShadowSource = NoDirectionalShadows
+
+    compose val punctualShadow: IPunctualShadowSource = NoPunctualShadows
+
+    /// The scene without water, and its depth.
+    var source: Texture2D
+    var bed: Texture2D
+
+    /// Its depth with water.
+    var front: Texture2D
+
+    /// `WaterTargets.surface`.
+    var surface: Texture2D
+
+    var pointSampler: Sampler
+    var linearSampler: Sampler
+
+    var viewProjection: mat4
+    var inverseViewProjection: mat4
+    var view: mat4
+    var eye: float3
+    var near: float
+    var far: float
+    var time: float
+
+    /// Where the surface above or below the camera is, and its normal.
+    var level: float3
+    var levelNormal: float3 = float3(0f, 1f, 0f)
+
+    /// Which look the water at the camera has, or 0.
+    var eyeLook: int = 0
+
+    var looks: WaterMedium[Looks]
+
+    [PerFrame] var lightDirection: float3
+    [PerFrame] var lightColor: float3
+    [PerFrame] var lights: Buffer<PunctualLight>
+    [PerFrame] var clusters: Buffer<uint>
+    [PerFrame] var lightWords: int = 1
+    [PerFrame] var tanHalfFov: float2 = float2(1f, 0.5625f)
+    [PerFrame] var nearPlane: float = 0.1f
+    [PerFrame] var farPlane: float = 1000f
+    [PerFrame] var cascades: ShadowCascade[FrameShadow.Cascades]
+    [PerFrame] var shadowFadeRange: float = 10f
+    [PerFrame] var shadowMap: Texture2D
+    [PerFrame] var shadowSampler: Sampler
+    [PerFrame] var shadowTexelSize: float2 = float2(0.0009765625f, 0.0009765625f)
+    [PerFrame] var shadowConstantBias: float = 0.008f
+    [PerFrame] var shadowSlopeBias: float = 0.01f
+    [PerFrame] var environmentSh: ShCoefficients
+
+    stream var uv: float2
+
+    [VertexShader]
+    [Semantic("SV_Position")]
+    func Vertex([Semantic("SV_VertexID")] vertexIndex: int): float4 {
+        uv = Fullscreen.Uv(vertexIndex)
+        return Fullscreen.Position(vertexIndex)
+    }
+
+    [FragmentShader]
+    [Semantic("SV_Target")]
+    func Fragment([Semantic("SV_Position")] pixel: float4): float4 {
+        val behind = source.SampleLevel(pointSampler, uv, 0f)
+        val here = surface.SampleLevel(pointSampler, uv, 0f)
+        val look = int(here.w)
+        if (Below) {
+            if (eyeLook > 0) {
+                val under = Under(uv)
+                if (under > 0f) {
+                    val inside = FromBelow(here, look)
+                    if (under >= 1f) {
+                        return float4(inside, behind.a)
+                    }
+
+                    val outside = look > 0 ? FromAbove(behind.rgb, here, look, pixel.xy) : behind.rgb
+                    return float4(lerp(outside, inside, under), behind.a)
+                }
+            }
+        }
+
+        if (look == 0) {
+            return behind
+        }
+
+        return float4(FromAbove(behind.rgb, here, look, pixel.xy), behind.a)
+    }
+
+    // ---- What there is ---------------------------------------------------------------------------
+
+    func Normal(sample: float4): float3 => float3(sample.x, sqrt(saturate(1f - dot(sample.xy, sample.xy))), sample.y)
+
+    func World(at: float2, depth: float): float3 => Transform.UvDepthToWorld(inverseViewProjection, at, depth)
+
+    /// The way a pixel looks.
+    func Way(at: float2): float3 => Math.SafeNormalize(World(at, 1f) - eye)
+
+    func Sky(): float3 => max(environmentSh.l00, float3(0f)) * (0.282095f * ambientIntensity)
+
+    func SunVisibility(position: float3, n: float3, NdotL: float): float {
+        val positionVS = Math.TransformPoint(view, position)
+        val paged = directionalShadow.Sample(position, n, NdotL, length(positionVS))
+        if (paged.found > 0f) {
+            return paged.visibility
+        }
+
+        return FrameShadow.Term(
+            shadowMap, shadowSampler, cascades, position, n, NdotL, FrameClusters.DepthOf(positionVS), shadowTexelSize, shadowConstantBias, shadowSlopeBias, shadowFadeRange
+        )
+    }
+
+    /// The ground's light at a place under so much water, with what the waves gather of it.
+    func Gathered(light: float3, place: float3, height: float, medium: WaterMedium): float3 {
+        val depth = height - place.y
+        if (medium.caustics <= 0f || depth <= 0f) {
+            return light
+        }
+
+        val toSun = -Math.SafeNormalize(lightDirection)
+        // Where the light came through the surface. It is sharp a little below that, and gone further down.
+        val from = place.xz + toSun.xz * (depth / max(toSun.y, 0.2f) * 0.75f)
+        val share = medium.caustics * saturate(depth * 2f) * exp(-depth * 0.15f) * saturate(toSun.y * 4f)
+        return light * lerp(1f, WaterVolume.Caustic(from, time), share)
+    }
+
+    // ---- From above ------------------------------------------------------------------------------
+
+    func FromAbove(behind: float3, here: float4, look: int, pixel: float2): float3 {
+        val medium = looks[min(look, Looks) - 1]
+        val depth = front.SampleLevel(pointSampler, uv, 0f).r
+        val position = World(uv, depth)
+        val away = length(position - eye)
+        val way = (position - eye) / max(away, Const.Epsilon)
+        val v = -way
+        var n = Normal(here)
+        val roughness = max(frac(here.w), 0.02f)
+
+        // A wave that is turned away is one whose near side is seen.
+        val facing = dot(n, v)
+        if (facing < 0.02f) {
+            n = Math.SafeNormalize(n + v * (0.02f - facing))
+        }
+
+        // What is behind it, and how much water is before that.
+        val straight = bed.SampleLevel(pointSampler, uv, 0f).r
+        val thick = Path(uv, straight, away)
+        val bent = Math.TransformDirection(view, n - float3(0f, 1f, 0f)).xy
+        val by = bent * float2(1f, -1f) * (medium.refraction * saturate(thick) / max(away * tanHalfFov.y, 1f))
+        var at = clamp(uv + by, float2(0.001f), float2(0.999f))
+        var floorDepth = bed.SampleLevel(pointSampler, at, 0f).r
+        // Not what stands before the water.
+        if (floorDepth >= depth) {
+            at = uv
+            floorDepth = straight
+        }
+
+        var light = source.SampleLevel(linearSampler, at, 0f).rgb
+        if (floorDepth > 0f) {
+            light = Gathered(light, World(at, floorDepth), position.y, medium)
+        }
+
+        val path = Path(at, floorDepth, away)
+        val toSun = -Math.SafeNormalize(lightDirection)
+        val NdotL = saturate(dot(n, toSun))
+        val sun = lightColor * SunVisibility(position, float3(0f, 1f, 0f), saturate(toSun.y))
+        var colour = light * WaterVolume.Transmittance(medium, path) + WaterVolume.Glow(medium, path, sun, dot(way, toSun), Sky())
+
+        // What it mirrors: 2 % from straight above, and all of it along the surface.
+        val mirrored = WaterVolume.MeanFresnel(saturate(dot(n, v)), roughness * roughness * 0.70710678f)
+        var r = reflect(way, n)
+        r = Math.SafeNormalize(float3(r.x, abs(r.y), r.z))
+        val surroundings = Reflected(position, roughness, r, environment.SampleLevel(environmentSampler, r, Ibl.SpecularLod(roughness, environmentMipCount)).rgb) * ambientIntensity
+        val found = March(position, r, pixel)
+        colour = lerp(colour, lerp(surroundings, found.rgb, found.a), mirrored)
+
+        val alpha = Brdf.Alpha(roughness)
+        colour += Glint(n, v, toSun, alpha) * sun
+        val white = FoamOf(medium, here.z)
+        var falling = sun * (NdotL * Const.InvPi)
+        if (Lamps) {
+            val lamps = LampsOn(position, n, v, alpha)
+            colour += lamps.glint
+            falling += lamps.falling
+        }
+
+        val foamed = medium.foam * falling + Ibl.Diffuse(max(Ibl.IrradianceSh9(n, environmentSh), float3(0f)) * ambientIntensity, medium.foam, 1f)
+        colour = lerp(colour, foamed, white)
+
+        // Where there is next to none of it, there is no edge to see.
+        return lerp(behind, colour, saturate(thick * 20f))
+    }
+
+    func FoamOf(medium: WaterMedium, foam: float): float => saturate(foam) * (Math.MaxComponent(medium.foam) > 0f ? 0.9f : 0f)
+
+    /// How far there is water along a pixel, from the surface on. To the horizon it is as good as endless.
+    func Path(at: float2, depth: float, away: float): float {
+        if (depth <= 0f) {
+            return 1000f
+        }
+
+        return max(length(World(at, depth) - eye) - away, 0f)
+    }
+
+    func Glint(n: float3, v: float3, l: float3, alpha: float): float3 {
+        val angles = ShadingAngles.Of(n, v, l)
+        if (angles.NdotL <= 0f) {
+            return float3(0f)
+        }
+
+        val spread = Brdf.DistributionGgx(angles.NdotH, alpha) * Brdf.VisibilitySmithGgx(angles.NdotL, max(angles.NdotV, 0.02f), alpha)
+        return Brdf.FresnelSchlick(float3(0.02f), angles.VdotH) * (spread * angles.NdotL)
+    }
+
+    func LampsOn(position: float3, n: float3, v: float3, alpha: float): WaterLamps {
+        var total: WaterLamps
+        total.glint = float3(0f)
+        total.falling = float3(0f)
+        val first = FrameClusters.Of(Math.TransformPoint(view, position), tanHalfFov, nearPlane, farPlane) * lightWords
+        for (word in 0 .. FrameClusters.MaxWords - 1) {
+            if (word >= lightWords) {
+                break
+            }
+
+            var bits = clusters[first + word]
+            for (turn in 0 .. 31) {
+                if (bits == 0u) {
+                    break
+                }
+
+                val light = lights[word * 32 + firstbitlow(bits)]
+                val sample = Lighting.Resolve(light, position, alpha, reflect(-v, n))
+                val NdotL = saturate(dot(n, sample.l))
+                if (NdotL > 0f) {
+                    val seen = sample.radiance * punctualShadow.Visibility(light, position, n, NdotL)
+                    total.glint += Glint(n, v, sample.l, sample.alphaPrime) * seen
+                    total.falling += seen * (NdotL * Const.InvPi)
+                }
+
+                bits = bits & (bits - 1u)
+            }
+        }
+
+        return total
+    }
+
+    // ---- What it mirrors of the picture ------------------------------------------------------------
+
+    /// How far in front of the camera a depth is.
+    func Ahead(depth: float): float => Transform.LinearizeReverseZ(depth, near, far)
+
+    /// What a ray hits of the scene that is in the picture, and how sure that is.
+    ///
+    /// Its steps get longer, as what is far away is small. After the first that is behind something it
+    /// goes back by halves.
+    func March(from: float3, way: float3, pixel: float2): float4 {
+        if (Steps == 0) {
+            return float4(0f)
+        }
+
+        val start = Ahead(front.SampleLevel(pointSampler, uv, 0f).r)
+        // No two pixels beside each other look at the same distances, or steps are seen.
+        val shift = frac(52.9829189f * frac(dot(pixel, float2(0.06711056f, 0.00583715f))))
+        val first = max(start * 0.02f, 0.05f)
+        var last = 0f
+        var along = first * (0.5f + shift)
+        var step = first
+        for (index in 0 .. Steps - 1) {
+            val place = viewProjection * float4(from + way * along, 1f)
+            if (place.w <= near) {
+                return float4(0f)
+            }
+
+            val at = Transform.NdcToUv(place.xyz / place.w)
+            if (!Fullscreen.InBounds(at)) {
+                return float4(0f)
+            }
+
+            val depth = bed.SampleLevel(pointSampler, at, 0f).r
+            // Behind by more than a step can be is behind and not in it.
+            if (depth > 0f && place.w > Ahead(depth) && place.w - Ahead(depth) < step * 2f + 0.5f) {
+                return Refine(from, way, last, along)
+            }
+
+            last = along
+            step = step * 1.22f
+            along += step
+        }
+
+        return float4(0f)
+    }
+
+    func Refine(from: float3, way: float3, before: float, behind: float): float4 {
+        var low = before
+        var high = behind
+        for (turn in 0 .. 4) {
+            val middle = (low + high) * 0.5f
+            val place = viewProjection * float4(from + way * middle, 1f)
+            val depth = bed.SampleLevel(pointSampler, Transform.NdcToUv(place.xyz / place.w), 0f).r
+            if (depth > 0f && place.w > Ahead(depth)) {
+                high = middle
+            } else {
+                low = middle
+            }
+        }
+
+        val place = viewProjection * float4(from + way * high, 1f)
+        val at = Transform.NdcToUv(place.xyz / place.w)
+        // The picture ends without anything ending there.
+        val edge = min(min(at.x, at.y), min(1f - at.x, 1f - at.y))
+        return float4(source.SampleLevel(linearSampler, at, 0f).rgb, saturate(edge * 10f))
+    }
+
+    // ---- From below ------------------------------------------------------------------------------
+
+    /// How much of a pixel is under water where the picture begins, right before the camera.
+    func Under(at: float2): float {
+        val above = dot(World(at, 1f) - level, levelNormal)
+        return saturate(0.5f - above / (near * 0.02f))
+    }
+
+    func FromBelow(here: float4, look: int): float3 {
+        val medium = looks[min(eyeLook, Looks) - 1]
+        val way = Way(uv)
+        // Water moves, and what is seen through it does.
+        val wobble = float2(sin(uv.y * 23f + time * 1.7f), cos(uv.x * 19f + time * 1.3f)) * 0.0015f
+        var at = clamp(uv + wobble, float2(0.001f), float2(0.999f))
+        val toSun = -Math.SafeNormalize(lightDirection)
+        // As little light is left as there is water above.
+        val above = WaterVolume.Transmittance(medium, max(level.y - eye.y, 0f))
+        val sun = lightColor * above * saturate(toSun.y * 4f)
+        val sky = Sky() * above
+        val endless = WaterVolume.Glow(medium, 1000f, sun, dot(way, toSun), sky)
+
+        var light = endless
+        var path = 1000f
+        if (look > 0) {
+            // The surface from its other side: a round window to what is above, and beyond that a mirror.
+            val position = World(uv, front.SampleLevel(pointSampler, uv, 0f).r)
+            path = length(position - eye)
+            val n = -Normal(here)
+            val cosine = saturate(dot(n, -way))
+            val back = WaterVolume.Fresnel(cosine, 1.333f)
+            val bent = Math.TransformDirection(view, n + float3(0f, 1f, 0f)).xy
+            at = clamp(uv + bent * float2(1f, -1f) * (medium.refraction * 0.5f), float2(0.001f), float2(0.999f))
+            light = lerp(source.SampleLevel(linearSampler, at, 0f).rgb, endless, back)
+        } else {
+            var depth = bed.SampleLevel(pointSampler, at, 0f).r
+            if (surface.SampleLevel(pointSampler, at, 0f).w >= 1f) {
+                at = uv
+                depth = bed.SampleLevel(pointSampler, uv, 0f).r
+            }
+
+            if (depth > 0f) {
+                val place = World(at, depth)
+                path = length(place - eye)
+                light = Gathered(source.SampleLevel(linearSampler, at, 0f).rgb, place, level.y, medium)
+            }
+        }
+
+        return light * WaterVolume.Transmittance(medium, path) + WaterVolume.Glow(medium, path, sun, dot(way, toSun), sky)
+    }
+}
+
+/// What the lamps do to a surface: what it mirrors of them, and what falls on it.
+struct WaterLamps {
+    var glint: float3
+    var falling: float3
+}

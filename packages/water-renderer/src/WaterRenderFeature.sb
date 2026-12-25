@@ -1,0 +1,250 @@
+module WaterRendering
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+import Terrain.Levels
+import Water
+
+/// Draws the surfaces of water: each as patches of one grid, near ones finely and
+/// those further away ever more coarsely, and the sea beyond as a ring.
+///
+/// What it draws is where water is and what it is like, and no light: that is
+/// `WaterRenderer`'s, once for each pixel. A water is an object in the stage
+/// `WaterPackage.stage`, and is given to it by `setWater`.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let system = RenderSystem()
+/// let waters = system.add(WaterRenderFeature(RenderResources(device, EffectSystem(EffectLoader(device)))))
+/// assert(waters.patchCount == 0)
+/// ```
+public final class WaterRenderFeature: RootRenderFeature {
+    /// How many quads a side of a patch has.
+    public static const grid: Int = 16
+
+    /// How many waters may look different from each other in a frame.
+    public static const mostLooks: Int = 8
+
+    // How far the sea goes where the camera doesn't say.
+    static const furthest: F32 = 100_000
+
+    let resources: RenderResources
+    let pipelines: SchemaPipelines
+    let instances: UploadBuffer<WaterPatch>
+    var staging: StagedCopies
+    var indices: BufferHandle = .null
+    var indexCount: Int = 0
+    var patches: Patch[] = []
+
+    // By object; and for each and then each view its patches in this frame.
+    var waters: DrawnWater?[] = []
+    var draws: WaterRun[] = []
+
+    /// Compiles what surfaces are drawn with.
+    public let materials: MaterialRenderFeature
+
+    /// The water at the camera, and which it is of.
+    public var eye: (water: DrawnWater, eye: WaterEye)? = none
+
+    /// How many bytes were sent in the last frame.
+    public private(set) var uploadedBytes: Int = 0
+
+    /// How many patches the frame's views have together.
+    public private(set) var patchCount: Int = 0
+
+    /// How many draws the last frame recorded.
+    public private(set) var drawCount: Int = 0
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        pipelines = SchemaPipelines(resources)
+        instances = UploadBuffer(resources.device, "Water.Patches", usage: .Vertex)
+        staging = StagedCopies(resources.device, "Water")
+        materials = MaterialRenderFeature(resources)
+        super.init("Water")
+        materials.register(PermutationKey("\(DrawnWater.shader).WritesMotion", default: false).any)
+        add(materials)
+    }
+
+    deinit {
+        staging.destroy()
+        if indices.isValid {
+            resources.device.destroy(indices)
+        }
+    }
+
+    /// Has an object be a water, or nothing.
+    public fn setWater(_ object: RenderObjectId, _ water: DrawnWater?) {
+        while waters.count <= object.index {
+            waters.append(none)
+        }
+
+        waters[object.index] = water
+        if let water {
+            materials.assign(object, water.material)
+        } else {
+            materials.unassign(object)
+        }
+    }
+
+    public fn water(of object: RenderObjectId) -> DrawnWater? => object.index < waters.count ? waters[object.index] : none
+
+    // Those of the frame's waters, in the order of their numbers.
+    var looks: WaterLook[] => waters.compactMap { $0 }.filter { $0.number > 0 }.prefix(WaterRenderFeature.mostLooks).map { $0.look }.toArray()
+
+    /// How many patches a view has in this frame.
+    public fn patchCount(in view: RenderView) -> Int {
+        var count = 0
+        for place in stride(from: view.index, to: draws.count, by: viewCount.max(other: 1)) {
+            count += draws[place].count
+        }
+
+        return count
+    }
+
+    var viewCount: Int => waters.isEmpty ? 1 : draws.count / waters.count
+
+    public override fn sortGroups(in stage: RenderStage) -> RenderDataKey<U32>? => materials.sortGroups(in: stage)
+
+    public override fn work(_ _system: RenderSystem, _ commands: any CommandList) throws {
+        var uploads = WaterUploads()
+        var number = 0
+        for water in waters {
+            if let water {
+                number += 1
+                // Those that are one too many look like the last.
+                try water.send(as: number.min(other: WaterRenderFeature.mostLooks), &uploads)
+            }
+        }
+
+        uploadedBytes = uploads.count
+        try uploads.record(commands, by: &staging)
+    }
+
+    public override fn prepare(_ system: RenderSystem) throws {
+        instances.begin()
+        draws.removeAll(keepingCapacity: true)
+        (patchCount, drawCount) = (0, 0)
+        for (index, water) in waters.enumerated() {
+            for view in system.views {
+                var run = WaterRun(first: instances.count, count: 0)
+                if let water, water.isReady && system.visibility.isVisible(RenderObjectId(index), in: view.index) {
+                    select(water, view)
+                    run.count = instances.count - run.first
+                }
+
+                patchCount += run.count
+                draws.append(run)
+            }
+        }
+
+        try instances.upload()
+        if patchCount > 0 && !indices.isValid {
+            let list = PatchGrid.indices(quads: WaterRenderFeature.grid)
+            indices = try resources.device.createBuffer(BufferDescription(size: list[0...].bytes.count, usage: .Index, access: .HostUpload, name: "Water.Indices"))
+            try resources.device.write(indices, offset: 0, list[0...].bytes)
+            indexCount = list.count
+        }
+    }
+
+    // `RenderView.screenHeightScale` of a view of 60 degrees.
+    static const usualLens: F32 = 1.7320508
+
+    // What a view's patches of a water are chosen from.
+    static fn mesh(of water: DrawnWater, in view: RenderView) -> WaterMesh? =>
+        water.mesh(LodRanges(near: water.nearRange * (view.screenHeightScale / usualLens).maximum(1)))
+
+    // The patches a view has of a water, as boxes for whoever looks at them.
+    static fn patches(of water: DrawnWater, in view: RenderView) -> (box: BoundingBox, level: Int)[] {
+        guard let mesh = mesh(of: water, in: view) else {
+            return []
+        }
+
+        var found: Patch[] = []
+        mesh.select(from: view.position, within: view.frustum, into: &found)
+        return found.map { patch in
+            (box: mesh.bounds(patch.x, patch.z, patch.step(grid: grid) * grid), level: patch.level)
+        }.toArray()
+    }
+
+    // Adds the patches a view has of a water.
+    fn select(_ water: DrawnWater, _ view: RenderView) {
+        let window = water.state!.field.window
+        if let mesh = WaterRenderFeature.mesh(of: water, in: view) {
+            patches.removeAll(keepingCapacity: true)
+            mesh.select(from: view.position, within: view.frustum, into: &patches)
+            let selector = mesh.selector
+            let (scale, ranges) = (selector.metresPerQuad, selector.ranges)
+            let eye = Vector3(view.position.x - window.origin.x, PatchSelector.rise(from: view.position, mesh.heights), view.position.z - window.origin.y)
+            for patch in patches {
+                // The coarsest has nothing to become.
+                let start = ranges.morphStart(of: patch.level)
+                _ = instances.add(WaterPatch(
+                    patch: Vector4(patch.x as F32 * scale, patch.z as F32 * scale, patch.step(grid: selector.grid) as F32 * scale, patch.level as F32), eye: eye,
+                    morph: patch.level >= ranges.levels - 1 ? Vector2(1e30, 0) : Vector2(start, 1 / (ranges.end(of: patch.level) - start))))
+            }
+        }
+
+        if let horizon = water.horizon, let camera = view.camera {
+            let reach = camera.far.isFinite && camera.far > 0 ? camera.far.minimum(WaterRenderFeature.furthest) : WaterRenderFeature.furthest
+            for side in 0..<4 {
+                _ = instances.add(WaterPatch(patch: Vector4(side as F32, reach, horizon, -1), eye: .zero, morph: .zero))
+            }
+        }
+    }
+
+    public override fn draw(_ system: RenderSystem, _ context: RenderDrawContext, _ nodes: RenderNode[:]) throws {
+        guard let stage = context.stage, let view = context.view else {
+            return
+        }
+
+        let commands = context.commands
+        let binder = MaterialBinder(resources, materials, context)
+        var pipeline = PipelineHandle.null
+        for node in nodes {
+            let place = node.object.index * system.views.count + view.index
+            if place >= draws.count || draws[place].count == 0 {
+                continue
+            }
+
+            let isOther = binder.use(materials.number(of: node.object, in: stage))
+            guard let variant = binder.variant else {
+                continue
+            }
+
+            if isOther {
+                let made = try pipelines.get(variant, stage, context.output, [WaterPatch.schema], 0)
+                if made != pipeline {
+                    context.bindPipeline(made)
+                    pipeline = made
+                }
+            }
+
+            if !(try binder.bind()) {
+                continue
+            }
+
+            // The first has nothing of a vertex, as its number says it all.
+            commands.bindVertexBuffer(0, instances.buffer, offset: instances.offset)
+            commands.bindVertexBuffer(1, instances.buffer, offset: instances.offset)
+            commands.bindIndexBuffer(indices, format: .UInt16, offset: 0)
+            commands.drawIndexed(indexCount, instanceCount: draws[place].count, firstIndex: 0, vertexOffset: 0, firstInstance: draws[place].first)
+            drawCount += 1
+        }
+    }
+}
+
+// The patches a view has of a water, among those of the frame.
+struct WaterRun {
+    let first: Int
+    var count: Int
+}

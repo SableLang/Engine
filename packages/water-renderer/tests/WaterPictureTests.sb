@@ -1,0 +1,207 @@
+module WaterPictureTests
+
+// What a GPU draws.
+
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestWaters
+import Water
+import WaterRendering
+
+@test(tags: ["nightly"])
+fn theSurfaceIsWhereTheHostSaysItIs() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, side: 128)
+        try scene.keep("SceneDepth", .Depth32Float)
+        let state = pool(.Ocean, half: 200, depth: 30)
+        let ripples = WaterRipples(WaterRippleSettings(), about: .zero)
+        ripples.disturb(Vector2(3, 8), radius: 2, by: -6)
+        for _ in 0..<30 {
+            ripples.advance(by: 1.0 / 60)
+        }
+
+        try scene.add(state, sea(), at: 1234.5, ripples: ripples)
+        scene.look(from: Vector3(0, 6, -6), at: Vector3(0, 0, 8))
+        try scene.draw(2)
+        expect(scene.complaints == "", scene.complaints)
+        let surface = state.surface(sea(), at: 1234.5, ripples: ripples)
+        var (count, worst, moved) = (0, 0 as F32, 0 as F32)
+        for (index, texel) in try scene.read("SceneDepth").enumerated() where texel.x > 0 {
+            let place = scene.place(index, texel.x)
+            // Near enough for a vertex every half metre.
+            if (place - scene.view.camera!.position).length < 25 {
+                let height = require(surface.height(at: Vector2(place.x, place.z)))
+                worst = worst.maximum((place.y - height).abs())
+                moved = moved.maximum(height.abs())
+                count += 1
+            }
+        }
+
+        expect(count > 4000 && worst < 0.08 && moved > 0.25, "\(count) \(worst) \(moved)")
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn thereIsNoGapUpToTheHorizon() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, side: 256)
+        try scene.keep("SceneDepth", .Depth32Float)
+        let (_, water) = try scene.add(pool(.Ocean, half: 300, depth: 30), sea(0.4))
+        water.nearRange = 2
+        for (eye, target) in [(Vector3(0, 30, 0), Vector3(20, 0, 30)), (Vector3(40, 9, 50), Vector3(90, 0, 80)), (Vector3(-60, 20, 3), Vector3(-100, 0, 3))] {
+            scene.look(from: eye, at: target)
+            try scene.draw(2)
+            let gaps = try scene.read("SceneDepth").enumerated().filter { index, texel in texel.x == 0 && scene.place(index, 0.5).y < eye.y - 0.02 }.count
+            expect(gaps == 0, "\(gaps) texels of nothing from \(eye)")
+        }
+
+        expect(scene.complaints == "", scene.complaints)
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatIsBesideWaterStaysAsItWas() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device)
+        try scene.keep("SceneHdr")
+        try scene.keep("SceneWatered")
+        try scene.box(Vector3(0, -4, 0), half: Vector3(40, 1, 40))
+        // Not where the sun is mirrored.
+        scene.light(Vector3(0.7, -1, 0))
+        try scene.add(pool(half: 6))
+        try scene.draw(2)
+        expect(scene.complaints == "", scene.complaints)
+        let (before, after) = (try scene.read("SceneHdr"), try scene.read("SceneWatered"))
+        for (x, z) in [(9.5, 0), (-9.5, 3), (0, 10), (10, -10)] as (F32, F32)[] {
+            let at = scene.texel(of: Vector3(x, -3, z))
+            expect(before[at].x > 0 && before[at] == after[at], "\(before[at]) \(after[at]) at \(x), \(z)")
+        }
+
+        // Red is lost first.
+        let middle = scene.texel(of: .zero)
+        let (was, now) = (before[middle], after[middle])
+        expect(now.x < was.x * 0.6 && now.x / was.x < now.z / was.z, "\(was) \(now)")
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn clearWaterIsSeenThroughAndDeepWaterIsNot() throws {
+    try VulkanTestDevice.run { device in
+        fn middle(_ look: WaterLook, _ depth: F32) throws -> (Vector4, Vector4) {
+            let scene = try Scene(device)
+            try scene.keep("SceneHdr")
+            try scene.keep("SceneWatered")
+            try scene.box(Vector3(0, -depth - 1, 0), half: Vector3(200, 1, 200))
+            // Not where the sun is mirrored.
+            scene.light(Vector3(0.7, -1, 0))
+            try scene.add(pool(half: 20, depth: depth), look: look)
+            try scene.draw(2)
+            let at = scene.texel(of: Vector3(1, 0, 1))
+            return (try scene.read("SceneHdr")[at], try scene.read("SceneWatered")[at])
+        }
+
+        let (floor, through) = try middle(clear(), 3)
+        // But for the 2 % that go the other way.
+        expectClose(through.x / floor.x, 0.98, within: 0.01)
+        let (_, deep) = try middle(WaterLook(), 60)
+        let (_, deeper) = try middle(WaterLook(), 90)
+        expect(deep.x > 0 && deep.z > deep.x * 2 && (deep.z - deeper.z).abs() < deep.z * 0.05, "\(deep) \(deeper)")
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aWallIsMirroredBeforeIt() throws {
+    try VulkanTestDevice.run { device in
+        for quality in [QualityTier.Low, .Epic] {
+            let scene = try Scene(device, quality, side: 128)
+            try scene.keep("SceneWatered")
+            try scene.sky(Vector3(0, 0, 1))
+            try scene.box(Vector3(0, 4, 12), half: Vector3(20, 4, 1), Vector3(1, 0, 0), emissive: 5)
+            try scene.add(pool(half: 30, depth: 20), look: clear())
+            scene.look(from: Vector3(0, 1.5, 0), at: Vector3(0, 0.8, 10))
+            try scene.draw(2)
+            expect(scene.complaints == "", scene.complaints)
+            let picture = try scene.read("SceneWatered")
+            let before = picture[scene.texel(of: Vector3(0, 0, 8))]
+            let isRed = before.x > before.z
+            expect(isRed == (quality == .Epic), "\(before) at \(quality)")
+        }
+
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn fromBelowTheSkyIsAWindow() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, side: 128)
+        try scene.keep("SceneWatered")
+        try scene.box(Vector3(0, 30, 0), half: Vector3(200, 1, 200), Vector3(0, 1, 0), emissive: 5)
+        let state = pool(half: 40, depth: 20)
+        let (_, water) = try scene.add(state, look: clear())
+        let eye = Vector3(0, -2, 0)
+        scene.waters.eye = (water, WaterEye(level: Vector3(0, 0, 0)))
+        scene.look(from: eye, at: Vector3(0, 10, 0.01), fieldOfView: 2.4)
+        try scene.draw(2)
+        expect(scene.complaints == "", scene.complaints)
+        let picture = try scene.read("SceneWatered")
+        fn up(_ angle: F32) -> Vector4 => picture[scene.texel(of: Vector3(F32.tan(angle) * 2, 0, 0))]
+        // It is as wide as 48.6 degrees to each side.
+        let (straight, inside, outside) = (up(0.05), up(0.75), up(0.95))
+        expect(straight.y > 1 && inside.y > straight.y * 0.4 && outside.y < straight.y * 0.05, "\(straight) \(inside) \(outside)")
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn theSurfaceCutsThePictureOfACameraInIt() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, side: 128)
+        try scene.keep("SceneWatered")
+        try scene.keep("SceneHdr")
+        try scene.box(Vector3(0, 0, 30), half: Vector3(100, 100, 1), .one, emissive: 5)
+        var look = WaterLook()
+        look.chop = 0
+        let (_, water) = try scene.add(pool(half: 40, depth: 20), look: look)
+        scene.waters.eye = (water, WaterEye(level: .zero))
+        scene.look(from: Vector3(0, 0, 0), at: Vector3(0, 0, 10))
+        try scene.draw(2)
+        let (before, after) = (try scene.read("SceneHdr"), try scene.read("SceneWatered"))
+        let (above, below) = (20 * 128 + 64, 108 * 128 + 64)
+        expect(after[above] == before[above] && after[below].x < before[below].x * 0.1, "\(before[above]) \(after[above]) \(after[below])")
+        // And no more of it, once the camera is out.
+        scene.look(from: Vector3(0, 3, 0), at: Vector3(0, 3, 10))
+        try scene.draw()
+        expect(!scene.builder.node("Water", WaterRenderer.self)!.isBelow)
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatMovesSaysSo() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, hasMotion: true)
+        try scene.keep("SceneMotion")
+        let state = pool(.Ocean, half: 200, depth: 30)
+        let (_, water) = try scene.add(state, sea(), at: 1)
+        // Both frames are from one place.
+        scene.look(from: Vector3(0, 12, 0), at: Vector3(0, 0, 0.01))
+        try scene.draw(2)
+        scene.look(from: Vector3(0, 12, 0), at: Vector3(0, 0, 0.01))
+        water.show(state, sea(), at: 1)
+        try scene.draw()
+        expect(try scene.read("SceneMotion").allSatisfy { $0.x.abs() < 0.0001 && $0.y.abs() < 0.0001 })
+        water.show(state, sea(), at: 1.05)
+        try scene.draw()
+        let moved = try scene.read("SceneMotion").filter { $0.x.abs() + $0.y.abs() > 0.0005 }.count
+        expect(scene.complaints == "" && moved > 1000, "\(moved) \(scene.complaints)")
+        device.waitIdle()
+    }
+}

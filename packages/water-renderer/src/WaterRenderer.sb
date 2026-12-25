@@ -1,0 +1,146 @@
+module WaterRendering
+
+import Platform.Graphics
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+
+/// Brings the frame's water into the picture (`WaterAsset`): draws the surfaces,
+/// and then the light that comes from them and through them.
+public final class WaterRenderer: SceneRenderer {
+    public let asset: WaterAsset
+
+    public let view: RenderView
+
+    /// Draws the surfaces.
+    public let surfaces: RenderPassRenderer
+
+    /// Lights them.
+    public let light: FullScreenRenderer
+
+    /// Whether there was water in the last frame.
+    public private(set) var isWet: Bool = false
+
+    /// Whether some of the picture may have been under it.
+    public private(set) var isBelow: Bool = false
+
+    let single: SingleStageRenderer
+    var keeping: TextureCopyRenderer? = none
+
+    public init(_ resources: RenderResources, _ asset: WaterAsset, _ view: RenderView, _ stage: RenderStage) {
+        self.asset = asset
+        self.view = view
+        single = SingleStageRenderer(view, stage)
+        surfaces = RenderPassRenderer(resources, [single])
+        light = FullScreenRenderer(resources, "WaterView")
+        super.init()
+        light.seesScene = true
+        light.permutationKeys = [WaterViewKeys.steps.any, WaterViewKeys.below.any, WaterViewKeys.lamps.any]
+    }
+
+    override fn unnamed() -> String => "Water"
+
+    var bed: String => "\(description()).Bed"
+    var surface: String => "\(description()).Surface"
+
+    public override fn collect(_ compositor: GraphicsCompositor) {
+        single.collect(compositor)
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        let found = compositor.system.feature(WaterRenderFeature.self)
+        let looking = view.camera
+        isBelow = false
+        if let eye = found?.eye, let looking {
+            isBelow = eye.water.number > 0 && eye.eye.reaches(looking.position, near: looking.near)
+        }
+
+        isWet = looking != none && (isBelow || (found?.patchCount(in: view) ?? 0) > 0)
+        if !isWet && !frame.hasTexture(asset.output) {
+            frame.add(asset.output, try frame.texture(asset.source, for: self))
+            return
+        }
+
+        guard let feature = found, let camera = looking else {
+            throw .BadNode(node: description(), kind: "Water", reason: "'\(asset.output)' is there already, so that it has to be drawn, and no camera looks at water")
+        }
+
+        bind()
+        try set(light.parameters, feature, camera)
+        if !frame.hasTexture(asset.output) && !light.isReady(in: compositor) {
+            // Surfaces without their light would be holes in the depth.
+            degraded = "the shader of its light is not there yet, so that no water was drawn"
+            frame.add(asset.output, try frame.texture(asset.source, for: self))
+            return
+        }
+
+        let size = try frame.textureSize(asset.source, for: self)
+        let depth = try frame.describeTexture(asset.depth, for: self)
+        try frame.make(bed, Int2(I32(depth.width), I32(depth.height)), depth.format, TextureUsage.DepthStencilTarget | .Sampled | .CopyDestination, for: self)
+        try frame.make(surface, size, .Rgba16Float, for: self)
+        if !frame.hasTexture(asset.output) {
+            try frame.make(asset.output, size, try frame.describeTexture(asset.source, for: self).format, TextureUsage.ColourTarget | .Sampled | .Storage, for: self)
+        }
+
+        try keeping!.build(compositor, frame)
+        try surfaces.build(compositor, frame)
+        try light.build(compositor, frame)
+        degraded = single.degraded ?? light.degraded
+    }
+
+    // By the node's name, which it has by now.
+    fn bind() {
+        if keeping != none {
+            return
+        }
+
+        let keeping = TextureCopyRenderer(asset.depth, to: bed)
+        keeping.name = "\(description()).Keep"
+        self.keeping = keeping
+        surfaces.name = "\(description()).Surfaces"
+        surfaces.colourTargets = asset.motion.isEmpty ? [surface] : [surface, asset.motion]
+        surfaces.loaded = asset.motion.isEmpty ? [] : [asset.motion]
+        surfaces.clearColour = .zero
+        surfaces.depthTarget = asset.depth
+        surfaces.depthLoad = .Load
+        light.name = "\(description()).Light"
+        light.colourTargets = [asset.output]
+        light.read("source", asset.source)
+        light.read("bed", bed)
+        light.read("front", asset.depth)
+        light.read("surface", surface)
+        light.sample("pointSampler", .pointClamp)
+        light.sample("linearSampler")
+    }
+
+    fn set(_ parameters: ParameterCollection, _ feature: WaterRenderFeature, _ camera: RenderCamera) throws(FrameError) {
+        guard let inverse = view.viewProjection.inverted() else {
+            throw .BadNode(node: description(), kind: "Water", reason: "the camera of '\(view.name)' sees nothing")
+        }
+
+        parameters.set(WaterViewKeys.steps, asset.quality.reflectionSteps as I32)
+        parameters.set(WaterViewKeys.lamps, asset.quality.lamps)
+        parameters.set(WaterViewKeys.below, isBelow)
+        parameters.set(WaterViewKeys.viewProjection, view.viewProjection)
+        parameters.set(WaterViewKeys.inverseViewProjection, inverse)
+        parameters.set(WaterViewKeys.view, camera.view)
+        parameters.set(WaterViewKeys.eye, camera.position)
+        parameters.set(WaterViewKeys.near, camera.near)
+        parameters.set(WaterViewKeys.far, camera.far)
+        parameters.set(WaterViewKeys.eyeLook, 0)
+        for (index, look) in feature.looks.enumerated() {
+            WaterViewKeys.looks[index].set(parameters, look)
+        }
+
+        // Of the first there is, as all have the same clock.
+        let time = feature.waters.compactMap { $0?.time }.first ?? 0
+        parameters.set(WaterViewKeys.time, time.truncatingRemainder(dividingBy: DrawnWater.turn) as F32)
+        if isBelow, let (water, eye) = feature.eye {
+            parameters.set(WaterViewKeys.eyeLook, water.number as I32)
+            parameters.set(WaterViewKeys.level, eye.level)
+            parameters.set(WaterViewKeys.levelNormal, eye.normal)
+        }
+    }
+}
