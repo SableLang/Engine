@@ -837,7 +837,7 @@ void engine_physics_body_spin(World *world, uint32 id, Triple velocity) { world-
 
 void engine_physics_body_force(World *world, uint32 id, Triple force) { world->bodies().AddForce(BodyID(id), in(force)); }
 
-void engine_physics_body_force_at(World *world, uint32 id, Triple force, Triple point) { world->bodies().AddForce(BodyID(id), in(force), in(point)); }
+void engine_physics_body_force_at(World *world, uint32 id, Triple force, Triple point, uint8 wakes) { world->bodies().AddForce(BodyID(id), in(force), in(point), wakes != 0 ? EActivation::Activate : EActivation::DontActivate); }
 
 void engine_physics_body_torque(World *world, uint32 id, Triple torque) { world->bodies().AddTorque(BodyID(id), in(torque)); }
 

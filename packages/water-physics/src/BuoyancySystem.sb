@@ -1,0 +1,186 @@
+module WaterPhysics
+
+import Ecs
+import Engine
+import Physics
+import Physics.Systems
+import Sable.Math
+import Sable.Math.Geometry
+import Water
+import Water.Systems
+
+@query
+struct Afloat {
+    let entity: Entity
+    let hull: BuoyancyBody
+    let body: PhysicsBody
+}
+
+@query
+struct Known {
+    var state: BuoyancyState
+}
+
+/// Has water push the bodies that have a `BuoyancyBody`. A body that was made in a
+/// step floats from the next one on.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Physics
+/// import Physics.Systems
+/// import Sable.Math.Geometry
+/// import Water
+/// import Water.Systems
+///
+/// let (physics, water) = (PhysicsWorld(), WaterSystem())
+/// let (bodies, buoyancy) = (PhysicsSystem(physics), BuoyancySystem(physics, water))
+/// var world = World()
+/// _ = world.create(WaterArea())
+/// _ = world.create(LocalTransform(), Collider(try! physics.shapes.sphere(1)), RigidBody(), BuoyancyBody.ball(radius: 1))
+/// water.apply(in: &world)
+/// bodies.apply(in: &world, 1.0 / 60)
+/// buoyancy.apply(in: &world, 1.0 / 60)
+/// assert(buoyancy.pontoonCount == 1 && buoyancy.floatingCount == 0)
+/// ```
+@system(.FixedUpdate, before: [PhysicsSystem.self])
+public final class BuoyancySystem {
+    /// Whose bodies they are.
+    public let world: PhysicsWorld
+
+    /// What they are in.
+    public let water: WaterSystem
+
+    /// How fast something goes through water that leaves a wake, in m/s,
+    public var wakeSpeed: F32 = 0.75
+
+    /// and how fast it falls in if it splashes.
+    public var splashSpeed: F32 = 1.5
+
+    /// How many bodies are in water,
+    public private(set) var floatingCount: Int = 0
+
+    /// and how many pontoons there are and are in it.
+    public private(set) var pontoonCount: Int = 0
+    public private(set) var wetPontoonCount: Int = 0
+
+    /// What water did to each pontoon that is in it, in the last step. Those of a
+    /// body that sleeps are not among them.
+    public private(set) var forces: BuoyancyForce[] = []
+
+    // As much of a body as one pontoon can stop at once. Together they would else
+    // turn a body that has its mass in the middle back faster than it turned.
+    static const share: F32 = 0.3
+
+    // How much more or less of a body that sleeps is in water before it wakes.
+    static const stir: F32 = 0.01
+
+    /// For a world of bodies on the water of a system.
+    public init(_ world: PhysicsWorld, _ water: WaterSystem) {
+        self.world = world
+        self.water = water
+    }
+
+    /// Does what it does before a step, in a world that no loop runs.
+    public fn apply(in world: inout World, _ seconds: F32) {
+        var commands = CommandBuffer()
+        step(world.query(Afloat.self), world.query(Known.self), &commands, seconds)
+        commands.playback(into: &world)
+        _ = world.advanceVersion()
+    }
+
+    fn update(_ afloat: Query<Afloat>, _ known: Query<Known>, _ commands: inout CommandBuffer, _ time: GameTime) {
+        step(afloat, known, &commands, time.deltaSeconds)
+    }
+
+    fn step(_ afloat: Query<Afloat>, _ known: Query<Known>, _ commands: inout CommandBuffer, _ seconds: F32) {
+        (floatingCount, pontoonCount, wetPontoonCount) = (0, 0, 0)
+        forces.removeAll(keepingCapacity: true)
+        afloat.forEach { entity, hull, body in
+            // One that was destroyed by hand is made again in this step.
+            if hull.pontoons.isEmpty || !world.contains(body.handle) || world.motion(of: body.handle) != .Dynamic {
+                return
+            }
+
+            let place = known.place(of: entity)
+            let before = place.map { known.read(BuoyancyState.self, at: $0) }
+            let state = push(body.handle, hull, before, seconds)
+            pontoonCount += hull.pontoons.count
+            wetPontoonCount += state.wetCount
+            floatingCount += state.isFloating ? 1 : 0
+            if let place {
+                if state != before {
+                    known.write(state, at: place)
+                }
+            } else {
+                commands.add(state, to: entity)
+            }
+        }
+    }
+
+    fn push(_ body: BodyHandle, _ hull: BuoyancyBody, _ before: BuoyancyState?, _ seconds: F32) -> BuoyancyState {
+        let now = world.state(of: body)
+        let middle = Vector2(now.position.x, now.position.z)
+        let water = water.surface(at: middle)
+        if !now.isAwake {
+            // It goes on sleeping while the water about it is still.
+            let submerged = water.map { submerged(hull, now, $0) } ?? 0
+            if let before, (submerged - before.submerged).abs() <= BuoyancySystem.stir {
+                return before
+            }
+
+            world.wake(body)
+        }
+
+        var state = BuoyancyState()
+        guard let surface = water else {
+            return state
+        }
+
+        let inertia = world.mass(of: body) * BuoyancySystem.share / (hull.pontoons.count as F32 * seconds)
+        for pontoon in hull.pontoons {
+            let arm = now.rotation.transform(pontoon.place)
+            let force = Buoyancy.force(
+                on: pontoon, at: now.position + arm, moving: now.linearVelocity + now.angularVelocity.cross(arm), gravity: -world.gravity.y, hull.settings, in: surface, inertia: inertia)
+            if force.submerged > 0 {
+                state.wetCount += 1
+                state.submerged += force.submerged
+                state.lift += force.force.y
+                forces.append(force)
+                world.applyForce(force.force, to: body, at: force.place, wakes: false)
+                disturb(force, pontoon.radius, now.linearVelocity, isNew: before?.isFloating != true, seconds)
+            }
+        }
+
+        state.submerged /= hull.pontoons.count as F32
+        state.surface = surface.height(at: middle)
+        return state
+    }
+
+    // How much of all pontoons is in water, as `BuoyancyState` has it.
+    fn submerged(_ hull: BuoyancyBody, _ now: BodyState, _ surface: WaterSurface) -> F32 {
+        var sum: F32 = 0
+        for pontoon in hull.pontoons {
+            let place = now.position + now.rotation.transform(pontoon.place)
+            if let height = surface.height(at: Vector2(place.x, place.z)) {
+                sum += Pontoon.submerged(radius: pontoon.radius, middle: place.y, surface: height)
+            }
+        }
+
+        return sum / hull.pontoons.count as F32
+    }
+
+    fn disturb(_ force: BuoyancyForce, _ radius: F32, _ velocity: Vector3, isNew: Bool, _ seconds: F32) {
+        let place = Vector2(force.place.x, force.place.z)
+        if isNew && -velocity.y >= splashSpeed {
+            water.disturbances.add(WaterDisturbance(.Splash, at: place, height: force.surface, radius: radius * 1.5, speed: velocity.y))
+            return
+        }
+
+        let speed = (Vector2(velocity.x, velocity.z) - force.flow).length
+        if speed >= wakeSpeed {
+            // So much each second, however long a step is.
+            water.disturbances.add(WaterDisturbance(.Wake, at: place, height: force.surface, radius: radius * 1.25, speed: -speed * 12 * seconds * force.submerged))
+        }
+    }
+}
