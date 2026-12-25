@@ -3,81 +3,88 @@ module Water
 import Sable.Math
 import Sable.Math.Geometry
 
-/// The waves of a sea at one time, about a place: from there on they are asked
-/// for, so that 32 bits are enough far from the origin and after a long time.
+/// The waves of a sea at one time. To ask it for a place is quick, and to make one
+/// takes a while: it is made once for a time, for all who ask.
 ///
 /// ```sable
 /// import Sable.Math.Geometry
 ///
-/// let sea = WaterWaves(WaterSpectrum().waves(), at: 12)
-/// let lift = sea.offset(at: Vector2(3, 4)).y
-/// assert(lift.abs() <= sea.amplitude)
+/// let waves = WaterWaves(WaterSea(WaterSpectrum()), at: 12)
+/// let lift = waves.offset(at: Vector2(3, 4)).y
+/// assert(lift.abs() <= waves.amplitude)
 /// ```
 public struct WaterWaves: Sendable {
-    package let blocks: WaveBlock[]
+    package let squares: WaveSquare[]
 
-    /// From where on its places are.
-    public let origin: Vector2
+    /// Whose they are.
+    public let sea: WaterSea
 
-    /// How high all crests are in one place: no water is ever further from where it
-    /// rests, up, down or sideways.
+    /// When they are, in seconds.
+    public let time: F64
+
+    /// How far water is from where it rests at most, up, down or sideways.
     public let amplitude: F32
 
-    /// Those waves at a time, in seconds.
-    public init(_ waves: GerstnerWave[], at time: F64, about origin: Vector2 = .zero) {
-        var blocks = WaveBlock[](repeating: WaveBlock(), count: (waves.count + 7) / 8)
-        var amplitude: F32 = 0
-        for (index, wave) in waves.enumerated() where wave.length > 0 {
-            let (block, lane) = (index / 8, index % 8)
-            let (x, z) = (wave.direction.x as F64 / wave.length as F64, wave.direction.y as F64 / wave.length as F64)
-            let turns = wave.phase as F64 + x * origin.x as F64 + z * origin.y as F64 - time * wave.frequency
-            blocks[block].turnsX[lane] = x as F32
-            blocks[block].turnsZ[lane] = z as F32
-            blocks[block].phase[lane] = (turns - turns.floor()) as F32
-            blocks[block].amplitude[lane] = wave.amplitude
-            blocks[block].alongX[lane] = wave.direction.x * wave.steepness * wave.amplitude
-            blocks[block].alongZ[lane] = wave.direction.y * wave.steepness * wave.amplitude
-            amplitude += wave.amplitude.abs()
+    /// Those of a sea at a time, in seconds.
+    public init(_ sea: WaterSea, at time: F64) {
+        self.sea = sea
+        self.time = time
+        guard !sea.isStill else {
+            squares = []
+            amplitude = 0
+            return
         }
 
-        self.blocks = blocks
-        self.origin = origin
-        self.amplitude = amplitude
+        let turns = time / WaterSea.period
+        let part = turns - turns.floor()
+        let empty = SIMD<F32, 8>[](repeating: .zero, count: WaterSea.samples * WaterSea.samples / 8)
+        // Up and along X of each are the two parts of one transform, and along Z of both
+        // of a third.
+        var (firstRe, firstIm, secondRe, secondIm) = (empty, empty, empty, empty)
+        var (thirdRe, thirdIm, roomRe, roomIm) = (empty, empty, empty, empty)
+        let (first, second) = (sea.bands[0], sea.bands[1])
+        first.heights(at: part, &firstRe, &firstIm)
+        second.heights(at: part, &secondRe, &secondIm)
+        for index in 0..<empty.count {
+            thirdRe[index] = -(first.wayZ[index] * firstIm[index] + second.wayZ[index] * secondRe[index])
+            thirdIm[index] = first.wayZ[index] * firstRe[index] - second.wayZ[index] * secondIm[index]
+            let (one, two) = (SIMD<F32, 8>(repeating: 1) - first.wayX[index], SIMD<F32, 8>(repeating: 1) - second.wayX[index])
+            firstRe[index] *= one
+            firstIm[index] *= one
+            secondRe[index] *= two
+            secondIm[index] *= two
+        }
+
+        sea.plan.apply(&firstRe, &firstIm, &roomRe, &roomIm, filled: WaterSea.filled)
+        sea.plan.apply(&secondRe, &secondIm, &roomRe, &roomIm, filled: WaterSea.filled)
+        sea.plan.apply(&thirdRe, &thirdIm, &roomRe, &roomIm, filled: WaterSea.filled)
+        squares = [WaveSquare(side: first.side, firstRe, firstIm, thirdRe), WaveSquare(side: second.side, secondRe, secondIm, thirdIm)]
+        amplitude = squares[0].peak + squares[1].peak
     }
 
     /// No waves.
-    public static let still: WaterWaves = WaterWaves([], at: 0)
+    public static let still: WaterWaves = WaterWaves(.still, at: 0)
 
     /// How far water that rests at a place is from there.
     public fn offset(at place: Vector2) -> Vector3 {
-        let at = place - origin
-        var (x, y, z) = (F32.zero, F32.zero, F32.zero)
-        for block in blocks {
-            let (sin, cos) = block.turns(at.x, at.y)
-            x += (block.alongX * cos).reduceAdd()
-            y += (block.amplitude * sin).reduceAdd()
-            z += (block.alongZ * cos).reduceAdd()
+        var sum = SIMD<F32, 4>.zero
+        for square in squares {
+            sum += square.read(square.moves, place.x as F64, place.y as F64)
         }
 
-        return Vector3(x, y, z)
+        return Vector3(sum[0], sum[1], sum[2])
     }
 
     /// Which way is up there, for waves that are damped to a part of their height.
     public fn normal(at place: Vector2, damped: F32 = 1) -> Vector3 {
-        let at = place - origin
-        // How the height and the ways sideways change along X and along Z.
-        var (upX, upZ, xx, xz, zz) = (F32.zero, F32.zero, F32.zero, F32.zero, F32.zero)
-        for block in blocks {
-            let (sin, cos) = block.turns(at.x, at.y)
-            upX += (block.amplitude * block.turnsX * cos).reduceAdd()
-            upZ += (block.amplitude * block.turnsZ * cos).reduceAdd()
-            xx += (block.alongX * block.turnsX * sin).reduceAdd()
-            xz += (block.alongX * block.turnsZ * sin).reduceAdd()
-            zz += (block.alongZ * block.turnsZ * sin).reduceAdd()
+        var (moves, slopes) = (SIMD<F32, 4>.zero, SIMD<F32, 4>.zero)
+        for square in squares {
+            moves += square.read(square.moves, place.x as F64, place.y as F64)
+            slopes += square.read(square.slopes, place.x as F64, place.y as F64)
         }
 
-        let scale = WaveBlock.tau * damped
-        (upX, upZ, xx, xz, zz) = (upX * scale, upZ * scale, 1 - xx * scale, xz * scale, 1 - zz * scale)
-        return Vector3(-upX * zz - upZ * xz, xx * zz - xz * xz, -upZ * xx - upX * xz).normalized()
+        slopes *= damped
+        let (xx, zz, xz) = (1 + slopes[2], 1 + slopes[3], moves[3] * damped)
+        return Vector3(slopes[1] * xz - slopes[0] * zz, xx * zz - xz * xz, slopes[0] * xz - slopes[1] * xx).normalized()
     }
 }

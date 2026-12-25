@@ -1,0 +1,143 @@
+module Water
+
+import Sable.Math
+import Sable.Math.Geometry
+
+// The waves of a sea that one square has: for each texel of its transform one that
+// goes round it a whole number of times along each axis.
+package struct SeaBand: Sendable {
+    // How wide the square is, in metres.
+    package let side: F64
+
+    // The square of the height and of the slope, in the mean.
+    package let variance: F64
+    package private(set) var steepness: F64
+
+    // By level of a mip chain of its slopes, how much of that square a texel of it no
+    // longer has.
+    package let lost: F32[]
+
+    // A wave, and the one that goes the other way turned over: half of each.
+    package private(set) var re: SIMD<F32, 8>[]
+    package private(set) var im: SIMD<F32, 8>[]
+    var backRe: SIMD<F32, 8>[]
+    var backIm: SIMD<F32, 8>[]
+
+    // How often each goes by in the sea's period, a whole number.
+    package private(set) var rate: SIMD<F32, 8>[]
+
+    // Which way it goes, times how much of its height it moves water that way.
+    package private(set) var wayX: SIMD<F32, 8>[]
+    package private(set) var wayZ: SIMD<F32, 8>[]
+
+    init(_ spectrum: WaterSpectrum, side: F64, from low: F64, to high: F64, number: Int) {
+        let n = WaterSea.samples
+        self.side = side
+        let step = 2 * WaterMath.pi / side
+        let (windZ, windX) = WaterMath.turn(spectrum.direction as F64 / (2 * WaterMath.pi))
+        let narrow = 2 / (spectrum.spread as F64 * spectrum.spread as F64)
+        // The cosine of half the way off the wind, to a power.
+        let share = { (off: F64) in off <= -1 ? 0 : WaterMath.exp(narrow * WaterMath.log2((1 + off) * 0.5) * WaterMath.ln2) }
+        // What that is all round, for it to be one.
+        let round = (0..<256).reduce(0.0) { $0 + share(WaterMath.turn($1 as F64 / 256).cos) } * 2 * WaterMath.pi / 256
+
+        var (halfRe, halfIm) = (F64[](repeating: 0, count: n * n), F64[](repeating: 0, count: n * n))
+        let empty = SIMD<F32, 8>[](repeating: .zero, count: n * n / 8)
+        (re, im, backRe, backIm, rate, wayX, wayZ) = (empty, empty, empty, empty, empty, empty, empty)
+        var (wanted, found) = (0.0, 0.0)
+        let reach = ((high / step) as Int) + 1
+        for row in -reach...reach {
+            for column in -reach...reach {
+                let (x, z) = (column as F64 * step, row as F64 * step)
+                let k = (x * x + z * z).squareRoot()
+                if !(k > 0) || k < low || k >= high {
+                    continue
+                }
+
+                let place = SeaBand.place(row, column)
+                let hash = WaterMath.hash(spectrum.seed &+ (number as U32) &* 0x632BE5AB, place)
+                // Of the square of the height, by how much there is about here.
+                let part = spectrum.strength(k) * share((x * windX + z * windZ) / k) / (round * k) * step * step
+                // As many waves together are: some high, and most not.
+                let luck = -WaterMath.log2(1 - WaterMath.unit(hash, 1)) * WaterMath.ln2
+                let height = (2 * part * luck).squareRoot()
+                let (sin, cos) = WaterMath.turn(WaterMath.unit(hash, 2))
+                (halfRe[place], halfIm[place]) = (height * cos * 0.5, height * sin * 0.5)
+                wanted += part
+                found += part * luck
+                rate[place / 8][place % 8] = ((WaterSpectrum.gravity * k).squareRoot() / (2 * WaterMath.pi) * WaterSea.period).roundedToNearestOrEven() as F32
+                wayX[place / 8][place % 8] = (x / k) as F32
+                wayZ[place / 8][place % 8] = (z / k) as F32
+            }
+        }
+
+        // Few are long, and so what luck they had would show.
+        let scale = found > 0 ? (wanted / found).squareRoot() * spectrum.height as F64 : 0
+        var levels = 0
+        while n >> levels > 1 {
+            levels += 1
+        }
+
+        var lost = F64[](repeating: 0, count: levels + 1)
+        var slope = 0.0
+        for row in -reach...reach {
+            for column in -reach...reach {
+                let (place, back) = (SeaBand.place(row, column), SeaBand.place(-row, -column))
+                re[place / 8][place % 8] = (halfRe[place] * scale) as F32
+                im[place / 8][place % 8] = (halfIm[place] * scale) as F32
+                backRe[place / 8][place % 8] = (halfRe[back] * scale) as F32
+                backIm[place / 8][place % 8] = (-halfIm[back] * scale) as F32
+                let (x, z) = (column as F64 * step, row as F64 * step)
+                // Of a wave the mean square is half that of its height.
+                let part = 2 * (halfRe[place] * halfRe[place] + halfIm[place] * halfIm[place]) * scale * scale * (x * x + z * z)
+                slope += part
+                for level in 1..<levels + 1 {
+                    let kept = SeaBand.mean(column << level, n) * SeaBand.mean(row << level, n)
+                    lost[level] += part * (1 - kept * kept)
+                }
+            }
+        }
+
+        variance = wanted * spectrum.height as F64 * spectrum.height as F64
+        steepness = slope
+        self.lost = lost.map { $0 as F32 }.toArray()
+    }
+
+    mutating fn sharpen(by sharpness: F32) {
+        for index in 0..<wayX.count {
+            wayX[index] *= sharpness
+            wayZ[index] *= sharpness
+        }
+    }
+
+    // Where in the square a wave is that goes round it so often; the other way round is
+    // from the end.
+    static fn place(_ row: Int, _ column: Int) -> Int {
+        let n = WaterSea.samples
+        return (row + n) % n * n + (column + n) % n
+    }
+
+    // The mean of a wave over a part of it, of `turns` out of `n`.
+    static fn mean(_ turns: Int, _ n: Int) -> F64 {
+        if turns == 0 {
+            return 1
+        }
+
+        let half = turns as F64 / (2 * n) as F64
+        return WaterMath.turn(half).sin / (2 * WaterMath.pi * half)
+    }
+
+    // All of them at a part of the period, from 0 to 1.
+    fn heights(at part: F64, _ outRe: inout SIMD<F32, 8>[], _ outIm: inout SIMD<F32, 8>[]) {
+        // In two steps, of which the first has no more bits than a product with a rate
+        // has room for.
+        let coarse = (part * 1024).floor() / 1024
+        let (much, little) = (coarse as F32, (part - coarse) as F32)
+        for index in 0..<rate.count {
+            let whole = rate[index] * much
+            let (sin, cos) = WaveTransform.turn(whole - whole.floor() + rate[index] * little)
+            outRe[index] = (re[index] + backRe[index]) * cos + (im[index] - backIm[index]) * sin
+            outIm[index] = (im[index] + backIm[index]) * cos + (backRe[index] - re[index]) * sin
+        }
+    }
+}

@@ -8,8 +8,8 @@ import Shaders.Core
 // The surface of a water area: where its vertices are, and what each pixel of it is like. It is not
 // lit here: `WaterView` does that once for each pixel, with what is behind it.
 //
-// Where the water is comes from the same numbers the host answers with (`WaterField`, `WaveBlock`,
-// `WaterRipples`), in the same sums. So what floats is where it is drawn to float.
+// Where the water is comes from the same numbers the host answers with (`WaterField`, `WaveSquare`,
+// `WaterRipples`). So what floats is where it is drawn to float.
 
 /// What is known of the surface at a pixel.
 struct WaterTargets {
@@ -21,7 +21,7 @@ struct WaterTargets {
     var motion: float4
 }
 
-/// What waves do at a place.
+/// What waves are like at a place.
 struct WaterSlope {
     /// How the height changes along x and z.
     var up: float2
@@ -44,7 +44,7 @@ shader WaterSurface {
 
     [PerView] var previousViewProjection: mat4
 
-    /// `WaterNumbers` on the host, and then two for each wave.
+    /// As `DrawnWater.all` on the host has them.
     var numbers: Buffer<float4>
 
     /// By sample: the surface, the ground, and the flow.
@@ -56,6 +56,18 @@ shader WaterSurface {
     /// By sample, how high ripples are.
     var ripples: Buffer<float>
 
+    /// How far waves move water, which is what a `WaveSquare` has: of the long ones and the short ones,
+    /// now and in the last frame.
+    var moves0: Texture2D
+    var moves1: Texture2D
+    var before0: Texture2D
+    var before1: Texture2D
+
+    /// How that changes from place to place.
+    var slopes0: Texture2D
+    var slopes1: Texture2D
+    var waveSampler: Sampler
+
     /// From the window's corner, where the water of this pixel is while it rests.
     stream var at: float2
 
@@ -64,7 +76,15 @@ shader WaterSurface {
     stream var currentClip: float4
     stream var previousClip: float4
 
-    const val FirstWave = 5
+    /// Of a square its scale, where the window's corner is in it and how wide a texel is, and then by
+    /// level what slopes it has lost, with the next level's.
+    const val FirstSquare = 5
+    const val SquareWords = 9
+
+    /// How much smaller waves are that only the shader has, as `WaterSea.ratio`, and how they are turned.
+    const val Smaller = 7.31f
+    const val TurnCos = 0.9205f
+    const val TurnSin = 0.3907f
 
     // ---- What the host knows ---------------------------------------------------------------------
 
@@ -134,36 +154,47 @@ shader WaterSurface {
         return Smooth(0f, numbers[1].x, depth) * (edge > 0f ? Smooth(0f, edge, within) : 1f)
     }
 
-    /// The sine and cosine of so many turns, as `WaveBlock.turn` has them.
-    func Turn(turns: float): float2 {
-        val halves = turns * 2f
-        val nearest = round(halves)
-        val x = (halves - nearest) * 3.1415927f
-        val y = x * x
-        val half = nearest * 0.5f
-        val sign = 1f - (half - floor(half)) * 4f
-        val sine = x * (y * (y * (y * (y * (y * -0.000000025052108f + 0.0000027557314f) + -0.0001984127f) + 0.008333333f) + -0.16666667f) + 1f)
-        val cosine = y * (y * (y * (y * (y * -0.00000027557319f + 0.000024801587f) + -0.0013888889f) + 0.041666668f) + -0.5f) + 1f
-        return float2(sine, cosine) * sign
+    /// Where in a square a place is. The host's texels are at their corner, and a sampler's in their
+    /// middle.
+    func InSquare(square: int, place: float2): float2 {
+        val numbersOf = numbers[FirstSquare + square * SquareWords]
+        return place * numbersOf.x + numbersOf.yz + float2(0.5f / 128f)
     }
 
-    /// As `WaterWaves.offset(at:)`; `before` for the last frame.
-    func Offset(place: float2, before: bool): float3 {
-        var total = float3(0f)
-        val count = int(numbers[3].x)
-        for (index in 0 .. 31) {
-            if (index >= count) {
-                break
-            }
-
-            val wave = numbers[FirstWave + index * 2]
-            val along = numbers[FirstWave + index * 2 + 1]
-            val turned = Turn(wave.x * place.x + wave.y * place.y + (before ? along.z : wave.z))
-            total += float3(along.x * turned.y, wave.w * turned.x, along.y * turned.y)
+    /// As `WaterWaves.offset(at:)`, for vertices that are so far apart; `before` for the last frame.
+    /// What is too small for them is left out, or it would be other waves that are seen.
+    func Offset(place: float2, apart: float, before: bool): float3 {
+        if (numbers[3].x == 0f) {
+            return float3(0f)
         }
 
-        return total
+        val first = InSquare(0, place)
+        val second = InSquare(1, place)
+        val firstLevel = max(log2(apart / numbers[FirstSquare].w) - 1f, 0f)
+        val secondLevel = max(log2(apart / numbers[FirstSquare + SquareWords].w) - 1f, 0f)
+        if (before) {
+            return before0.SampleLevel(waveSampler, first, firstLevel).xyz + before1.SampleLevel(waveSampler, second, secondLevel).xyz
+        }
+
+        return moves0.SampleLevel(waveSampler, first, firstLevel).xyz + moves1.SampleLevel(waveSampler, second, secondLevel).xyz
     }
+
+    /// Which level of a square a pixel sees that is so wide in it. The sampler looks along the longer
+    /// way up to 16 times.
+    func Level(dx: float2, dy: float2): float {
+        val one = length(dx)
+        val other = length(dy)
+        return clamp(log2(max(max(min(one, other), max(one, other) / 16f) * 128f, 0.0001f)), 0f, 7f)
+    }
+
+    /// What slopes a level has lost, as a mean square.
+    func Lost(square: int, level: float): float {
+        val whole = min(floor(level), 7f)
+        val pair = numbers[FirstSquare + square * SquareWords + 1 + int(whole)]
+        return lerp(pair.x, pair.y, level - whole)
+    }
+
+    func Turned(place: float2): float2 => float2(place.x * TurnCos - place.y * TurnSin, place.x * TurnSin + place.y * TurnCos)
 
     /// The slope of the waves for a pixel that is so wide. Those that are smaller than it are not seen
     /// one by one but as water that is rough.
@@ -172,24 +203,28 @@ shader WaterSurface {
         slope.up = float2(0f)
         slope.sideways = float3(0f)
         slope.lost = 0f
-        val count = int(numbers[3].x)
-        for (index in 0 .. 31) {
-            if (index >= count) {
-                break
-            }
-
-            val wave = numbers[FirstWave + index * 2]
-            val along = numbers[FirstWave + index * 2 + 1]
-            val turned = Turn(wave.x * place.x + wave.y * place.y + wave.z)
-            val across = dot(wave.xy, dx)
-            val down = dot(wave.xy, dy)
-            val seen = exp(-4.93f * (across * across + down * down))
-            val rise = wave.xy * (wave.w * Const.TwoPi)
-            slope.up += rise * (turned.y * seen)
-            slope.sideways += float3(along.x * wave.x, along.x * wave.y, along.y * wave.y) * (Const.TwoPi * turned.x * seen)
-            slope.lost += 0.5f * dot(rise, rise) * (1f - seen * seen)
+        if (numbers[3].x == 0f) {
+            return slope
         }
 
+        val firstScale = numbers[FirstSquare].x
+        val secondScale = numbers[FirstSquare + SquareWords].x
+        val first = InSquare(0, place)
+        val second = InSquare(1, place)
+        val firstLevel = Level(dx * firstScale, dy * firstScale)
+        val secondLevel = Level(dx * secondScale, dy * secondScale)
+        val both = slopes0.SampleGrad(waveSampler, first, dx * firstScale, dy * firstScale) + slopes1.SampleGrad(waveSampler, second, dx * secondScale, dy * secondScale)
+        val across = moves0.SampleLevel(waveSampler, first, firstLevel).w + moves1.SampleLevel(waveSampler, second, secondLevel).w
+        slope.lost = Lost(0, firstLevel) + Lost(1, secondLevel)
+
+        // Waves shorter than any the host has are as steep as those, and so are the same once more, but
+        // smaller and a little turned. They are only seen: nothing floats on a hand's breadth.
+        val dxSmall = Turned(dx) * secondScale * Smaller
+        val dySmall = Turned(dy) * secondScale * Smaller
+        val small = slopes1.SampleGrad(waveSampler, Turned(place) * secondScale * Smaller, dxSmall, dySmall).xy
+        slope.lost += Lost(1, Level(dxSmall, dySmall))
+        slope.up = both.xy + float2(small.x * TurnCos + small.y * TurnSin, small.y * TurnCos - small.x * TurnSin)
+        slope.sideways = float3(both.z, across, both.w)
         return slope
     }
 
@@ -219,10 +254,11 @@ shader WaterSurface {
         val rest = Rest(at)
         val damping = Damping(rest.x - rest.y, at)
         val still = float3(numbers[0].x + at.x, rest.x + Lift(at).x, numbers[0].y + at.y)
-        currentClip = viewProjection * float4(still + Offset(at, false) * damping, 1f)
+        val apart = patch.z * (1f + moved)
+        currentClip = viewProjection * float4(still + Offset(at, apart, false) * damping, 1f)
         previousClip = currentClip
         if (WritesMotion) {
-            previousClip = previousViewProjection * float4(still + Offset(at, true) * damping, 1f)
+            previousClip = previousViewProjection * float4(still + Offset(at, apart, true) * damping, 1f)
         }
 
         return currentClip
@@ -280,7 +316,7 @@ shader WaterSurface {
         val damping = Smooth(0f, numbers[1].x, depth)
         val waves = Slope(at, dx, dy)
         val up = waves.up * damping
-        val sideways = float3(1f, 0f, 1f) - float3(waves.sideways.x, -waves.sideways.y, waves.sideways.z) * damping
+        val sideways = float3(1f, 0f, 1f) + float3(waves.sideways.x, -waves.sideways.y, waves.sideways.z) * damping
         // As `WaterWaves.normal(at:damped:)`, as a slope.
         val fold = sideways.x * sideways.z - sideways.y * sideways.y
         var slope = float2(up.x * sideways.z + up.y * sideways.y, up.y * sideways.x + up.x * sideways.y) / max(fold, 0.05f)

@@ -1,0 +1,181 @@
+module Water
+
+import Sable.Math
+
+// Has a square of waves by how long they are be a square of places: the inverse
+// Fourier transform along both axes, of numbers whose real and imaginary parts
+// are two fields. It has the same numbers on every system.
+//
+// Eight columns are done at a time, so that no number moves within a register: the
+// rows are combined with one another, then the square is turned over its diagonal
+// and that is done again. What comes out is over the diagonal from what went in.
+package struct WaveTransform {
+    let side: Int
+
+    // How many registers a row is.
+    let width: Int
+
+    // Those of all stages one after the other: three turns for each step of one.
+    let turns: (cos: F32, sin: F32)[]
+
+    package init(side: Int) {
+        precondition(side >= 8 && (side & (side - 1)) == 0, "\(side) is no power of 2 of at least 8")
+        self.side = side
+        width = side / 8
+        var turns: (cos: F32, sin: F32)[] = []
+        var left = side
+        while left >= 4 {
+            for step in 0..<left / 4 {
+                for power in 1...3 {
+                    let (sin, cos) = WaterMath.turn((step * power) as F64 / left as F64)
+                    turns.append((cos: cos as F32, sin: sin as F32))
+                }
+            }
+
+            left /= 4
+        }
+
+        self.turns = turns
+    }
+
+    // Of both parts, with as much room again to work in, that is left as it comes.
+    // `filled` is how many registers of a row at each end of it have anything but 0.
+    package fn apply(_ re: inout SIMD<F32, 8>[], _ im: inout SIMD<F32, 8>[], _ roomRe: inout SIMD<F32, 8>[], _ roomIm: inout SIMD<F32, 8>[], filled: Int? = none) {
+        let count = side * width
+        precondition(re.count == count && im.count == count && roomRe.count == count && roomIm.count == count, "a transform of another size")
+        let ends = (filled ?? width).min(other: width / 2).max(other: 1)
+        for pass in 0..<2 {
+            // By column they are all filled.
+            if pass == 0 && ends * 2 < width {
+                columns(&re, &im, &roomRe, &roomIm, 0, ends)
+                columns(&re, &im, &roomRe, &roomIm, width - ends, width)
+            } else {
+                columns(&re, &im, &roomRe, &roomIm, 0, width)
+            }
+
+            turnOver(&re)
+            turnOver(&im)
+        }
+    }
+
+    // Stockham's: each stage goes from one room to the other and leaves what it
+    // made in order, so that nothing is sorted at the end. Of some registers of each
+    // row, whose others are left alone.
+    fn columns(_ re: inout SIMD<F32, 8>[], _ im: inout SIMD<F32, 8>[], _ roomRe: inout SIMD<F32, 8>[], _ roomIm: inout SIMD<F32, 8>[], _ from: Int, _ to: Int) {
+        var (left, done, first, isAway) = (side, 1, 0, false)
+        while left >= 2 {
+            if isAway {
+                stage(roomRe, roomIm, &re, &im, left, done, first, from, to)
+            } else {
+                stage(re, im, &roomRe, &roomIm, left, done, first, from, to)
+            }
+
+            isAway = !isAway
+            first += left / 4 * 3
+            (left, done) = left == 2 ? (1, done * 2) : (left / 4, done * 4)
+        }
+
+        if isAway {
+            for row in 0..<side {
+                for index in row * width + from..<row * width + to {
+                    (re[index], im[index]) = (roomRe[index], roomIm[index])
+                }
+            }
+        }
+    }
+
+    // One stage of four rows at a time, or of two. `done` rows belong together by now.
+    @inline(always)
+    fn stage(
+        _ re: SIMD<F32, 8>[], _ im: SIMD<F32, 8>[], _ toRe: inout SIMD<F32, 8>[], _ toIm: inout SIMD<F32, 8>[], _ left: Int, _ done: Int, _ first: Int, _ from: Int, _ to: Int
+    ) {
+        if left == 2 {
+            let apart = done * width
+            for row in 0..<done {
+                for a in row * width + from..<row * width + to {
+                    (toRe[a], toRe[a + apart]) = (re[a] + re[a + apart], re[a] - re[a + apart])
+                    (toIm[a], toIm[a + apart]) = (im[a] + im[a + apart], im[a] - im[a + apart])
+                }
+            }
+
+            return
+        }
+
+        let quarter = left / 4
+        let (apart, next) = (quarter * done * width, done * width)
+        for step in 0..<quarter {
+            let (one, two, three) = (turns[first + step * 3], turns[first + step * 3 + 1], turns[first + step * 3 + 2])
+            for row in 0..<done {
+                let (source, target) = ((step * done + row) * width, (step * done * 4 + row) * width)
+                for column in from..<to {
+                    let a = source + column
+                    let (aRe, aIm) = (re[a], im[a])
+                    let (bRe, bIm) = (re[a + apart], im[a + apart])
+                    let (cRe, cIm) = (re[a + 2 * apart], im[a + 2 * apart])
+                    let (dRe, dIm) = (re[a + 3 * apart], im[a + 3 * apart])
+                    let (acRe, acIm, bdRe, bdIm) = (aRe + cRe, aIm + cIm, bRe + dRe, bIm + dIm)
+                    // What is left of b and d, a quarter of a turn on.
+                    let (lessRe, lessIm, onRe, onIm) = (aRe - cRe, aIm - cIm, dIm - bIm, bRe - dRe)
+                    let b = target + column
+                    toRe[b] = acRe + bdRe
+                    toIm[b] = acIm + bdIm
+                    let (pRe, pIm) = (lessRe + onRe, lessIm + onIm)
+                    toRe[b + next] = pRe * one.cos - pIm * one.sin
+                    toIm[b + next] = pRe * one.sin + pIm * one.cos
+                    let (qRe, qIm) = (acRe - bdRe, acIm - bdIm)
+                    toRe[b + 2 * next] = qRe * two.cos - qIm * two.sin
+                    toIm[b + 2 * next] = qRe * two.sin + qIm * two.cos
+                    let (rRe, rIm) = (lessRe - onRe, lessIm - onIm)
+                    toRe[b + 3 * next] = rRe * three.cos - rIm * three.sin
+                    toIm[b + 3 * next] = rRe * three.sin + rIm * three.cos
+                }
+            }
+        }
+    }
+
+    // Over its diagonal, eight by eight.
+    fn turnOver(_ square: inout SIMD<F32, 8>[]) {
+        for row in 0..<width {
+            for column in row..<width {
+                let one = turned(square, row * 8 * width + column)
+                let other = row == column ? one : turned(square, column * 8 * width + row)
+                for index in 0..<8 {
+                    square[(column * 8 + index) * width + row] = one[index]
+                    square[(row * 8 + index) * width + column] = other[index]
+                }
+            }
+        }
+    }
+
+    // The eight by eight that begin there, over their diagonal.
+    @inline(always)
+    fn turned(_ square: SIMD<F32, 8>[], _ first: Int) -> SIMD<F32, 8>[8] {
+        // Each time the one half is dealt between the other.
+        var rows: SIMD<F32, 8>[8] = [
+            square[first], square[first + width], square[first + 2 * width], square[first + 3 * width],
+            square[first + 4 * width], square[first + 5 * width], square[first + 6 * width], square[first + 7 * width],
+        ]
+        for _ in 0..<3 {
+            let (a, b, c, d) = (SIMD.zip(rows[0], rows[4]), SIMD.zip(rows[1], rows[5]), SIMD.zip(rows[2], rows[6]), SIMD.zip(rows[3], rows[7]))
+            rows = [a.low, a.high, b.low, b.high, c.low, c.high, d.low, d.high]
+        }
+
+        return rows
+    }
+
+    // The sine and cosine of some full turns, as `WaterMath.turn`, with as many terms
+    // as 32 bits show.
+    @inline(always)
+    static fn turn(_ turns: SIMD<F32, 8>) -> (sin: SIMD<F32, 8>, cos: SIMD<F32, 8>) {
+        let halves = turns * 2
+        let nearest = halves.rounded()
+        let x = (halves - nearest) * 3.1415927
+        let y = x * x
+        // One, or minus one for a half that is odd.
+        let half = nearest * 0.5
+        let sign = SIMD<F32, 8>(repeating: 1) - (half - half.floor()) * 4
+        let sin = x * (y * (y * (y * (y * (y * -2.5052108e-8 + 2.7557314e-6) + -0.0001984127) + 0.008333333) + -0.16666667) + 1)
+        let cos = y * (y * (y * (y * (y * -2.7557319e-7 + 2.4801587e-5) + -0.0013888889) + 0.041666668) + -0.5) + 1
+        return (sin * sign, cos * sign)
+    }
+}

@@ -20,15 +20,15 @@ import Water
 ///
 /// let device = NullDevice()
 /// let lake = try! DrawnWater(RenderResources(device, EffectSystem(EffectLoader(device))))
-/// lake.show(WaterZoneState(WaterZone()), [], at: 0)
+/// lake.show(WaterZoneState(WaterZone()), at: 0)
 /// assert(!lake.isReady)
 /// ```
 public final class DrawnWater {
     static const shader = "WaterSurface"
 
-    // As the shader has room for.
-    static const mostWaves = 32
+    // How many numbers the shader has of all waves, and for each square of them.
     static const headCount = 5
+    static const bandCount = 9
 
     // How many quads there are between two samples, along each axis.
     static const detail = 2
@@ -48,12 +48,18 @@ public final class DrawnWater {
     // What is to be drawn, and which of it was sent.
     var state: WaterZoneState? = none
     var waves: WaterWaves = .still
-    var before: WaterWaves = .still
     var moving: WaterRipples? = none
     var shallow: F32 = 2
     var time: F64? = none
     var sent: (field: WaterField, revision: Int)? = none
     var sentRipples: (ripples: WaterRipples, revision: Int)? = none
+
+    // The squares of the last two times, of which `front` is the later. There are none
+    // before there are waves.
+    var squares: WaveTextures[] = []
+    var front: Int = 0
+    var sentWaves: (sea: WaterSea, time: F64)? = none
+    let blank: WaveTexture
 
     // Counted from 1 in each frame.
     var number: Int = 0
@@ -72,30 +78,31 @@ public final class DrawnWater {
     public init(_ resources: RenderResources) throws(GraphicsError) {
         self.resources = resources
         let device = resources.device
-        numbers = try WaterWords(device, "Water.Numbers", bytes: (DrawnWater.headCount + DrawnWater.mostWaves * 2) * MemoryLayout<Vector4>.stride)
+        numbers = try WaterWords(device, "Water.Numbers", bytes: (DrawnWater.headCount + DrawnWater.bandCount * 2) * MemoryLayout<Vector4>.stride)
         field = try WaterWords(device, "Water.Field", bytes: MemoryLayout<Vector4>.stride)
         coverage = try WaterWords(device, "Water.Coverage", bytes: MemoryLayout<F32>.stride)
         ripples = try WaterWords(device, "Water.Ripples", bytes: MemoryLayout<F32>.stride)
+        blank = try WaveTexture(device, "Water.NoWaves", side: 1)
         material = Material(DrawnWater.shader)
         bind("numbers", numbers)
         bind("field", field)
         bind("coverage", coverage)
         bind("ripples", ripples)
+        let shader = DrawnWater.shader
+        material.resources.set(ParameterKey("\(shader).waveSampler"), try resources.samplers.getOrCreate(SamplerDescription(anisotropy: 16, name: "Water.Waves")))
+        bind(blank, blank)
     }
 
     /// Whether it was sent once. Before that it isn't drawn.
     public var isReady: Bool => sent != none
 
-    /// Has a zone be drawn with a sea on it, at a time in seconds. What moves in
-    /// between is known by the time that was shown before.
-    public fn show(_ state: WaterZoneState, _ sea: GerstnerWave[], at time: F64, shallow: F32 = 2, ripples: WaterRipples? = none) {
+    /// Has a zone be drawn with waves on it, at a time in seconds. What moves in
+    /// between is known by the waves that were drawn before.
+    public fn show(_ state: WaterZoneState, _ waves: WaterWaves = .still, at time: F64, shallow: F32 = 2, ripples: WaterRipples? = none) {
         self.state = state
         self.shallow = shallow
         moving = ripples
-        let drawn = sea.count > DrawnWater.mostWaves ? sea[0..<DrawnWater.mostWaves].toArray() : sea
-        let origin = state.field.window.origin
-        waves = WaterWaves(drawn, at: time, about: origin)
-        before = WaterWaves(drawn, at: self.time ?? time, about: origin)
+        self.waves = waves
         self.time = time
     }
 
@@ -170,7 +177,44 @@ public final class DrawnWater {
             uploads.add([0 as F32][0...].bytes, to: ripples)
         }
 
+        try sendWaves(&uploads)
         uploads.add(all(field.window)[0...].bytes, to: numbers)
+    }
+
+    // Those of this time in the place of those before the last.
+    fn sendWaves(_ uploads: inout WaterUploads) throws(GraphicsError) {
+        if waves.sea.isStill {
+            sentWaves = none
+            uploads.empty.append(blank)
+            bind(blank, blank)
+            return
+        }
+
+        if squares.isEmpty {
+            squares = [try WaveTextures(resources.device), try WaveTextures(resources.device)]
+        }
+
+        var last = front
+        if sentWaves == none || sentWaves!.sea !== waves.sea || sentWaves!.time != waves.time {
+            front = 1 - front
+            // Of another sea nothing came from there.
+            if sentWaves == none || sentWaves!.sea !== waves.sea {
+                last = front
+            }
+
+            for (index, square) in waves.squares.enumerated() {
+                uploads.add(square.moves, to: squares[front].moves[index])
+                uploads.add(square.slopes, to: squares[front].slopes[index])
+            }
+
+            sentWaves = (waves.sea, waves.time)
+        }
+
+        for index in 0..<2 {
+            bind("moves\(index)", squares[front].moves[index])
+            bind("before\(index)", squares[last].moves[index])
+            bind("slopes\(index)", squares[front].slopes[index])
+        }
     }
 
     // One that is as large as it has to be.
@@ -188,12 +232,22 @@ public final class DrawnWater {
         material.resources.set(ParameterKey("\(DrawnWater.shader).\(name)"), words.handle)
     }
 
+    fn bind(_ name: String, _ texture: WaveTexture) {
+        material.resources.set(ParameterKey("\(DrawnWater.shader).\(name)"), texture.view)
+    }
+
+    fn bind(_ first: WaveTexture, _ second: WaveTexture) {
+        for name in ["moves", "before", "slopes"] {
+            bind("\(name)0", first)
+            bind("\(name)1", second)
+        }
+    }
+
     // What the shader reads as `numbers`.
     fn all(_ window: WaterWindow) -> Vector4[] {
         let time = (self.time ?? 0).truncatingRemainder(dividingBy: DrawnWater.turn) as F32
-        let count = waves.blocks.count * 8
         var found: Vector4[] = []
-        found.reserveCapacity(DrawnWater.headCount + count * 2)
+        found.reserveCapacity(DrawnWater.headCount + DrawnWater.bandCount * waves.squares.count)
         found.append(Vector4(window.origin.x, window.origin.y, window.step, window.samples as F32))
         found.append(Vector4(shallow, horizon == none ? 0 : DrawnWater.edge.minimum(window.side * 0.25), 0, number as F32))
         if let moving {
@@ -202,12 +256,14 @@ public final class DrawnWater {
             found.append(.zero)
         }
 
-        found.append(Vector4(count as F32, look.foamDepth, look.foamCrest, 0))
+        found.append(Vector4(waves.squares.count as F32, look.foamDepth, look.foamCrest, 0))
         found.append(Vector4(look.chop, look.chopLength, look.roughness, time))
-        for (index, block) in waves.blocks.enumerated() {
-            for lane in 0..<8 {
-                found.append(Vector4(block.turnsX[lane], block.turnsZ[lane], block.phase[lane], block.amplitude[lane]))
-                found.append(Vector4(block.alongX[lane], block.alongZ[lane], before.blocks[index].phase[lane], 0))
+        for (square, band) in zip(waves.squares, waves.sea.bands) {
+            // How often it goes round until the window's corner, and what is left of that.
+            let (x, z) = (window.origin.x as F64 / square.side, window.origin.y as F64 / square.side)
+            found.append(Vector4((1 / square.side) as F32, (x - x.floor()) as F32, (z - z.floor()) as F32, (square.side / WaterSea.samples as F64) as F32))
+            for level in 0..<DrawnWater.bandCount - 1 {
+                found.append(Vector4(band.lost[level], band.lost[(level + 1).min(other: band.lost.count - 1)], 0, 0))
             }
         }
 
