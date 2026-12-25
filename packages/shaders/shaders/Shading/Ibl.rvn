@@ -23,19 +23,31 @@ import Shaders.Core
 // dim and too spread out. That is the case punctual lights exist for.
 
 struct Ibl {
-    /// Karis's analytic fit to the split-sum DFG term.
+    /// An analytic fit to the split-sum DFG term.
     ///
     /// Returns the scale and bias for `f0`: `f0 * dfg.x + dfg.y`. The fit rather than the usual
     /// 2D LUT because a texture fetch, a sampler and a host-side precompute pass are a lot of moving
-    /// parts to get a two-component function of two variables — and this agrees with the LUT to well
-    /// under a percent everywhere except grazing angles at mirror roughness.
+    /// parts to get a two-component function of two variables.
+    ///
+    /// Two rational functions, fitted to the integral of this library's own GGX and Smith terms: one
+    /// for the energy a surface of `f0 = 1` loses, one for the bias. For `NdotV` of 0.1 and more the
+    /// kept energy is within 0.03 of the integral and the bias within 0.015, and about 0.01 on
+    /// average. The well-known fit for mobiles is up to 0.3 off, as its energy does not depend on
+    /// the angle at all.
     static func EnvironmentDfg(NdotV: float, perceptualRoughness: float): float2 {
-        val c0 = float4(-1f, -0.0275f, -0.572f, 0.022f)
-        val c1 = float4(1f, 0.0425f, 1.04f, -0.04f)
-        val r = float4(perceptualRoughness, perceptualRoughness, perceptualRoughness, perceptualRoughness)
-        val v = r * c0 + c1
-        val a004 = min(v.x * v.x, exp2(-9.28f * saturate(NdotV))) * v.x + v.y
-        return float2(a004 * -1.04f + v.z, a004 * 1.04f + v.w)
+        val v = saturate(NdotV)
+        val r = saturate(perceptualRoughness)
+        val a = r * r
+
+        val lostRough = 37.22f + v * (391.4f - 870.3f * v) + a * (v * (3154f + 1993f * v) - 47.76f)
+        val lostOver = 0.01674f - v * (1.414f + 1.867f * v) + a * lostRough
+        val lostUnder = 1f + a * (456.9f + 4571f * v + 738.6f * a) + v * (751.4f * v - 19.51f)
+        val kept = 1f - saturate(lostOver / lostUnder)
+
+        val biasOver = 0.9776f + r * (0.211f * r - 0.5394f) + v * (0.1087f * r + 1.524f * v - 2.251f)
+        val biasUnder = 1f + r * (13.42f * r - 0.1985f) + v * (1.353f - 16.62f * r + 15.26f * v)
+        val bias = clamp(biasOver / biasUnder, 0f, kept)
+        return float2(kept - bias, bias)
     }
 
     /// The mip level a given roughness should sample the prefiltered environment at.
@@ -55,15 +67,13 @@ struct Ibl {
     ///
     /// ⚠ **The scale is `SpecularModels.MultiScatter` and not `f0 · dfg.x + dfg.y`, and the
     /// difference is a whole material class.** The split sum counts one bounce between microfacets,
-    /// and at high roughness most of the light takes more than one: with this file's own fit a
-    /// `f0 = 1` surface keeps 0.835 of the light at perceptual roughness 0.3 and 0.450 at 1, so a
-    /// rough metal was rendered at half the radiance it sends and darker the rougher it got, which is
-    /// backwards. `docs/plan/06` described that compensation as on by default and it was not on at
-    /// all — it was a function in the library with no caller anywhere.
+    /// and at high roughness most of the light takes more than one: a `f0 = 1` surface seen from the
+    /// front keeps 0.82 of the light at perceptual roughness 0.6 and 0.31 at 1, so a rough metal was
+    /// rendered at a third of the radiance it sends and darker the rougher it got, which is backwards.
     ///
-    /// It moves a dielectric by three to five per cent and a metal by up to a factor of two, which is
-    /// the signature to expect: the missing energy is `1 − Ess` weighted by the average Fresnel, and
-    /// a dielectric's average Fresnel is about a twentieth.
+    /// It moves a dielectric by a few per cent and a metal by up to a factor of three, which is the
+    /// signature to expect: the missing energy is `1 − Ess` weighted by the average Fresnel, and
+    /// a dielectric's average Fresnel is about a twelfth.
     static func Specular(prefiltered: float3, f0: float3, dfg: float2, specularOcclusion: float): float3 {
         return prefiltered * SpecularModels.MultiScatter(f0, dfg) * saturate(specularOcclusion)
     }
@@ -118,19 +128,18 @@ struct Ibl {
     /// The box is axis-aligned in the space the caller passes; a rotated probe transforms the position
     /// and direction into the box's space first.
     static func ParallaxCorrect(reflected: float3, position: float3, box: ProbeBox): float3 {
-        // Where the ray leaves on each axis is the wall it goes towards, so the sign has to stay. One that
-        // goes along an axis's walls meets neither: it is given the least it can go.
-        val along = float3(AwayFromZero(reflected.x), AwayFromZero(reflected.y), AwayFromZero(reflected.z))
-        val furthest = max((box.maximum - position) / along, (box.minimum - position) / along)
+        // The divisor keeps its sign, as that is what says which wall of each pair the ray meets.
+        val divisor = float3(AwayFromZero(reflected.x), AwayFromZero(reflected.y), AwayFromZero(reflected.z))
+        val toMax = (box.maximum - position) / divisor
+        val toMin = (box.minimum - position) / divisor
+
+        val furthest = max(toMax, toMin)
         val distance = Math.MinComponent(furthest)
         val intersection = position + reflected * distance
         return Math.SafeNormalize(intersection - box.center)
     }
 
-    static func AwayFromZero(value: float): float {
-        val least = value < 0f ? -Const.Epsilon : Const.Epsilon
-        return abs(value) < Const.Epsilon ? least : value
-    }
+    static func AwayFromZero(x: float): float => abs(x) < Const.Epsilon ? Math.SignedOne(x) * Const.Epsilon : x
 
     /// The same correction against a sphere of influence rather than a box.
     ///
@@ -157,8 +166,7 @@ struct Ibl {
 /// An order-2 spherical-harmonic projection: nine RGB coefficients.
 ///
 /// A struct rather than nine parameters so a probe's coefficients travel as one value — the host
-/// writes them as one block, and a signature taking nine `float3`s could not be written on one line
-/// anyway.
+/// writes them as one block, and nine `float3` parameters are nine chances to swap two of them.
 struct ShCoefficients {
     var l00: float3
     var l1m1: float3

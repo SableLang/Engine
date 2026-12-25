@@ -91,9 +91,15 @@ shader PunctualShadowAtlas : IPunctualShadowSource {
     /// and sizing that as a permutation would compile a variant per scene.
     [PerFrame] var tiles: Buffer<PunctualShadowTile>
 
-    [PerFrame] var constantBias: float = 0.0015f
+    /// How far a point is moved towards the lamp before it is looked up, in metres.
+    ///
+    /// ⚠ **A distance, and not a step of depth.** The depth of a perspective is about `near / z`, so a step
+    /// of it stands for `z * z / near` times as many metres: what is a millimetre at the lamp is a metre a
+    /// little farther on, and nothing near the ground casts a shadow.
+    [PerFrame] var constantBias: float = 0.008f
 
-    [PerFrame] var slopeBias: float = 0.004f
+    /// And how much farther per unit of the surface's slope against the light, in metres.
+    [PerFrame] var slopeBias: float = 0.01f
 
     /// How much of the light reaches the surface.
     func Visibility(light: PunctualLight, positionWS: float3, n: float3, NdotL: float): float {
@@ -106,29 +112,24 @@ shader PunctualShadowAtlas : IPunctualShadowSource {
             return 1f
         }
 
-        // Along the normal rather than into the depth, for the reason the sun's lookup does it: it
-        // moves the sample instead of the comparison, so a contact shadow stays attached.
-        val offset = Lighting.NormalOffset(positionWS, n, NdotL, atlasTexelSize.x * 64f)
-
-        // Everything but a spot sees all around, and has the six sides of a cube. The side is that of
-        // the point looked up, not of the surface: moved across a seam it is in the next one's
-        // picture, and in none of this one's.
-        var face = 0
-
-        if (light.kind != LightKind.Spot) {
-            face = Lighting.CubeFaceOf(offset - light.position)
-        }
-
-        val index = first + face
+        val near = first + FaceOf(light, positionWS)
 
         // The host wrote both the index and the buffer, so this can only be out of range if the two
         // came from different frames — which on a GPU reads whatever follows the buffer.
+        if (near >= tiles.Length) {
+            return 1f
+        }
+
+        // ⚠ The face of the point that is looked up, which at a border is not always that of the surface:
+        // outside of its face there is nothing to find, and the answer would be "lit".
+        val offset = Lifted(tiles[near], light, positionWS, n, NdotL)
+        val index = first + FaceOf(light, offset)
+
         if (index >= tiles.Length) {
             return 1f
         }
 
         val tile = tiles[index]
-
         val clip = tile.viewProjection * float4(offset, 1f)
 
         // Behind the light's near plane. A perspective divide by a negative `w` mirrors the point
@@ -168,17 +169,43 @@ shader PunctualShadowAtlas : IPunctualShadowSource {
         val margin = atlasTexelSize * 1.5f
         val tap = clamp(uv, low + margin, high - margin)
 
-        // Added, not subtracted: reverse-Z, so toward the light is numerically up — see
-        // `Lighting.ShadowTap` for the compare this sign agrees with.
+        return Lighting.ShadowPcf3x3(atlas, atlasSampler, tap, ndc.z, atlasTexelSize)
+    }
+
+    /// Which of a light's tiles has a point: one of six for one that shines all
+    /// ways, and its only one for a spot.
+    func FaceOf(light: PunctualLight, positionWS: float3): int {
+        return light.kind != LightKind.Spot ? Lighting.CubeFaceOf(positionWS - light.position) : 0
+    }
+
+    /// The point that is looked up for one of a surface: off it by what the filter reaches over, and
+    /// towards the lamp by the bias.
+    ///
+    /// The place is moved and not the depth it is compared with, for the reason the sun's lookup does it:
+    /// a contact shadow stays attached. How large a texel is there comes out of the tile's matrix. The
+    /// columns of that have the frustum's axes in them: `w` is the depth along `ahead`, and `x` the way
+    /// across, with the tile's own scale, and with some of `ahead` for its offset.
+    func Lifted(tile: PunctualShadowTile, light: PunctualLight, positionWS: float3, n: float3, NdotL: float): float3 {
+        val a = tile.viewProjection * float4(1f, 0f, 0f, 0f)
+        val b = tile.viewProjection * float4(0f, 1f, 0f, 0f)
+        val c = tile.viewProjection * float4(0f, 0f, 1f, 0f)
+        val ahead = Math.SafeNormalize(float3(a.w, b.w, c.w))
+        val leaning = float3(a.x, b.x, c.x)
+        val across = length(leaning - ahead * dot(leaning, ahead))
+
+        val depth = (tile.viewProjection * float4(positionWS, 1f)).w
+        val texel = 2f * atlasTexelSize.x * max(depth, 0f) / max(across, Const.Epsilon)
         val bias = Lighting.ShadowBias(NdotL, constantBias, slopeBias)
-        return Lighting.ShadowPcf3x3(atlas, atlasSampler, tap, ndc.z + bias, atlasTexelSize)
+        val towards = Math.SafeNormalize(light.position - positionWS)
+
+        return positionWS + n * Lighting.FilterOffset(dot(n, ahead), texel) + towards * bias
     }
 }
 
 /// A frame with no punctual shadow atlas in it, which is most of them.
 ///
-/// The same shape and the same argument as `NoDistanceField`: every compose slot a compilation
-/// declares has to be bound whether or not anything reaches it, so a pass that *can* shadow forces
+/// The same shape and the same argument as `NoDistanceField`: a compose slot without a
+/// default has to be bound whether or not anything reaches it, so a pass that *can* shadow forces
 /// every material compiled beside it to name something. This is that something — no atlas, no
 /// sampler, no buffer, no descriptors — and it answers the way an engine with no punctual shadows
 /// has always answered.

@@ -84,7 +84,8 @@ shader Ssao {
     /// Raised to this power, which is how artists dial occlusion strength.
     var intensity: float = 1f
 
-    /// Distance over which occlusion fades out, so distant geometry does not occlude.
+    /// How far occlusion reaches before it has faded out, as a factor of `radius`, so distant geometry does
+    /// not occlude.
     var falloff: float = 1f
 
     /// The elevation below which a horizon does not count, as a sine — the self-occlusion guard.
@@ -152,13 +153,22 @@ shader Ssao {
     [FragmentShader]
     [Semantic("SV_Target")]
     func Fragment(): float4 {
-        val centreDepth = depthBuffer.Sample(pointSampler, uv).r
-        val centre = Transform.UvDepthToView(inverseProjection, uv, centreDepth)
+        // A texel's depth belongs to its centre. The target may be smaller than the depth buffer.
+        val centreUv = Fullscreen.TexelCentre(uv, texelSize)
+        val centreDepth = depthBuffer.Sample(pointSampler, centreUv).r
+
+        // The sky has nothing to be occluded, and its neighbours read this texel through a filter. Its bent
+        // normal is towards the camera, for want of a surface.
+        if (centreDepth <= 0f) {
+            return BentNormal ? float4(Math.ToUnorm(float3(0f, 0f, 1f)), 1f) : float4(1f)
+        }
+
+        val centre = Transform.UvDepthToView(inverseProjection, centreUv, centreDepth)
 
         // Raw, not unorm: the G-buffer stores the world normal signed in Rgba16Float — see
         // ForwardPlus.targets — and remapping it bends a floor's up into a fixed world diagonal.
         // Rotated into view space, where `centre` and every marched sample live.
-        val world = Math.SafeNormalize(normalBuffer.Sample(pointSampler, uv).xyz)
+        val world = Math.SafeNormalize(normalBuffer.Sample(pointSampler, centreUv).xyz)
         val n = Math.SafeNormalize((view * float4(world, 0f)).xyz)
 
         // The radius in UV units shrinks with distance, so the world-space radius is constant — which
@@ -179,6 +189,7 @@ shader Ssao {
 
         var visibility = 0f
         var bent = float3(0f)
+        var total = 0f
         val directionCount = max(Directions, 1)
 
         for (d in 0 .. directionCount - 1) {
@@ -197,7 +208,8 @@ shader Ssao {
             // field of view the error is the difference between a slice plane that contains the
             // camera and one that does not.
             val lifted = float3(direction.x, -direction.y, 0f)
-            val slice = Math.SafeNormalize(lifted - toCamera * dot(lifted, toCamera))
+            val along = dot(lifted, toCamera)
+            val slice = Math.SafeNormalize(lifted - toCamera * along)
             val axis = Math.SafeNormalize(cross(slice, toCamera))
 
             // The normal projected into the slice, and how much of it landed there. That length is
@@ -207,6 +219,11 @@ shader Ssao {
             val projected = n - axis * dot(n, axis)
             val projectedLength = length(projected)
 
+            // The angle about the view vector that this slice stands for. The directions are even on the
+            // screen, and seen along a slanted view vector they crowd together towards its lean.
+            val share = 1f / max(1f - along * along, Const.Epsilon)
+            total += share
+
             if (projectedLength > Const.Epsilon) {
                 // `gamma`, signed toward `slice`: which way the surface leans within this plane.
                 val cosGamma = clamp(dot(projected, toCamera) / projectedLength, -1f, 1f)
@@ -215,8 +232,8 @@ shader Ssao {
                 // The horizons, as cosines from the view vector. Where nothing stops the search it is the
                 // surface's own plane: `gamma` and a right angle to either side.
                 val open = sin(gamma)
-                val forward = SearchHorizon(centre, toCamera, n, direction, screenRadius, -open)
-                val backward = SearchHorizon(centre, toCamera, n, -direction, screenRadius, open)
+                val forward = SearchHorizon(centreUv, centre, toCamera, n, direction, screenRadius, -open)
+                val backward = SearchHorizon(centreUv, centre, toCamera, n, -direction, screenRadius, open)
 
                 // Into signed angles: forward is the `+slice` side by construction.
                 var h2 = acos(forward)
@@ -229,21 +246,21 @@ shader Ssao {
                 h1 = gamma + max(h1 - gamma, -Const.Pi * 0.5f)
                 h2 = gamma + min(h2 - gamma, Const.Pi * 0.5f)
 
-                visibility += projectedLength * (Arc(h1, gamma) + Arc(h2, gamma))
+                visibility += share * projectedLength * (Arc(h1, gamma) + Arc(h2, gamma))
 
                 if (BentNormal) {
                     // The middle of what the slice can see, in the slice's own plane. View space,
                     // and weighted the same way the visibility is so the two agree about which
                     // slices mattered.
                     val middle = (h1 + h2) * 0.5f
-                    bent += projectedLength * (toCamera * cos(middle) + slice * sin(middle))
+                    bent += share * projectedLength * (toCamera * cos(middle) + slice * sin(middle))
                 }
             }
         }
 
         // The directions are slices of one hemisphere and each contributes both of its sides, so the
-        // divisor is the direction count and not twice it — `Arc` carries the halving.
-        var occlusion = saturate(visibility / float(directionCount))
+        // divisor is the sum of their shares and not twice it — `Arc` carries the halving.
+        var occlusion = saturate(visibility / total)
         occlusion = pow(occlusion, max(intensity, Const.Epsilon))
 
         if (BentNormal) {
@@ -271,6 +288,17 @@ shader Ssao {
         }
 
         return float4(occlusion, occlusion, occlusion, 1f)
+    }
+
+    /// The centre of the depth texel that a coordinate falls into.
+    func TexelCentre(at: float2): float2 => (floor(at / texelSize) + 0.5f) * texelSize
+
+    /// How far out a step of the search is, as a part of the radius.
+    ///
+    /// The last is half a step short of the radius: at the radius itself a sample has no weight left.
+    func StepAt(s: int, stepCount: int, first: float): float {
+        val last = (float(stepCount) - 0.5f) / float(stepCount)
+        return first + (last - first) * float(s - 1) / float(max(stepCount - 1, 1))
     }
 
     /// One side of a slice's visible arc, integrated against the cosine lobe.
@@ -305,6 +333,7 @@ shader Ssao {
     /// `toCamera` is passed rather than derived, because this is called twice per direction and a
     /// normalise per call is sixteen of them per pixel for one value that does not change.
     func SearchHorizon(
+        centreUv: float2,
         centre: float3,
         toCamera: float3,
         n: float3,
@@ -320,14 +349,16 @@ shader Ssao {
         // pixel has is the wall it touches. Up close the shell is dozens of texels wide, and the
         // hole reads as an unoccluded strip hugging every corner, exactly one shell thick. So the
         // first sample stands at one *depth texel* instead — the closest thing the buffer resolves
-        // — whenever the shell would be farther than that, and the rest spread evenly out to the
-        // radius. What the near sample costs is precision noise, which is `bias`'s job above.
+        // — whenever the shell would be farther than that, and the rest spread evenly out from
+        // there. What the near sample costs is precision noise, which is `bias`'s job above.
         val stride = direction * screenRadius / texelSize
-        val first = min(1f / float(stepCount), 1f / max(length(stride), 1f))
+        val first = min(0.5f / float(stepCount), 1f / max(length(stride), 1f))
 
         for (s in 1 .. stepCount) {
-            val t = first + (1f - first) * float(s - 1) / float(max(stepCount - 1, 1))
-            val sampleUv = uv + direction * screenRadius * t
+            val t = StepAt(s, stepCount, first)
+            // At the centre of the texel whose depth it is. Beside it, the depth and the coordinate are of two
+            // points, and on a slanted surface the position made of both stands off the surface.
+            val sampleUv = TexelCentre(centreUv + direction * screenRadius * t)
 
             if (!Fullscreen.InBounds(sampleUv)) {
                 break

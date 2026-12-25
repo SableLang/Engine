@@ -14,7 +14,7 @@ import Shaders.Shading
 // light arrives, an occlusion plane knows how much of it survives, and neither can reach a term that
 // was summed into one number a pass ago. This is where that term is finally applied:
 //
-//     combined = direct × sunVisibility + albedo × irradiance × occlusion, reflections blended over
+//     combined = direct × sunVisibility + albedo × irradiance × occlusion, plus the reflections
 //
 // where `irradiance` is a screen plane if the frame has one and the scene's own sky if it does not —
 // see the ⚠ two paragraphs down, which is the difference between a split frame and a dark one.
@@ -65,8 +65,8 @@ import Shaders.Shading
 // So the weight is the surface's own specular reflectance, computed here from the planes this pass
 // already reads: `Ibl.EnvironmentDfg` against the normals plane's roughness and the view angle,
 // times a dielectric `f0`. That is the same split-sum term `Ibl.Specular` applies to a prefiltered
-// cube, which is what makes the lerp read as *replacing* the pass's own IBL specular with the
-// traced answer rather than as painting over the frame — and what keeps a rough dielectric at the
+// cube, which is what lets the traced answer stand in for the pass's own IBL specular, which the
+// split pass then leaves out, rather than paint over the frame — and what keeps a rough dielectric at the
 // four per cent it physically reflects.
 //
 // ⚠ **The weighting belongs to the consumer, which is why it is here and not in the trace's alpha.**
@@ -84,13 +84,11 @@ import Shaders.Shading
 // **What that plane had to be, audited rather than assumed.** The obvious reading is "one
 // metalness channel", and it is wrong twice over:
 //
-//   - **`MaterialData` has no metalness and cannot be asked for one.** It keeps `diffuseColor` and
-//     `f0`, which is what a BRDF wants, and the pair is *underdetermined*: `diffuse = base(1 - m)`
-//     and `f0 = lerp(0.04, base, m)` are two equations in three unknowns. `GBuffer.Metalness`
-//     claims to invert them and is exact only at the ends — a base of 0.8 at `m = 0.5` gives
-//     `(0.42 - 0.04) / (0.40 - 0.04) = 1.06`, saturating to 1, a half-metal encoded as a mirror.
-//     And a metalness channel does not help even where it is right, because the albedo plane holds
-//     `base(1 - m)`, which is *black* at `m = 1`: there is no base colour left to rebuild `f0` from.
+//   - **`MaterialData` has no metalness.** It keeps `diffuseColor` and `f0`, which is what a BRDF
+//     wants. For a metal-roughness surface `GBuffer.Metalness` recovers it, but not for a
+//     specular-glossiness one, whose `f0` is its own. And a metalness channel does not help here even
+//     where it is right, because the albedo plane holds `base(1 - m)`, which is *black* at `m = 1`:
+//     there is no base colour left to rebuild `f0` from.
 //   - So the plane has to carry **`f0` itself, three channels**. That is what settled the choice
 //     between a fourth target and repacking `SceneNormals` octahedrally: octahedral folds `xyz`
 //     into `xy` and frees **one** channel, not the three this needs. It also cannot be done at all
@@ -131,7 +129,8 @@ import Shaders.Shading
 // and they do not disagree. Too dim remains the safe direction to be wrong in.
 
 shader AmbientCombine {
-    /// The split pass's first target: direct light, emissive and specular ambient; alpha carried.
+    /// The split pass's first target: direct light and emissive, and specular ambient too unless
+    /// `useReflections` is on; alpha carried.
     var direct: Texture2D
 
     /// Its second: diffuse albedo in `rgb`, the material's own occlusion in `a` — 1 where it has none.
@@ -344,6 +343,9 @@ shader AmbientCombine {
         val n = Math.SafeNormalize(surface.xyz)
 
         val material = albedo.Sample(pointSampler, uv)
+
+        // ⚠ Each plane that may be missing is read only where it is there. Its stand-in may hold an infinity,
+        // as the direct light does, and that times a switch of nought is no number.
         var field = float2(1f, 1f)
         var contactPlane = float4(1f, 1f, 1f, 1f)
 
@@ -353,11 +355,21 @@ shader AmbientCombine {
             val deviceDepth = depthBuffer.Sample(pointSampler, uv).r
             val world = Transform.UvDepthToWorld(inverseViewProjection, uv, deviceDepth)
 
-            field = Upsample(occlusion, occlusionTexel, world, n).rg
-            contactPlane = Upsample(contactOcclusion, contactTexel, world, n)
+            if (useOcclusion > 0f) {
+                field = Upsample(occlusion, occlusionTexel, world, n).rg
+            }
+
+            if (useContactOcclusion > 0f || useBentNormal > 0f) {
+                contactPlane = Upsample(contactOcclusion, contactTexel, world, n)
+            }
         } else {
-            field = occlusion.Sample(linearSampler, uv).rg
-            contactPlane = contactOcclusion.Sample(linearSampler, uv)
+            if (useOcclusion > 0f) {
+                field = occlusion.SampleLevel(linearSampler, uv, 0f).rg
+            }
+
+            if (useContactOcclusion > 0f || useBentNormal > 0f) {
+                contactPlane = contactOcclusion.SampleLevel(linearSampler, uv, 0f)
+            }
         }
 
         // Which channel the contact term is in, which the layout decides — `r` for a plain occlusion
@@ -405,8 +417,12 @@ shader AmbientCombine {
         // did — so adding this to it would count the sky twice. It is a fallback, not a term.
         // By how much of an answer it is: a field covers part of the world, and what is outside of it
         // is lit by the sky and not dark.
-        val gathered = irradiance.Sample(linearSampler, uv)
-        val incoming = lerp(sky, gathered.rgb, saturate(gathered.a) * useIrradiance)
+        var incoming = sky
+
+        if (useIrradiance > 0f) {
+            val gathered = irradiance.SampleLevel(linearSampler, uv, 0f)
+            incoming = lerp(sky, gathered.rgb, saturate(gathered.a) * useIrradiance)
+        }
 
         // The material's own occlusion rides in the albedo plane's alpha, so it multiplies here
         // exactly as `Ibl.Diffuse` multiplied it before the split — and the two screen terms
@@ -428,13 +444,26 @@ shader AmbientCombine {
         // arithmetic is a sum. A miss — alpha zero — is then genuinely nothing, which is honest:
         // `ReflectionTrace` writes 1 at every pixel that has a surface, so the only misses are the
         // pixels this function already returned early for.
-        val mirror = reflections.Sample(linearSampler, uv)
-        val f0 = lerp(float3(0.04f, 0.04f, 0.04f), specular.Sample(pointSampler, uv).rgb, useSpecular)
-        val reflectance = Reflectance(f0, n, surface.a)
+        if (useReflections > 0f) {
+            val mirror = reflections.SampleLevel(linearSampler, uv, 0f)
+            var f0 = float3(0.04f, 0.04f, 0.04f)
 
-        color += mirror.rgb * reflectance * saturate(mirror.a) * useReflections
+            if (useSpecular > 0f) {
+                f0 = lerp(f0, specular.SampleLevel(pointSampler, uv, 0f).rgb, useSpecular)
+            }
+
+            color += Mirrored(mirror, Reflectance(f0, n, surface.a), material.a) * useReflections
+        }
 
         return float4(color, lit.a)
+    }
+
+    /// What the reflections plane adds, in the form of the `Ibl.Specular` it stands in for.
+    ///
+    /// The material's own occlusion included: a ray finds what is in the scene, and a crease that is only
+    /// in an occlusion map is not.
+    func Mirrored(mirror: float4, reflectance: float3, materialOcclusion: float): float3 {
+        return mirror.rgb * reflectance * saturate(mirror.a) * materialOcclusion
     }
 
     /// How much of the traced radiance this surface sends to the eye — the weight the reflections
@@ -488,9 +517,9 @@ shader AmbientCombine {
     /// two of the four and reading a third would upsample the direction's x and point-sample the
     /// occlusion, which is a plane test applied to whichever channels the reader happened to name.
     ///
-    /// Each texel's surface is re-read rather than carried: the AO pass point-sampled the
-    /// full-resolution depth at its own texel centre, so point-sampling the same buffer at the same
-    /// centre recovers exactly the depth its answer stands on. A texel across a depth edge fails
+    /// Each texel's surface is re-read rather than carried: the AO passes take the full-resolution depth
+    /// of `Fullscreen.TexelCentre` at their own texel centre, so asking the same of the same buffer
+    /// recovers exactly the depth their answer stands on. A texel across a depth edge fails
     /// the plane test and drops out, the weights renormalise over what is left, and a pixel every
     /// texel rejects takes the plain linear blend — a smeared answer over a hole, the fallback the
     /// probe upsample also takes. A full-resolution plane degenerates to its own texel at weight
@@ -499,6 +528,8 @@ shader AmbientCombine {
         val continuous = uv / texel - 0.5f
         val anchor = floor(continuous)
         val fraction = continuous - anchor
+        val size = depthBuffer.GetDimensions(0)
+        val depthTexel = 1f / float2(float(size.x), float(size.y))
 
         var kept = float4(0f, 0f, 0f, 0f)
         var keptWeight = 0f
@@ -512,12 +543,13 @@ shader AmbientCombine {
                 val tapUv = (anchor + float2(ox, oy) + 0.5f) * texel
 
                 if (Fullscreen.InBounds(tapUv)) {
-                    val tapDepth = depthBuffer.Sample(pointSampler, tapUv).r
+                    val depthUv = Fullscreen.TexelCentre(tapUv, depthTexel)
+                    val tapDepth = depthBuffer.Sample(pointSampler, depthUv).r
 
                     // ZERO is the sky, because depth is reversed — a texel that took no march has
                     // no surface to agree with.
                     if (tapDepth > 0f) {
-                        val theirs = Transform.UvDepthToWorld(inverseViewProjection, tapUv, tapDepth)
+                        val theirs = Transform.UvDepthToWorld(inverseViewProjection, depthUv, tapDepth)
 
                         if (abs(dot(world - theirs, n)) <= planeTolerance) {
                             kept += plane.Sample(pointSampler, tapUv) * coverage

@@ -12,7 +12,7 @@ import Renderer.Screen
 // The pass that turns scene-referred HDR radiance into display-referred colour, and the order of
 // operations in it is not arbitrary:
 //
-//   exposure → white balance → grade → tonemap → LUT → transfer function
+//   exposure → white balance → grade → tonemap → LUT (encoded and back) → transfer function
 //
 // Exposure first because everything downstream is authored against a nominal mid-grey, so 0.18 means
 // middle grey from here on and every constant below can say so.
@@ -24,7 +24,7 @@ import Renderer.Screen
 // What survives from the old order is the argument for the *table*: a LUT is authored against
 // display-referred values and stays where it was, as a final trim. See docs/plan/30.
 //
-// The transfer function is dead last, because every step before it is linear-light.
+// The transfer function is dead last, because every step before it takes linear light and gives it back.
 
 shader Tonemap {
     /// 0 Reinhard, 1 ACES, 2 AgX, 3 filmic (Hable), 4 none (clamp only).
@@ -102,13 +102,14 @@ shader Tonemap {
     var shadowTint: float3 = float3(1f, 1f, 1f)
     var highlightTint: float3 = float3(1f, 1f, 1f)
 
-    /// Where split toning crosses over, -1 towards shadows and 1 towards highlights.
+    /// Where the split's middle is: 0 at middle grey, 1 two stops below it, for more of the highlights'
+    /// tint, and -1 two stops above.
     var splitBalance: float = 0f
 
     /// Whether the four-range CDL grade runs. Off, none of its constants are read.
     [Permutation] val UseColorGrading: bool = false
 
-    /// Saturation, contrast, gamma, gain and offset — Unreal's decomposition, per tonal range.
+    /// Saturation, contrast, gamma, gain and offset, per tonal range.
     ///
     /// The American Society of Cinematographers' colour decision list, which is what a grading suite
     /// exports and therefore what a grade written anywhere else can be carried in as. Global applies
@@ -171,7 +172,7 @@ shader Tonemap {
     [FragmentShader]
     [Semantic("SV_Target")]
     func Fragment(): float4 {
-        val scale = exposureSource.Exposure(exposure) * exp2(exposureCompensation)
+        val scale = Fullscreen.Exposed(exposureSource.Exposure(exposure), exposureCompensation)
 
         // Before the exposure, because the glow is in the scene's units: it was made from this texture.
         val spill = glow.Glow(uv) * bloomIntensity * bloomTint * (1f + glow.Dirt(uv) * bloomDirtIntensity)
@@ -232,7 +233,8 @@ shader Tonemap {
         val a = filmicShoulderStrength
         val b = filmicLinearStrength
         val c = filmicLinearAngle
-        val d = filmicToeStrength
+        // Above nought, as `f` is: black would be 0 / 0 without a toe.
+        val d = max(filmicToeStrength, 0.0001f)
         val e = filmicToeNumerator
         val f = max(filmicToeDenominator, 0.0001f)
 
@@ -253,26 +255,23 @@ shader Tonemap {
             result = RotateHue(result, hueShift)
         }
 
-        // Contrast about middle grey, in log space. Exponent form rather than `pow`, because the
-        // input is unbounded and `log2` of it is not.
-        val grey = 0.18f
-        val logGrey = log2(grey)
-        result = exp2((log2(max(result, float3(0.0001f))) - logGrey) * contrast + logGrey)
+        // Contrast about middle grey.
+        result = Contrasted(result, contrast)
 
         val luma = ColorSpaces.Luminance(result)
         result = max(lerp(float3(luma), result, max(saturation, 0f)), float3(0f))
 
-        // Split toning: shadows and highlights tinted separately, blended by luminance. The
-        // smoothstep rather than a linear blend keeps mid-tones neutral, which is the whole point,
-        // and `splitBalance` moves where the crossover sits.
-        //
-        // Saturated, because the blend needs a 0..1 position and scene light has no upper bound —
-        // everything above nominal white is a highlight and there is nothing more to say about it.
-        val position = saturate(luma)
-        val pivot = saturate(0.5f - splitBalance * 0.5f)
-        val split = smoothstep(max(pivot - 0.3f, 0f), min(pivot + 0.3f, 1f), position)
+        return result * Split(ColorSpaces.Luminance(result))
+    }
 
-        return result * lerp(shadowTint, highlightTint, split)
+    /// The tint of a luminance: the shadows' below middle grey and the highlights' above it.
+    ///
+    /// Each fades to none towards the middle, over three stops, so mid-tones stay neutral, which is the
+    /// whole point. In stops, as this is scene light: middle grey is at 0.18, and there is no upper end.
+    func Split(luma: float): float3 {
+        val stops = log2(max(luma, 0.0000001f) / 0.18f) + splitBalance * 2f
+        val shadows = lerp(float3(1f), shadowTint, smoothstep(0f, 3f, -stops))
+        return shadows * lerp(float3(1f), highlightTint, smoothstep(0f, 3f, stops))
     }
 
     /// The four-range CDL grade, weighted by luminance.
@@ -311,11 +310,17 @@ shader Tonemap {
         return graded
     }
 
+    /// A colour moved away from middle grey, or towards it, in stops: 0.18 stays, and so does black.
+    func Contrasted(color: float3, amount: float): float3 {
+        return pow(max(color, float3(0f)) / 0.18f, float3(max(amount, 0.0001f))) * 0.18f
+    }
+
     /// One range's five operations, in the order the decision list defines them.
     ///
-    /// ⚠ Saturation, then contrast, then the slope-offset-power triple — and that order is the
-    /// standard rather than a preference. Two suites applying the same numbers in different orders
-    /// produce different pictures, which is the whole thing an interchange format exists to prevent.
+    /// ⚠ Slope (`gain`), offset, power (`gamma`), and saturation last — and that order is the standard
+    /// rather than a preference. Two suites applying the same numbers in different orders produce
+    /// different pictures, which is the whole thing an interchange format exists to prevent. Contrast is
+    /// not in the list, and comes before all of it: at 1, a list from elsewhere is as it was written.
     func ApplyRange(
         color: float3,
         saturationAmount: float,
@@ -324,20 +329,20 @@ shader Tonemap {
         gain: float3,
         offset: float3
     ): float3 {
-        val luma = ColorSpaces.Luminance(color)
-        var result = max(lerp(float3(luma), color, max(saturationAmount, 0f)), float3(0f))
-
-        val logGrey = log2(0.18f)
-        result = exp2((log2(max(result, float3(0.0001f))) - logGrey) * contrastAmount + logGrey)
+        var result = Contrasted(color, contrastAmount)
 
         result = pow(max(result * gain + offset, float3(0f)), max(gamma, float3(0.0001f)))
-        return result
+
+        val luma = ColorSpaces.Luminance(result)
+        return max(lerp(float3(luma), result, max(saturationAmount, 0f)), float3(0f))
     }
 
     /// A hue rotation, as a matrix through YIQ.
     ///
-    /// Luminance is preserved exactly because Y is untouched, which is the property that makes this
-    /// safe to do before the tonemap: a hue shift that changed brightness would change the exposure.
+    /// Luminance is preserved, which is the property that makes this safe to do before the tonemap: a hue
+    /// shift that changed brightness would change the exposure. The Y of YIQ is not this library's
+    /// luminance, and a saturated colour is turned out of the gamut. So what is negative is cut off first,
+    /// and the rest scaled back to the luminance there was.
     func RotateHue(color: float3, radians: float): float3 {
         val c = cos(radians)
         val s = sin(radians)
@@ -349,10 +354,15 @@ shader Tonemap {
         val ri = i * c - q * s
         val rq = i * s + q * c
 
-        return float3(
-            y + 0.9563f * ri + 0.6210f * rq,
-            y - 0.2721f * ri - 0.6474f * rq,
-            y - 1.1070f * ri + 1.7046f * rq
+        val turned = max(
+            float3(
+                y + 0.9563f * ri + 0.6210f * rq,
+                y - 0.2721f * ri - 0.6474f * rq,
+                y - 1.1070f * ri + 1.7046f * rq
+            ),
+            float3(0f)
         )
+
+        return turned * (max(ColorSpaces.Luminance(color), 0f) / max(ColorSpaces.Luminance(turned), 0.0000000001f))
     }
 }

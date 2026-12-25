@@ -53,8 +53,8 @@ shader Vignette {
     /// `ditherLevels` divides the value this shader *outputs*, which is one stored code only where
     /// there is no curve between the two. Against an `Rgba8UNormSrgb` attachment the hardware
     /// encodes on the way out, so a stored code is a linear step whose size changes across the
-    /// range — about `0.00016` at `L = 0.01` and about `0.0075` at `L = 0.9`, a factor of
-    /// forty-five. A fixed `1/255` is therefore far too much noise in the shadows, which is exactly
+    /// range — about `0.0006` at `L = 0.01` and about `0.0084` at `L = 0.9`, a factor of
+    /// fourteen. A fixed `1/255` is therefore far too much noise in the shadows, which is exactly
     /// where banding is most visible, and too little in the highlights. See `DitherStep`, which
     /// divides by the curve's local slope instead.
     [Permutation] val SrgbTarget: bool = false
@@ -69,7 +69,8 @@ shader Vignette {
     /// 0 is no darkening, 1 is fully dark in the corners.
     var vignetteIntensity: float = 0.4f
 
-    /// How much of the way to the corners is left as it is.
+    /// How gradual the falloff is: the part of the way from the centre to a corner that it takes. At 0 only
+    /// the corners themselves are dark, and at 1 it begins at the centre.
     var vignetteSmoothness: float = 0.5f
 
     /// What colour the corners go towards. Black is the ordinary answer.
@@ -84,7 +85,7 @@ shader Vignette {
     /// The aspect ratio the vignette is stretched by when `vignetteRoundness` is zero.
     var aspectRatio: float = 1.7777778f
 
-    /// How far the image is pushed out (positive) or pulled in (negative) at the edges.
+    /// How far the image is pulled in (positive) or pushed out (negative) at the edges.
     var distortionIntensity: float = 0f
 
     /// Per-axis multipliers, so distortion can be disabled on one axis by setting it to zero.
@@ -96,7 +97,8 @@ shader Vignette {
     /// A zoom applied after the warp, to hide the border a positive distortion pulls in from.
     var distortionZoom: float = 1f
 
-    /// Aberration offset at the screen edge, in UV units.
+    /// Aberration strength. The offset grows with the cube of the distance from the centre: in UV
+    /// units it is an eighth of this at the middle of an edge and about a third of it in a corner.
     var aberrationStrength: float = 0.003f
 
     var grainIntensity: float = 0.04f
@@ -138,8 +140,8 @@ shader Vignette {
     [FragmentShader]
     [Semantic("SV_Target")]
     func Fragment(): float4 {
-        // ⚠ `sampleUv` and not `uv` from here on. Everything that reads the source has to read the
-        // distorted coordinate or the warp only moves some of the image.
+        // ⚠ Everything that reads the source has to read `sampleUv`, or the warp only moves some of the
+        // image. What is laid over the picture has `uv`, and stays where it is.
         var sampleUv = uv
 
         if (UseLensDistortion) {
@@ -150,7 +152,7 @@ shader Vignette {
         var color = UseChromaticAberration ? Aberrated(sampleUv, centred) : source.Sample(linearSampler, sampleUv).rgb
 
         if (UseVignette) {
-            color = lerp(vignetteColor, color, VignetteAmount(sampleUv))
+            color = lerp(vignetteColor, color, VignetteAmount(uv))
         }
 
         if (UseGrain) {
@@ -184,7 +186,8 @@ shader Vignette {
         return float3(r, g, b)
     }
 
-    /// How much of the image survives at this point: 1 in the clear centre, 0 in a dark corner.
+    /// How much of the image survives at this point: 1 in the clear centre, and
+    /// `1 - vignetteIntensity` in a corner.
     ///
     /// Measured from `vignetteCenter` rather than from the middle of the screen, and stretched by the
     /// aspect ratio unless `vignetteRoundness` says otherwise — a circular vignette on a 16:9 screen
@@ -205,14 +208,15 @@ shader Vignette {
         val corner = 0.5f * sqrt(stretch * stretch + 1f)
         val distance = length(offset) / max(corner, Const.Epsilon)
 
-        val clear = saturate(vignetteSmoothness) * 0.95f
-        return 1f - saturate(vignetteIntensity) * smoothstep(clear, 1f, distance)
+        // Short of 1, where the ramp would have no width and `smoothstep` no answer.
+        val start = min(1f - saturate(vignetteSmoothness), 0.99f)
+        return 1f - saturate(vignetteIntensity) * smoothstep(start, 1f, distance)
     }
 
     /// Brown's radial distortion, which is one term and the shape every lens has.
     ///
     /// ⚠ It returns where to *sample from*, so a positive intensity — barrel — reads the image from
-    /// nearer the centre and pushes the picture outward. Getting that backwards gives a warp that
+    /// further out and pulls the picture in. Getting that backwards gives a warp that
     /// looks plausible and is the wrong sign, which nothing downstream can tell you.
     ///
     /// `distortionZoom` exists because a barrel warp pulls the frame in from outside the source, where
@@ -282,7 +286,7 @@ shader Vignette {
     /// `ditherLevels` counts the steps the *stored* value has; on a linear target one of those is
     /// `1/levels` of what this shader writes, which is what the arithmetic assumed. On an sRGB
     /// target it is not: the encode is steep near black and shallow near white, so one code is a
-    /// linear step of about `0.00016` at `L = 0.01` and about `0.0075` at `L = 0.9`.
+    /// linear step of about `0.0006` at `L = 0.01` and about `0.0084` at `L = 0.9`.
     ///
     /// The correction is one division by `dE/dL`. For the curve's upper segment
     /// `E = 1.055·L^(1/2.4) − 0.055`, so `dE/dL = (1.055/2.4)·L^(1/2.4 − 1)` and the step is
@@ -296,19 +300,16 @@ shader Vignette {
     /// the wrong size on any pixel that is not grey, which is the same reason the noise itself is
     /// three hashes and not one.
     func DitherStep(value: float): float {
-        val code = ditherIntensity / max(ditherLevels, Const.Epsilon)
+        return ditherIntensity / max(ditherLevels, Const.Epsilon) * StoredStep(value)
+    }
 
-        if (SrgbTarget) {
-            val linear = max(value, 0f)
-
-            if (linear <= 0.0031308f) {
-                return code / 12.92f
-            }
-
-            return code * 2.4f * pow(linear, 1f - 1f / 2.4f) / 1.055f
+    /// How much of this shader's value a small step of the stored one is, at a value: `dL/dE`.
+    func StoredStep(value: float): float {
+        if (!SrgbTarget) {
+            return 1f
         }
 
-        return code
+        return value <= 0.0031308f ? 1f / 12.92f : 2.4f * pow(value, 1f - 1f / 2.4f) / 1.055f
     }
 
     /// Adds grain, optionally weighted so shadows are grainier than highlights.
@@ -325,6 +326,12 @@ shader Vignette {
             weight = weight * (1f - Fullscreen.Luminance(color) * 0.7f)
         }
 
-        return max(color + float3(noise * weight), float3(0f))
+        return color + noise * float3(GrainStep(color.x, weight), GrainStep(color.y, weight), GrainStep(color.z, weight))
     }
+
+    /// How far a grain of `weight`, which is of the stored value, moves this shader's.
+    ///
+    /// ⚠ No farther than the value itself. Below nought there is nothing, so a larger grain would lose its
+    /// dark half and leave the light one, and black would be grey on average.
+    func GrainStep(value: float, weight: float): float => min(weight * StoredStep(value), max(value, 0f))
 }

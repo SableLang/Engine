@@ -20,8 +20,8 @@ import GpuCulling
 // in practice, and that is the assumption — not a claim that the worst case does not exist.
 //
 // **One pass, two outputs, no second dispatch to compact.** A tile appends itself to its material's
-// list with one atomic on that material's counter, and the counters *are* the indirect dispatch
-// arguments — element zero of each material's argument triple is its tile count, so a
+// list with one atomic on that material's counter, which stands behind the indirect dispatch
+// arguments. The lane that opens a new column or row of workgroups raises those, so a
 // `DispatchIndirect` reads what this pass wrote with nothing in between.
 
 /// The tiling's shape, and the arithmetic both the binner and the resolve address tiles with.
@@ -39,7 +39,7 @@ struct VisibilityTile {
 
     /// How many tiles one material's list can hold.
     ///
-    /// A whole 1440p screen is 43 200 tiles, so this holds a material covering about a quarter of it.
+    /// A whole 1440p screen is 57 600 tiles, so this holds a material covering about a fifth of it.
     /// **The starting size and not the limit**: the shader reads `tileCapacity`, which the host raises
     /// after a frame that overflowed — see `GpuVisibilityTiles.TileCapacity`. Within a frame the
     /// overflow still drops the tile rather than growing the list, because a list is a device buffer and
@@ -52,8 +52,19 @@ struct VisibilityTile {
     /// resolved, which the host reports rather than draws wrong.
     const val MaxMaterials = 64
 
-    /// The three words a `DispatchIndirect` reads: workgroups in x, y and z.
-    const val ArgumentWords = 3
+    /// What a material has in `arguments`: the three words a `DispatchIndirect` reads, workgroups in x, y
+    /// and z, and how many tiles there are, those that found no room with them.
+    ///
+    /// The host writes 0, 0, 1 and 0 before the pass.
+    const val ArgumentWords = 4
+
+    /// Where the count is among them.
+    const val ArgumentCount = 3
+
+    /// How many workgroups of a list go into one row of the dispatch.
+    ///
+    /// ⚠ No device has to take more than 65535 along an axis, and a screen of 3840 by 2160 has 129600 tiles.
+    const val Row = 32768
 
     /// How many tiles cover a screen of this many pixels.
     static func CountFor(size: int2): int2 => int2((size.x + Size - 1) / Size, (size.y + Size - 1) / Size)
@@ -94,11 +105,7 @@ shader VisibilityTiles {
     /// Each material's tile list, `tileCapacity` words apart.
     var tiles: RWBuffer<uint>
 
-    /// Each material's dispatch arguments, three words apart. Element zero of each is its tile count.
-    ///
-    /// **The counter and the argument are one word**, which is what removes the compaction pass: the
-    /// atomic that appends a tile is the same write that tells `DispatchIndirect` how many workgroups
-    /// to launch. The other two words are ones, written by the host once.
+    /// Each material's dispatch arguments and its tile count, `VisibilityTile.ArgumentWords` apart.
     var arguments: RWBuffer<uint>
 
     /// How many tiles cover the screen, in x and y.
@@ -115,6 +122,9 @@ shader VisibilityTiles {
     /// constant makes the overflow permanent, which is a hole in the picture that reports itself and
     /// then happens again.
     var tileCapacity: uint
+
+    /// Where this frame's instance records start, in records — see `ClusterRaster.instanceBase`.
+    var instanceBase: uint
 
     /// Which materials this tile holds, one bit each.
     ///
@@ -186,7 +196,7 @@ shader VisibilityTiles {
         }
 
         val packed = visible[int(entry)]
-        val instance = instances[int(Cull.VisibleInstance(packed))]
+        val instance = instances[int(instanceBase + Cull.VisibleInstance(packed))]
 
         return clusterMaterials[int(instance.firstCluster + Cull.VisibleCluster(packed))]
     }
@@ -195,13 +205,25 @@ shader VisibilityTiles {
     ///
     /// The overflow is a drop rather than a wrap: a wrapped write would overwrite a tile the resolve is
     /// about to shade, which is a tile shaded twice and another not at all. A dropped tile is a hole,
-    /// which is worse to look at and far easier to find — and `arguments` still counts it, so a host
-    /// comparing the count against the capacity knows.
+    /// which is worse to look at and far easier to find — and the count has it, so a host
+    /// comparing that against the capacity knows.
     func Append(material: uint, tile: uint) {
-        val at = atomicAdd(arguments[int(material) * VisibilityTile.ArgumentWords], 1u)
+        val first = int(material) * VisibilityTile.ArgumentWords
+        val at = atomicAdd(arguments[first + VisibilityTile.ArgumentCount], 1u)
 
-        if (at < tileCapacity) {
-            tiles[int(material * tileCapacity + at)] = tile
+        if (at >= tileCapacity) {
+            return
+        }
+
+        tiles[int(material * tileCapacity + at)] = tile
+
+        // Rows of workgroups, all full but the last. The first row says how wide they are.
+        if (at < uint(VisibilityTile.Row)) {
+            val columns = atomicMax(arguments[first], at + 1u)
+        }
+
+        if (at % uint(VisibilityTile.Row) == 0u) {
+            val rows = atomicMax(arguments[first + 1], at / uint(VisibilityTile.Row) + 1u)
         }
     }
 }

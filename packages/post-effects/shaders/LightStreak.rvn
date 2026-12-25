@@ -21,8 +21,9 @@ import Renderer.Screen
 //              `Bloom`'s: a streak is a shape put where a highlight is, and a soft threshold smears a
 //              faint copy of the whole picture along the axis instead.
 //   Blur       one separable pass along `direction`, `Samples` taps each side at `stride` texels
-//              apart. Run repeatedly with a geometrically growing stride, so `P` passes of `S` taps
-//              reach `S·(S+1)^(P-1)` texels for the cost of `P·(2S+1)` samples.
+//              apart. Run repeatedly with a stride that grows by `2S+1`, so `P` passes of `S` taps
+//              reach `((2S+1)^P - 1) / 2` texels to each side — 364 for four and three — for the
+//              cost of `P·(2S+1)` samples.
 //   Composite  the streak added onto the scene, tinted.
 //
 // ⚠ **`texelSize` is the *source's* and never the target's.** Each pass steps in the grid of the
@@ -68,22 +69,15 @@ shader LightStreak {
 
     /// How many texels apart consecutive taps of this pass are.
     ///
-    /// The host raises it per pass — 1, then `Samples + 1`, then its square — so that the tents of
-    /// one pass meet at the taps of the next.
+    /// The host raises it per pass — 1, then `2·Samples + 1`, then its square — so each pass goes on where
+    /// the one before it ended. See `Weight`.
     var stride: float = 1f
 
     /// How fast a tap fades with distance, per texel of separation.
     ///
-    /// Below one, and it is what makes the streak taper instead of ending in a hard edge. Raised to
-    /// the tap's distance in texels.
+    /// Below one, and it is what makes the streak taper instead of ending in a hard edge. A texel gets
+    /// this to the power of its distance from a highlight, whatever the passes are.
     var attenuation: float = 0.94f
-
-    /// 1 in the last blur, whose taps fade; 0 in those before it, whose taps are a tent.
-    ///
-    /// The falloff is the last pass's alone. The narrower ones put a straight line between its taps,
-    /// which is what tents that meet come to. Were they to fade as well, each from its own middle, the
-    /// streak would be a string of beads, brightest at every tap of the last.
-    var fades: float = 1f
 
     /// Luminance above which a pixel streaks, in the source's units.
     ///
@@ -125,16 +119,7 @@ shader LightStreak {
     }
 
     /// Everything above the threshold, and nothing else.
-    func Threshold(): float4 {
-        val colour = source.Sample(sourceSampler, uv).rgb
-        val luminance = ColorSpaces.Luminance(colour)
-
-        if (luminance <= threshold) {
-            return float4(0f, 0f, 0f, 1f)
-        }
-
-        return float4(colour * ((luminance - threshold) / max(luminance, Const.Epsilon)), 1f)
-    }
+    func Threshold(): float4 => float4(Fullscreen.Highlights(source, sourceSampler, uv, threshold), 1f)
 
     /// One separable pass along the axis, weighted by distance.
     ///
@@ -147,22 +132,37 @@ shader LightStreak {
         var total = 0f
         val step = direction * texelSize * stride
 
-        for (i in 0 .. 16) {
-            if (i <= Samples * 2) {
-                val offset = float(i - Samples)
-                val at = uv + step * offset
+        for (i in -2 * Samples .. 2 * Samples) {
+            val weight = Weight(i)
+            val at = uv + step * float(i)
 
-                if (Fullscreen.InBounds(at)) {
-                    val tent = 1f - abs(offset) / float(Samples + 1)
-                    val weight = lerp(tent, pow(attenuation, abs(offset) * stride), fades)
-
-                    sum += streak.Sample(streakSampler, at).rgb * weight
-                    total += weight
-                }
+            // Under a ten-thousandth a tap adds nothing that can be seen, and in the last pass most are.
+            if (weight > 0.0001f && Fullscreen.InBounds(at)) {
+                sum += streak.SampleLevel(streakSampler, at, 0f).rgb * weight
+                total += weight
             }
         }
 
         return float4(sum / max(total, Const.Epsilon), 1f)
+    }
+
+    /// What a tap counts for, `offset` strides away.
+    ///
+    /// ⚠ **Not `attenuation` to the power of the distance.** A tap at +9 of one pass and one at -4 of another
+    /// land on 5 with the weight of 13, and a chain of such kernels falls in steps. An exponential to one
+    /// side does divide into passes: `2·Samples + 1` taps at this stride, each running on into the next.
+    /// This is that kernel run one way and then the other, in one pass — the sum over all pairs of taps
+    /// that are `offset` apart — and an exponential run both ways is again one, to both sides.
+    func Weight(offset: int): float {
+        val count = 2 * Samples + 1
+        val fade = pow(saturate(attenuation), stride)
+        val apart = abs(offset)
+
+        // The sum of `fade^(apart + 2k)` for the `count - apart` pairs, k from 0.
+        val ratio = fade * fade
+        val pairs = float(count - apart)
+        val sum = ratio < 0.999f ? (1f - pow(ratio, pairs)) / (1f - ratio) : pairs
+        return (apart == 0 ? 1f : pow(fade, float(apart))) * sum
     }
 
     /// The streak added onto the scene.

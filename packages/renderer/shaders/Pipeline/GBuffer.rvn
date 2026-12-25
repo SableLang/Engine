@@ -40,11 +40,13 @@ struct GBuffer {
         val normal = Math.EncodeOctahedral(Math.SafeNormalize(d.normalWS))
 
         var targets: GBufferTargets
-        targets.target0 = float4(d.diffuseColor, saturate(d.occlusion))
+        val metalness = Metalness(d)
+        val baseColor = d.diffuseColor + d.f0 - float3(MaterialDefaults.DielectricF0 * (1f - metalness))
+        targets.target0 = float4(saturate(baseColor), saturate(d.occlusion))
         targets.target1 = float4(
             Math.ToUnorm(float3(normal.x, normal.y, 0f)).xy,
             saturate(d.perceptualRoughness),
-            Metalness(d)
+            metalness
         )
         targets.target2 = float4(d.emissive, 0f)
         return targets
@@ -58,25 +60,17 @@ struct GBuffer {
     static func Decode(targets: GBufferTargets): MaterialData {
         val encodedNormal = Math.FromUnorm(float3(targets.target1.x, targets.target1.y, 0f))
 
+        // What the targets do not hold is what a material that never mentions it has.
         var d: MaterialData
-        d.diffuseColor = targets.target0.rgb
+        MaterialDefaults.Reset(d)
         d.occlusion = targets.target0.a
         d.normalWS = Math.DecodeOctahedral(float2(encodedNormal.x, encodedNormal.y))
         d.perceptualRoughness = targets.target1.z
         d.emissive = targets.target2.rgb
         d.alpha = 1f
 
-        // f0 is derived rather than stored: a dielectric's f0 is a constant, so storing f0 as well
-        // would look like three redundant channels.
-        //
-        // ⚠ **It is not redundant, and this line loses every metal.** The claim above it used to be
-        // "the encoding keeps base colour and metalness"; target 0 keeps `d.diffuseColor`, which is
-        // `base × (1 - metalness)` and therefore **black at metalness 1**. Rebuilding f0 from it
-        // gives `lerp(0.04, black, 1)` — a chrome pillar decodes as a surface that reflects nothing
-        // at all. `Metalness` below has the matching defect from the same cause. Nothing ships this
-        // yet (the deferred path is ⬜ in `docs/overview.md`), and the fix is the one
-        // `AmbientCombine.rvn`'s head audits for the forward split: carry `f0` itself, which is
-        // three channels, and this layout has exactly one free — `target2.a`.
+        // Derived rather than stored, both of them: base colour and metalness are what they were made of.
+        d.diffuseColor = targets.target0.rgb * (1f - targets.target1.w)
         d.f0 = Brdf.F0FromMetalness(targets.target0.rgb, targets.target1.w, MaterialDefaults.DielectricF0)
         return d
     }
@@ -84,18 +78,36 @@ struct GBuffer {
     /// Recovers metalness from a packed surface, which `Encode` needs and `MaterialData` does not hold.
     ///
     /// `MaterialData` keeps `f0` rather than metalness, because that is what a BRDF wants. Going
-    /// backwards looks possible because a dielectric's f0 is known: how far f0 has moved away from
-    /// it *is* the metalness.
+    /// backwards works because a dielectric's f0 is known. In each channel `diffuse = base (1 - m)` and
+    /// `f0 = 0.04 (1 - m) + base m` are two equations in two unknowns, and `m` is the root of
     ///
-    /// ⚠ **It is not possible, and this is exact only at the two ends.** `diffuse = base(1 - m)`
-    /// and `f0 = lerp(0.04, base, m)` are two equations in three unknowns, so no arithmetic on the
-    /// pair recovers `m`. The ratio below is 0 at `m = 0` and saturates to 1 at `m = 1`, which is
-    /// why it passed: everything between is wrong and wrong upward. A base of 0.8 at `m = 0.5`
-    /// gives `(0.42 - 0.04) / (0.40 - 0.04) = 1.06`, so a half-metal encodes as a mirror.
+    ///     0.04 m² + (diffuse + f0 - 0.08) m + (0.04 - f0) = 0
+    ///
+    /// taken in the brightest channel, where it is best conditioned. A base darker than a dielectric's
+    /// reflectance is stored as no metal, which is wrong by 0.04 of light at most.
+    ///
+    /// ⚠ A specular-glossiness surface has an f0 of its own, which one metalness for three channels can
+    /// only come near. `ForwardPlus` spends a fourth target on it.
     static func Metalness(d: MaterialData): float {
         val dielectric = MaterialDefaults.DielectricF0
-        val range = max(Math.MaxComponent(d.diffuseColor) - dielectric, Const.Epsilon)
-        return saturate((Math.MaxComponent(d.f0) - dielectric) / range)
+        val total = d.diffuseColor + d.f0
+        val brightest = Math.MaxComponent(total)
+        var f0 = d.f0.z
+
+        if (total.x >= brightest) {
+            f0 = d.f0.x
+        } else if (total.y >= brightest) {
+            f0 = d.f0.y
+        }
+
+        val above = f0 - dielectric
+
+        if (above <= 0f) {
+            return 0f
+        }
+
+        val linear = brightest - 2f * dielectric
+        return saturate(2f * above / max(linear + sqrt(linear * linear + 4f * dielectric * above), Const.Epsilon))
     }
 
     /// Samples the three targets at a UV and unpacks them.

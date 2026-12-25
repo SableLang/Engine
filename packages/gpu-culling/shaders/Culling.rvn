@@ -25,8 +25,7 @@ import Shaders.Geometry
 //
 // **The per-view numbers travel in the view record**, not in a uniform block, which is why this shader
 // declares no scalars at all. A dispatch covering every view at once has no single object count to put
-// in a push constant, and a block written per view would mean a dispatch per view. Two buffers and no
-// uniforms is also two descriptor writes and nothing to keep in step.
+// in a push constant, and a block written per view would mean a dispatch per view.
 
 /// One object as the culler sees it: a sphere, the stages it appears in, and whether it is there.
 ///
@@ -188,17 +187,17 @@ struct CullCluster {
     /// `Cull.ClusterRoot` when nothing simplifies this cluster further.
     var flags: uint
 
-    /// The lowest-indexed parent of the group that produced this cluster — the one that pushes.
+    /// The lowest-indexed parent of the group that produced this cluster, which stands for the group.
     ///
     /// **Every parent of a group refines into the same children**, by construction, and the shared
     /// `errorCenter` guarantees they all decide to at once — so a push per parent enqueues the whole
     /// child set once per parent, and the duplication *compounds* per level: an 87-cluster sphere
     /// produced a visible list of a thousand and sixteen, thirty-four of them distinct. The cut was
     /// still a cut — every path held one visible cluster — which is exactly why no property test saw
-    /// it; what gave it away was a sample logging more accepted clusters than the mesh has. So one
-    /// parent is designated here, at flatten time, and it alone pushes and requests; the rest accept
-    /// themselves when the group cannot refine and otherwise contribute nothing, because their
-    /// replacement is the same child set the lead already enqueued.
+    /// it; what gave it away was a sample logging more accepted clusters than the mesh has.
+    ///
+    /// So a group is refined once, by whichever parent gets there first — see `Culling.claimed`. Not by
+    /// this one: it may be culled, or below a cluster that was not refined, while another is seen.
     var groupLead: uint
 
     /// Four bytes of tail padding the shader declares and never reads, so the record is eighty bytes
@@ -209,9 +208,12 @@ struct CullCluster {
 /// One instance of a cluster DAG: which clusters, where, and how big it is on screen.
 ///
 /// The traversal is per instance per view, so this is what turns a mesh's object-space errors into
-/// this instance's screen-space ones. A whole matrix is not needed and is not carried: what the tests
-/// want is a world-space sphere and a scale, and a record that carried a matrix would make every
-/// instance's record four times the size for a transform this pass would only use to derive them.
+/// this instance's screen-space ones. A whole matrix is not carried: a position, a scale and a rotation are
+/// half of one.
+///
+/// ⚠ **One scale for all axes.** An instance that is scaled differently along them, or sheared, cannot be
+/// drawn by this path: the host has to draw it as an ordinary mesh. The bounds would be too small for it, and
+/// the vertices in other places.
 struct CullInstance {
     /// Where the instance's clusters start in `clusters`.
     var firstCluster: uint
@@ -223,10 +225,10 @@ struct CullInstance {
     var firstRoot: uint
     var rootCount: uint
 
-    /// The instance's world transform, as the three numbers the tests actually use.
+    /// The instance's world transform, with `rotation` below: scaled, then turned, then moved.
     var position: float3
 
-    /// The largest scale factor any axis has, which is what an object-space length is multiplied by.
+    /// What an object-space length is multiplied by.
     var scale: float
 
     /// Which stages this instance appears in.
@@ -257,7 +259,8 @@ struct CullInstance {
     /// **This one the traversal does read**, and it has to: every bound in the DAG is a bind-pose bound,
     /// so an animating cluster tested as it stands is tested against where it is not. Zero for a rigid
     /// instance and for a skinned one in its rest pose, so what this costs is paid by motion rather than
-    /// by having a skeleton at all.
+    /// by having a skeleton at all. A cluster of a moving one is not tested against its normal cone,
+    /// which says nothing about where its normals are now.
     var motionRadius: float
 
     /// Where this instance's blend-shape weights start in the frame's weight buffer, or `NoWeights`.
@@ -267,14 +270,23 @@ struct CullInstance {
     /// every cluster of every instance, so there is no per-object command to push a per-object index
     /// through.
     ///
-    /// ⚠ **This was `padding0`**, so the record is still 64 bytes and the stride is unchanged — which
-    /// matters, because a stride that disagrees does not fail, it reads instance one out of the middle
-    /// of instance zero. `CullObject`'s padding exists for the same reason and this record's was
-    /// earned the hard way.
     var firstWeight: uint
 
-    /// Declared rather than left to the compiler, so the record is 64 bytes on both sides.
+    /// Declared rather than left to the compiler, so the record is 80 bytes on both sides. A stride that
+    /// disagrees does not fail, it reads instance one out of the middle of instance zero.
     var padding1: uint
+
+    /// How the instance is turned, as a unit quaternion, xyzw. All zeros is not turned at all.
+    ///
+    /// ⚠ The bounds are spheres, and a sphere is the same however it is turned, but only about its own
+    /// centre: the centre of a cluster goes around the mesh's origin.
+    var rotation: float4
+
+    /// Where a point of the mesh is in the world.
+    [NoContraction]
+    static func Place(instance: CullInstance, point: float3): float3 {
+        return instance.position + Instancing.RotateByQuaternion(instance.rotation, point) * instance.scale
+    }
 }
 
 /// The constants and the tests both sides of the culler have to agree on.
@@ -336,7 +348,8 @@ struct Cull {
         return (objectLow & viewLow) != 0u || (objectHigh & viewHigh) != 0u
     }
 
-    /// The bit of `CullCluster.flags` that says nothing simplifies this cluster further.
+    /// The bit of `CullCluster.flags` that says nothing simplifies this cluster further. The host sets
+    /// and reads it when it builds `roots`; the traversal starts from that list and has no need to.
     const val ClusterRoot = 1u
 
     /// What the slot table holds for a page whose bytes are not in the pool.
@@ -357,6 +370,12 @@ struct Cull {
     /// leaves room for a second consumer in the same shader and is far more than a breadth-first
     /// front over a DAG of a hundred and twenty-eight-triangle clusters ever reaches.
     const val QueueCapacity = 1024
+
+    /// Marks an entry of the queue whose group is to be refined, until the round is over.
+    const val Waiting = 0x80000000u
+
+    /// How many words hold a bit for each of an instance's 65536 clusters — see `Culling.claimed`.
+    const val ClaimWords = 2048
 
     /// Whether a cluster's normals all face away from a point.
     ///
@@ -394,12 +413,8 @@ struct Cull {
     /// silhouette, which is the only place anybody looks.
     ///
     /// The same arithmetic as `MeshletCut.PixelError`, which is what the offline cut is chosen with.
+    /// `distance` is above zero: the caller bounds it, so that an eye inside a cluster refines it.
     static func PixelError(error: float, distance: float, errorScale: float): float {
-        if (distance <= 0f) {
-            // Behind or at the eye covers the whole screen, which is what refines rather than accepts.
-        return 3.4e38f
-        }
-
         return error * errorScale / distance
     }
 
@@ -430,6 +445,10 @@ struct Cull {
 
     /// Where the software count sits.
     const val VisibleSoftware = 1
+
+    /// The most clusters the software raster is given. ⚠ They are one workgroup each, and no device has to
+    /// take more than this along an axis. What is beyond goes to the hardware raster.
+    const val MaxSoftware = 65535u
 
     /// Where the shared reservation sits.
     const val VisibleReserved = 2
@@ -478,11 +497,13 @@ shader Culling {
     ///
     /// **A permutation of this shader and not a shader of its own**, which is improvement 3 of
     /// `docs/plan/22-virtualized-geometry.md`. Objects and clusters are the same hierarchy at different
-    /// depths: the `Main`/`Late` split, the Hi-Z projection, the per-view records and the rounding
+    /// depths: the Hi-Z projection, the per-view records and the rounding
     /// slack are the same decisions either way, and two implementations of "visible against last
     /// frame's pyramid" is two places for the definition to drift. What the cluster path adds is a
     /// normal cone, a screen-space error, and a walk — and what it shares is everything else,
     /// including `Occluded`, which now takes a sphere precisely so both callers can hand it one.
+    ///
+    /// Without `Late`, which has no effect here: this path keeps no record of what it accepted.
     [Permutation] val Clusters: bool = false
 
     /// Whether this is the *second* pass of a two-phase cull, which answers a different question.
@@ -501,6 +522,9 @@ shader Culling {
     ///
     /// Meaningful only with `Occlusion`. Without a pyramid there is nothing a second test could
     /// learn that the first did not, and the host asks for the two keys together.
+    ///
+    /// Of objects only. With `Clusters` it changes nothing: a second traversal would accept again what
+    /// the first one did, so a host must not ask for one.
     [Permutation] val Late: bool = false
 
     /// One record per object slot, indexed by `RenderObjectId`.
@@ -535,6 +559,10 @@ shader Culling {
     /// **Written from both ends.** The clusters the hardware raster draws are a prefix, because that
     /// raster is one instanced draw over one; the ones the software raster draws are a suffix. Word
     /// zero is the first count, which is what an indirect draw reads.
+    ///
+    /// ⚠ **For one view.** An entry has no room to say which view accepted it, and the raster draws every
+    /// entry with its one matrix. So where several views share a stage with an instance, the first alone
+    /// is traversed: a second needs a dispatch with its own `views` and a list of its own.
     var visible: RWBuffer<uint>
 
     /// The pages the traversal wanted and did not have, appended the same way. Element zero counts.
@@ -553,7 +581,8 @@ shader Culling {
     /// ways.
     var residency: Buffer<uint>
 
-    /// Last frame's depth, min-reduced — `HiZReduce.rvn` builds it and `HiZPyramid` owns it.
+    /// The depth the view's `occluderProjection` drew, min-reduced: last frame's in the main pass and
+    /// this frame's in the late one — `HiZReduce.rvn` builds it and `HiZPyramid` owns it.
     ///
     /// Level 0 is half the depth buffer in each dimension, which is why an extent measured in its
     /// texels is what picks the level. Sampled with `Load` rather than through a sampler: the test
@@ -683,6 +712,7 @@ shader Culling {
     ///     is not the projection of its centre and the box's is never smaller;
     ///   - anything reaching behind the near plane is kept outright, because its projection wraps
     ///     around the screen rather than growing, and a clamped rectangle from it means nothing;
+    ///   - so is anything that reaches out of last frame's picture, which has no depth for it;
     ///   - the level is chosen so the rectangle spans at most two texels, so four taps cover it — one
     ///     level finer would leave part of the rectangle untested, which is what culls a visible
     ///     object;
@@ -695,64 +725,12 @@ shader Culling {
     /// depth is this frame's — so the second answer is late by nothing.
     func Occluded(center: float3, radius: float, view: CullView): bool {
 
-        var minimum = float3(1f, 1f, 1f)
-        var maximum = float3(0f, 0f, 0f)
-        var started = false
-        var behind = false
-
-        for (i in 0 .. 7) {
-            val bits = uint(i)
-            val offset = float3(Cull.Sign(bits, 1u), Cull.Sign(bits, 2u), Cull.Sign(bits, 4u)) * radius
-            val clip = view.occluderProjection * float4(center + offset, 1f)
-
-            if (clip.w <= Const.Epsilon) {
-                behind = true
-                break
-            }
-
-            val ndc = clip.xyz / clip.w
-            val uv = Transform.NdcToUv(ndc)
-            val point = float3(uv.x, uv.y, ndc.z)
-
-            minimum = started ? min(minimum, point) : point
-            maximum = started ? max(maximum, point) : point
-            started = true
+        // The late pass looks at this frame's picture, where outside is unseen.
+        if (Clusters) {
+            return DepthPyramid.Hides(occluders, view.occluderProjection, int(view.occluderLevels), center, radius, false)
         }
 
-        if (behind) {
-            return false
-        }
-
-        val lowest = saturate(float2(minimum.x, minimum.y))
-        val highest = saturate(float2(maximum.x, maximum.y))
-        val size = occluders.GetDimensions(0)
-
-        // The rectangle in level-0 texels, and the level at which two of them cover it.
-        val extent = (highest - lowest) * float2(float(size.x), float(size.y))
-        val span = max(max(extent.x, extent.y), 1f)
-        val level = clamp(int(ceil(log2(span))), 0, int(view.occluderLevels) - 1)
-        // ⚠ Shifted rather than queried. `GetDimensions(level)` is `OpImageQuerySizeLod` with a
-        // *variable* lod, and llvmpipe does not answer it the way MoltenVK does — the levels it
-        // reported put the taps in the wrong texels for seven objects in sixty. A mip chain halves by
-        // flooring, and flooring repeatedly is a shift, so this is the same number by arithmetic the
-        // CPU mirror already does: `GpuCulling.LevelSize` is this expression. Two implementations of
-        // one size is what let them disagree at all.
-        val levelSize = int2(max(1, size.x >> level), max(1, size.y >> level))
-
-        val x0 = clamp(int(lowest.x * float(levelSize.x)), 0, levelSize.x - 1)
-        val y0 = clamp(int(lowest.y * float(levelSize.y)), 0, levelSize.y - 1)
-        val x1 = clamp(int(highest.x * float(levelSize.x)), 0, levelSize.x - 1)
-        val y1 = clamp(int(highest.y * float(levelSize.y)), 0, levelSize.y - 1)
-
-        val a = occluders.Load(int3(x0, y0, level)).x
-        val b = occluders.Load(int3(x1, y0, level)).x
-        val c = occluders.Load(int3(x0, y1, level)).x
-        val d = occluders.Load(int3(x1, y1, level)).x
-
-        // Reverse-Z: the tile's furthest surface is its smallest value, and the object's nearest
-        // point is its largest. Strictly less, so a surface at exactly the object's depth — the
-        // object itself, last frame — does not occlude it.
-        return maximum.z < min(min(a, b), min(c, d))
+        return DepthPyramid.Hides(occluders, view.occluderProjection, int(view.occluderLevels), center, radius, Late)
     }
 
     // --- The cluster traversal ---------------------------------------------
@@ -775,14 +753,22 @@ shader Culling {
 
     groupshared var taken: uint
 
-    /// Whether the queue overflowed, so the group knows to stop refining rather than to lose nodes.
+    /// Which groups a parent has acted for: a bit for each cluster that leads one. It is taken back from
+    /// a group that found no room, so that once a round is over it says which were refined.
+    ///
+    /// Eight kilobytes, as many bits as `Cull.PackVisible` has clusters. With the queue it is twelve of
+    /// the sixteen that every device has.
+    groupshared var claimed: uint[Cull.ClaimWords]
+
+    /// Whether the queue was ever too full for a group. Nothing is refined after that, and what is there
+    /// is drawn: a coarser cut and never a hole, as a group's children go in together or not at all.
     groupshared var overflowed: uint
 
-    /// One workgroup per instance per view, walking the DAG from its roots.
+    /// One workgroup per instance per view, walking the DAG from its roots for the first view that draws
+    /// the instance — see `visible`.
     ///
     /// **A rejected subtree costs one test**, which is the whole point of the hierarchy and the whole
-    /// difference from `Main`: a cluster that fails the frustum, the cone or the pyramid takes its
-    /// children with it, and a mesh of a hundred thousand clusters behind the camera costs as many
+    /// difference from `Main`: a group that fails the frustum or the pyramid takes its children with it, and a mesh of a hundred thousand clusters behind the camera costs as many
     /// tests as it has roots.
     ///
     /// **Accept or refine, never both.** A cluster is drawn when its own error is under the threshold,
@@ -809,6 +795,10 @@ shader Culling {
             overflowed = 0u
         }
 
+        for (i in 0 .. Cull.ClaimWords / 64 - 1) {
+            claimed[int(uint(i) * 64u + lane)] = 0u
+        }
+
         barrier()
 
         if ((instance.flags & Cull.Alive) == 0u) {
@@ -819,16 +809,35 @@ shader Culling {
             return
         }
 
+        // One list, one view: see `visible`.
+        for (i in 0 .. viewIndex - 1) {
+            val earlier = views[i]
+
+            if (Cull.Shares(instance.stagesLow, instance.stagesHigh, earlier.stagesLow, earlier.stagesHigh)) {
+                return
+            }
+        }
+
         // The roots, one per lane until they run out. Seeded before the loop rather than inside it so
-        // the first round is as wide as the rest.
-        for (i in 0 .. Cull.QueueCapacity - 1) {
+        // the first round is as wide as the rest. What the queue has no room for is drawn as it is.
+        for (i in 0 .. 1023) {
             val at = uint(i) * 64u + lane
 
             if (at >= instance.rootCount) {
                 break
             }
 
-            Push(roots[int(instance.firstRoot + at)])
+            val root = roots[int(instance.firstRoot + at)]
+
+            if (at < uint(Cull.QueueCapacity)) {
+                queue[int(at)] = root
+            } else {
+                Settle(root, uint(instanceIndex), instance, view)
+            }
+        }
+
+        if (lane == 0u) {
+            pushed = instance.rootCount < uint(Cull.QueueCapacity) ? instance.rootCount : uint(Cull.QueueCapacity)
         }
 
         barrier()
@@ -853,7 +862,20 @@ shader Culling {
                     break
                 }
 
-                Visit(queue[int(at % uint(Cull.QueueCapacity))], uint(instanceIndex), instance, view)
+                Visit(int(at % uint(Cull.QueueCapacity)), uint(instanceIndex), instance, view)
+            }
+
+            // Every group of this round has its room or has been refused, so its parents can be told.
+            barrier()
+
+            for (i in 0 .. Cull.QueueCapacity - 1) {
+                val at = start + uint(i) * 64u + lane
+
+                if (at >= front) {
+                    break
+                }
+
+                Await(queue[int(at % uint(Cull.QueueCapacity))], uint(instanceIndex), instance, view)
             }
 
             // Everybody has finished testing this round's front before the head moves, or a lane
@@ -869,45 +891,17 @@ shader Culling {
     }
 
     /// Tests one cluster and either accepts it, refines it, or drops it with its subtree.
-    func Visit(cluster: uint, owner: uint, instance: CullInstance, view: CullView) {
+    ///
+    /// `at` is its place in the queue, where it is marked if it is to be refined: see `Await`.
+    func Visit(at: int, owner: uint, instance: CullInstance, view: CullView) {
+        val cluster = queue[at]
         val record = clusterRecords[int(instance.firstCluster + cluster)]
-
-        // The bind-pose bound placed and scaled. A rotation is not applied and does not need to be:
-        // the bound is a sphere, and a sphere is what every test below takes.
-        //
-        // The pose is what the second term is for. `motionRadius` bounds how far *any* point of the mesh
-        // can be moved by this frame's palette, so adding it to every cluster covers the deformation
-        // without a per-cluster read — the loose form of improvement 1, which expands each cluster by
-        // the bones of its own range instead. It can only ever keep a cluster the bind pose would have
-        // rejected, which is the direction a bound is allowed to be wrong in.
-        val center = instance.position + record.center * instance.scale
-        val radius = (record.radius + instance.motionRadius) * instance.scale
-
-        val cutoff = view.maximumDistance
-
-        if (cutoff > 0f && !Cull.WithinDistance(view.position, center, radius, cutoff)) {
-            return
-        }
-
-        for (i in 0 .. 5) {
-            if (Cull.Outside(view.planes[i], center, radius)) {
-                return
-            }
-        }
-
-        if (Cull.Backfacing(center, radius, record.coneAxis, record.coneCosine, view.position)) {
-            return
-        }
-
-        if (Occlusion && (view.flags & Cull.Occluders) != 0u && Occluded(center, radius, view)) {
-            return
-        }
 
         // The error is projected at the *group's* bound and not at this cluster's, so every parent of
         // the group decides identically — see `CullCluster.errorCenter`. Measured to the surface
         // rather than to the centre: at the centre a large group's error reads smaller than it is
         // where anybody is looking, which is the silhouette.
-        val errorCenter = instance.position + record.errorCenter * instance.scale
+        val errorCenter = CullInstance.Place(instance, record.errorCenter)
         val errorRadius = record.errorRadius * instance.scale
         val distance = max(length(errorCenter - view.position) - errorRadius, Const.Epsilon)
         val pixels = Cull.PixelError(record.error * instance.scale, distance, view.errorScale)
@@ -916,17 +910,95 @@ shader Culling {
         // cluster whose children are not resident is drawn rather than refined into geometry that is
         // not there. Both are the same decision — draw what there is — and the second is what makes
         // streaming degrade rather than fail.
-        if (pixels <= view.errorThreshold || record.childCount == 0u || overflowed != 0u) {
-            Accept(cluster, owner, record, center, radius, view)
+        if (pixels > view.errorThreshold && record.childCount != 0u) {
+            // Whether the children can be seen is the group's question too. This cluster's own bound
+            // answers it for its own triangles, and what replaces them belongs to the whole group: the
+            // bound of its parents, and as far beyond it as they deviate from what they stand for. No
+            // cone, which is only this cluster's. The children have theirs.
+            val deviation = (record.error + instance.motionRadius) * instance.scale
+
+            if (Hidden(errorCenter, errorRadius + deviation, view)) {
+                return
+            }
+
+            if (Refine(record, instance)) {
+                queue[at] = cluster | Cull.Waiting
+                return
+            }
+        }
+
+        Settle(cluster, owner, instance, view)
+    }
+
+    /// Draws a cluster that waited for its group to be refined, if it was not.
+    ///
+    /// After the round and not in it: a group is refined by one of its parents, and the others cannot
+    /// know that it found room before it has.
+    func Await(entry: uint, owner: uint, instance: CullInstance, view: CullView) {
+        if ((entry & Cull.Waiting) == 0u) {
             return
         }
 
-        if (!Refine(cluster, record, instance)) {
-            Accept(cluster, owner, record, center, radius, view)
+        val cluster = entry ^ Cull.Waiting
+        val group = clusterRecords[int(instance.firstCluster + cluster)].groupLead
+
+        if ((claimed[ClaimWord(group)] & ClaimBit(group)) == 0u) {
+            Settle(cluster, owner, instance, view)
         }
     }
 
-    /// Pushes a cluster's children, or answers false when any of them is not there to be drawn.
+    /// Draws a cluster as it is, unless it cannot be seen.
+    func Settle(cluster: uint, owner: uint, instance: CullInstance, view: CullView) {
+        val record = clusterRecords[int(instance.firstCluster + cluster)]
+
+        // The bind-pose bound, placed.
+        //
+        // The pose is what the second term is for. `motionRadius` bounds how far *any* point of the mesh
+        // can be moved by this frame's palette, so adding it to every cluster covers the deformation
+        // without a per-cluster read — the loose form of improvement 1, which expands each cluster by
+        // the bones of its own range instead. It can only ever keep a cluster the bind pose would have
+        // rejected, which is the direction a bound is allowed to be wrong in.
+        val center = CullInstance.Place(instance, record.center)
+        val radius = (record.radius + instance.motionRadius) * instance.scale
+
+        if (Hidden(center, radius, view)) {
+            return
+        }
+
+        // Of a rigid instance only. The cone is the bind pose's too, and `motionRadius` says how far a
+        // point has moved and nothing about how far a normal has turned.
+        val rigid = instance.motionRadius <= 0f
+
+        if (rigid) {
+            val axis = Instancing.RotateByQuaternion(instance.rotation, record.coneAxis)
+
+            if (Cull.Backfacing(center, radius, axis, record.coneCosine, view.position)) {
+                return
+            }
+        }
+
+        Accept(cluster, owner, record, center, radius, view)
+    }
+
+    /// Whether nothing inside a sphere can be seen: too far, off the screen, or behind last frame's depth.
+    func Hidden(center: float3, radius: float, view: CullView): bool {
+        val cutoff = view.maximumDistance
+
+        if (cutoff > 0f && !Cull.WithinDistance(view.position, center, radius, cutoff)) {
+            return true
+        }
+
+        for (i in 0 .. 5) {
+            if (Cull.Outside(view.planes[i], center, radius)) {
+                return true
+            }
+        }
+
+        return Occlusion && (view.flags & Cull.Occluders) != 0u && Occluded(center, radius, view)
+    }
+
+    /// Pushes a cluster's children, or answers false when any of them is not there to be drawn. True
+    /// says that the group is to be refined, and `Await` whether it was.
     ///
     /// **All or none**, which is the same rule the offline cut follows and for the same reason: the
     /// boundary between a refined cluster and its unrefined neighbour was locked at one level and
@@ -934,11 +1006,10 @@ shader Culling {
     ///
     /// **And once per group, not once per parent** — see `CullCluster.groupLead`. Every parent of a
     /// group answers the residency question identically, because it is a question about the same
-    /// children; only the lead acts on the answer, by pushing when the group refines and by
-    /// requesting when it cannot. A non-lead parent still answers false when the children are
-    /// absent, because what it does with that answer — accept itself — is about its own surface.
-    func Refine(cluster: uint, record: CullCluster, instance: CullInstance): bool {
-        val lead = cluster == record.groupLead
+    /// children; only the first to claim the group acts on the answer, by pushing when the group refines
+    /// and by requesting when it cannot. The others still answer false when the children are absent,
+    /// because what a parent does with that answer — accept itself — is about its own surface.
+    func Refine(record: CullCluster, instance: CullInstance): bool {
         var ready = true
 
         for (i in 0 .. Cull.QueueCapacity - 1) {
@@ -950,29 +1021,33 @@ shader Culling {
             val page = clusterRecords[int(instance.firstCluster + child)].page
 
             if (!Resident(page)) {
-                if (lead) {
-                    Request(page)
-                }
-
                 ready = false
             }
         }
 
         if (!ready) {
+            if (Claim(record.groupLead)) {
+                RequestChildren(record, instance)
+            }
+
             return false
         }
 
-        // Before the lead early-out, so every parent of the group reaches the same answer: a front
-        // that cannot take the children makes all of them accept themselves, rather than the lead
-        // accepting alone while its siblings vanish into a refinement nobody pushed. The count is
-        // read while other lanes push, so it is approximate — `Push` still has the last word, and a
-        // group that slips past both is what the overflowed flag is for.
-        if (pushed - taken + record.childCount > uint(Cull.QueueCapacity)) {
+        // Once a group has been refused, no other is refined: one that is asked again a round later
+        // would answer its later parents otherwise than its first.
+        if (overflowed != 0u || !Claim(record.groupLead)) {
+            return true
+        }
+
+        // Room for all of them in one step, before any is written. A lane that finds too little gives
+        // back what it took, and until it has nobody else fits either, so what is written stays without
+        // a gap.
+        val at = atomicAdd(pushed, record.childCount)
+
+        if (at + record.childCount - taken > uint(Cull.QueueCapacity)) {
+            atomicAdd(pushed, 0u - record.childCount)
+            atomicAnd(claimed[ClaimWord(record.groupLead)], 0xFFFFFFFFu ^ ClaimBit(record.groupLead))
             overflowed = 1u
-            return false
-        }
-
-        if (!lead) {
             return true
         }
 
@@ -981,26 +1056,37 @@ shader Culling {
                 break
             }
 
-            Push(children[int(record.firstChild + uint(i))])
+            queue[int((at + uint(i)) % uint(Cull.QueueCapacity))] = children[int(record.firstChild + uint(i))]
         }
 
         return true
     }
 
-    /// Appends a cluster to the workgroup's front.
-    ///
-    /// The overflow is a flag rather than a drop: a group whose front does not fit stops refining and
-    /// draws what it has, which is a coarser cut. Dropping the node instead would be a hole, and
-    /// growing the queue is not something a shader can do.
-    func Push(cluster: uint) {
-        val at = atomicAdd(pushed, 1u)
+    /// Whether this is the first parent of a group to ask, which is the one that acts for it.
+    func Claim(group: uint): bool {
+        val bit = ClaimBit(group)
+        return (atomicOr(claimed[ClaimWord(group)], bit) & bit) == 0u
+    }
 
-        if (at - taken >= uint(Cull.QueueCapacity)) {
-            overflowed = 1u
-            return
+    /// Where a group's bit is in `claimed`.
+    func ClaimWord(group: uint): int => int((group >> 5) & uint(Cull.ClaimWords - 1))
+
+    func ClaimBit(group: uint): uint => 1u << int(group & 31u)
+
+    /// Asks for the pages of a group's children that are not there.
+    func RequestChildren(record: CullCluster, instance: CullInstance) {
+        for (i in 0 .. Cull.QueueCapacity - 1) {
+            if (uint(i) >= record.childCount) {
+                break
+            }
+
+            val child = children[int(record.firstChild + uint(i))]
+            val page = clusterRecords[int(instance.firstCluster + child)].page
+
+            if (!Resident(page)) {
+                Request(page)
+            }
         }
-
-        queue[int(at % uint(Cull.QueueCapacity))] = cluster
     }
 
     /// Appends an accepted cluster to whichever end of the visible list will draw it.
@@ -1031,8 +1117,14 @@ shader Culling {
         // way, so nothing downstream has to know which raster drew it — see `Raster.Pack`.
         if (Software(center, radius, view)) {
             val at = atomicAdd(visible[Cull.VisibleSoftware], 1u)
-            visible[visible.Length - 1 - int(at)] = packed
-            return
+
+            if (at < Cull.MaxSoftware) {
+                visible[visible.Length - 1 - int(at)] = packed
+                return
+            }
+
+            // Given back, so that the count stays one that can be dispatched.
+            val full = atomicAdd(visible[Cull.VisibleSoftware], 0xFFFFFFFFu)
         }
 
         val at = atomicAdd(visible[Cull.VisibleHardware], 1u)

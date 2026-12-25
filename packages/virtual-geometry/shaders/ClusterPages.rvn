@@ -1,0 +1,510 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package VirtualGeometry
+
+import Shaders.Core
+import Shaders.Geometry
+import GpuCulling
+
+// Out of the page pool: which cluster an entry of the visible list is, and its vertices in the world.
+//
+// Three passes read it — `ClusterRaster`, `ClusterSoftwareRaster` and `VisibilityResolve` — and all three
+// must place a vertex alike. A disagreement between any two of them lands a surface in one place and its
+// material in another. So the decoding is here once, with the bindings it indexes: the rasters inherit
+// this, and the resolve composes it.
+//
+// One text is not one result. A compiler may fuse a product and a sum in one shader and not in another, so
+// everything on the way from the page to the clip position is marked `[NoContraction]`. The attribute is of
+// the arithmetic that a function has itself, so what it calls is marked too. The `glsl` target cannot say it.
+
+/// Where one cluster's bytes are inside its page, and how to decode them.
+///
+/// `CullCluster`'s other half, and split from it for the reason the whole phase is split that way: a
+/// traversal reads bounds and errors for every cluster it tests, and a raster reads this for only the
+/// ones it draws. Two buffers means the traversal's reads stay dense.
+struct RasterCluster {
+    /// The cluster's origin on the mesh's quantization grid, in whole grid steps.
+    var origin: int3
+
+    /// Which page holds its bytes.
+    var page: uint
+
+    /// Where its vertices start, in bytes from the page's own start.
+    var vertexOffset: uint
+
+    /// Where its triangle corners start, in bytes from the page's own start.
+    var triangleOffset: uint
+
+    /// How many triangles it has.
+    var triangleCount: uint
+
+    /// How many bytes one of its vertices occupies.
+    var vertexStride: uint
+}
+
+/// One mesh's quantization grid.
+///
+/// Per mesh and not per cluster, which is the property that keeps a cut crack-free: a vertex on a
+/// locked boundary is referenced by a cluster on each side, and only a grid they share decodes it to
+/// the same bits from both. See `MeshletPageSet.QuantizationStep`.
+struct RasterMesh {
+    /// What `influenceOffset` holds for a mesh with no skeleton.
+    const val NoInfluences = 0xFFFFFFFFu
+
+    /// What `morphRunBase` holds for a mesh with no blend shapes.
+    ///
+    /// ⚠ All ones and not zero, unlike `Cull.NoWeights` next door — and the difference is which side of
+    /// the pair a zeroed record has to be safe on. An instance is filled per frame and a slot nobody
+    /// filled must be at rest, so zero means "none" there. A mesh record is filled once at registration
+    /// and zero is a real base: the first morphed mesh registered gets it, so a mesh whose word was
+    /// left zero would wear that mesh's deltas.
+    const val NoMorphs = 0xFFFFFFFFu
+
+    var quantizationOrigin: float3
+    var quantizationStep: float
+
+    /// Where a vertex's four bone indices and four weights sit inside it, in bytes, or `NoInfluences`.
+    ///
+    /// **Per mesh, and a value rather than a permutation.** A classic pass picks its skinned variant per
+    /// draw — see `ShadowCaster.Skinned` — because there is a draw per object to pick it at. Here one
+    /// indirect draw covers every cluster of every mesh in the scene, so the question has to be one a
+    /// vertex's own mesh record answers. It also keeps a static mesh's page vertex at sixteen bytes
+    /// instead of charging every rock in the project eight bytes of zeros.
+    var influenceOffset: uint
+
+    /// Where this mesh's per-vertex run table starts in `morphs`, in words, or `NoMorphs`.
+    ///
+    /// **The three words the padding was**, so the record is still 32 bytes on both sides — which it
+    /// had to be declared to be, because a `float3` member aligns it to sixteen and the host was
+    /// writing twenty.
+    ///
+    /// ⚠ `NoMorphs` and not zero. Zero is a real base and the first morphed mesh registered gets it;
+    /// a mesh that read zero by default would be a rock with a face's deltas applied to it.
+    var morphRunBase: uint
+
+    /// Where its entries start in `morphs`, in words. Four words an entry.
+    var morphEntryBase: uint
+
+    /// Where its per-cluster table of source-vertex runs starts in `morphs`, in words.
+    ///
+    /// Indexed by the cluster's index *within this mesh*, which is what the raster already has —
+    /// `geometry` is reached as `instance.firstCluster + clusterIndex`. A table over every cluster in
+    /// the scene would need rebuilding whenever any mesh registered; this one is written once with its
+    /// mesh and never moves.
+    var morphClusterBase: uint
+}
+
+/// Morphing a page vertex: the gather three shaders do, written once.
+///
+/// **A gather rather than a scatter, and the reason is that a page is per mesh.** Every instance of a
+/// head traverses the same DAG and reads the same pool slot — that sharing is what makes streaming a
+/// hundred thousand clusters affordable — while weights are per instance. So there is nowhere for a
+/// per-instance scatter to write, and the deformation happens where the vertex is decoded, exactly as
+/// skinning already does. `MorphIndex` is the host's statement of the same arithmetic and the thing
+/// these are checked against.
+///
+/// ⚠ **Nothing renormalises the normal.** A shape may cancel one exactly, and the consumers
+/// `SafeNormalize` it — `MorphKernel` makes the argument at length.
+struct Morph {
+    /// How many words one entry occupies: the shape's slot, then six quantised components.
+    const val EntryWords = 4u
+
+    /// How many shapes may move one vertex.
+    ///
+    /// The gather is a counted loop with a break, so its bound is in the shader and a damaged table
+    /// cannot keep an invocation running.
+    ///
+    /// ⚠ **The bound is not a truncation, because the host refuses to produce a run longer than it.**
+    /// `MorphIndex.Build` throws and names the vertex. A shader that silently dropped a vertex's
+    /// two-hundred-and-fifty-seventh shape would be right about every mesh anyone has and wrong about
+    /// exactly one, with nothing to say so.
+    const val MaxShapes = 256
+
+    /// One signed short out of a packed word, low half.
+    static func Low(word: uint): float => float(int(word << 16) >> 16)
+
+    /// One signed short out of a packed word, high half.
+    ///
+    /// ⚠ An arithmetic shift on a *signed* value, because a delta is signed. A logical shift reads
+    /// `-1` as `65535`, which is a vertex flung across the mesh rather than a vertex barely moved.
+    static func High(word: uint): float => float(int(word) >> 16)
+}
+
+/// What one vertex's shapes moved it and its normal by.
+///
+/// Both at once because both come out of the same three words — six shorts packed across them, the
+/// position occupying the first word and a half and the normal the last word and a half. A shader that
+/// wanted only the position would still read all three.
+struct MorphDelta {
+    var position: float3
+    var normal: float3
+}
+
+/// How a page vertex packs its four bone influences.
+///
+/// The decode and nothing else, so that the two shaders that do it agree by construction rather than by
+/// review. The *fetch* stays in each shader, which is the split `Skinning` already makes and for its
+/// reason: indexing a palette is an access chain in the shader that declares it and a sixteen-kilobyte
+/// copy anywhere else.
+struct Influences {
+    /// Which bone one of the four slots names, out of the packed index word.
+    static func Bone(packed: uint, slot: int): uint => (packed >> (slot * 8)) & 0xFFu
+
+    /// The four weights out of the packed weight word, as fractions.
+    ///
+    /// A byte a weight, which is finer than the position it is applied to: a page stores a coordinate as
+    /// a 65535th of the mesh's longest extent, so on a two-metre character a 255th of a weight moves a
+    /// vertex by less than the quantization already did.
+    static func Weights(packed: uint): float4 => float4(
+        float(packed & 0xFFu),
+        float((packed >> 8) & 0xFFu),
+        float((packed >> 16) & 0xFFu),
+        float((packed >> 24) & 0xFFu)
+    ) / 255f
+}
+
+/// One cluster of the visible list, with all that its vertices are decoded by.
+struct PageCluster {
+    var instance: CullInstance
+    var mesh: RasterMesh
+    var record: RasterCluster
+
+    /// Which one of the mesh's clusters it is.
+    var index: uint
+
+    /// Where its page starts in the pool, in bytes.
+    var start: uint
+
+    /// Whether its page is there. ⚠ A page that went away between the traversal and a draw should not happen:
+    /// one is evicted only after the frame that drew from it was submitted. It is checked because the
+    /// alternative is drawing another mesh's bytes.
+    var resident: bool
+}
+
+/// One page vertex, decoded, in world space. The normal and the coordinate only where they were asked for.
+struct ResolvedVertex {
+    var position: float3
+    var normal: float3
+    var uv: float2
+}
+
+/// Where a pass gets the clusters and their vertices from.
+protocol IClusterPages {
+    /// How many words the visible list has, its header with them.
+    func Entries(): int
+
+    /// One word of it: which instance, and which of its clusters.
+    func Packed(entry: int): uint
+
+    /// This frame's record of the instance.
+    func Instance(packed: uint): CullInstance
+
+    func Cluster(packed: uint, instance: CullInstance): PageCluster
+
+    /// Which of the cluster's vertices is a corner of a triangle.
+    func CornerOf(cluster: PageCluster, triangle: uint, corner: uint): uint
+
+    func Decode(cluster: PageCluster, local: uint, shaded: bool): ResolvedVertex
+}
+
+shader ClusterPages : IClusterPages {
+    /// The clusters the traversal accepted. The first `Cull.VisibleBase` words are counters, and an entry
+    /// minus those is the slot a pixel names. The hardware raster draws the prefix, by `SV_InstanceID`, and
+    /// the software raster the suffix.
+    var visible: Buffer<uint>
+
+    /// One record per instance, as `Culling.rvn` writes it.
+    var instances: Buffer<CullInstance>
+
+    /// Where each cluster's bytes are, indexed as `clusterRecords` is.
+    var geometry: Buffer<RasterCluster>
+
+    /// One record per registered mesh.
+    var meshes: Buffer<RasterMesh>
+
+    /// Where each page sits in the pool, or `Cull.PageAbsent`. The same table the traversal read.
+    var residency: Buffer<uint>
+
+    /// The page pool, as words. A page's bytes are `pageSize` from `residency[page] * pageSize`.
+    ///
+    /// Words rather than bytes because a storage buffer has no byte element type, so every read here is
+    /// a word load and a shift — which is what `Byte` and `Short` below exist to say once.
+    var pages: Buffer<uint>
+
+    /// Every skinned instance's matrices this frame, back to back.
+    ///
+    /// One buffer for the whole scene with a per-instance base index, which is what
+    /// `SkinningRenderFeature` already arranges for the classic path — except that there the base rides
+    /// in a push constant, and here there is no per-object command to push it through.
+    var bones: Buffer<BoneMatrix>
+
+    /// Every morphed mesh's shapes, re-indexed by vertex, and the cluster-vertex table that reaches them.
+    ///
+    /// Three tables in one buffer, because they are read one after another by the same invocation and a
+    /// binding costs more than an offset. Each mesh has the three to itself. At
+    /// `mesh.morphClusterBase` is a word per cluster *of this mesh*, indexed by the cluster within it,
+    /// which holds where that cluster's run of source-vertex indices starts; then a prefix over its
+    /// vertices at `mesh.morphRunBase`, and its entries at `mesh.morphEntryBase`.
+    ///
+    /// ⚠ **A page vertex does not know which mesh vertex it is**, which is the whole reason this table
+    /// exists. A cluster's vertex list is the DAG's — `MeshletMesh.Vertices` — and the page carries only
+    /// the position and attributes it copied out. A vertex on a locked boundary appears in a cluster on
+    /// each side and at several levels, and every copy of it must pick up the same delta or the cut
+    /// cracks; the source index is what makes them the same vertex again.
+    var morphs: Buffer<uint>
+
+    /// Every morphed instance's per-shape weights this frame, back to back.
+    ///
+    /// One buffer for the scene with a per-instance base, exactly as `bones` is, and for the same reason
+    /// — there is no per-object command to push a per-object index through.
+    ///
+    /// ⚠ **Pre-multiplied by the shape's quantisation step on the host**: `x` is `weight × positionStep`
+    /// and `y` is `weight × normalStep`. Uploading the weight and the step separately would be a second
+    /// multiplication for the two processors to round differently, and `MorphKernel.Step` already makes
+    /// the argument that one division on the host is one float both then agree about.
+    var morphWeights: Buffer<float2>
+
+    /// How many bytes one page occupies in the pool.
+    var pageSize: uint
+
+    /// Where this frame's instance records start, in records.
+    ///
+    /// The buffer holds a region per frame in flight and this says which one is ours. A base index
+    /// rather than a descriptor offset, so that the resolve — which fills its set through a writer with
+    /// nowhere to put an offset — reads the same region this does. Two passes reading different frames'
+    /// transforms is the disagreement phase 5 warns about, arriving by the back door.
+    var instanceBase: uint
+
+    /// Where this frame's palettes start, in matrices, and its slot table, in entries — the same terms.
+    var boneBase: uint
+
+    var residencyBase: uint
+
+    /// Where this frame's blend-shape weights start in `morphWeights`, in entries. `boneBase`'s twin.
+    var morphWeightBase: uint
+
+    func Entries(): int => visible.Length
+
+    func Packed(entry: int): uint => visible[entry]
+
+    func Instance(packed: uint): CullInstance => instances[int(instanceBase + Cull.VisibleInstance(packed))]
+
+    func Cluster(packed: uint, instance: CullInstance): PageCluster {
+        val index = Cull.VisibleCluster(packed)
+        val record = geometry[int(instance.firstCluster + index)]
+        val page = residency[int(residencyBase + record.page)]
+
+        return PageCluster(
+            instance,
+            meshes[int(instance.mesh)],
+            record,
+            index,
+            page * pageSize,
+            page != Cull.PageAbsent
+        )
+    }
+
+    /// How many vertices a cluster has: they lie between their own offset and the triangles', which is padded
+    /// by less than one vertex.
+    func VertexCount(cluster: PageCluster): uint {
+        val stride = cluster.record.vertexStride
+        return stride == 0u ? 0u : (cluster.record.triangleOffset - cluster.record.vertexOffset) / stride
+    }
+
+    /// One byte, because a cluster holds at most two hundred and fifty-six vertices.
+    func CornerOf(cluster: PageCluster, triangle: uint, corner: uint): uint {
+        return Byte(cluster.start + cluster.record.triangleOffset + triangle * 3u + corner)
+    }
+
+    /// One vertex of a cluster, placed by its instance: decoded, morphed, skinned, in that order.
+    ///
+    /// `shaded` is for the pass that wants the normal and the coordinate too. A raster wants neither.
+    [NoContraction]
+    func Decode(cluster: PageCluster, local: uint, shaded: bool): ResolvedVertex {
+        val record = cluster.record
+        val mesh = cluster.mesh
+        val instance = cluster.instance
+        val at = cluster.start + record.vertexOffset + local * record.vertexStride
+
+        // The grid coordinate, exactly: the cluster's origin plus the stored offset, both integers. That
+        // this is an integer addition and not a float one is the whole of why a locked boundary decodes
+        // to the same bits from both sides of it.
+        val x = record.origin.x + int(Short(at))
+        val y = record.origin.y + int(Short(at + 2u))
+        val z = record.origin.z + int(Short(at + 4u))
+
+        var position = mesh.quantizationOrigin + float3(float(x), float(y), float(z)) * mesh.quantizationStep
+        var normal = float3(0f)
+        var uv = float2(0f)
+
+        // The attributes, at their offsets past the six bytes of position: a normal as three halves and
+        // a coordinate as two. `ModelCompiler.PageAttributeStride` is the other side of this layout.
+        if (shaded) {
+            normal = Math.SafeNormalize(float3(Half(at + 6u), Half(at + 8u), Half(at + 10u)))
+            uv = float2(Half(at + 12u), Half(at + 14u))
+        }
+
+        // ⚠ Before the skin and after the decode, which is the order the classic path has by
+        // construction: `MorphRenderFeature` writes a morphed vertex buffer and `SkinningRenderFeature`
+        // skins out of it. A delta is authored in the mesh's own space, so skinning a rest vertex and
+        // then adding one would put a jaw's displacement in the head's bind pose rather than in its pose.
+        //
+        // The base normal is normalised above and the sum is not, which is the classic path's rule
+        // exactly: `SurfaceGeometry.Pack` normalises what goes into the vertex buffer and
+        // `MorphKernel` adds a delta to it without renormalising, because a shape may cancel a normal
+        // outright. What consumes it is `Math.SafeNormalize`, whose degenerate answer is zero.
+        if (mesh.morphRunBase != RasterMesh.NoMorphs && instance.firstWeight != Cull.NoWeights) {
+            val delta = Morphed(cluster, local, shaded)
+
+            position = position + delta.position
+            normal = normal + delta.normal
+        }
+
+        // The pose, in object space and before the instance places it — because a bone matrix is
+        // `inverseBindPose * boneWorld` in the *mesh's* space, which is the space the page just decoded
+        // into.
+        if (mesh.influenceOffset != RasterMesh.NoInfluences && instance.firstBone != Cull.NoBones) {
+            val skin = Skin(at + mesh.influenceOffset, instance)
+
+            position = Math.TransformPoint(skin, position)
+
+            // A direction and not a point, so the translation is dropped — and renormalised, because a
+            // blend of two rotations is not one. `Skinning.Direction` is exactly this pair.
+            if (shaded) {
+                normal = Math.SafeNormalize(Math.TransformDirection(skin, normal))
+            }
+        }
+
+        if (shaded) {
+            normal = Instancing.RotateByQuaternion(instance.rotation, normal)
+        }
+
+        return ResolvedVertex(CullInstance.Place(instance, position), normal, uv)
+    }
+
+    /// What one page vertex's blend shapes moved it by, gathered. The normal's part only where `shaded`.
+    ///
+    /// **`MorphIndex.Apply` transliterated**, and held to it the way `Skin` is held to `Skinning`: the
+    /// host writes the arithmetic once and `MorphIndexTests` holds *that* to `MorphKernel`, which the
+    /// device's own scatter kernel is already held to. Three parties, one definition.
+    ///
+    /// ⚠ **A vertex no shape moves costs two reads and returns zero**, which is most of a face and all
+    /// of a body. That is what the prefix table buys and why the entries are indexed by vertex rather
+    /// than searched per shape.
+    ///
+    /// ⚠ **The normal is not renormalised here or anywhere after.** A shape may cancel one exactly and
+    /// there is no direction left to recover; `VisibilityResolve` `SafeNormalize`s, which
+    /// answers zero rather than a NaN. `MorphKernel` makes the argument at length.
+    [NoContraction]
+    func Morphed(cluster: PageCluster, local: uint, shaded: bool): MorphDelta {
+        val mesh = cluster.mesh
+        var position = float3(0f, 0f, 0f)
+        var normal = float3(0f, 0f, 0f)
+
+        // The cluster's own run of source indices, then this corner's entry in it. Two indirections,
+        // because a page vertex carries no identity of its own — see `morphs`.
+        val run = morphs[int(mesh.morphClusterBase + cluster.index)]
+        val source = morphs[int(run + local)]
+
+        val start = morphs[int(mesh.morphRunBase + source)]
+        val last = morphs[int(mesh.morphRunBase + source + 1u)]
+
+        // ⚠ A counted loop with a break rather than a `while`, and the bound is not a guess.
+        // `MorphIndex.Build` refuses a mesh whose vertex is moved by more than `Morph.MaxShapes`
+        // shapes, naming the vertex — so this bound is unreachable rather than a truncation nobody
+        // would see. `ClusterCulling`'s light loop is the same shape for the same reason.
+        for (i in 0 .. Morph.MaxShapes - 1) {
+            val entry = start + uint(i)
+
+            if (entry >= last) {
+                break
+            }
+
+            val at = mesh.morphEntryBase + entry * Morph.EntryWords
+            val shape = morphs[int(at)]
+            val weight = morphWeights[int(morphWeightBase + cluster.instance.firstWeight + shape)]
+
+            val first = morphs[int(at + 1u)]
+            val second = morphs[int(at + 2u)]
+            val third = morphs[int(at + 3u)]
+
+            // Six shorts across three words: the position occupies the first and a half, the normal the
+            // last and a half. `MorphKernel.Pack` decides that layout and this reads it — a reader that
+            // took both triples from the same half would read the position's z as the normal's x.
+            position = position + float3(Morph.Low(first), Morph.High(first), Morph.Low(second)) * weight.x
+
+            if (shaded) {
+                normal = normal + float3(Morph.High(second), Morph.Low(third), Morph.High(third)) * weight.y
+            }
+        }
+
+        var delta: MorphDelta
+        delta.position = position
+        delta.normal = normal
+
+        return delta
+    }
+
+    /// The one matrix a vertex's four influences blend to.
+    ///
+    /// The four reads are access chains into the palette and the blend is `Skinning`'s, which is the
+    /// same division `ShadowCaster` makes — and it means a virtualized character and a classic one are
+    /// deformed by the same arithmetic rather than by two derivations of it.
+    func Skin(at: uint, instance: CullInstance): mat4 {
+        val indices = Word(at)
+        val start = int(boneBase + instance.firstBone)
+
+        var palette: BonePalette
+        palette.bone0 = bones[start + int(Influences.Bone(indices, 0))].matrix
+        palette.bone1 = bones[start + int(Influences.Bone(indices, 1))].matrix
+        palette.bone2 = bones[start + int(Influences.Bone(indices, 2))].matrix
+        palette.bone3 = bones[start + int(Influences.Bone(indices, 3))].matrix
+
+        return Skinning.BlendMatrix(palette, Influences.Weights(Word(at + 4u)))
+    }
+
+    /// One byte out of the pool, at a byte offset.
+    func Byte(at: uint): uint {
+        val word = pages[int(at >> 2)]
+        return (word >> int((at & 3u) * 8u)) & 0xFFu
+    }
+
+    /// One whole word out of the pool, at a four-byte-aligned byte offset.
+    ///
+    /// Aligned by construction rather than by hope: `MeshletPageBuilder` aligns every cluster's vertex
+    /// run to four bytes, a skinned vertex is twenty-four, and the influences sit sixteen into it.
+    func Word(at: uint): uint => pages[int(at >> 2)]
+
+    /// One unsigned short out of the pool, at a byte offset. Two-byte aligned by construction.
+    func Short(at: uint): uint {
+        val word = pages[int(at >> 2)]
+        return (word >> int((at & 2u) * 8u)) & 0xFFFFu
+    }
+
+    /// One half-precision float out of the pool, at a byte offset.
+    ///
+    /// **Decoded by arithmetic, because neither target offers a scalar half conversion Raven exposes.**
+    /// A half is a sign, five bits of exponent biased by fifteen, and ten of mantissa; a float is the
+    /// same shape biased by a hundred and twenty-seven with twenty-three. So the conversion is a
+    /// re-bias and a shift, and it is exact for every normal half — which is every value a normal or a
+    /// texture coordinate takes.
+    ///
+    /// A zero exponent returns zero rather than reconstructing the subnormal. Half's smallest normal is
+    /// about six hundredths of a thousandth; a normal component or a texture coordinate below that is
+    /// zero for every purpose this has, and the branch that handled it properly would cost every vertex
+    /// of every pixel a leading-zero count.
+    func Half(at: uint): float {
+        val bits = Short(at)
+        val exponent = (bits >> 10) & 0x1Fu
+
+        if (exponent == 0u) {
+            return 0f
+        }
+
+        val sign = (bits & 0x8000u) << 16
+        val mantissa = (bits & 0x3FFu) << 13
+
+        return asfloat(sign | ((exponent + 112u) << 23) | mantissa)
+    }
+}
