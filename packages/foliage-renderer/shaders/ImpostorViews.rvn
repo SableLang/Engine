@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package FoliageRenderer
+
+import Shaders.Core
+import Shaders.Geometry
+
+/// What an impostor shows at a texel.
+struct ImpostorTexel {
+    var colour: float3
+
+    /// As the mesh has it, not yet turned as the plant is.
+    var normal: float3
+    var coverage: float
+}
+
+/// A corner of the card of an impostor.
+struct ImpostorCorner {
+    /// In the world.
+    var position: float3
+
+    /// In the mesh's own space, and in radii: where the corner is, and which way it is looked along.
+    var place: float3
+    var ray: float3
+
+    /// Which way whoever looks is, in the mesh's own space.
+    var toEye: float3
+}
+
+/// What the shaders that draw an impostor ask of its pictures.
+protocol IImpostorViews {
+    func Corner(corner: float2, plant: float4, turn: float4, viewProjection: mat4, eye: float3): ImpostorCorner
+
+    /// What is seen at a texel, of what its corners have.
+    func Look(place: float3, ray: float3, toEye: float3): ImpostorTexel
+
+    func IsCut(coverage: float): bool
+
+    func Roughness(): float
+}
+
+/// A plant drawn as a card with pictures of it, taken from the directions of a hemisphere: what
+/// `ImpostorGrid`, `ImpostorView` and `ImpostorAtlas` say on the host, which the tests hold this to.
+///
+/// The card faces whoever looks. A texel is seen along a ray from there, and each of the three
+/// nearest pictures shows it where that ray goes through the plane the picture was taken on. So a
+/// plant is right from above as well, and seen from between two pictures they agree but for what is
+/// in front of that plane or behind it.
+shader ImpostorViews : IImpostorViews {
+    /// The colours with how much is there, and the normals.
+    var albedoAtlas: Texture2D
+    var normalAtlas: Texture2D
+    var atlasSampler: Sampler
+
+    /// The middle of what the pictures show, and how far they reach from it.
+    var centre: float3
+    var radius: float
+
+    /// How many pictures there are a side, how many texels each has with what is left out around it,
+    /// how many that is, and how many the atlas has.
+    var layout: float4
+
+    var roughness: float
+    var cutoff: float
+
+    func Corner(corner: float2, plant: float4, turn: float4, viewProjection: mat4, eye: float3): ImpostorCorner {
+        val middle = Plants.Standing(centre, plant, turn)
+        // Parallel lines, as a shadow of the sun has them, come from no eye but from behind: the way in
+        // which nothing moves on the screen. The view of a shadow has a projection alone.
+        val x = viewProjection * float4(1f, 0f, 0f, 0f)
+        val y = viewProjection * float4(0f, 1f, 0f, 0f)
+        val z = viewProjection * float4(0f, 0f, 1f, 0f)
+        val behind = Math.SafeNormalize(cross(float3(x.x, y.x, z.x), float3(x.y, y.y, z.y)))
+        val isParallel = abs(x.w) + abs(y.w) + abs(z.w) < 0.0001f
+        val away = isParallel ? behind : Math.SafeNormalize(eye - middle)
+
+        val right = Right(away)
+        val offset = (right * corner.x + cross(away, right) * corner.y) * (radius * plant.w)
+        val back = float4(-turn.x, -turn.y, -turn.z, turn.w)
+
+        var out: ImpostorCorner
+        out.position = middle + offset
+        out.place = Instancing.RotateByQuaternion(back, offset) / (radius * plant.w)
+        out.ray = isParallel ? Instancing.RotateByQuaternion(back, -behind) : Instancing.RotateByQuaternion(back, Math.SafeNormalize(middle + offset - eye))
+        out.toEye = Instancing.RotateByQuaternion(back, away)
+        return out
+    }
+
+    /// What is to the right of whoever looks from a direction. Straight above there is no up but one
+    /// that is chosen, and `ImpostorView` chooses z.
+    func Right(away: float3): float3 {
+        val up = abs(away.y) > 0.999f ? float3(0f, 0f, 1f) : float3(0f, 1f, 0f)
+        return normalize(cross(up, away))
+    }
+
+    /// The three nearest pictures blended by how near each is.
+    func Look(place: float3, ray: float3, toEye: float3): ImpostorTexel {
+        val last = layout.x - 1f
+        val at = clamp(Encode(toEye) * last, float2(0f, 0f), float2(last, last))
+        val corner = min(floor(at), float2(last - 1f, last - 1f))
+        val f = at - corner
+        val isFar = f.x + f.y > 1f
+        val first = isFar ? corner + float2(1f, 1f) : corner
+        val weights = isFar ? float3(f.x + f.y - 1f, 1f - f.y, 1f - f.x) : float3(1f - f.x - f.y, f.x, f.y)
+
+        var sum = float4(0f, 0f, 0f, 0f)
+        var turned = float3(0f, 0f, 0f)
+        Add(first, weights.x, place, ray, sum, turned)
+        Add(corner + float2(1f, 0f), weights.y, place, ray, sum, turned)
+        Add(corner + float2(0f, 1f), weights.z, place, ray, sum, turned)
+
+        var texel: ImpostorTexel
+        texel.coverage = sum.w
+        texel.colour = sum.xyz / max(sum.w, 0.0001f)
+        texel.normal = Math.SafeNormalize(turned)
+        return texel
+    }
+
+    func IsCut(coverage: float): bool {
+        return coverage < cutoff
+    }
+
+    func Roughness(): float {
+        return roughness
+    }
+
+    /// Adds a picture by its share, and by how much of the plant is there in it: what is empty has a
+    /// colour and a normal of nothing.
+    func Add(cell: float2, weight: float, place: float3, ray: float3, inout sum: float4, inout turned: float3) {
+        val direction = Decode(cell / (layout.x - 1f))
+        val along = dot(ray, direction)
+        // One taken from the side of the ray shows nothing of it that can be used.
+        val hit = abs(along) > 0.1f ? place - ray * (dot(place, direction) / along) : place
+        val right = Right(direction)
+        val uv = float2(dot(hit, right) * 0.5f + 0.5f, 0.5f - dot(hit, cross(direction, right)) * 0.5f)
+        val isIn = uv.x >= 0f && uv.y >= 0f && uv.x <= 1f && uv.y <= 1f
+        val origin = cell * layout.y + float2(layout.z, layout.z)
+        val at = (origin + saturate(uv) * (layout.y - layout.z * 2f)) / layout.w
+        val colour = albedoAtlas.Sample(atlasSampler, at)
+        val normal = Math.FromUnorm(normalAtlas.Sample(atlasSampler, at).rgb)
+        val share = isIn ? weight * colour.a : 0f
+        sum = sum + float4(colour.rgb * share, share)
+        turned = turned + normal * share
+    }
+
+    /// `ImpostorGrid.encode` and `decode`. One a little below the horizon has the view it had on it.
+    func Encode(direction: float3): float2 {
+        val n = direction / max(abs(direction.x) + abs(direction.y) + abs(direction.z), Const.Epsilon)
+        return float2((n.x + n.z) * 0.5f + 0.5f, (n.x - n.z) * 0.5f + 0.5f)
+    }
+
+    func Decode(square: float2): float3 {
+        val p = square * 2f - float2(1f, 1f)
+        val x = (p.x + p.y) * 0.5f
+        val z = (p.x - p.y) * 0.5f
+        return Math.SafeNormalize(float3(x, 1f - abs(x) - abs(z), z))
+    }
+}

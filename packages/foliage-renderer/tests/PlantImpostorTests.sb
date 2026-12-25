@@ -1,0 +1,158 @@
+module PlantImpostorTests
+
+import Foliage
+import FoliageRendering
+import Models
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Rendering.Impostors
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestPlants
+import TestShaders
+
+// Three balls at different heights, no two of a colour, so that a picture from
+// any side is like no other.
+fn balls(_ scene: Scene) throws -> (picture: ImpostorPart[], mesh: PlantPart[]) {
+    var (pictures, parts): (ImpostorPart[], PlantPart[]) = ([], [])
+    for (centre, colour) in [(Vector3(0.6, 0.4, 0), Vector3(1, 0, 0)), (Vector3(-0.5, 1, 0.3), Vector3(0, 1, 0)), (Vector3(0, 1.5, -0.6), Vector3(0, 0, 1))] as (Vector3, Vector3)[] {
+        var ball = MeshPrimitives.sphere(segments: 16, rings: 10)
+        ball.positions = ball.positions.map { $0 * 0.7 + centre }
+        let part = try scene.part(ball, colour, isCutOut: false)
+        parts.append(part)
+        pictures.append(ImpostorPart(part.draw, colour: Vector4(colour, 1)))
+    }
+
+    return (picture: pictures, mesh: parts)
+}
+
+let around = BoundingSphere(Vector3(0, 1, 0), 1.3)
+
+@test
+fn aCardIsOneThatNothingIsTakenOfYet() throws {
+    let scene = try Scene(NullDevice(NullDeviceOptions(record: true)))
+    let made = try PlantImpostor(scene.resources, on: scene.mesh(PlantImpostor.cardMesh()), within: around)
+    expect(!made.isTaken && made.part.isCutOut && made.level(from: 50).from == 50 && made.level(from: 50).parts.count == 1)
+    let parts = try balls(scene).picture
+    var isDone = false
+    try scene.frame { commands in
+        scene.geometry.flush(commands)
+        isDone = try made.record(commands, ImpostorCapture(scene.resources), parts)
+    }
+
+    expect(isDone && made.isTaken)
+}
+
+@test
+fn itIsDrawnWhereItsLevelBegins() throws {
+    let null = NullDevice(NullDeviceOptions(record: true))
+    let scene = try Scene(null, onDevice: false)
+    let made = try PlantImpostor(scene.resources, on: scene.mesh(PlantImpostor.cardMesh()), within: around)
+    scene.add([plant(0, 0), plant(0, -30)], [PlantLevel(try balls(scene).mesh), made.level(from: 20)], within: around)
+    try scene.draw(2)
+    expect(scene.complaints == "", scene.complaints)
+    let draws = null.recorder!.ofKind(.DrawIndexed)
+    expect(draws.filter { $0.a == 6 }.count == 2, "one card in the picture and in its motion")
+}
+
+@test
+fn itsPicturesAreNotOfTheMaterialsOfAMesh() {
+    for name in ["ImpostorLit", "ImpostorCaster", "ImpostorMotion"] {
+        let data = compiledShader(name, in: "FoliageRenderer")
+        expect(data.bindings.contains(where: { $0.name.contains("albedoAtlas") }) && data.attributes.contains(where: { $0.name == "turn" }), "\(name): \(data.bindings.map { $0.name })")
+    }
+}
+
+// How far two pictures are from another, on average, of the texels that either
+// has something at; and how many those are.
+fn difference(_ one: Int3[], _ other: Int3[]) -> (colour: F32, shape: F32) {
+    var (sum, count, apart) = (0, 0, 0)
+    for index in 0..<one.count {
+        let (a, b) = (one[index], other[index])
+        let (hasA, hasB) = (a != one[0], b != other[0])
+        count += hasA || hasB ? 1 : 0
+        apart += hasA != hasB ? 1 : 0
+        if hasA && hasB {
+            sum += ((a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()) as Int
+        }
+    }
+
+    return (colour: sum as F32 / (count - apart).max(other: 1) as F32 / 3, shape: apart as F32 / count.max(other: 1) as F32)
+}
+
+@test(tags: ["nightly"])
+fn itLooksAsTheMeshDoesFromAnySide() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, side: 128)
+        let (pictures, mesh) = try balls(scene)
+        let made = try PlantImpostor(scene.resources, on: scene.mesh(PlantImpostor.cardMesh()), within: around, atlas: ImpostorAtlas(ImpostorGrid(32), cellSize: 64), roughness: 0.5)
+        let capture = ImpostorCapture(scene.resources)
+        try scene.frame { commands in
+            scene.geometry.flush(commands)
+            expect(try made.record(commands, capture, pictures))
+        }
+
+        // Turned, moved and larger, so that each of those is seen if it is wrong.
+        let plants = scene.add([plant(2, -1, 1.5, y: 0.5, turn: 0.8)], [PlantLevel(mesh)], within: around)
+        let middle = Vector3(2, 2, -1)
+        scene.light(Vector3(0.3, -1, -0.4))
+        for (azimuth, elevation) in [(0, 0), (1, 0.3), (2.5, 0.7), (4, 1.2), (5.3, 0.1)] as (F32, F32)[] {
+            let toEye = Vector3(F32.cos(azimuth) * F32.cos(elevation), .sin(elevation), F32.sin(azimuth) * F32.cos(elevation))
+            // Far off and through a long lens, as an impostor is for.
+            scene.look(from: middle + toEye * 60, at: middle, fieldOfView: 0.1)
+            plants.look!.levels = [PlantLevel(mesh)]
+            try scene.draw(2)
+            let wanted = try scene.picture()
+            plants.look!.levels = [made.level(from: 0)]
+            try scene.draw(2)
+            expect(scene.complaints == "", scene.complaints)
+            let (colour, shape) = difference(wanted, try scene.picture())
+            expect(colour < 16 && shape < 0.12, "\(colour) apart, and \(shape) of its shape, from \(azimuth), \(elevation)")
+        }
+
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn itThrowsTheShadowOfTheMesh() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, .High, side: 128)
+        let (pictures, mesh) = try balls(scene)
+        let made = try PlantImpostor(scene.resources, on: scene.mesh(PlantImpostor.cardMesh()), within: around, atlas: ImpostorAtlas(ImpostorGrid(32), cellSize: 64), roughness: 0.5)
+        let capture = ImpostorCapture(scene.resources)
+        try scene.frame { commands in
+            scene.geometry.flush(commands)
+            expect(try made.record(commands, capture, pictures))
+        }
+
+        // The floor is a plant too, seen from above with the sun from the side.
+        var floor = card(16, 16)
+        floor.positions = floor.positions.map { Vector3($0.x, 0, 8 - $0.y) }
+        floor.normals = Vector3[](repeating: .unitY, count: 4)
+        scene.add([plant(0, 0)], [PlantLevel([try scene.part(floor)])], within: BoundingSphere(.zero, 12))
+        let plants = scene.add([plant(0, 0)], [PlantLevel(mesh)], within: around)
+        scene.look(from: Vector3(0, 14, 0.1), at: .zero)
+        scene.light(Vector3(1, -1, 0.2).normalized(), shadows: true)
+        try scene.draw(3)
+        let wanted = try scene.picture()
+        plants.look!.levels = [made.level(from: 0)]
+        try scene.draw(3)
+        let found = try scene.picture()
+        plants.look!.castsShadows = false
+        try scene.draw(3)
+        let bare = try scene.picture()
+        let dark = { (picture: Int3[]) in
+            (0..<picture.count).filter { picture[$0].x + 40 < bare[$0].x }.toArray()
+        }
+
+        let (there, here) = (dark(wanted), dark(found))
+        expect(there.count > 40 && (there.count - here.count).abs() < there.count / 4, "\(here.count) texels for \(there.count)")
+        device.waitIdle()
+    }
+}
