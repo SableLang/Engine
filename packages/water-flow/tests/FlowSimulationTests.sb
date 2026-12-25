@@ -1,0 +1,270 @@
+module FlowSimulationTests
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Water
+import WaterFlow
+
+// Ground by a rule.
+struct Land: WaterGround {
+    let rule: (Vector2) -> F32?
+
+    fn height(at x: F32, _ z: F32) -> F32? => rule(Vector2(x, z))
+}
+
+fn grid(_ side: F32, _ samples: Int, drag: F32 = 0.01, _ edge: FlowEdge = .Wall, seconds: F32 = 1.0 / 60, _ rule: @escaping (Vector2) -> F32?) -> FlowSimulation {
+    var settings = FlowSettings()
+    (settings.side, settings.samples, settings.drag, settings.seconds) = (side, samples, drag, seconds)
+    return FlowSimulation(settings, about: .zero, on: Land(rule: rule), edge: edge)
+}
+
+fn run(_ water: FlowSimulation, _ seconds: F32) {
+    for _ in 0..<((seconds / water.settings.seconds).rounded() as Int) {
+        water.advance()
+    }
+}
+
+@test
+fn aStillLakeStaysStill() {
+    // Over hills, some of which are out of it, beside a wall and a cliff.
+    let water = grid(32, 64) { place in place.x > 12 ? none : place.y > 10 ? 40 : 100 + F32.sin(place.x * 0.9) + F32.cos(place.y * 0.7) * 1.5 }
+    water.fill { _ in 100.8 }
+    let before = water.volume
+    var fastest: F32 = 0
+    for _ in 0..<300 {
+        water.advance()
+        fastest = fastest.maximum(water.sample(at: Vector2(1, 1)).flow.length)
+    }
+
+    expect(water.isStill && fastest < 0.002 && (water.volume - before).abs() < before * 0.00001, "\(fastest) \(before) \(water.volume)")
+}
+
+// How deep it is where a dam broke, by Ritter: with no water below it and no drag.
+@test
+fn aBrokenDamRunsOutAsItShould() {
+    let water = grid(64, 256, drag: 0, seconds: 1.0 / 120) { place in place.y.abs() < 1 ? 0 : none }
+    water.fill { $0.x < 0 ? 2 : 0 }
+    run(water, 2)
+    let wave = (FlowSettings.gravity * 2).squareRoot()
+    var worst: F32 = 0
+    for index in -30...30 {
+        let x = index as F32 * 0.5
+        let rate = (2 * wave - x / 2).maximum(0)
+        let depth: F32 = x / 2 < -wave ? 2 : rate * rate / (9 * FlowSettings.gravity)
+        worst = worst.maximum((water.sample(at: Vector2(x, 0)).depth - depth).abs())
+    }
+
+    expect(worst < 0.08 && (water.volume - 128).abs() < 0.01, "\(worst) \(water.volume)")
+}
+
+// By Stoker: over water a front goes on with a step, as high and as fast as it must be.
+@test
+fn overWaterADamBreaksIntoAStep() {
+    let water = grid(64, 256, drag: 0, seconds: 1.0 / 120) { place in place.y.abs() < 1 ? 0 : none }
+    water.fill { $0.x < 0 ? 2 : 0.5 }
+    run(water, 3)
+    let g = FlowSettings.gravity
+    var (low, high) = (0.5 as F32, 2 as F32)
+    for _ in 0..<40 {
+        let middle = (low + high) * 0.5
+        let behind = 2 * ((g * 2).squareRoot() - (g * middle).squareRoot())
+        if behind > (middle - 0.5) * (g * (middle + 0.5) / (2 * middle * 0.5)).squareRoot() {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+
+    let speed = 2 * ((g * 2).squareRoot() - (g * low).squareRoot())
+    let front = low * speed / (low - 0.5) * 3
+    let there = water.sample(at: Vector2(front - 3, 0))
+    var step: F32 = 0
+    while water.sample(at: Vector2(step, 0)).depth > (low + 0.5) * 0.5 {
+        step += 0.05
+    }
+
+    expect((there.depth - low).abs() < 0.02 && (there.flow.x - speed).abs() < 0.05 && (step - front).abs() < 0.4, "\(there) \(low) \(speed) \(step) \(front)")
+}
+
+@test
+fn downASlopeItGetsAsFastAsTheBedLetsIt() {
+    let water = grid(32, 64, drag: 0.02, .Drop) { place in place.y.abs() < 2 && place.x > -15 ? -place.x * 0.05 : none }
+    water.sources = [FlowSource(Vector2(-14, 0), radius: 0.9, rate: 4)]
+    run(water, 60)
+    let there = water.sample(at: Vector2(5, 0))
+    let speed = (FlowSettings.gravity * 0.05 * there.depth / 0.02).squareRoot()
+    // As much goes by as comes in, over 4 m.
+    expect((there.flow.x - speed).abs() < speed * 0.03 && (there.flow.x * there.depth * 4 - 4).abs() < 0.12, "\(there) \(speed)")
+}
+
+@test
+fn inABendItStandsHigherOutside() {
+    // Half a ring of 20 m, 6 m wide, from a basin to where it runs off.
+    let water = grid(64, 128, drag: 0.003) { place in
+        let away = Vector2(place.x, place.y + 20).length
+        return (away - 20).abs() > 3 ? none : place.y < -20 ? (place.x < 0 ? -30 : 0) : 0
+    }
+
+    water.sources = [FlowSource(Vector2(20, -24), radius: 1, rate: 24)]
+    run(water, 40)
+    var (inside, outside, speed) = (0 as F32, 0 as F32, 0 as F32)
+    for index in 0...20 {
+        let turn = 1 + index as F32 * 0.05
+        let way = Vector2(.cos(turn), .sin(turn))
+        let at = { (radius: F32) in water.sample(at: way * radius - Vector2(0, 20)) }
+        inside += at(17.75).surface / 21
+        outside += at(22.25).surface / 21
+        for part in 0..<9 {
+            speed += at(18 + part as F32 * 0.5).flow.length / (21 * 9)
+        }
+    }
+
+    let tilt = speed * speed * 4.5 / (FlowSettings.gravity * 20)
+    expect((outside - inside - tilt).abs() < tilt * 0.15, "\(inside) \(outside) \(speed) \(tilt)")
+}
+
+// A basin with a bank of a height, a slope beyond it, and a hollow at its foot.
+fn valley(_ bank: F32) -> FlowSimulation => grid(32, 64) { place in
+    let across = place.x < -6 ? 0 : place.x < -4 ? bank : 1 - (place.x + 4) * 0.1
+    return place.x > 8 ? across - 1 : across
+}
+
+@test
+fn overALowBankItSpillsAndFillsTheHollow() {
+    let (low, high) = (valley(1.2), valley(2.5))
+    for water in [low, high] {
+        // 1.5 m deep: 480 m³.
+        water.fill { $0.x < -6 ? 1.5 : none }
+        run(water, 60)
+        expect((water.volume - 480).abs() < 0.05 && water.sample(at: Vector2(-10, 0)).isWet, "\(water.volume)")
+    }
+
+    let hollow = low.sample(at: Vector2(12, 0))
+    expect(hollow.depth > 0.1 && low.sample(at: Vector2(-10, 0)).surface < 1.35 && !high.sample(at: Vector2(12, 0)).isWet, "\(hollow)")
+}
+
+@test
+fn noWaterIsLostAndNoneIsLessThanNothing() {
+    // Steep, rough and hit from high.
+    let water = grid(16, 64, drag: 0) { F32.sin($0.x * 3) * F32.cos($0.y * 2.3) * 1.5 + $0.x * 0.4 }
+    water.fill { $0.x > 3 ? 9 : none }
+    let before = water.volume
+    var held: F32 = 0
+    for _ in 0..<600 {
+        water.advance()
+        held += water.heldBack
+        expect(water.depths.allSatisfy { $0 >= 0 && $0.isFinite })
+    }
+
+    expect((water.volume - before).abs() < before * 0.0001 && held >= 0, "\(before) \(water.volume) \(held)")
+}
+
+@test
+fn aDrainTakesNoMoreThanThereIs() {
+    let water = grid(8, 16) { _ in 0 }
+    water.fill { _ in 0.5 }
+    water.sources = [FlowSource(.zero, radius: 1, rate: -2)]
+    run(water, 5)
+    expect((water.volume - 22).abs() < 0.2, "\(water.volume)")
+    run(water, 60)
+    expect(water.volume >= 0 && water.volume < 1.5, "\(water.volume)")
+    // There is none outside of the grid to take or to give.
+    let left = water.volume
+    water.sources = [FlowSource(Vector2(50, 0), radius: 1, rate: 100)]
+    run(water, 1)
+    expect((water.volume - left).abs() < 0.0001)
+}
+
+@test
+fn rainFillsWhatHasGroundAndMovesNothing() {
+    let water = grid(16, 32) { $0.x > 4 ? none : 0 }
+    water.rain = 0.01
+    run(water, 10)
+    // 12 m of 16.
+    expect((water.volume - 19.2).abs() < 0.05 && water.sample(at: .zero).flow.length < 0.0001, "\(water.volume)")
+    expect(!water.isStill)
+    water.rain = 0
+    run(water, 3)
+    expect(water.isStill)
+}
+
+@test
+fn theEdgeIsAWallADropOrWaterOfALevel() {
+    for (edge, volume) in [(.Wall, 256), (.Drop, 0), (.Level(2), 512), (.Level(-1), 0)] as (FlowEdge, F64)[] {
+        let water = grid(16, 32, edge) { _ in 0 }
+        water.fill { _ in 1 }
+        // It goes on to and fro for long, by a few centimetres.
+        run(water, 240)
+        expect((water.volume - volume).abs() < (volume * 0.02).maximum(4), "\(edge) \(water.volume)")
+    }
+
+    let water = grid(16, 32) { _ in 0 }
+    water.fill { _ in 1 }
+    run(water, 3)
+    expect(water.isStill && water.edge == .Wall)
+    water.edge = .Drop
+    run(water, 3)
+    expect(!water.isStill && water.volume < 200)
+}
+
+@test
+fn movingTheSquareChangesNoWaterThatStays() {
+    let ground: (Vector2) -> F32? = { $0.x * 0.03 + F32.sin($0.y) * 0.2 }
+    let (one, other) = (grid(32, 64, .Wall, ground), grid(32, 64, .Wall, ground))
+    for water in [one, other] {
+        water.fill { $0.length < 5 ? 1.5 : none }
+        run(water, 0.5)
+    }
+
+    other.follow(Vector2(3.2, -4.1), on: Land(rule: ground)) { _ in 3 }
+    expect(other.origin == Vector2(-13, -20.5))
+    for index in 0..<100 {
+        let place = Vector2((index % 10) as F32 - 4.6, (index / 10) as F32 - 5.3)
+        expect((one.sample(at: place).surface - other.sample(at: place).surface).abs() < 0.0001 && (one.sample(at: place).flow - other.sample(at: place).flow).length < 0.0001, "\(place)")
+    }
+
+    // What is new has the water it is said to have.
+    expect((other.sample(at: Vector2(18, 0)).surface - 3).abs() < 0.0001)
+    run(other, 1)
+    // It is all new, and dry.
+    other.follow(Vector2(4000, 0), on: Land(rule: ground))
+    expect(other.volume == 0 && other.place(0, 0) == Vector2(3984.25, -15.75))
+    other.follow(Vector2(4000.1, 0), on: Land(rule: ground))
+    expect(other.origin.x == 3984)
+}
+
+@test
+fn whatIsBuiltHoldsWaterAndWhatIsDugLetsItGo() {
+    let water = grid(16, 32) { _ in 0 }
+    let dam = Land { $0.x.abs() < 1 ? 3 : 0 }
+    water.shape(on: dam)
+    water.fill { $0.x < -1 ? 2 : none }
+    run(water, 5)
+    expect(water.isStill && !water.sample(at: Vector2(5, 0)).isWet)
+    water.shape(on: Land { $0.x.abs() < 1 && $0.y.abs() > 2 ? 3 : 0 })
+    expect(!water.isStill)
+    run(water, 1)
+    expect(water.sample(at: Vector2(3, 0)).flow.x > 1 && water.sample(at: Vector2(3, 0)).swiftness > 0.5)
+    run(water, 60)
+    let (one, other) = (water.sample(at: Vector2(-5, 0)), water.sample(at: Vector2(5, 0)))
+    expect((one.surface - other.surface).abs() < 0.08 && one.swiftness < 0.1, "\(one) \(other)")
+}
+
+@test
+fn outsideThereIsNothing() {
+    let water = grid(16, 32) { $0.x > 0 ? 2 : none }
+    expect(water.sample(at: Vector2(9, 0)) == .nothing && water.sample(at: Vector2(0, .nan)) == .nothing)
+    expect(water.sample(at: Vector2(4, 0)).surface == 2 && !water.sample(at: Vector2(4, 0)).isWet)
+}
+
+@test
+fn stepsOfItAreTheSameEachTime() {
+    let (one, other) = (valley(1.2), valley(1.2))
+    for water in [one, other] {
+        water.fill { $0.x < -6 ? 1.5 : none }
+        run(water, 5)
+    }
+
+    expect(one.depths == other.depths)
+}

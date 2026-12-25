@@ -58,7 +58,7 @@ for the same seed on every system, and `foliage-renderer`, which draws both in t
 those that the GPU finds are seen, and as pictures where they are far;
 `water`, oceans, lakes and rivers with a sea by the wind, and one answer for how high
 they are, `water-physics`, which has bodies float on them, boats leave wakes and currents take swimmers along, `water-vfx`, the spray of what breaks,
-cuts and falls into them, and `water-renderer`, which draws them from above and from below; and
+cuts and falls into them, `water-flow`, water that runs down slopes, over banks and into hollows by itself, which nothing draws yet, and `water-renderer`, which draws them from above and from below; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).
@@ -109,6 +109,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `terrain` | heights and layers | `ecs`, `engine`, `content` | [#37](https://github.com/SableLang/Engine/issues/37) |
 | `foliage` | scattering plants | `ecs`, `engine`, `content` | [#38](https://github.com/SableLang/Engine/issues/38) |
 | `water` | bodies of water and their waves | `ecs`, `engine`, `content`, `terrain` | [#39](https://github.com/SableLang/Engine/issues/39) |
+| `water-flow` | water that flows over the ground | `ecs`, `engine`, `water`, `terrain` | [#107](https://github.com/SableLang/Engine/issues/107) |
 | `vfx` | particle graphs on the CPU | `ecs`, `engine`, `content` | [#35](https://github.com/SableLang/Engine/issues/35) |
 | `video` | playback | `ecs`, `engine`, `content`, `audio` | [#40](https://github.com/SableLang/Engine/issues/40) |
 
