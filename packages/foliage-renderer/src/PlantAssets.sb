@@ -1,0 +1,150 @@
+module FoliageRendering
+
+import Content
+import Foliage
+import Models
+import Platform.Graphics
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Shaders
+import WorldRendering
+
+// Gets the meshes and materials of plants for a renderer's world, and gives them
+// back.
+final class PlantAssets {
+    let renderer: WorldRenderer
+
+    // In place of the renderer's own, for whoever has materials of another kind.
+    var source: ((AssetReference, MaterialShaders) -> Material?)? = none
+
+    // Of parts that name no material, or one that failed.
+    let grey: Material
+    let green: Material
+    var blade: GeometrySlice? = none
+
+    // Meshes that were put on the device in this frame.
+    var loaded: AssetReference[] = []
+
+    init(_ renderer: WorldRenderer) {
+        self.renderer = renderer
+        let shaders = PlantLook.shaders(isCutOut: false)
+        grey = MaterialCompiler.compile(MaterialDescriptor([MetalRoughnessFeature(baseColor: Vector3(0.5, 0.5, 0.5), roughness: 0.9)], shaders: shaders)).material!
+        green = MaterialCompiler.compile(MaterialDescriptor([MetalRoughnessFeature(baseColor: Vector3(0.12, 0.3, 0.05), roughness: 0.8)], shaders: shaders)).material!
+    }
+
+    // Has the meshes' source let go of what is on the device.
+    fn finish() {
+        for reference in loaded {
+            renderer.extraction.meshSource?.release(reference)
+        }
+
+        loaded.removeAll(keepingCapacity: true)
+    }
+
+    // The levels of a type and what is around them, once all of it is there. What
+    // was claimed until then is kept in `claims`.
+    fn look(_ levels: FoliageLevel[], _ claims: inout PlantClaims, plain: Material) -> (levels: PlantLevel[], bounds: BoundingSphere)? {
+        var isThere = true
+        for part in levels.flatMap({ $0.parts }) where !claims.meshes.contains(part.mesh) {
+            isThere = claim(part.mesh, &claims) && isThere
+        }
+
+        var made: PlantLevel[] = []
+        var bounds = BoundingSphere.empty
+        for level in levels {
+            var parts: PlantPart[] = []
+            for part in level.parts {
+                // Asked for before the mesh is there, so that both load at once.
+                guard let paint = material(part, plain), isThere, let mesh = claims.meshes[part.mesh] else {
+                    isThere = false
+                    continue
+                }
+
+                parts.append(PlantPart(renderer.extraction.residency.buffer.draw(mesh.slice), paint, isCutOut: part.isCutOut))
+                bounds = bounds.merged(with: mesh.bounds)
+            }
+
+            made.append(PlantLevel(parts, from: level.from))
+        }
+
+        return isThere ? (levels: made, bounds: bounds) : none
+    }
+
+    fn claim(_ reference: AssetReference, _ claims: inout PlantClaims) -> Bool {
+        let residency = renderer.extraction.residency
+        let key = GeometryKey.Asset(reference)
+        if let there = residency.claim(key) {
+            claims.meshes[reference] = there
+            return true
+        }
+
+        // None where there was no room for one, until something goes.
+        guard claims.refusedAt != residency.freedCount, let mesh = renderer.extraction.meshSource?.mesh(for: reference) else {
+            return false
+        }
+
+        // One the device refuses is as one there is no room for.
+        if let made = try? residency.add(key, mesh) {
+            claims.meshes[reference] = made
+            loaded.append(reference)
+            return true
+        }
+
+        if residency.canStage(mesh) {
+            claims.refusedAt = residency.freedCount
+        }
+
+        return false
+    }
+
+    fn release(_ claims: inout PlantClaims) {
+        for (reference, _) in claims.meshes {
+            renderer.extraction.residency.release(.Asset(reference))
+        }
+
+        claims = PlantClaims()
+    }
+
+    fn material(_ part: FoliagePart, _ plain: Material) -> Material? {
+        guard let reference = part.material else {
+            return plain
+        }
+
+        let shaders = PlantLook.shaders(isCutOut: part.isCutOut)
+        if let source {
+            return source(reference, shaders)
+        }
+
+        guard let assets = renderer.materialSource else {
+            return none
+        }
+
+        return assets.material(for: reference, drawnBy: shaders) ?? (assets.failures[reference] == none ? none : plain)
+    }
+
+    // The blade of grass that names no mesh, or none in a frame that has no room
+    // for it.
+    fn bladeLevel() -> (levels: PlantLevel[], bounds: BoundingSphere)? {
+        let buffer = renderer.extraction.residency.buffer
+        let mesh = GrassBladeMesh.make()
+        if blade == none {
+            guard buffer.canStage(mesh.vertexCount * buffer.vertexStride + mesh.indices.count * buffer.indexStride),
+                let slice = buffer.allocate(vertices: mesh.vertexCount, indices: mesh.indices.count) else {
+                return none
+            }
+
+            do {
+                try buffer.write(slice, vertices: SurfaceGeometry.packed(mesh)[0...].bytes, indices: mesh.indices[0...].bytes)
+            } catch {
+                buffer.free(slice)
+                return none
+            }
+
+            blade = slice
+        }
+
+        // Seen from both sides, though nothing is cut out of it.
+        return (levels: [PlantLevel([PlantPart(buffer.draw(blade!), green, isCutOut: true)])], bounds: SurfaceGeometry.bounds(of: mesh))
+    }
+}

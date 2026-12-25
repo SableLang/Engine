@@ -1,0 +1,271 @@
+module TestPlants
+
+// The standard frame with plants and nothing else to draw, their shaders as
+// they are: a camera, and the sun.
+
+import Foliage
+import FoliageRendering
+import Models
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+import TestShaders
+import Textures
+
+public fn plant(_ x: F32, _ z: F32, _ scale: F32 = 1, y: F32 = 0, turn: F32 = 0) -> FoliageInstance {
+    return FoliageInstance(Vector3(x, y, z), rotation: Quaternion(axis: .unitY, angle: turn), scale: scale)
+}
+
+/// So many plants at places that follow from a number, some metres about.
+public fn scattered(_ count: Int, _ seed: Int, within side: F32, y: F32 = 0) -> FoliageInstance[] {
+    var state = U32(seed &* 7919 &+ 17)
+    let next = { () in
+        state = state &* 1664525 &+ 1013904223
+        return (state >> 8) as F32 / 16777216
+    }
+
+    return (0..<count).map { _ in plant(next() * side, next() * side, 0.5 + next(), y: y, turn: next() * 6) }.toArray()
+}
+
+/// A card that stands on the ground, a metre wide and high, seen from the front.
+public fn card(_ width: F32 = 1, _ height: F32 = 1) -> MeshData {
+    var mesh = MeshData()
+    mesh.name = "card"
+    mesh.positions = [Vector3(-width / 2, 0, 0), Vector3(width / 2, 0, 0), Vector3(-width / 2, height, 0), Vector3(width / 2, height, 0)]
+    mesh.normals = Vector3[](repeating: .unitZ, count: 4)
+    mesh.texCoords = [Vector2(0, 1), Vector2(1, 1), Vector2(0, 0), Vector2(1, 0)]
+    mesh.indices = [0, 1, 2, 2, 1, 3]
+    return mesh
+}
+
+// Has a frame keep how each texel moved, which what smooths over time asks.
+struct MotionPackage: RenderPackage {
+    var name: String => "motion"
+
+    fn register(in setup: RenderSetup) throws(FrameError) {
+        setup.part(at: .Post) { frame in
+            let motion = frame.needs(.Motion, usage: [.CopySource])
+            // Nothing is drawn that nobody reads.
+            try frame.add("Reader", "RenderPass", RenderPassAsset(colourTargets: [frame.colour], reads: [motion], load: Spelled(.Load)))
+        }
+    }
+}
+
+public final class Scene {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+    public let lighting: SceneLighting = SceneLighting()
+    public let view: RenderView = RenderView("Camera")
+    public let setup: RenderSetup
+    public let builder: CompositorBuilder
+    public let compositor: GraphicsCompositor
+    public let foliage: FoliageRenderFeature
+    public let culling: FoliageCulling = FoliageCulling()
+    public let geometry: GeometryBuffer
+    public let target: ImportedTexture
+    public let side: Int
+
+    let graph: RenderGraph
+
+    // Kept, as the table has them.
+    var pictures: UploadedTexture[] = []
+
+    public init(_ device: any GraphicsDevice, _ quality: QualityTier = .Low, side: Int = 64, _ settings: String = "", onDevice: Bool = true, clear: Vector4 = .zero) throws {
+        self.device = device
+        self.side = side
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        resources.effects.add(ShaderSources())
+        // MoltenVK makes no table as large as it says: https://github.com/SableLang/Engine/issues/98.
+        resources.effects.loader.bindlessCapacity = 256
+        var packages: (any RenderPackage)[] = [LightsPackage(lighting), MotionPackage()]
+        if onDevice {
+            packages.append(FoliagePackage(culling))
+        }
+
+        setup = try RenderSetup(device, packages, threads: 1)
+        builder = CompositorBuilder(setup, resources)
+        graph = RenderGraph(device)
+        builder.views["Camera"] = view
+        let empty = try UploadedTexture(device, plain(Int4(255, 0, 255, 255)), "Missing")
+        pictures.append(empty)
+        try resources.indexTextures(fallback: empty.view)
+        resources.scene.resources.set(ParameterKey("\(SceneConstants.shader).materialSampler"), try resources.samplers.getOrCreate(.linearRepeat))
+        geometry = try GeometryBuffer(device, vertexStride: 48, vertexCapacity: 4096, indexCapacity: 8192)
+        foliage = setup.system.add(FoliageRenderFeature(resources, onDevice ? culling : none))
+        compositor = try builder.build(try GraphicsCompositorAsset.parse("game: {kind: StandardFrame, name: Frame, quality: \(quality), clearColour: {x: \(clear.x), y: \(clear.y), z: \(clear.z), w: \(clear.w)}, settings: {\(settings)}}"))
+        compositor.frameSize = Int2(side as I32, side as I32)
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: side, height: side, usage: TextureUsage.ColourTarget | .Sampled | .CopySource, name: "SceneColour")
+        let texture = try device.createTexture(description)
+        target = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+        compositor.imports["SceneColour"] = target
+        look(from: Vector3(0, 0.5, 5), at: Vector3(0, 0.5, 0))
+        light(Vector3(0, 0, -1))
+    }
+
+    public fn look(from eye: Vector3, at target: Vector3, fieldOfView: F32 = F32.pi / 3) {
+        view.advance()
+        view.camera = RenderCamera(position: eye, forward: (target - eye).normalized(), fieldOfView: fieldOfView, aspectRatio: 1)
+        view.screenHeightScale = 1 / F32.tan(fieldOfView / 2)
+    }
+
+    public fn light(_ direction: Vector3, shadows: Bool = false) {
+        var sun = RenderLight.directional(direction, intensity: 3)
+        sun.castsShadows = shadows
+        lighting.lights.lights = [sun]
+    }
+
+    public fn mesh(_ mesh: MeshData) throws -> MeshDraw {
+        let slice = geometry.allocate(vertices: mesh.vertexCount, indices: mesh.indices.count)!
+        try geometry.write(slice, vertices: SurfaceGeometry.packed(mesh)[0...].bytes, indices: mesh.indices[0...].bytes)
+        return geometry.draw(slice)
+    }
+
+    /// One part of a colour, or with a texture.
+    public fn part(_ mesh: MeshData = card(), _ colour: Vector3 = .one, texture: TextureViewHandle? = none, isCutOut: Bool = true) throws -> PlantPart {
+        let paint: any MaterialFeature = texture == none ? MetalRoughnessFeature(baseColor: colour) : TexturedMetalRoughnessFeature(baseColor: colour)
+        let material = MaterialCompiler.compile(MaterialDescriptor([paint], shaders: PlantLook.shaders(isCutOut: isCutOut))).material!
+        if let texture {
+            material.textures["baseColorMap"] = texture
+        }
+
+        return PlantPart(try self.mesh(mesh), material, isCutOut: isCutOut)
+    }
+
+    /// Plants of one kind, with a level of each colour at these distances.
+    @discardable
+    public fn add(_ plants: FoliageInstance[], _ levels: PlantLevel[], within bounds: BoundingSphere = BoundingSphere(Vector3(0, 0.5, 0), 0.75), _ change: (inout PlantLook) -> Void = { _ in }) -> DrawnPlants {
+        let made = DrawnPlants()
+        var look = PlantLook(levels, within: bounds)
+        change(&look)
+        made.look = look
+        made.set(FoliageCell(0, 0), plants)
+        foliage.add(made)
+        return made
+    }
+
+    /// A texture whose left half is there and whose right half isn't.
+    public fn half() throws -> TextureViewHandle {
+        var picture = TextureData(.Rgba8UNorm, width: 8, height: 8, levelCount: 1)
+        picture.modify(level: 0) { bytes in
+            for texel in 0..<64 {
+                for channel in 0..<4 {
+                    bytes[bytes.startIndex + texel * 4 + channel] = channel < 3 || texel % 8 < 4 ? 255 : 0
+                }
+            }
+        }
+
+        let made = try UploadedTexture(device, picture, "Leaf")
+        pictures.append(made)
+        return made.view
+    }
+
+    /// Frames, the first of which sends what is there.
+    public fn draw(_ count: Int = 1) throws {
+        for _ in 0..<count {
+            (device as? NullDevice)?.recorder?.clear()
+            try frame { commands in
+                for picture in pictures {
+                    try picture.upload(commands)
+                }
+
+                geometry.flush(commands)
+                try setup.system.work(commands)
+                graph.reset()
+                let frame = try compositor.build(graph)
+                try frame.execute(commands)
+            }
+        }
+    }
+
+    fn frame(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    /// The last frame, row by row from the top: red, green and blue.
+    public fn picture() throws -> Int3[] {
+        let bytes = side * side * 4
+        let all = try read(bytes) { commands, buffer in
+            commands.copyTextureToBuffer(TextureRegion(texture: target.texture), size: Int3(side as I32, side as I32, 1), to: buffer, destinationOffset: 0)
+        }
+
+        return (0..<side * side).map { Int3(I32(all[$0 * 4 + 2]), I32(all[$0 * 4 + 1]), I32(all[$0 * 4])) }
+    }
+
+    fn read(_ bytes: Int, _ copy: (any CommandList, BufferHandle) throws -> Void) throws -> U8[] {
+        let buffer = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try frame { commands in try copy(commands, buffer) }
+        var all = U8[](repeating: 0, count: bytes)
+        try device.read(buffer, offset: 0, into: &all[0...])
+        device.destroy(buffer)
+        return all
+    }
+
+    /// What the last frame drew of some plants in a view, by level: found by the
+    /// device, or by the host.
+    package fn found(_ plants: DrawnPlants, in one: RenderView? = none) throws -> PlantInstance[][] {
+        let run = foliage.run(of: plants, in: one ?? view)
+        let levels = plants.look!.levels
+        if run.command < 0 {
+            return levels.enumerated().map { level, _ in foliage.found[run.levels[level].range].toArray() }.toArray()
+        }
+
+        let parts = levels.reduce(0) { $0 + $1.parts.count }
+        let size = MemoryLayout<DrawCommand>.stride
+        let bytes = try read(parts * size) { commands, buffer in
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: culling.arguments, before: .IndirectArgument, after: .CopySource)]))
+            commands.copyBuffer(culling.arguments, sourceOffset: run.command * size, to: buffer, destinationOffset: 0, size: parts * size)
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: culling.arguments, before: .CopySource, after: .IndirectArgument)]))
+        }
+
+        let draws = bytes[0...].reinterpreted(as: DrawCommand.self).toArray()
+        var number = 0
+        var all: PlantInstance[][] = []
+        for level in levels {
+            let draw = draws[number]
+            number += level.parts.count
+            if draw.instanceCount == 0 {
+                all.append([])
+                continue
+            }
+
+            let read = try read(draw.instanceCount as Int * 32) { commands, buffer in
+                commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: culling.seen, before: .VertexInput, after: .CopySource)]))
+                commands.copyBuffer(culling.seen, sourceOffset: draw.firstInstance as Int * 32, to: buffer, destinationOffset: 0, size: draw.instanceCount as Int * 32)
+                commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: culling.seen, before: .CopySource, after: .VertexInput)]))
+            }
+
+            all.append(read[0...].reinterpreted(as: PlantInstance.self).toArray())
+        }
+
+        return all
+    }
+
+    /// What isn't as it should be, if anything is.
+    public var complaints: String => compositor.degradations.map { "\($0.node): \($0.reason)" }.joined(separator: "\n") + (foliage.degraded ?? "")
+}
+
+/// One texel.
+public fn plain(_ color: Int4) -> TextureData {
+    var made = TextureData(.Rgba8UNorm, width: 1, height: 1, levelCount: 1)
+    made.modify(level: 0) { bytes in
+        for (index, value) in [color.x, color.y, color.z, color.w].enumerated() {
+            bytes[bytes.startIndex + index] = value as U8
+        }
+    }
+
+    return made
+}

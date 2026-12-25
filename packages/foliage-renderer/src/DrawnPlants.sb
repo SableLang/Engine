@@ -1,0 +1,208 @@
+module FoliageRendering
+
+import Foliage
+import Rendering
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Plants of one kind, by the cells they are in, for a `FoliageRenderFeature` to
+/// draw.
+///
+/// ```sable
+/// import Foliage
+/// import Sable.Math.Geometry
+///
+/// let daisies = DrawnPlants()
+/// daisies.set(FoliageCell(0, 0), [FoliageInstance(Vector3(1, 0, 2))])
+/// assert(daisies.count == 1 && daisies.cellCount == 1)
+/// daisies.remove(FoliageCell(0, 0))
+/// assert(daisies.count == 0)
+/// ```
+public final class DrawnPlants {
+    /// What they look like. They are not drawn until something is known of it.
+    public var look: PlantLook? = none {
+        didSet {
+            isArranged = false
+            touch()
+        }
+    }
+
+    /// What is added to where each stands.
+    public var origin: Vector3 = .zero {
+        didSet { touch() }
+    }
+
+    /// How many there are.
+    public private(set) var count: Int = 0
+
+    // By place, and what a frame reads of each beside it.
+    var patches: PlantPatch[] = []
+    var boxes: PatchBox[] = []
+
+    // As large as any was. It never shrinks: a box may be too large.
+    var largestScale: F32 = 0
+
+    // How many of the patches the device doesn't have.
+    var unsentCount: Int = 0
+    var places: [FoliageCell: Int] = [:]
+
+    // Ranges of those that are gone, for whoever has the buffer to free.
+    var left: Range<Int>[] = []
+
+    // How often it became another picture.
+    var version: Int = 0
+    var measured: BoundingSphere? = none
+
+    // What it is drawn as: an object for each material.
+    var isArranged: Bool = false
+    var uses: PlantUse[] = []
+    var objects: RenderObjectId[] = []
+    var index: Int = -1
+
+    public init() { }
+
+    public var cellCount: Int => patches.count
+
+    /// Whether a cell has plants here.
+    public fn contains(_ cell: FoliageCell) -> Bool => places[cell] != none
+
+    /// Has a cell have these, in place of any it had.
+    public fn set(_ cell: FoliageCell, _ plants: FoliageInstance[]) {
+        set(cell, plants.map { PlantInstance($0) }.toArray())
+    }
+
+    public fn set(_ cell: FoliageCell, _ blades: GrassBlade[]) {
+        set(cell, blades.map { PlantInstance($0.instance, tint: $0.tint, phase: $0.phase) }.toArray())
+    }
+
+    package fn set(_ cell: FoliageCell, _ plants: PlantInstance[]) {
+        if plants.isEmpty {
+            remove(cell)
+            return
+        }
+
+        let made = PlantPatch(cell, plants)
+        let (box, scale) = PatchBox.of(plants)
+        if let place = places[cell] {
+            leave(place)
+            patches[place] = made
+            boxes[place] = box
+        } else {
+            places[cell] = patches.count
+            patches.append(made)
+            boxes.append(box)
+        }
+
+        largestScale = largestScale.maximum(scale)
+        unsentCount += 1
+        count += plants.count
+        touch()
+    }
+
+    @discardable
+    public fn remove(_ cell: FoliageCell) -> Bool {
+        guard let place = places[cell] else {
+            return false
+        }
+
+        leave(place)
+        places.remove(cell)
+        let last = patches.removeLast()
+        let lastBox = boxes.removeLast()
+        if place < patches.count {
+            patches[place] = last
+            boxes[place] = lastBox
+            places[last.cell] = place
+        }
+
+        touch()
+        return true
+    }
+
+    public fn clear() {
+        for place in 0..<patches.count {
+            leave(place)
+        }
+
+        patches.removeAll()
+        boxes.removeAll()
+        places.removeAll()
+        touch()
+    }
+
+    /// The cells that have some.
+    public var cells: FoliageCell[] => patches.map { $0.cell }
+
+    /// What all of them are in, with their size.
+    public var bounds: BoundingSphere {
+        get {
+            if let measured {
+                return measured
+            }
+
+            var all = PatchBox()
+            for box in boxes {
+                all.low = all.low.min(box.low)
+                all.high = all.high.max(box.high)
+            }
+
+            let box = all.moved(by: origin, larger: margin(look?.reach ?? 0))
+            let made = boxes.isEmpty ? BoundingSphere(origin, 0) : BoundingSphere((box.low + box.high) * 0.5, (box.high - box.low).length * 0.5)
+            measured = made
+            return made
+        }
+    }
+
+    // Whether the device has all of them.
+    var isSent: Bool => unsentCount == 0
+
+    // So many metres of the largest plant, each way.
+    fn margin(_ metres: F32) -> Vector3 => Vector3(repeating: metres * largestScale)
+
+    fn touch() {
+        version += 1
+        measured = none
+    }
+
+    // The device has a patch from there on.
+    fn sent(_ place: Int, at first: Int) {
+        unsentCount -= boxes[place].first == PatchBox.unsent ? 1 : 0
+        boxes[place].first = first as U32
+        version += 1
+    }
+
+    fn leave(_ place: Int) {
+        let patch = patches[place]
+        count -= patch.plants.count
+        unsentCount -= boxes[place].first == PatchBox.unsent ? 1 : 0
+        if let range = patch.range {
+            left.append(range)
+        }
+    }
+
+    // Sorts what is drawn by what it is drawn with.
+    fn arrange() {
+        isArranged = true
+        uses.removeAll()
+        var number = 0
+        for (level, one) in (look?.levels ?? []).enumerated() {
+            for part in one.parts {
+                let draw = PlantDraw(level: level, number: number, part: part)
+                number += 1
+                if let index = uses.firstIndex(where: { $0.material === part.material && $0.isCutOut == part.isCutOut }) {
+                    uses[index].draws.append(draw)
+                } else {
+                    uses.append(PlantUse(material: part.material, isCutOut: part.isCutOut, draws: [draw]))
+                }
+            }
+        }
+    }
+}
+
+// All that is drawn with one material.
+struct PlantUse {
+    let material: Material
+    let isCutOut: Bool
+    var draws: PlantDraw[]
+}

@@ -1,0 +1,121 @@
+module FoliageRendering
+
+import Platform.Graphics
+import Rendering
+
+// The buffer the device keeps all plants in, and what is on its way there.
+final class PlantPool {
+    static const stride = 32
+    static const least = 16384
+
+    var buffer: DeviceBuffer
+    var ranges: RangeAllocator? = none
+    var staging: UploadBuffer<PlantInstance>
+    var copies: (first: Int, target: Int, count: Int)[] = []
+
+    init(_ device: any GraphicsDevice) {
+        buffer = DeviceBuffer(device, "Foliage.Plants", BufferUsage.Storage | .CopyDestination)
+        staging = UploadBuffer(device, "Foliage.Staging", usage: .CopySource)
+    }
+
+    deinit {
+        buffer.destroy()
+    }
+
+    var capacity: Int => ranges?.capacity ?? 0
+
+    // Frees what is left, and sends what isn't there, up to so many plants or one
+    // patch; and gives how many were sent.
+    fn send(_ all: DrawnPlants[], budget: Int, _ commands: any CommandList) throws(GraphicsError) -> Int {
+        for plants in all {
+            for range in plants.left {
+                ranges?.free(at: range.lowerBound)
+            }
+
+            plants.left.removeAll(keepingCapacity: true)
+        }
+
+        var sent = 0
+        var isStaging = false
+        for plants in all where !plants.isSent {
+            for place in 0..<plants.patches.count where plants.boxes[place].first == PatchBox.unsent {
+                let patch = plants.patches[place]
+                if sent > 0 && sent + patch.plants.count > budget {
+                    continue
+                }
+
+                if !isStaging {
+                    isStaging = true
+                    staging.begin()
+                }
+
+                if find(patch) == none {
+                    // All moves to a larger one, at once, or plants that were
+                    // there would be missing.
+                    try grow(all)
+                    return try resend(all, commands)
+                }
+
+                stage(plants, place)
+                sent += patch.plants.count
+            }
+        }
+
+        try record(commands)
+        return sent
+    }
+
+    fn find(_ patch: PlantPatch) -> Range<Int>? {
+        patch.range = patch.range ?? ranges?.allocate(patch.plants.count)
+        return patch.range
+    }
+
+    fn stage(_ plants: DrawnPlants, _ place: Int) {
+        let patch = plants.patches[place]
+        copies.append((first: staging.add(patch.plants[0...]), target: patch.range!.lowerBound, count: patch.plants.count))
+        plants.sent(place, at: patch.range!.lowerBound)
+    }
+
+    fn grow(_ all: DrawnPlants[]) throws(GraphicsError) {
+        let needed = all.reduce(0) { $0 + $1.count }
+        let made = (capacity * 2).max(other: needed + needed / 2).max(other: least)
+        buffer.destroy()
+        try buffer.reserve(made * stride)
+        // What is in it goes with it, and is no leak.
+        ranges = RangeAllocator(capacity: made, checksLeaks: false)
+    }
+
+    fn resend(_ all: DrawnPlants[], _ commands: any CommandList) throws(GraphicsError) -> Int {
+        copies.removeAll(keepingCapacity: true)
+        staging.begin()
+        var sent = 0
+        for plants in all {
+            for (place, patch) in plants.patches.enumerated() {
+                patch.range = none
+                // There is half as much room again as they need, one after another.
+                _ = find(patch)
+                stage(plants, place)
+                sent += patch.plants.count
+            }
+        }
+
+        try record(commands)
+        return sent
+    }
+
+    fn record(_ commands: any CommandList) throws(GraphicsError) {
+        if copies.isEmpty {
+            return
+        }
+
+        try staging.upload()
+        commands.barrier(BarrierGroup(buffers: [buffer.barrier(.CopyDestination)]))
+        for copy in copies {
+            commands.copyBuffer(
+                staging.buffer, sourceOffset: staging.offset + copy.first * stride, to: buffer.handle, destinationOffset: copy.target * stride, size: copy.count * stride)
+        }
+
+        copies.removeAll(keepingCapacity: true)
+        commands.barrier(BarrierGroup(buffers: [buffer.barrier(.ShaderRead)]))
+    }
+}

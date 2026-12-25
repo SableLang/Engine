@@ -1,0 +1,254 @@
+module FoliageRendering
+
+import Platform.Graphics
+import Rendering
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+
+/// Has the device find which plants are seen, for all views of a frame at once.
+///
+/// A feature says what there is to look at, a node of the frame has it done, and
+/// the draws read how many there are from the device.
+///
+/// ```sable
+/// let culling = FoliageCulling()
+/// assert(culling.quality.density == 1 && culling.view == none)
+/// ```
+public final class FoliageCulling {
+    // As FoliageCull.rvn has it.
+    static const groupsPerRow = 32768
+
+    /// Whose depth hides plants.
+    public var view: RenderView? = none
+
+    public var quality: FoliageQuality = .of(.Epic)
+
+    /// Whether the last frame's plants were found on the device.
+    public private(set) var isWritten: Bool = false
+
+    /// Whether they were tested against what the frame before had drawn.
+    public private(set) var isOcclusionTested: Bool = false
+
+    /// How many plants the device looked at in the last frame, once for each view.
+    public private(set) var plantCount: Int = 0
+
+    // Whether a node of the frame records it, as each says before it is planned.
+    package var isInFrame: Bool = false
+    var isPending: Bool = false
+
+    var buffers: FoliageCullBuffers? = none
+    var kernels: (cull: CullKernel, draws: CullKernel)? = none
+    var pool: BufferHandle = .null
+
+    // The number of each view's eye, or -1.
+    var eyes: Int[] = []
+
+    // How many plants there is room for, and commands to write.
+    var room: Int = 0
+    var commandCount: Int = 0
+
+    // What the view was drawn with in the last frame, and the pyramid before it.
+    var remembered: (view: RenderView, projection: Matrix4x4, builds: Int)? = none
+
+    public init() { }
+
+    /// Where the commands of the draws are, and the plants they are of.
+    package var arguments: BufferHandle => buffers?.arguments.handle ?? .null
+    package var seen: BufferHandle => buffers?.seen.handle ?? .null
+
+    // ---- What there is to look at ----------------------------------------------
+
+    // Begins a frame, and says whether the device can do it.
+    fn begin(_ resources: RenderResources, _ pool: BufferHandle, _ views: RenderView[]) throws -> Bool {
+        let isAsked = isInFrame && quality.isOnDevice
+        (isInFrame, isPending, isWritten, isOcclusionTested) = (false, false, false, false)
+        (plantCount, room, commandCount) = (0, 0, 0)
+        let features = resources.device.features
+        // Without the last, a draw can't be told where its plants begin.
+        guard isAsked && pool.isValid && features.hasCompute && features.hasDrawIndirectFirstInstance else {
+            remembered = none
+            return false
+        }
+
+        let occluders = occluders(resources, views)
+        guard let cull = try CullKernel.find(resources, "FoliageCull", [NamedValue("Occlusion", occluders != none ? "true" : "false")]),
+            let draws = try CullKernel.find(resources, "FoliageDraws", []) else {
+            remember(resources, views)
+            return false
+        }
+
+        remember(resources, views)
+        isOcclusionTested = occluders != none
+        kernels = (cull: cull, draws: draws)
+        self.pool = pool
+        let buffers = buffers ?? FoliageCullBuffers(resources)
+        self.buffers = buffers
+        buffers.begin()
+        eyes = Int[](repeating: -1, count: views.count)
+        for seen in views {
+            eyes[seen.index] = buffers.eyes.add(CullEye(seen, occluders: seen === view ? occluders : none))
+        }
+
+        return true
+    }
+
+    // What hides plants: the pyramid the last frame built, and what that was
+    // drawn with. An older one hides what has moved since.
+    fn occluders(_ resources: RenderResources, _ views: RenderView[]) -> (projection: Matrix4x4, levels: Int)? {
+        let pyramid = resources.pyramid(.Furthest)
+        guard quality.isOcclusionTested, let view, let remembered, remembered.view === view, views.contains(where: { $0 === view }),
+            view.viewportRect == none && pyramid.isBuilt && pyramid.buildCount != remembered.builds else {
+            return none
+        }
+
+        return (projection: remembered.projection, levels: pyramid.levels)
+    }
+
+    fn remember(_ resources: RenderResources, _ views: RenderView[]) {
+        guard let view, views.contains(where: { $0 === view }) else {
+            remembered = none
+            return
+        }
+
+        remembered = (view: view, projection: view.viewProjection, builds: resources.pyramid(.Furthest).buildCount)
+    }
+
+    // Adds what a view may see of some plants, and gives the first of the commands
+    // that draw it: one for each part of each level. None if it is nothing.
+    fn plan(_ plants: DrawnPlants, _ view: RenderView, _ wanted: CullBatch) -> Int? {
+        let buffers = buffers!
+        let look = plants.look!
+        var batch = wanted
+        batch.eye = eyes[view.index] as U32
+        batch.counts = buffers.firsts.count as U32
+        let number = buffers.batches.count
+        let middle = look.bounds.center.length
+        // How much may come to each level.
+        var most = Int[4](repeating: 0)
+        var total = 0
+        let (origin, margin, near) = (plants.origin, plants.margin(middle + batch.radius), plants.margin(middle))
+        let (test, eye) = (BoxTest(view.frustum), view.position)
+        for box in plants.boxes where box.first != PatchBox.unsent {
+            let (low, high) = box.moved(by: origin, larger: margin)
+            if !test.sees(low, high) {
+                continue
+            }
+
+            var levels = 0...0
+            if batch.distance >= 0 {
+                let level = batch.level(at: batch.distance)
+                levels = level...level
+            } else {
+                let (nearest, furthest) = FoliageCulling.reach(of: box.moved(by: origin, larger: near), from: eye)
+                if nearest >= batch.end {
+                    continue
+                }
+
+                levels = batch.level(at: nearest)...batch.level(at: furthest / (1 - batch.blend))
+            }
+
+            let count = box.count as Int
+            for level in levels {
+                most[level] += count
+            }
+
+            total += count
+            var first = 0
+            while first < count {
+                let part = CullGroup.size.min(other: count - first)
+                _ = buffers.groups.add(CullGroup(first: box.first + first as U32, count: part as U32, batch: number as U32))
+                first += part
+            }
+        }
+
+        if total == 0 {
+            return none
+        }
+
+        _ = buffers.batches.add(batch)
+        let firstCommand = commandCount
+        for level in 0..<batch.levels as Int {
+            _ = buffers.firsts.add(room as U32)
+            for part in look.levels[level].parts {
+                let draw = part.draw
+                // The number of its count is where the device puts that.
+                _ = buffers.draws.add(DrawCommand(
+                    indexCount: draw.count as U32, instanceCount: batch.counts + level as U32, firstIndex: draw.firstIndex as U32, vertexOffset: draw.vertexOffset as I32,
+                    firstInstance: room as U32))
+                commandCount += 1
+            }
+
+            room += most[level]
+        }
+
+        plantCount += total
+        return firstCommand
+    }
+
+    // How near and how far a box is, both by a little more than rounding.
+    @inline(always)
+    static fn reach(of box: (low: Vector3, high: Vector3), from eye: Vector3) -> (near: F32, far: F32) {
+        let nearest = eye.max(box.low).min(box.high)
+        let furthest = (eye - box.low).abs().max((eye - box.high).abs())
+        return (near: (nearest - eye).length * 0.9999 - 0.001, far: furthest.length * 1.0001 + 0.001)
+    }
+
+    // Sends it to the device, once all is planned.
+    fn finish() throws(GraphicsError) {
+        if plantCount > 0 {
+            try buffers!.upload(room: room, commands: commandCount)
+            isPending = true
+        }
+    }
+
+    // ---- What the device is told ------------------------------------------------
+
+    package fn record(_ commands: any CommandList) throws {
+        guard isPending, let buffers, let kernels else {
+            return
+        }
+
+        isPending = false
+        let resources = buffers.resources
+        let pyramid = resources.pyramid(.Furthest)
+        let picture = pyramid.isBuilt ? pyramid.view : try buffers.nothingHidden(commands)
+        commands.pushDebugGroup("Foliage.Cull")
+        buffers.clearCounts(commands)
+        commands.barrier(BarrierGroup(buffers: [buffers.counts.barrier(.ShaderWrite), buffers.seen.barrier(.ShaderWrite)]))
+        commands.bindPipeline(kernels.cull.pipeline)
+        try DispatchBindings(kernels.cull.variant, resources, [
+            "groups": FoliageCullBuffers.whole(buffers.groups), "batches": FoliageCullBuffers.whole(buffers.batches), "eyes": FoliageCullBuffers.whole(buffers.eyes),
+            "firsts": FoliageCullBuffers.whole(buffers.firsts), "plants": .storage(0, pool), "counts": .storage(0, buffers.counts.handle),
+            "seen": .storage(0, buffers.seen.handle), "occluders": .texture(0, picture),
+        ], spare: pool).bind(commands)
+        let groups = buffers.groups.count
+        commands.dispatch(groups.min(other: groupsPerRow), (groups + groupsPerRow - 1) / groupsPerRow)
+
+        commands.barrier(BarrierGroup(buffers: [buffers.counts.barrier(.ShaderRead), buffers.arguments.barrier(.ShaderWrite)]))
+        commands.bindPipeline(kernels.draws.pipeline)
+        try DispatchBindings(kernels.draws.variant, resources, [
+            "draws": FoliageCullBuffers.whole(buffers.draws), "counts": .storage(0, buffers.counts.handle), "arguments": .storage(0, buffers.arguments.handle),
+        ], spare: pool).bind(commands)
+        commands.dispatch((commandCount + 63) / 64)
+        commands.barrier(BarrierGroup(buffers: [buffers.arguments.barrier(.IndirectArgument), buffers.seen.barrier(.VertexInput)]))
+        commands.popDebugGroup()
+        isWritten = true
+    }
+}
+
+// A shader that is dispatched, and its pipeline.
+struct CullKernel {
+    let variant: Effect
+    let pipeline: PipelineHandle
+
+    // None until it is compiled.
+    static fn find(_ resources: RenderResources, _ name: String, _ values: NamedValue[]) throws -> CullKernel? {
+        guard let variant = resources.effects.resolve(EffectKey(name, values[0...])), !variant.isPlaceholder, let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+            return none
+        }
+
+        return CullKernel(variant: variant, pipeline: pipeline)
+    }
+}

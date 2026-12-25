@@ -1,0 +1,347 @@
+module FoliageExtractionSystemTests
+
+import Content
+import Ecs
+import Engine
+import Foliage
+import Foliage.Systems
+import FoliageRendering
+import Models
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import Terrain
+import Terrain.Systems
+import TestPlants
+import TestShaders
+import WorldRendering
+
+fn reference(_ number: U64) -> AssetReference => AssetReference(AssetId(UUID(high: 1, low: number)))
+
+final class Meshes: MeshSource {
+    var meshes: [AssetReference: MeshData] = [:]
+    var released: AssetReference[] = []
+
+    fn mesh(for reference: AssetReference) -> MeshData? => meshes[reference]
+
+    fn release(_ reference: AssetReference) {
+        released.append(reference)
+    }
+}
+
+final class Game {
+    let device: NullDevice = NullDevice(NullDeviceOptions(record: true))
+    let renderer: WorldRenderer
+    let drawn: FoliageExtractionSystem
+    let culling: FoliageCulling
+    let meshes: Meshes = Meshes()
+    var loop: EngineLoop = EngineLoop(threads: 1)
+    let eye: Entity
+
+    init() throws {
+        let package = FoliagePackage()
+        culling = package.culling
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), [package], vertexCapacity: 4096, indexCapacity: 8192, threads: 1)
+        loop.add(TransformSystem())
+        loop.add(TerrainSystem())
+        loop.add(FoliageSystem())
+        renderer.register(in: &loop)
+        renderer.extraction.meshSource = meshes
+        drawn = FoliageExtractionSystem(renderer, culling)
+        loop.add(drawn)
+        renderer.frameSize = Int2(64, 64)
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: 64, height: 64, usage: TextureUsage.ColourTarget | .Sampled, name: "Window")
+        let texture = try device.createTexture(description)
+        renderer.imports["SceneColour"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description)
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: Epic }"))
+        eye = Hierarchy.createTransform(LocalTransform(position: Vector3(32, 2, 32)), in: &loop.world)
+        loop.world.add(Camera(), to: eye)
+    }
+
+    fn look(from place: Vector3) {
+        loop.world.modify(LocalTransform.self, of: eye) { $0.position = place }
+    }
+
+    fn plant(_ volume: FoliageVolume, at position: Vector3 = .zero) -> Entity {
+        let made = Hierarchy.createTransform(LocalTransform(position: position), in: &loop.world)
+        loop.world.add(FoliagePlants(volume), to: made)
+        return made
+    }
+
+    fn grow(_ types: GrassType[], on map: TerrainMap) -> Entity {
+        let made = Hierarchy.createTransform(LocalTransform(), in: &loop.world)
+        loop.world.add(TerrainInstance(map), to: made)
+        loop.world.add(FoliageGrass(types), to: made)
+        return made
+    }
+
+    fn frame(_ count: Int = 1) throws {
+        for _ in 0..<count {
+            loop.frame(.milliseconds(16))
+            device.recorder!.clear()
+            device.beginFrame()
+            let list = device.beginCommandList()
+            try renderer.draw(list)
+            list.finish()
+            device.graphicsQueue.submit([list])
+            device.endFrame()
+        }
+    }
+
+    // Until all grass has grown.
+    fn settle() throws {
+        for _ in 0..<200 {
+            try frame()
+            if drawn.ungrownCount == 0 {
+                return
+            }
+        }
+
+        expect(false, "it grows for ever")
+    }
+
+    // Draws until every shader is there, which no frame waits for.
+    fn load() async throws {
+        for _ in 0..<20 {
+            try frame()
+            if !renderer.isLoading {
+                return
+            }
+
+            await renderer.finishLoading()
+        }
+
+        expect(false, "it loads for ever")
+    }
+}
+
+fn daisy(_ mesh: U64 = 1, fadeEnd: F32 = 40) -> FoliageType {
+    var type = FoliageType("daisy")
+    type.levels = [FoliageLevel([FoliagePart(reference(mesh))])]
+    type.fadeStart = fadeEnd * 0.8
+    type.fadeEnd = fadeEnd
+    return type
+}
+
+// One plant in the middle of each cell of a row.
+fn row(_ count: Int, _ type: FoliageType = daisy()) -> FoliageVolume {
+    let volume = FoliageVolume()
+    volume.add(type)
+    for x in 0..<count {
+        volume.add(plant(x as F32 * 32 + 16, 16), type: 0)
+    }
+
+    return volume
+}
+
+fn meadow(_ layers: String[] = []) -> TerrainMap {
+    let map = TerrainMap(TerrainDescription(tileSamples: 32, tilesX: 2, tilesZ: 2), height: 0)
+    for layer in layers {
+        map.weights.add(TerrainLayer(layer))
+    }
+
+    map.resolve()
+    return map
+}
+
+fn sparse(_ layer: String = "") -> GrassType {
+    var type = GrassType("grass")
+    type.density = 1
+    type.layer = layer
+    return type
+}
+
+@test
+fn aWorldsPlantsAreDrawnOnceTheirMeshIsThere() async throws {
+    let game = try Game()
+    let entity = game.plant(row(1), at: Vector3(16, 0, 0))
+    try game.frame()
+    expect(game.drawn.waitingCount == 1 && game.drawn.plants(of: entity, type: 0)!.look == none)
+    game.meshes.meshes[reference(1)] = card()
+    try game.frame()
+    expect(game.drawn.waitingCount == 0 && game.meshes.released == [reference(1)])
+    let plants = game.drawn.plants(of: entity, type: 0)!
+    expect(plants.count == 1 && plants.origin == Vector3(16, 0, 0) && plants.look!.fadeEnd == 40)
+    game.look(from: Vector3(32, 0.5, 20))
+    try await game.load()
+    try game.frame()
+    expect(game.culling.isWritten && game.drawn.foliage.drawCount > 0 && game.drawn.foliage.degraded == none, game.drawn.foliage.degraded ?? "")
+}
+
+@test
+fn onlyCellsNearTheCameraAreThere() throws {
+    let game = try Game()
+    game.meshes.meshes[reference(1)] = card()
+    let volume = row(20)
+    let entity = game.plant(volume)
+    game.look(from: Vector3(16, 2, 16))
+    try game.frame()
+    let plants = game.drawn.plants(of: entity, type: 0)!
+    // Its range is 40 metres and what comes early.
+    expect(plants.cells.map { $0.x }.sorted() == [0, 1, 2])
+    game.look(from: Vector3(336, 2, 16))
+    try game.frame()
+    expect(plants.cells.map { $0.x }.sorted() == [8, 9, 10, 11, 12])
+    // The first would not come from here, and stays a while.
+    game.look(from: Vector3(345, 2, 16))
+    try game.frame()
+    expect(plants.cells.map { $0.x }.sorted() == [8, 9, 10, 11, 12])
+    game.look(from: Vector3(360, 2, 16))
+    try game.frame()
+    expect(plants.cells.map { $0.x }.sorted() == [9, 10, 11, 12])
+}
+
+@test
+fn whatIsPlantedOrTakenIsSeenTheNextFrame() throws {
+    let game = try Game()
+    game.meshes.meshes[reference(1)] = card()
+    let volume = row(2)
+    let entity = game.plant(volume)
+    try game.frame()
+    let plants = game.drawn.plants(of: entity, type: 0)!
+    expect(plants.count == 2)
+    volume.add(plant(18, 18), type: 0)
+    try game.frame()
+    expect(plants.count == 3)
+    volume.remove(volume.plants(within: 4, of: Vector2(48, 16)))
+    try game.frame()
+    expect(plants.count == 2 && plants.cells == [FoliageCell(0, 0)])
+}
+
+@test
+fn typesComeChangeAndGo() throws {
+    let game = try Game()
+    game.meshes.meshes[reference(1)] = card()
+    game.meshes.meshes[reference(2)] = card(2, 2)
+    let volume = row(1)
+    volume.add(daisy(2))
+    volume.add(plant(20, 20), type: 1)
+    let entity = game.plant(volume)
+    try game.frame()
+    expect(game.drawn.foliage.kindCount == 2 && game.renderer.extraction.residency.count == 2)
+    let second = game.drawn.plants(of: entity, type: 1)!
+    expect(second.count == 1 && second.look!.bounds.radius > game.drawn.plants(of: entity, type: 0)!.look!.bounds.radius)
+    volume.set(daisy(2, fadeEnd: 60), 0)
+    try game.frame()
+    expect(game.drawn.plants(of: entity, type: 0)!.look!.fadeEnd == 60 && game.renderer.extraction.residency.count == 1)
+    volume.removeType(0)
+    try game.frame()
+    let left = game.drawn.plants(of: entity, type: 0)!
+    expect(game.drawn.foliage.kindCount == 1 && left.count == 1 && left.look!.fadeEnd == 40)
+}
+
+@test
+fn whatIsGoneGivesItsMeshesBack() throws {
+    let game = try Game()
+    game.meshes.meshes[reference(1)] = card()
+    let (first, second) = (game.plant(row(1)), game.plant(row(1)))
+    try game.frame()
+    let residency = game.renderer.extraction.residency
+    expect(residency.count == 1 && residency.claimCount(of: .Asset(reference(1))) == 2 && game.drawn.plantCount == 2)
+    game.loop.world.destroy(first)
+    try game.frame()
+    expect(residency.claimCount(of: .Asset(reference(1))) == 1 && game.drawn.plants(of: first, type: 0) == none)
+    game.loop.world.set(FoliagePlants(row(2)), on: second)
+    try game.frame()
+    expect(game.drawn.plantCount == 2 && game.drawn.foliage.kindCount == 1)
+    game.drawn.clear()
+    expect(residency.count == 0 && game.drawn.foliage.kindCount == 0)
+}
+
+@test
+fn aMaterialIsAskedForAsThePlantsShadersHaveIt() throws {
+    let game = try Game()
+    game.meshes.meshes[reference(1)] = card()
+    var type = daisy()
+    type.levels[0].parts[0].material = reference(7)
+    let entity = game.plant(row(1, type))
+    var asked: (AssetReference, MaterialShaders)[] = []
+    var paint: Material? = none
+    game.drawn.materials = { which, shaders in
+        asked.append((which, shaders))
+        return paint
+    }
+
+    try game.frame()
+    expect(asked[0].0 == reference(7) && asked[0].1 == PlantLook.shaders(isCutOut: true) && game.drawn.waitingCount == 1)
+    paint = MaterialCompiler.compile(MaterialDescriptor([MetalRoughnessFeature()], shaders: asked[0].1)).material
+    try game.frame()
+    expect(game.drawn.plants(of: entity, type: 0)!.look!.levels[0].parts[0].material === paint)
+}
+
+@test
+fn grassGrowsAroundTheCameraWithinABudget() throws {
+    let game = try Game()
+    let entity = game.grow([sparse()], on: meadow())
+    game.drawn.growBudget = 256
+    try game.frame()
+    let grass = game.drawn.grass(on: entity, type: 0)!
+    // A cell of 16 metres is 256 candidates.
+    expect(grass.cellCount == 1 && game.drawn.ungrownCount > 0, "\(grass.cells)")
+    try game.settle()
+    expect(grass.count == 62 * 62 && grass.look!.levels[0].parts[0].draw.count == 18, "\(grass.count)")
+    // None of it is behind the edge.
+    expect(grass.cells.allSatisfy { (0..<4).contains($0.x) && (0..<4).contains($0.z) })
+}
+
+@test
+fn theSameGrassGrowsAgainWhereOneComesBack() throws {
+    let game = try Game()
+    let entity = game.grow([sparse()], on: meadow())
+    try game.settle()
+    let grass = game.drawn.grass(on: entity, type: 0)!
+    let (count, bounds) = (grass.count, grass.bounds)
+    game.look(from: Vector3(900, 2, 32))
+    try game.frame()
+    expect(grass.count == 0 && game.drawn.ungrownCount == 0)
+    game.look(from: Vector3(32, 2, 32))
+    try game.settle()
+    expect(grass.count == count && grass.bounds == bounds)
+}
+
+@test
+fn grassFollowsThePaintAndTheGround() throws {
+    let game = try Game()
+    let map = meadow(["rock", "grass"])
+    let entity = game.grow([sparse("grass")], on: map)
+    try game.settle()
+    let grass = game.drawn.grass(on: entity, type: 0)!
+    expect(grass.count == 0, "\(grass.count)")
+    for z in 0..<20 {
+        for x in 0..<20 {
+            map.weights.set(255, 1, x, z)
+        }
+    }
+
+    map.invalidate(TerrainRect(x: 0, z: 0, width: 20, depth: 20))
+    map.resolve()
+    try game.settle()
+    // About a blade on each square metre of 19 by 19, and some at its edge.
+    expect(grass.count > 340 && grass.count < 420, "\(grass.count)")
+    expect(grass.cells.allSatisfy { $0.x < 2 && $0.z < 2 })
+}
+
+@test
+fn otherGrassTakesThePlaceOfWhatWasThere() throws {
+    let game = try Game()
+    game.meshes.meshes[reference(1)] = card()
+    let entity = game.grow([sparse(), sparse()], on: meadow())
+    try game.settle()
+    expect(game.drawn.foliage.kindCount == 2)
+    var other = sparse()
+    other.density = 0.25
+    other.levels = [FoliageLevel([FoliagePart(reference(1))])]
+    game.loop.world.set(FoliageGrass([other]), on: entity)
+    try game.settle()
+    let grass = game.drawn.grass(on: entity, type: 0)!
+    expect(game.drawn.foliage.kindCount == 1 && grass.count == 31 * 31 && grass.look!.levels[0].parts[0].draw.count == 6)
+    game.loop.world.destroy(entity)
+    try game.frame()
+    expect(game.drawn.foliage.kindCount == 0 && game.renderer.extraction.residency.count == 0)
+}

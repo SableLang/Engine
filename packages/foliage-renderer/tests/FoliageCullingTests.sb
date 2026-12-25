@@ -1,0 +1,89 @@
+module FoliageCullingTests
+
+// The cull on a Vulkan device, held to what the host selects.
+
+import Foliage
+import FoliageRendering
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestPlants
+
+// By where they stand, as no order is promised.
+fn sorted(_ plants: PlantInstance[]) -> PlantInstance[] {
+    return plants.sorted(by: { $0.position.x != $1.position.x ? $0.position.x < $1.position.x : $0.position.z < $1.position.z })
+}
+
+fn expectSame(_ device: PlantInstance[][], _ host: PlantInstance[][], _ note: String) {
+    expect(device.map { $0.count } == host.map { $0.count }, "\(note): \(device.map { $0.count }) for \(host.map { $0.count })")
+    for (level, found) in device.enumerated() where found.count == host[level].count {
+        let wrong = zip(sorted(found), sorted(host[level])).filter { one, other in
+            // A share may be a step off, as a root may be rounded otherwise.
+            one.position != other.position || one.scale != other.scale || one.rotation != other.rotation || one.phase != other.phase || one.tint != other.tint
+                || (one.share - other.share).abs() > 2
+        }
+
+        expect(wrong.count == 0, "\(note), level \(level): \(wrong.count) of \(found.count) differ")
+    }
+}
+
+@test(tags: ["nightly"])
+fn theDeviceFindsWhatTheHostDoes() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device)
+        let part = try scene.part()
+        let levels = [PlantLevel([part, try scene.part(isCutOut: false)]), PlantLevel([part], from: 12), PlantLevel([part], from: 25)]
+        let trees = scene.add([], levels, within: BoundingSphere(Vector3(0.2, 0.5, 0), 0.75)) { ($0.fadeStart, $0.fadeEnd) = (30, 45) }
+        let grass = scene.add([], [levels[0]]) { ($0.isThinned, $0.fadeStart, $0.fadeEnd) = (true, 10, 30) }
+        grass.origin = Vector3(0.7, 0.1, -3.3)
+        for cell in 0..<16 {
+            let (x, z) = ((cell % 4) as F32 * 16 - 32, (cell / 4) as F32 * 16 - 48)
+            let moved = { (seed: Int) in
+                scattered(300, seed, within: 16).map { FoliageInstance($0.position + Vector3(x, 0, z), rotation: $0.rotation, scale: $0.scale) }.toArray()
+            }
+
+            trees.set(FoliageCell(cell % 4, cell / 4), moved(cell))
+            grass.set(FoliageCell(cell % 4, cell / 4), moved(cell + 100))
+        }
+
+        for (eye, target) in [(Vector3(0, 1.5, 5), Vector3(0, 1, 0)), (Vector3(-20, 6, -30), Vector3(10, 0, -10))] as (Vector3, Vector3)[] {
+            scene.look(from: eye, at: target)
+            scene.culling.quality.isOnDevice = true
+            try scene.draw(2)
+            require(scene.culling.isWritten, scene.complaints)
+            let (deviceTrees, deviceGrass) = (try scene.found(trees), try scene.found(grass))
+            scene.culling.quality.isOnDevice = false
+            try scene.draw()
+            require(!scene.culling.isWritten)
+            expectSame(deviceTrees, try scene.found(trees), "trees")
+            expectSame(deviceGrass, try scene.found(grass), "grass")
+            expect(deviceTrees[0].count > 10 && deviceTrees[2].count > 10 && deviceGrass[0].count > 10)
+        }
+
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn whatIsBehindAWallIsLeftOutOneFrameLater() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, .Epic, side: 128)
+        // A wall near the camera, of one plant, and many behind it.
+        let wall = scene.add([plant(0, 0, y: -4)], [PlantLevel([try scene.part(card(8, 8), isCutOut: false)])], within: BoundingSphere(Vector3(0, 4, 0), 6))
+        let hidden = try scene.add(scattered(200, 5, within: 3).map { plant($0.position.x - 1.5, $0.position.z - 20) }.toArray(), [PlantLevel([scene.part()])])
+        try scene.draw()
+        expect(!scene.culling.isOcclusionTested)
+        try scene.draw(3)
+        require(scene.culling.isWritten && scene.culling.isOcclusionTested, scene.complaints)
+        let seen = try scene.found(hidden)[0].count
+        expect(try scene.found(wall)[0].count == 1 && seen == 0, "\(seen) are seen")
+        // Without the wall they are back, once a frame has been drawn without it.
+        scene.foliage.remove(wall)
+        try scene.draw(3)
+        expect(try scene.found(hidden)[0].count == 200)
+        device.waitIdle()
+    }
+}

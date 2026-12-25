@@ -1,0 +1,106 @@
+module DrawingBench
+
+// Against Vixen's FoliageCullPass: medians of both on a device that draws
+// nothing, on one M1 Max that was busy with other work.
+//
+//                       Vixen     here
+//   nothing new         22.6 µs   19.7 µs
+//   a cell planted      281 µs    22.5 µs
+//   culled by the host            519 µs
+//
+// Vixen's is the cull alone, without the draws that follow; here it is a whole
+// frame of a render system. Vixen sends all plants again when one is new.
+
+import Foliage
+import FoliageRendering
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestShaders
+
+// All that the host does in a frame for 65536 plants of three kinds, each with
+// three levels, in 256 cells of 32 metres.
+fn frame(_ b: Bencher, onDevice: Bool, plantsOne: Bool = false) {
+    let device = NullDevice()
+    let resources = RenderResources(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]))
+    let system = RenderSystem(threads: 1)
+    let culling = FoliageCulling()
+    let foliage = system.add(FoliageRenderFeature(resources, culling))
+    let stage = system.add(RenderStage("Opaque", .FrontToBack, draws: .Opaque))
+    let material = MaterialCompiler.compile(MaterialDescriptor([MetalRoughnessFeature()], shaders: PlantLook.shaders(isCutOut: true))).material!
+    let part = PlantPart(MeshDraw(), material, isCutOut: true)
+    var state: U32 = 7
+    let next = { () in
+        state = state &* 1664525 &+ 1013904223
+        return (state >> 8) as F32 / 16777216
+    }
+
+    var kinds: DrawnPlants[] = []
+    for _ in 0..<3 {
+        let plants = DrawnPlants()
+        plants.look = PlantLook([PlantLevel([part]), PlantLevel([part], from: 60), PlantLevel([part], from: 150)], within: BoundingSphere(Vector3(0, 1, 0), 1.5))
+        for z in 0..<16 {
+            for x in 0..<16 {
+                plants.set(FoliageCell(x, z), (0..<85).map { _ in
+                    FoliageInstance(Vector3((x as F32 + next()) * 32, 0, (z as F32 + next()) * 32), rotation: Quaternion(axis: .unitY, angle: next() * 6), scale: 0.8 + next() * 0.4)
+                }.toArray())
+            }
+        }
+
+        foliage.add(plants)
+        kinds.append(plants)
+    }
+
+    let view = RenderView("Camera", stages: stage.mask)
+    let eye = Vector3(100, 10, 100)
+    view.camera = RenderCamera(position: eye, forward: (Vector3(400, 0, 380) - eye).normalized(), fieldOfView: F32.pi / 3, aspectRatio: 16.0 / 9, near: 0.1, far: 4000)
+    system.setViews([view])
+    var index = 0
+    fn draw() {
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try! system.work(commands)
+        culling.isInFrame = onDevice
+        try! system.draw()
+        try! culling.record(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+    }
+
+    for _ in 0..<20 {
+        draw()
+    }
+
+    precondition(culling.isWritten == onDevice, "it is not culled where it is meant to be")
+    let cell = kinds[0].cells[0]
+    b.iterate {
+        if plantsOne {
+            index += 1
+            kinds[0].set(cell, (0..<85).map { FoliageInstance(Vector3($0 as F32 * 0.3, 0, (index % 32) as F32)) }.toArray())
+        }
+
+        draw()
+    }
+}
+
+@bench
+fn culledByTheDevice(_ b: Bencher) {
+    frame(b, onDevice: true)
+}
+
+@bench
+fn withACellPlantedAnew(_ b: Bencher) {
+    frame(b, onDevice: true, plantsOne: true)
+}
+
+@bench
+fn culledByTheHost(_ b: Bencher) {
+    frame(b, onDevice: false)
+}

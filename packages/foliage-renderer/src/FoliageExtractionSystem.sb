@@ -1,0 +1,258 @@
+module FoliageRendering
+
+import Content
+import Ecs
+import Engine
+import Foliage
+import Foliage.Systems
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Terrain
+import Terrain.Systems
+import WorldRendering
+
+@query
+struct PlantsDrawn {
+    let entity: Entity
+    let plants: FoliagePlants
+    let place: WorldTransform
+}
+
+@query
+struct GrassDrawn {
+    let entity: Entity
+    let grass: FoliageGrass
+    let ground: TerrainInstance
+    let place: WorldTransform
+}
+
+/// Draws the plants of a world, and the grass on its terrains, with the renderer
+/// it is given.
+///
+/// Only cells the camera is near are on the device: those of plants are taken
+/// from their volume, and grass is grown there. A field is moved by its entity,
+/// and neither turned nor scaled.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Shaders
+/// import WorldRendering
+///
+/// let device = NullDevice()
+/// let package = FoliagePackage()
+/// let renderer = try! WorldRenderer(device, EffectSystem(EffectLoader(device)), [package], vertexCapacity: 1024, indexCapacity: 1024)
+/// let system = FoliageExtractionSystem(renderer, package.culling)
+/// assert(system.plantCount == 0 && system.waitingCount == 0)
+/// ```
+@system(.PreRender, after: [TerrainSystem.self, TransformSystem.self, CameraExtractionSystem.self])
+public final class FoliageExtractionSystem {
+    let renderer: WorldRenderer
+    let assets: PlantAssets
+    var volumes: [Entity: PlantedVolume] = [:]
+    var covers: [Entity: GrassedGround] = [:]
+    var turn: Int = 0
+
+    /// What draws them.
+    public let foliage: FoliageRenderFeature
+
+    /// How many blades of grass a frame tries to grow at most, but for one cell;
+    /// what is over grows in the next ones.
+    public var growBudget: Int = 1 << 13
+
+    /// Gives a material to be drawn by some shaders, or none while it isn't there.
+    /// Without it, it is an asset that the renderer has mounted.
+    public var materials: ((AssetReference, MaterialShaders) -> Material?)? = none {
+        didSet { assets.source = materials }
+    }
+
+    /// How many kinds aren't drawn as something of theirs is not there yet, and
+    public private(set) var waitingCount: Int = 0
+
+    /// how many cells of grass are still to grow.
+    public private(set) var ungrownCount: Int = 0
+
+    /// With the culling of the package that the renderer has, if it has one.
+    public init(_ renderer: WorldRenderer, _ culling: FoliageCulling? = none) {
+        self.renderer = renderer
+        assets = PlantAssets(renderer)
+        foliage = renderer.system.add(FoliageRenderFeature(renderer.resources, culling))
+    }
+
+    /// How many plants and blades are near the camera, seen or not.
+    public var plantCount: Int => foliage.all.reduce(0) { $0 + $1.count }
+
+    /// What is drawn of a type of plants, and of a type of grass.
+    public fn plants(of entity: Entity, type: Int) -> DrawnPlants? => volumes[entity].flatMap { type < $0.kinds.count ? $0.kinds[type].plants : none }
+    public fn grass(on entity: Entity, type: Int) -> DrawnPlants? => covers[entity].flatMap { type < $0.covers.count ? $0.covers[type].plants : none }
+
+    /// Draws none of it any more, until the next update.
+    public fn clear() {
+        for (_, one) in volumes {
+            remove(one)
+        }
+
+        for (_, one) in covers {
+            remove(one)
+        }
+
+        volumes.removeAll()
+        covers.removeAll()
+    }
+
+    fn update(_ planted: Query<PlantsDrawn>, _ grassed: Query<GrassDrawn>, _ time: GameTime) {
+        turn += 1
+        (waitingCount, ungrownCount) = (0, 0)
+        foliage.advance(to: time.totalSeconds)
+        planted.forEach { entity, plants, place in show(entity, plants.volume, place.position) }
+        var budget = growBudget
+        grassed.forEach { entity, grass, ground, place in cover(entity, grass.types, ground.map, place.position, &budget) }
+        assets.finish()
+        if volumes.contains(where: { $0.1.turn != turn }) {
+            for (entity, one) in volumes where one.turn != turn {
+                remove(one)
+                volumes.remove(entity)
+            }
+        }
+
+        if covers.contains(where: { $0.1.turn != turn }) {
+            for (entity, one) in covers where one.turn != turn {
+                remove(one)
+                covers.remove(entity)
+            }
+        }
+    }
+
+    // Where the camera is over a field, from its own corner.
+    fn eye(over origin: Vector3) -> Vector2 {
+        let away = renderer.view.position - origin
+        return Vector2(away.x, away.z)
+    }
+
+    // ---- Plants ---------------------------------------------------------------
+
+    fn show(_ entity: Entity, _ volume: FoliageVolume, _ origin: Vector3) {
+        var there = volumes[entity]
+        if let one = there, one.volume !== volume {
+            remove(one)
+            there = none
+        }
+
+        let one = there ?? PlantedVolume(volume)
+        volumes[entity] = one
+        one.turn = turn
+        if one.revision != volume.revision {
+            retype(one)
+        }
+
+        for kind in one.kinds {
+            if kind.plants.origin != origin {
+                kind.plants.origin = origin
+            }
+
+            // None of its own is something to fill in, and not a plant.
+            if kind.plants.look == none && !kind.type.levels.isEmpty {
+                if let (levels, bounds) = assets.look(kind.type.levels, &kind.claims, plain: assets.grey) {
+                    kind.plants.look = PlantLook(levels, within: bounds, of: kind.type)
+                } else {
+                    waitingCount += 1
+                }
+            }
+        }
+
+        one.stream(from: eye(over: origin))
+    }
+
+    // Has a kind for each type, as the types are by now.
+    fn retype(_ one: PlantedVolume) {
+        let types = one.volume.types
+        while one.kinds.count > types.count {
+            remove(one.kinds.removeLast())
+        }
+
+        for (number, type) in types.enumerated() {
+            if number == one.kinds.count {
+                one.kinds.append(PlantedKind(type))
+                foliage.add(one.kinds[number].plants)
+            } else if one.kinds[number].type != type {
+                let kind = one.kinds[number]
+                kind.type = type
+                kind.plants.look = none
+                assets.release(&kind.claims)
+            }
+        }
+    }
+
+    fn remove(_ one: PlantedVolume) {
+        for kind in one.kinds {
+            remove(kind)
+        }
+    }
+
+    fn remove(_ kind: PlantedKind) {
+        foliage.remove(kind.plants)
+        assets.release(&kind.claims)
+    }
+
+    // ---- Grass ----------------------------------------------------------------
+
+    fn cover(_ entity: Entity, _ types: GrassType[], _ map: TerrainMap, _ origin: Vector3, _ budget: inout Int) {
+        let one = covers[entity] ?? GrassedGround()
+        covers[entity] = one
+        one.turn = turn
+        while one.covers.count > types.count {
+            remove(one.covers.removeLast())
+        }
+
+        for (number, type) in types.enumerated() {
+            if number < one.covers.count && (one.covers[number].type != type || one.covers[number].map !== map) {
+                remove(one.covers[number])
+                one.covers[number] = made(type, on: map)
+            } else if number == one.covers.count {
+                one.covers.append(made(type, on: map))
+            }
+
+            let cover = one.covers[number]
+            if cover.plants.origin != origin {
+                cover.plants.origin = origin
+            }
+
+            if cover.plants.look == none {
+                if let (levels, bounds) = type.levels.isEmpty ? assets.bladeLevel() : assets.look(type.levels, &cover.claims, plain: assets.green) {
+                    cover.plants.look = PlantLook(levels, within: bounds, of: type)
+                } else {
+                    waitingCount += 1
+                }
+            }
+
+            if type.problem == none {
+                ungrownCount += cover.update(from: eye(over: origin), &budget)
+            }
+        }
+    }
+
+    fn made(_ type: GrassType, on map: TerrainMap) -> GrassCover {
+        let cover = GrassCover(type, on: map)
+        foliage.add(cover.plants)
+        return cover
+    }
+
+    fn remove(_ one: GrassedGround) {
+        for cover in one.covers {
+            remove(cover)
+        }
+    }
+
+    fn remove(_ cover: GrassCover) {
+        foliage.remove(cover.plants)
+        assets.release(&cover.claims)
+    }
+}
+
+// The grass of an entity, one cover for each type.
+final class GrassedGround {
+    var covers: GrassCover[] = []
+
+    // The last update that had it.
+    var turn: Int = 0
+}

@@ -1,0 +1,384 @@
+module FoliageRendering
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+
+/// Draws plants and grass: many of a mesh with a draw for each level of detail,
+/// whatever cells they are in.
+///
+/// Which are seen is found by the device where a `FoliagePackage` is part of the
+/// frame, and by the host otherwise.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let system = RenderSystem()
+/// let foliage = system.add(FoliageRenderFeature(RenderResources(device, EffectSystem(EffectLoader(device)))))
+/// let ferns = DrawnPlants()
+/// foliage.add(ferns)
+/// assert(foliage.drawCount == 0 && foliage.kindCount == 1)
+/// ```
+public final class FoliageRenderFeature: RootRenderFeature {
+    // How many pixels of a usual screen a metre is wide at a metre: 1080 rows of
+    // a camera that sees 60 degrees.
+    static const usualTexels: F32 = 935
+
+    // How large a metre at a metre is with that camera, in halves of the screen.
+    static const usualLens: F32 = 1.7320508
+
+    // Those a shadow's view has across that nobody said.
+    static const usualWidth = 1024
+
+    let resources: RenderResources
+    let pipelines: SchemaPipelines
+    let pool: PlantPool
+    let selector: PlantSelector = PlantSelector()
+    let selected: UploadBuffer<PlantInstance>
+    var all: DrawnPlants[] = []
+
+    // Some that aren't drawn any more, and still have a place on the device.
+    var gone: DrawnPlants[] = []
+
+    // By plants and then by view.
+    var runs: PlantRun[] = []
+
+    // By object: the number of the plants and of the material.
+    var places: [Int: (plants: DrawnPlants, use: Int)] = [:]
+
+    /// Compiles what they are drawn with.
+    public let materials: MaterialRenderFeature
+
+    /// What finds those that are seen on the device, if that is asked for.
+    public let culling: FoliageCulling?
+
+    /// How many plants a frame sends to the device at most, but for one cell; what
+    /// is over is sent in the next ones.
+    public var uploadBudget: Int = 1 << 17
+
+    /// The part of a level's distance in which it gives way to the next, some
+    /// pixels at a time. At 0 one takes the other's place at once.
+    public var crossFade: F32 = 0.1 {
+        didSet { precondition(crossFade >= 0 && crossFade < 1, "a level gives way in some part of its distance, not \(crossFade) of it") }
+    }
+
+    /// How many were sent in the last frame,
+    public private(set) var uploadedCount: Int = 0
+
+    /// how many the host found in it, once for each view that sees one,
+    public private(set) var selectedCount: Int = 0
+
+    /// and how many draws it recorded.
+    public private(set) var drawCount: Int = 0
+
+    // The time of the wind, and that of the last frame.
+    var now: F64 = 0
+    var before: F64 = 0
+
+    public init(_ resources: RenderResources, _ culling: FoliageCulling? = none) {
+        self.resources = resources
+        self.culling = culling
+        pipelines = SchemaPipelines(resources)
+        pool = PlantPool(resources.device)
+        selected = UploadBuffer(resources.device, "Foliage.Selected", usage: .Vertex)
+        materials = MaterialRenderFeature(resources)
+        super.init("Foliage")
+        materials.register(PermutationKey("FoliageLit.SplitOutputs", default: false).any, PermutationKey("FoliageLit.CutOut", default: false).any)
+        add(materials)
+    }
+
+    // ---- What there is ----------------------------------------------------------
+
+    public var kindCount: Int => all.count
+
+    /// Draws some plants from now on, as they are whenever a frame is drawn.
+    public fn add(_ plants: DrawnPlants) {
+        precondition(plants.index < 0, "these plants are drawn already")
+        plants.index = all.count
+        plants.isArranged = false
+        all.append(plants)
+    }
+
+    /// Draws them no more, and has their place for others.
+    public fn remove(_ plants: DrawnPlants) {
+        precondition(plants.index >= 0 && all[plants.index] === plants, "these plants are not drawn here")
+        disband(plants)
+        let last = all.removeLast()
+        if last !== plants {
+            all[plants.index] = last
+            last.index = plants.index
+        }
+
+        plants.index = -1
+        plants.clear()
+        gone.append(plants)
+    }
+
+    /// Has the wind go on to a time, in seconds.
+    public fn advance(to time: F64) {
+        before = now
+        now = time
+    }
+
+    fn disband(_ plants: DrawnPlants) {
+        for object in plants.objects {
+            materials.unassign(object)
+            places.remove(object.index)
+            system!.objects.remove(object)
+        }
+
+        plants.objects.removeAll()
+    }
+
+    public override fn sortGroups(in stage: RenderStage) -> RenderDataKey<U32>? => materials.sortGroups(in: stage)
+
+    // Before anything is culled: the objects, and what the device has.
+    public override fn work(_ system: RenderSystem, _ commands: any CommandList) throws {
+        for plants in all {
+            if !plants.isArranged {
+                disband(plants)
+                plants.arrange()
+                for (number, use) in plants.uses.enumerated() {
+                    let object = system.objects.add(RenderObject(BoundingSphere(.zero, 0), stages: .empty, featureIndex: index))
+                    materials.assign(object, use.material)
+                    places[object.index] = (plants: plants, use: number)
+                    plants.objects.append(object)
+                }
+            }
+
+            let bounds = plants.bounds
+            let traits = plants.look?.castsShadows == true ? RenderObjectTraits.Opaque | .CastsShadow : .Opaque
+            let stages = plants.count == 0 ? .empty : system.stages(for: traits)
+            for object in plants.objects {
+                system.objects[object].bounds = bounds
+                system.objects[object].stages = stages
+            }
+        }
+
+        for plants in gone {
+            for range in plants.left {
+                pool.ranges?.free(at: range.lowerBound)
+            }
+
+            plants.left.removeAll()
+        }
+
+        gone.removeAll()
+        // One that computes nothing is sent those that are seen, and no others.
+        uploadedCount = resources.device.features.hasCompute ? try pool.send(all, budget: uploadBudget, commands) : 0
+    }
+
+    // ---- What is seen of it -------------------------------------------------------
+
+    public override fn prepare(_ system: RenderSystem) throws {
+        (drawCount, selectedCount) = (0, 0)
+        runs.removeAll(keepingCapacity: true)
+        selected.begin()
+        let isOnDevice = try culling?.begin(resources, pool.buffer.handle, system.views) ?? false
+        for plants in all {
+            for view in system.views {
+                var run = PlantRun()
+                if let first = plants.objects.first, let look = plants.look, system.visibility.isVisible(first, in: view.index) {
+                    let batch = batch(plants, look, view)
+                    if isOnDevice {
+                        run.command = culling!.plan(plants, view, batch) ?? -1
+                    } else {
+                        select(plants, look, view, batch, &run)
+                    }
+                }
+
+                runs.append(run)
+            }
+        }
+
+        selectedCount = selected.count
+        try selected.upload()
+        try culling?.finish()
+    }
+
+    // What a view asks of some plants.
+    fn batch(_ plants: DrawnPlants, _ look: PlantLook, _ view: RenderView) -> CullBatch {
+        var batch = CullBatch()
+        batch.origin = plants.origin
+        batch.radius = look.bounds.radius + look.wind.strength.abs() + look.wind.flutter.abs()
+        batch.centre = look.bounds.center
+        batch.density = look.isThinned ? culling?.quality.density ?? 1 : 1
+        batch.levels = look.levels.count as U32
+        // As far as it looks to be, for a camera that sees less at once.
+        let lens = view.camera != none && view.screenHeightScale > 0 ? view.screenHeightScale / FoliageRenderFeature.usualLens : 1
+        let from = { (level: Int) in level < look.levels.count ? look.levels[level].from * lens : CullBatch.never }
+        batch.begins = Vector3(from(1), from(2), from(3))
+        if view.camera != none {
+            (batch.start, batch.end) = (look.fadeStart, look.fadeEnd)
+            batch.blend = crossFade
+        } else if let texel = FoliageRenderFeature.texelSize(view) {
+            // What a shadow's texel shows is what a pixel does that far off. So a
+            // shadow that is kept doesn't change with where the camera is.
+            batch.distance = texel * FoliageRenderFeature.usualTexels
+        }
+
+        return batch
+    }
+
+    fn select(_ plants: DrawnPlants, _ look: PlantLook, _ view: RenderView, _ batch: CullBatch, _ run: inout PlantRun) {
+        let eye = CullEye(view)
+        selector.clear()
+        let middle = look.bounds.center.length
+        let (margin, near) = (plants.margin(middle + batch.radius), plants.margin(middle))
+        let test = BoxTest(view.frustum)
+        for (place, box) in plants.boxes.enumerated() {
+            let (low, high) = box.moved(by: plants.origin, larger: margin)
+            if !test.sees(low, high) {
+                continue
+            }
+
+            if batch.distance >= 0 || FoliageCulling.reach(of: box.moved(by: plants.origin, larger: near), from: view.position).near < batch.end {
+                selector.select(plants.patches[place].plants[0...], batch, eye)
+            }
+        }
+
+        for level in 0..<look.levels.count {
+            let found = selector.levels[level][0...]
+            run.levels[level] = InstanceRun(first: selected.add(found), count: found.count)
+        }
+    }
+
+    // For tests: what a view draws of some plants, and those the host found.
+    package fn run(of plants: DrawnPlants, in view: RenderView) -> PlantRun => runs[plants.index * system!.views.count + view.index]
+    package var found: PlantInstance[:] => selected.items
+
+    // How many metres a texel is wide, in a view with parallel lines.
+    static fn texelSize(_ view: RenderView) -> F32? {
+        let matrix = view.viewProjection
+        if matrix.m14 != 0 || matrix.m24 != 0 || matrix.m34 != 0 {
+            return none
+        }
+
+        let texels = view.texelWidth > 0 ? view.texelWidth : usualWidth
+        return 2 / (Vector3(matrix.m11, matrix.m21, matrix.m31).length * texels as F32).maximum(1e-20)
+    }
+
+    // ---- Drawing it ---------------------------------------------------------------
+
+    public override fn draw(_ system: RenderSystem, _ context: RenderDrawContext, _ nodes: RenderNode[:]) throws {
+        guard let stage = context.stage, let view = context.view else {
+            return
+        }
+
+        let commands = context.commands
+        let binder = MaterialBinder(resources, materials, context)
+        var pipeline = PipelineHandle.null
+        var instances = BufferHandle.null
+        var constants: (variant: Effect, place: PushConstantPlace?, plants: Int)? = none
+        for node in nodes {
+            guard let (plants, number) = places[node.object.index], let look = plants.look else {
+                continue
+            }
+
+            let run = runs[plants.index * system.views.count + view.index]
+            if !run.isAny || (run.command >= 0 && !culling!.isWritten) {
+                continue
+            }
+
+            let use = plants.uses[number]
+            _ = binder.use(materials.number(of: node.object, in: stage))
+            guard let variant = binder.variant else {
+                continue
+            }
+
+            let made = try pipelines.get(variant, stage, context.output, [PlantInstance.schema], 0, cull: use.isCutOut ? .None : none)
+            if made != pipeline {
+                context.bindPipeline(made)
+                pipeline = made
+            }
+
+            if !(try binder.bind()) {
+                continue
+            }
+
+            if constants?.variant !== variant || constants?.plants != plants.index {
+                let place = constants?.variant === variant ? constants!.place : .of("bend", in: variant)
+                constants = (variant: variant, place: place, plants: plants.index)
+                place?.push(PlantConstants(look, now: now, before: before), commands)
+            }
+
+            let source = run.command >= 0 ? culling!.seen : selected.buffer
+            if source != instances {
+                instances = source
+                commands.bindVertexBuffer(1, source, offset: run.command >= 0 ? 0 : selected.offset)
+            }
+
+            for one in use.draws {
+                draw(one, run, context)
+            }
+        }
+    }
+
+    fn draw(_ one: PlantDraw, _ run: PlantRun, _ context: RenderDrawContext) {
+        let draw = one.part.draw
+        let found = run.levels[one.level]
+        if !draw.isDrawable || !draw.isIndexed || (run.command < 0 && found.count == 0) {
+            return
+        }
+
+        context.commands.bindVertexBuffer(0, draw.vertexBuffer, offset: 0)
+        context.commands.bindIndexBuffer(draw.indexBuffer, format: draw.indexFormat, offset: 0)
+        if run.command >= 0 {
+            context.commands.drawIndexedIndirect(culling!.arguments, offset: (run.command + one.number) * MemoryLayout<DrawCommand>.stride)
+        } else {
+            context.commands.drawIndexed(draw.count, instanceCount: found.count, firstIndex: draw.firstIndex, vertexOffset: draw.vertexOffset, firstInstance: found.first)
+        }
+
+        drawCount += 1
+    }
+
+    // ---- For shadows that are kept -------------------------------------------------
+
+    public override fn fingerprint(of nodes: RenderNode[:], in stage: RenderStage) -> Fingerprint {
+        var all = Fingerprint()
+        all.add(U64(materials.generation))
+        for node in nodes {
+            if let (plants, _) = places[node.object.index] {
+                all.add(look(plants).value)
+            }
+
+            let number = materials.number(of: node.object, in: stage)
+            all.add(U64(number))
+            materials.drawing(number)?.trace(into: &all)
+        }
+
+        return all
+    }
+
+    fn look(_ plants: DrawnPlants) -> Fingerprint {
+        var all = Fingerprint()
+        all.add(U64(plants.version))
+        all.add(plants.look?.isThinned == true ? culling?.quality.density ?? 1 : 1, 0)
+        return all
+    }
+
+    public override fn look(of object: RenderObjectId) -> Fingerprint? => places[object.index].map { look($0.plants) } ?? Fingerprint()
+
+    public override fn leavesOut(_ nodes: RenderNode[:], in stage: RenderStage) -> Bool {
+        return nodes.contains(where: { node in
+            let isWhole = places[node.object.index].map { !resources.device.features.hasCompute || $0.plants.isSent } ?? true
+            return !isWhole || materials.variant(of: node.object, in: stage)?.isPlaceholder != false
+        })
+    }
+}
+
+// What a view draws of some plants: either the first of its commands on the
+// device, or for each level those the host found.
+package struct PlantRun {
+    package var command: Int = -1
+    package var levels: InstanceRun[4] = InstanceRun[4](repeating: InstanceRun(first: 0, count: 0))
+
+    var isAny: Bool => command >= 0 || levels[0].count + levels[1].count + levels[2].count + levels[3].count > 0
+}
