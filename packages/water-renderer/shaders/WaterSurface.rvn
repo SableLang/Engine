@@ -67,6 +67,37 @@ struct WaterSlope {
     var lost: float
 }
 
+/// What a wave that breaks does to the water of a place (`WaterCurl` on the host).
+struct WaterThrow {
+    /// How far ahead it is thrown, and how far up.
+    var by: float2
+
+    /// How that changes for a metre ahead.
+    var ahead: float2
+
+    /// How much of it is white.
+    var white: float
+
+    /// How much of the wave this is, which then says by itself what is white.
+    var known: float
+}
+
+/// The crest that is nearest to a place.
+struct WaterCrest {
+    /// How far ahead of it the place is, in quarters of a wave, and how long one is.
+    var ahead: float
+    var quarter: float
+
+    /// How high it is.
+    var high: float
+
+    /// How far it is on with breaking: thrown at 1, fallen at 2 and over at 3.
+    var broken: float
+
+    /// How much of it there is.
+    var share: float
+}
+
 shader WaterSurface {
     [Permutation] val WritesMotion: bool = false
 
@@ -120,6 +151,13 @@ shader WaterSurface {
     /// Where waves brought it, from the window's corner but for its height.
     stream var moved: float3
 
+    /// How what is thrown ahead changes: ahead and up for a metre ahead, and for one along the crest.
+    stream var thrown: float4
+
+    /// How much of that is white, and how much of the wave says so by itself.
+    stream var white: float
+    stream var known: float
+
     /// 1 for the sea beyond the window.
     stream var far: float
     stream var currentClip: float4
@@ -129,6 +167,10 @@ shader WaterSurface {
     /// level what slopes it has lost, with the next level's.
     const val FirstSquare = 7
     const val SquareWords = 9
+
+    /// After both squares, the points of a breaker's shape: two words for each.
+    const val Curls = 25
+    const val CurlPoints = 15
 
     /// How much smaller waves are that only the shader has, as `WaterSea.ratio`, and how they are turned.
     const val Smaller = 7.31f
@@ -309,6 +351,117 @@ shader WaterSurface {
         return long * less + short * bed.shares.y + float3(over.x, 0f, over.y)
     }
 
+    // ---- Waves that break ------------------------------------------------------------------------
+
+    /// Which way waves go at a place, and how fast their phase does, as a part of that on open sea.
+    func Going(place: float2): float2 => numbers[6].xy + Falling(place)
+
+    /// How far a place is ahead of a crest and how high, both as waves are on open sea. Water is moved
+    /// sideways by as much as a quarter of a wave ahead it is up.
+    func Phase(place: float2, before: bool): float2 {
+        val rest = Rest(place)
+        val spot = InSquare(0, place + numbers[6].xy * Bed(place, rest.x - rest.y).behind)
+        var there = moves0.SampleLevel(waveSampler, spot, 0f).xyz
+        if (before) {
+            there = before0.SampleLevel(waveSampler, spot, 0f).xyz
+        }
+
+        return float2(-dot(there.xz, numbers[6].xy) * numbers[6].z, there.y)
+    }
+
+    /// The angle from up to a way, towards ahead.
+    func Angle(way: float2): float {
+        val x = abs(way.x)
+        val y = abs(way.y)
+        val part = min(x, y) / max(max(x, y), 0.000001f)
+        val square = part * part
+        val near = part * (0.9998660f + square * (-0.3302995f + square * (0.1801410f + square * (-0.0851330f + square * 0.0208351f))))
+        val steep = x > y ? 1.5707964f - near : near
+        val whole = way.y < 0f ? 3.1415927f - steep : steep
+        return way.x < 0f ? -whole : whole
+    }
+
+    /// The crest nearest to a place, found by where in a wave it is. Half the way first: what is near is known
+    /// better than what is far off, where another wave may be.
+    func Crest(place: float2, going: float2, before: bool): WaterCrest {
+        val speed = max(length(going), 0.5f)
+        val way = going / speed
+        val turn = 6.2831855f * speed / numbers[6].w
+        val own = Phase(place, before)
+        val parts = float4(0.5f, 0.7f, 1f, 1f)
+        var there = own
+        var spot = place
+        var on = 0f
+        for (index in 0 .. 3) {
+            on -= Angle(there) / turn * parts[index]
+            spot = place + way * on
+            there = Phase(spot, before)
+        }
+
+        val left = Angle(there)
+        val water = Rest(spot)
+        val bed = Bed(spot, water.x - water.y)
+
+        var crest: WaterCrest
+        crest.quarter = 1.5707964f / turn
+        crest.ahead = (left / turn - on) / crest.quarter
+        val high = length(there)
+        crest.high = high * bed.shares.x
+        // It breaks once it is, from crest to trough, about as high as three quarters of the depth.
+        val room = 0.39f / max(high * bed.full * numbers[1].x, 0.0001f)
+        crest.broken = (1.3f - room) * 3.2f
+        // Where two waves meet it may be neither's.
+        val isIts = (1f - Smooth(0.3f, 0.7f, abs(left))) * Smooth(0.25f, 0.6f, length(own) / max(high, 0.0001f))
+        crest.share = Smooth(0.1f, 0.25f, crest.high) * isIts
+        return crest
+    }
+
+    /// What a breaker does to a place that is so far ahead of its crest.
+    func Thrown(crest: WaterCrest): WaterThrow {
+        var found: WaterThrow
+        found.by = float2(0f)
+        found.ahead = float2(0f)
+        found.white = 0f
+        found.known = 0f
+        if (crest.share <= 0f || crest.broken <= 0f || crest.broken >= 3f) {
+            return found
+        }
+
+        val fallen = Smooth(1f, 2f, crest.broken)
+        val share = crest.share * Smooth(0f, 1f, crest.broken) * saturate(3f - crest.broken)
+        found.known = crest.share * Smooth(0f, 0.5f, crest.broken) * saturate(3f - crest.broken)
+        // What falls takes air with it, to the foot of its front, and leaves some behind. Before that only
+        // the edge is torn.
+        val roller = Smooth(-0.3f, 0.1f, crest.ahead) * 0.6f + Smooth(-1.6f, -0.3f, crest.ahead) * 0.4f
+        val edge = Smooth(0.15f, 0.3f, crest.ahead) * (1f - Smooth(0.35f, 0.5f, crest.ahead)) * 0.8f
+        found.white = found.known * max(fallen * roller * (1f - Smooth(0.7f, 0.9f, crest.ahead)), edge * Smooth(0f, 1f, crest.broken))
+        val at = (crest.ahead + 0.5f) * 8f
+        if (at <= 0f || at >= float(CurlPoints - 1)) {
+            return found
+        }
+
+        val point = int(at)
+        val t = at - float(point)
+        val less = 1f - t
+        val shares = float4(less * less * less, 3f * t * t * t - 6f * t * t + 4f, 3f * t * (1f + t - t * t) + 1f, t * t * t) / 6f
+        val changes = float4(-less * less, 3f * t * t - 4f * t, 1f + 2f * t - 3f * t * t, t * t) * 0.5f
+        var by = float3(0f)
+        var change = float3(0f)
+        for (index in 0 .. 3) {
+            val first = Curls + 2 * clamp(point - 1 + index, 0, CurlPoints - 1)
+            val shape = numbers[first]
+            val here = float3(lerp(shape.xy, shape.zw, fallen), numbers[first + 1].x)
+            by += here * shares[index]
+            change += here * changes[index]
+        }
+
+        val away = crest.ahead * crest.quarter
+        found.by = float2(by.x * crest.high - by.z * away, by.y * crest.high) * share
+        val slope = change * (8f / crest.quarter)
+        found.ahead = float2(slope.x * crest.high - slope.z * away - by.z, slope.y * crest.high) * share
+        return found
+    }
+
     /// Which level of a square a pixel sees that is so wide in it. The sampler looks along the longer
     /// way up to 16 times.
     func Level(dx: float2, dy: float2): float {
@@ -452,12 +605,38 @@ shader WaterSurface {
         val share = Ending(at)
         val still = float3(numbers[0].x + at.x, rest.x + Lift(at).x, numbers[0].y + at.y)
         val apart = patch.z * (1f + morphed)
-        val world = still + Offset(at, bed, apart, false) * share
+        var world = still + Offset(at, bed, apart, false) * share
+        thrown = float4(0f)
+        white = 0f
+        known = 0f
+        // Only where water is too shallow for its waves, and there are enough vertices.
+        val going = Going(at)
+        val fine = 1f - Smooth(0.03f, 0.05f, apart * length(going) / numbers[6].w)
+        val breaks = numbers[3].x > 0f && numbers[6].z > 0f && bed.full > 0.3f && fine > 0f
+        if (breaks) {
+            val way = normalize(going)
+            val aside = float2(-way.y, way.x)
+            val here = Thrown(Crest(at, going, false))
+            val beside = Thrown(Crest(at + aside * 0.25f, going, false))
+            val by = here.by * (share * fine)
+            world += float3(way.x * by.x, by.y, way.y * by.x)
+            thrown = float4(here.ahead, (beside.by - here.by) * 4f) * (share * fine)
+            white = here.white * share * fine
+            known = here.known * share * fine
+        }
+
         moved = world - float3(numbers[0].x, 0f, numbers[0].y)
         currentClip = viewProjection * float4(world, 1f)
         previousClip = currentClip
         if (WritesMotion) {
-            previousClip = previousViewProjection * float4(still + Offset(at, bed, apart, true) * share, 1f)
+            var last = still + Offset(at, bed, apart, true) * share
+            if (breaks) {
+                val way = normalize(going)
+                val by = Thrown(Crest(at, going, true)).by * (share * fine)
+                last += float3(way.x * by.x, by.y, way.y * by.x)
+            }
+
+            previousClip = previousViewProjection * float4(last, 1f)
         }
 
         return currentClip
@@ -489,6 +668,9 @@ shader WaterSurface {
 
         at = ring + float2(half)
         far = 1f
+        thrown = float4(0f)
+        white = 0f
+        known = 0f
         moved = float3(at.x, patch.z, at.y)
         val position = float4(numbers[0].x + at.x, patch.z - under * 0.02f, numbers[0].y + at.y, 1f)
         currentClip = viewProjection * position
@@ -562,12 +744,23 @@ shader WaterSurface {
         }
 
         val waves = Slope(at, bed, dx, dy)
-        val up = waves.up
-        val sideways = float4(1f, 1f, 0f, 0f) + waves.sideways
+        var up = waves.up
+        var sideways = float4(1f, 1f, 0f, 0f) + waves.sideways
+        val isThrown = dot(thrown, thrown) > 0f
+        if (isThrown) {
+            val way = normalize(Going(at))
+            val aside = float2(-way.y, way.x)
+            val ahead = way * thrown.x + aside * thrown.z
+            up += way * thrown.y + aside * thrown.w
+            sideways += float4(way.x * ahead.x, way.y * ahead.y, way.x * ahead.y, way.y * ahead.x)
+        }
+
         // The normal by what a metre along x and along z comes to, as a slope.
         val fold = sideways.x * sideways.y - sideways.z * sideways.w
-        var slope = float2(sideways.y * up.x - up.y * sideways.w, up.y * sideways.x - sideways.z * up.x) / max(fold, 0.05f)
-        slope += lift.yz
+        // Under a crest that was thrown ahead it is below 0, and the normal points down.
+        val flat = isThrown ? fold : max(fold, 0.05f)
+        val lean = float2(sideways.y * up.x - up.y * sideways.w, up.y * sideways.x - sideways.z * up.x)
+        var slope = lift.yz
 
         // Small waves, where a pixel is small enough.
         val strength = numbers[4].x * (0.4f + 0.6f * saturate(bed.shares.y))
@@ -579,10 +772,11 @@ shader WaterSurface {
             slope += WaterNoise.Slope(numbers[0].xy + at, rest.zw, size, numbers[4].w) * (strength * seen)
         }
 
-        val normal = normalize(float3(-slope.x, 1f, -slope.y))
+        val small = max(abs(flat), length(lean) * 0.5f)
+        val normal = Math.SafeNormalize(float3(-lean.x - slope.x * small, flat, -lean.y - slope.y * small))
 
         // Where it is shallow, where waves broke, and where something went through or it goes too fast.
-        var froth = waves.white
+        var froth = waves.white * (1f - 0.8f * known)
         if (!isFar) {
             froth = max(froth, Drifting(at))
             if (numbers[3].y > 0f) {
@@ -592,10 +786,12 @@ shader WaterSurface {
             // Where water carries no higher waves, crests spill over.
             if (numbers[3].z > 0f && bed.full > 0.5f) {
                 // The front of one is white all over, and what runs back has less and less.
-                val broken = Smooth(0.12f, 0.3f, waves.high / max(depth, 0.05f)) * Smooth(0.5f, 1.2f, bed.full)
+                val broken = Smooth(0.12f, 0.3f, waves.high / max(depth, 0.05f)) * Smooth(0.5f, 1.2f, bed.full) * (1f - known)
                 froth = max(froth, broken * lerp(0.45f, 1f, 1f - Smooth(-0.06f, 0.02f, waves.front)))
             }
         }
+
+        froth = max(froth, white)
 
         // Much of it is a sheet, and what is left later a net that gets thinner.
         var film = 0f
@@ -606,7 +802,7 @@ shader WaterSurface {
         val roughness = sqrt(sqrt(saturate(numbers[4].z * numbers[4].z + 2f * lost)))
 
         var targets: WaterTargets
-        targets.surface = float4(normal.x, normal.z, film, numbers[1].w + min(roughness, 0.98f))
+        targets.surface = float4(Math.EncodeOctahedral(normal.xzy), film, numbers[1].w + min(roughness, 0.98f))
         targets.under = float2(saturate(froth), Through(at, up, bed, max(length(dx), length(dy))))
         if (WritesMotion) {
             val here = currentClip.xy / max(currentClip.w, Const.Epsilon)
