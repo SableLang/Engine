@@ -55,7 +55,8 @@ levels of detail, `terrain-physics`, which has it be solid, and `terrain-rendere
 which draws it with its shadows and motion, each view of a terrain in one draw;
 `foliage`, plants that a brush sets or that grow by themselves, and grass, the same
 for the same seed on every system, and `foliage-renderer`, which draws both in the wind,
-those that the GPU finds are seen, and as pictures where they are far; and
+those that the GPU finds are seen, and as pictures where they are far;
+`water`, oceans, lakes and rivers, with one answer for how high they are; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).

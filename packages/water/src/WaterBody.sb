@@ -1,0 +1,183 @@
+module Water
+
+import Engine
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A body of water, or an island in one: a curve, and what is across it. It does
+/// not change; one that is edited is another.
+///
+/// ```sable
+/// import Engine
+/// import Sable.Math.Geometry
+///
+/// let curve = Spline(through: [Vector3(0, 10, 0), Vector3(20, 9, 0), Vector3(40, 8, 0)])
+/// let river = WaterBody(.River, curve, WaterProfile(halfWidth: 2, depth: 1.5, speed: 2))
+/// let middle = river.share(at: Vector2(20, 0))
+/// assert(middle.coverage == 1 && middle.flow.x > 1.9 && river.share(at: Vector2(20, 9)).coverage == 0)
+/// ```
+@immutable
+public final class WaterBody: Sendable {
+    // How many straight pieces a segment of the curve becomes.
+    static const pieces = 16
+
+    /// What it is.
+    public let kind: WaterBodyKind
+
+    /// Along a river, or round anything else.
+    public let spline: Spline
+
+    /// What it is like at each point of the curve, or once for all of it.
+    public let profiles: WaterProfile[]
+
+    /// How high the surface is. That of a river is its curve's.
+    public let surface: F32
+
+    /// Where two are in one place, which of them it is of: the higher.
+    public let priority: Int
+
+    /// How far past its edge it ends, in metres,
+    public let shore: F32
+
+    /// and how far within it the bed is as deep as it gets.
+    public let ramp: F32
+
+    let edges: WaterEdge[]
+    let low: Vector2
+    let high: Vector2
+
+    // How wide it gets.
+    let widest: F32
+
+    /// A body with one profile.
+    public convenience init(_ kind: WaterBodyKind, _ spline: Spline, _ profile: WaterProfile, surface: F32 = 0, priority: Int = 0, shore: F32 = 2, ramp: F32 = 4) {
+        self.init(kind, spline, [profile], surface: surface, priority: priority, shore: shore, ramp: ramp)
+    }
+
+    /// A body with a profile for each point of its curve. All but a river have a
+    /// curve that goes round.
+    public init(_ kind: WaterBodyKind, _ spline: Spline, _ profiles: WaterProfile[], surface: F32 = 0, priority: Int = 0, shore: F32 = 2, ramp: F32 = 4) {
+        precondition(!kind.isClosed || spline.isClosed, "the curve of this \(kind) does not go round it")
+        precondition(profiles.count == 1 || profiles.count == spline.points.count, "there are \(profiles.count) profiles for \(spline.points.count) points")
+        self.kind = kind
+        self.spline = spline
+        self.profiles = profiles
+        self.surface = surface
+        self.priority = priority
+        self.shore = shore.maximum(0)
+        self.ramp = ramp.maximum(0)
+        widest = profiles.reduce(0 as F32) { $0.maximum($1.halfWidth) }
+        let count = spline.segmentCount * WaterBody.pieces
+        let places = (0...count).map { index in
+            let parameter = index as F32 / WaterBody.pieces as F32
+            let tangent = spline.tangent(at: parameter)
+            let flat = Vector2(tangent.x, tangent.z)
+            return (point: spline.point(at: parameter), along: flat.lengthSquared > 0 ? flat.normalized() : flat)
+        }.toArray()
+
+        var (low, high) = (Vector2(.infinity, .infinity), Vector2(-F32.infinity, -F32.infinity))
+        var edges: WaterEdge[] = []
+        edges.reserveCapacity(count)
+        for index in 0..<count {
+            let (from, to) = (places[index], places[index + 1])
+            let start = Vector2(from.point.x, from.point.z)
+            let way = Vector2(to.point.x, to.point.z) - start
+            let squared = way.lengthSquared
+            low = low.min(start).min(start + way)
+            high = high.max(start).max(start + way)
+            edges.append(WaterEdge(
+                from: start, way: way, inverse: squared > 0 ? 1 / squared : 0, height: from.point.y, rise: to.point.y - from.point.y,
+                along: from.along, turning: to.along - from.along, parameter: index as F32 / WaterBody.pieces as F32, step: 1 / WaterBody.pieces as F32))
+        }
+
+        (self.low, self.high, self.edges) = (low, high, edges)
+    }
+
+    /// How far from its curve it reaches at most.
+    public var reach: F32 => widest + shore
+
+    /// What it is in, along X and Z.
+    public var bounds: (low: Vector2, high: Vector2) => (low - Vector2(reach, reach), high + Vector2(reach, reach))
+
+    /// What it is like at a place of the curve.
+    public fn profile(at parameter: F32) -> WaterProfile {
+        if profiles.count == 1 {
+            return profiles[0]
+        }
+
+        let held = parameter.maximum(0).minimum(spline.segmentCount as F32)
+        let index = (held as Int).min(other: spline.segmentCount - 1)
+        return profiles[index].mixed(with: profiles[(index + 1) % profiles.count], held - index as F32)
+    }
+
+    /// Whether the curve goes round a place.
+    public fn contains(_ place: Vector2) -> Bool {
+        if !kind.isClosed {
+            return false
+        }
+
+        var isInside = false
+        for edge in edges {
+            if let x = WaterBody.crossing(edge, place.y), place.x < x {
+                isInside = !isInside
+            }
+        }
+
+        return isInside
+    }
+
+    // Where a piece of it crosses a line along X.
+    @inline(always)
+    static fn crossing(_ edge: WaterEdge, _ z: F32) -> F32? {
+        let end = edge.from.y + edge.way.y
+        return (edge.from.y > z) == (end > z) ? none : edge.from.x + edge.way.x * (z - edge.from.y) / edge.way.y
+    }
+
+    /// Whether any of it may be in a circle.
+    public fn reaches(_ centre: Vector2, within radius: F32) -> Bool {
+        let away = nearest(to: centre).squared
+        let most = radius.maximum(0) + reach
+        return away <= most * most || contains(centre)
+    }
+
+    /// What it has at a place.
+    public fn share(at place: Vector2) -> WaterShare {
+        let near = nearest(to: place)
+        return share(near.squared, near.edge, near.at, isInside: contains(place))
+    }
+
+    fn nearest(to place: Vector2) -> (squared: F32, edge: Int, at: F32) {
+        var best = (squared: F32.infinity, edge: 0, at: F32.zero)
+        for (index, edge) in edges.enumerated() {
+            let (squared, at) = edge.nearest(to: place)
+            if squared < best.squared {
+                best = (squared, index, at)
+            }
+        }
+
+        return best
+    }
+
+    // For a place whose nearest of the curve is there.
+    fn share(_ squared: F32, _ edge: Int, _ at: F32, isInside: Bool) -> WaterShare {
+        let piece = edges[edge]
+        let profile = profile(at: piece.parameter + piece.step * at)
+        let distance = squared.squareRoot()
+        // How far out of it, or less than 0 within.
+        let past = (isInside ? -distance : distance) - profile.halfWidth.maximum(0)
+        let coverage = 1 - WaterMath.smooth(0, shore, past)
+        if !(coverage > 0) {
+            return .nothing
+        }
+
+        let isRiver = kind == .River
+        let flow = isRiver && profile.speed != 0 ? (piece.along + piece.turning * at).normalized() * profile.speed : .zero
+        return WaterShare(
+            coverage: coverage, surface: isRiver ? piece.height + piece.rise * at : surface, flow: flow, bed: profile.depth * WaterMath.smooth(0, ramp, -past),
+            loudness: profile.loudness * coverage)
+    }
+
+    // Beyond this far from its curve every place within is alike. With a profile
+    // that changes along the curve, none are. A river has nothing beyond its reach.
+    var alikeFrom: F32 => !kind.isClosed ? reach : profiles.count == 1 ? reach.maximum(ramp) : .infinity
+}

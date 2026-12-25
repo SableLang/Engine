@@ -1,0 +1,235 @@
+module Water.Systems
+
+import Ecs
+import Engine
+import Sable.Math
+import Sable.Math.Geometry
+import Terrain.Systems
+import Water
+
+@query
+struct Areas {
+    let entity: Entity
+    let area: WaterArea
+}
+
+@query
+struct Placed {
+    let entity: Entity
+    let place: WorldTransform
+}
+
+@query
+struct Shapes {
+    let entity: Entity
+    let shape: WaterShape
+    let place: WorldTransform
+}
+
+@query
+struct Grounds {
+    let terrain: TerrainInstance
+    let place: WorldTransform
+}
+
+/// Keeps the water of all entities that are zones, and its time.
+///
+/// ```sable
+/// import Ecs
+/// import Sable.Math.Geometry
+///
+/// var world = World()
+/// let system = WaterSystem()
+/// _ = world.create(WaterArea())
+/// system.apply(in: &world)
+/// assert(system.basins.count == 1 && system.surface(at: .zero) != none)
+/// ```
+@system(.EarlyUpdate)
+public final class WaterSystem {
+    // A body as it was made, and of what.
+    struct Made {
+        let shape: WaterShape
+        let place: Matrix4x4
+        let spline: Spline
+        let body: WaterBody
+        var isThere: Bool
+    }
+
+    /// Where the curves of bodies are.
+    public var splines: (any SplineSource)? = none
+
+    /// Where whoever looks is. Without one, as on a server, a zone is where its
+    /// entity is.
+    public var eye: Vector3? = none
+
+    /// The time of all water, in seconds. Whoever draws water and whoever floats on
+    /// it go by this one, or they are on two seas.
+    public var time: F64 = 0
+
+    /// How fast that goes.
+    public var rate: F64 = 1
+
+    /// The water of each zone.
+    public private(set) var basins: WaterBasin[] = []
+
+    /// How many bodies there are,
+    public private(set) var bodyCount: Int = 0
+
+    /// how many have no curve, or one that they can't have,
+    public private(set) var unmadeCount: Int = 0
+
+    /// and how many are in no zone.
+    public private(set) var strayCount: Int = 0
+
+    /// How many zones or their seas can't be used, or have one that is not there yet.
+    public private(set) var badAreaCount: Int = 0
+
+    var made: [Entity: Made] = [:]
+    var ground: TerrainGrounds = TerrainGrounds()
+
+    /// With no water yet.
+    public init() { }
+
+    /// The surface at a place now, by the first zone that has it in its window, or
+    /// else by the first; none without one.
+    public fn surface(at place: Vector2) -> WaterSurface? {
+        let basin = basins.first { $0.state.field.window.contains(place) } ?? basins.first
+        return basin?.surface(at: time)
+    }
+
+    /// Does what it does each frame, in a world that no loop runs.
+    public fn apply(in world: inout World) {
+        step(world.query(Areas.self), world.query(Placed.self), world.query(Shapes.self), world.query(Grounds.self))
+        _ = world.advanceVersion()
+    }
+
+    fn update(_ areas: Query<Areas>, _ placed: Query<Placed>, _ shapes: Query<Shapes>, _ grounds: Query<Grounds>, _ clock: GameTime) {
+        time += clock.elapsed.inSeconds * rate
+        step(areas, placed, shapes, grounds)
+    }
+
+    fn step(_ areas: Query<Areas>, _ placed: Query<Placed>, _ shapes: Query<Shapes>, _ grounds: Query<Grounds>) {
+        gather(areas)
+        let bodies = gather(shapes)
+        let isGroundNew = gather(grounds)
+        var isStray = Bool[](repeating: true, count: bodies.count)
+        for basin in basins {
+            let place = eye ?? placed.place(of: basin.entity).map { placed.read(WorldTransform.self, at: $0).position } ?? Vector3.zero
+            let centre = Vector2(place.x, place.z)
+            // As far as its window goes before it follows.
+            let reach = basin.state.zone.side * (0.70711 + basin.state.zone.slack)
+            var near: WaterBody[] = []
+            for (index, body) in bodies.enumerated() where eye == none || body.reaches(centre, within: reach) {
+                near.append(body)
+                isStray[index] = false
+            }
+
+            basin.state.set(near)
+            if isGroundNew {
+                basin.state.invalidate()
+            }
+
+            basin.state.update(about: centre, on: ground)
+        }
+
+        strayCount = isStray.filter { $0 }.count
+    }
+
+    fn gather(_ areas: Query<Areas>) {
+        var found: WaterBasin[] = []
+        badAreaCount = 0
+        var chunks = areas.chunks()
+        while let chunk = chunks.next() {
+            let values = chunk.values(WaterArea.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                let area = values[index]
+                if area.zone.problem != none {
+                    badAreaCount += 1
+                    continue
+                }
+
+                let basin = basins.first { $0.entity == entity } ?? WaterBasin(entity, area)
+                var sea = area.asset?.value ?? area.sea
+                if (area.asset != none && area.asset?.value == none) || sea.problem != none {
+                    badAreaCount += 1
+                    sea = area.sea.problem == none ? area.sea : basin.sea
+                }
+
+                basin.set(area, sea)
+                found.append(basin)
+            }
+        }
+
+        basins = found
+    }
+
+    fn gather(_ shapes: Query<Shapes>) -> WaterBody[] {
+        var bodies: WaterBody[] = []
+        unmadeCount = 0
+        for (entity, _) in made {
+            made[entity]!.isThere = false
+        }
+
+        var chunks = shapes.chunks()
+        while let chunk = chunks.next() {
+            let values = chunk.values(WaterShape.self)
+            let places = chunk.values(WorldTransform.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                let (shape, place) = (values[index], places[index].matrix)
+                guard let spline = splines?.spline(named: shape.spline) else {
+                    unmadeCount += 1
+                    continue
+                }
+
+                if let one = made[entity], one.spline === spline && one.place == place && one.shape == shape {
+                    made[entity]!.isThere = true
+                    bodies.append(one.body)
+                } else if let body = WaterSystem.body(shape, spline, place) {
+                    made[entity] = Made(shape: shape, place: place, spline: spline, body: body, isThere: true)
+                    bodies.append(body)
+                } else {
+                    unmadeCount += 1
+                }
+            }
+        }
+
+        for (entity, one) in made where !one.isThere {
+            made[entity] = none
+        }
+
+        bodyCount = bodies.count
+        return bodies
+    }
+
+    fn gather(_ grounds: Query<Grounds>) -> Bool {
+        var found = TerrainGrounds()
+        var chunks = grounds.chunks()
+        while let chunk = chunks.next() {
+            let terrains = chunk.values(TerrainInstance.self)
+            let places = chunk.values(WorldTransform.self)
+            for index in 0..<chunk.count {
+                found.add(terrains[index].map, at: places[index].position)
+            }
+        }
+
+        let isNew = !found.isSame(as: ground)
+        ground = found
+        return isNew
+    }
+
+    /// A body as an entity has it, at a place; none if its curve does not go round it,
+    /// or it has another number of profiles than points.
+    public static fn body(_ shape: WaterShape, _ spline: Spline, _ place: Matrix4x4) -> WaterBody? {
+        if (shape.kind.isClosed && !spline.isClosed) || (shape.profiles.count > 1 && shape.profiles.count != spline.points.count) {
+            return none
+        }
+
+        let points = spline.points.map { point in
+            SplinePoint(place.transformPosition(point.position), arriving: place.transformDirection(point.arriving), leaving: place.transformDirection(point.leaving), roll: point.roll)
+        }.toArray()
+
+        return WaterBody(
+            shape.kind, Spline(points, isClosed: spline.isClosed), shape.profiles.isEmpty ? [shape.profile] : shape.profiles, surface: place.translation.y + shape.surface,
+            priority: shape.priority, shore: shape.shore, ramp: shape.ramp)
+    }
+}

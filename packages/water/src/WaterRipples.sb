@@ -1,0 +1,200 @@
+module Water
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Rings and wakes on water about a place: a wave equation on a grid.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let ripples = WaterRipples(WaterRippleSettings(), about: .zero)
+/// ripples.disturb(Vector2(0, 0), radius: 1, by: -3)
+/// ripples.advance(by: 1.0 / 60)
+/// assert(ripples.lift(at: .zero) < 0 && ripples.lift(at: Vector2(500, 0)) == 0)
+/// ```
+public final class WaterRipples {
+    /// What they are like.
+    public let settings: WaterRippleSettings
+
+    /// The corner of their square of the least X and Z.
+    public private(set) var origin: Vector2
+
+    /// How many disturbances there were since the last step,
+    public private(set) var disturbanceCount: Int = 0
+
+    /// and how many more than there may be.
+    public private(set) var refusedCount: Int = 0
+
+    // How high each sample is and how fast it goes up, row by row.
+    var heights: F32[]
+    var speeds: F32[]
+
+    // How fast they die near the edge, each second. It gets faster by the square of
+    // the way there: a sudden end would be a wall, from which they come back.
+    let ending: F32[]
+
+    /// Still water about a place.
+    public init(_ settings: WaterRippleSettings, about centre: Vector2) {
+        precondition(settings.samples >= 3 && settings.side > 0, "ripples in \(settings.side) m with \(settings.samples) samples have nowhere to go")
+        self.settings = settings
+        let samples = settings.samples
+        heights = F32[](repeating: 0, count: samples * samples)
+        speeds = F32[](repeating: 0, count: samples * samples)
+        let edge = settings.edge.maximum(settings.step)
+        // A thousandth of one that goes straight there and back is left.
+        let most = 10.4 * settings.speed / edge
+        ending = (0..<samples).map { index in
+            let within = (1 - index.min(other: samples - 1 - index) as F32 * settings.step / edge).maximum(0)
+            return most * within * within
+        }.toArray()
+
+        origin = WaterRipples.corner(settings, centre)
+    }
+
+    static fn corner(_ settings: WaterRippleSettings, _ centre: Vector2) -> Vector2 {
+        let low = (centre - Vector2(settings.side * 0.5, settings.side * 0.5)) / settings.step
+        return Vector2(low.x.floor(), low.y.floor()) * settings.step
+    }
+
+    /// How high the highest or lowest of them is.
+    public var peak: F32 => heights.reduce(0 as F32) { $0.maximum($1.abs()) }
+
+    /// Has the water be still.
+    public fn clear() {
+        heights.fill(0)
+        speeds.fill(0)
+        (disturbanceCount, refusedCount) = (0, 0)
+    }
+
+    /// Has their square be about another place. They stay where they are in the
+    /// world.
+    public fn follow(_ centre: Vector2) {
+        let next = WaterRipples.corner(settings, centre)
+        let by = (next - origin) / settings.step
+        origin = next
+        let samples = settings.samples
+        if !(by.x.abs() < samples as F32) || !(by.y.abs() < samples as F32) {
+            clear()
+            return
+        }
+
+        let (x, z) = (by.x.rounded() as Int, by.y.rounded() as Int)
+        if x == 0 && z == 0 {
+            return
+        }
+
+        heights = moved(heights, x, z)
+        speeds = moved(speeds, x, z)
+    }
+
+    fn moved(_ values: F32[], _ x: Int, _ z: Int) -> F32[] {
+        let samples = settings.samples
+        var result = F32[](repeating: 0, count: values.count)
+        for to in (-z).max(other: 0)..<(samples - z).min(other: samples) {
+            for at in (-x).max(other: 0)..<(samples - x).min(other: samples) {
+                result[to * samples + at] = values[(to + z) * samples + at + x]
+            }
+        }
+
+        return result
+    }
+
+    /// Pushes the surface up, or down, as fast as `speed` m/s in the middle of a
+    /// circle and not at all at its rim. False once there were as many as there may
+    /// be since the last step.
+    @discardable
+    public fn disturb(_ place: Vector2, radius: F32, by speed: F32) -> Bool {
+        if disturbanceCount >= settings.most {
+            refusedCount += 1
+            return false
+        }
+
+        disturbanceCount += 1
+        let step = settings.step
+        let reach = radius.maximum(step)
+        let last = (settings.samples - 1) as F32
+        let (low, high) = ((place - Vector2(reach, reach) - origin) / step, (place + Vector2(reach, reach) - origin) / step)
+        if !(high.x >= 0) || !(high.y >= 0) || !(low.x <= last) || !(low.y <= last) {
+            return true
+        }
+
+        for z in (low.y.ceiling().maximum(0) as Int)...(high.y.minimum(last) as Int) {
+            for x in (low.x.ceiling().maximum(0) as Int)...(high.x.minimum(last) as Int) {
+                let away = (origin + Vector2(x as F32, z as F32) * step - place).length
+                speeds[z * settings.samples + x] += speed * (1 - WaterMath.smooth(0, reach, away))
+            }
+        }
+
+        return true
+    }
+
+    /// Takes all of what moved through the water, and says how many it took.
+    @discardable
+    public fn disturb(by disturbances: WaterDisturbances) -> Int => disturbances.all.filter { disturb($0.place, radius: $0.radius, by: $0.speed) }.count
+
+    /// Goes on by so many seconds. Steps are to be the same length, and no longer
+    /// than `WaterRippleSettings.fastest` allows.
+    public fn advance(by seconds: F32) {
+        precondition(settings.problem(at: seconds) == none, settings.problem(at: seconds) ?? "")
+        let samples = settings.samples
+        let force = settings.speed * settings.speed / (settings.step * settings.step) * seconds
+        let kept = 1 - (settings.damping * seconds).maximum(0).minimum(1)
+        for z in 0..<samples {
+            let row = z * samples
+            let above = (z - 1).max(other: 0) * samples
+            let below = (z + 1).min(other: samples - 1) * samples
+            accelerate(row, row, row + 1, above, below, force, kept)
+            var x = 1
+            while x + 8 < samples {
+                let here = SIMD<F32, 8>.load(from: heights, at: row + x)
+                let sides = SIMD<F32, 8>.load(from: heights, at: row + x - 1) + SIMD.load(from: heights, at: row + x + 1)
+                let others = SIMD<F32, 8>.load(from: heights, at: above + x) + SIMD.load(from: heights, at: below + x)
+                let speed = SIMD<F32, 8>.load(from: speeds, at: row + x)
+                speeds.store((speed + (sides + others - here * 4) * force) * kept, at: row + x)
+                x += 8
+            }
+
+            while x < samples - 1 {
+                accelerate(row + x, row + x - 1, row + x + 1, above + x, below + x, force, kept)
+                x += 1
+            }
+
+            accelerate(row + samples - 1, row + samples - 2, row + samples - 1, above + samples - 1, below + samples - 1, force, kept)
+        }
+
+        let leaves = ending.map { 1 / (1 + $0 * seconds) }.toArray()
+        for z in 0..<samples {
+            for x in 0..<samples {
+                let at = z * samples + x
+                let left = leaves[x] * leaves[z]
+                heights[at] = (heights[at] + speeds[at] * seconds) * left
+                speeds[at] *= left
+            }
+        }
+
+        (disturbanceCount, refusedCount) = (0, 0)
+    }
+
+    @inline(always)
+    fn accelerate(_ at: Int, _ left: Int, _ right: Int, _ above: Int, _ below: Int, _ force: F32, _ kept: F32) {
+        speeds[at] = (speeds[at] + (heights[left] + heights[right] + heights[above] + heights[below] - 4 * heights[at]) * force) * kept
+    }
+
+    /// How much they lift the surface at a place; 0 where they don't reach.
+    public fn lift(at place: Vector2) -> F32 {
+        let at = (place - origin) / settings.step
+        let last = settings.samples - 2
+        if !(at.x >= 0) || !(at.y >= 0) || !(at.x <= (last + 1) as F32) || !(at.y <= (last + 1) as F32) {
+            return 0
+        }
+
+        let (x, z) = ((at.x as Int).min(other: last), (at.y as Int).min(other: last))
+        let (alongX, alongZ) = (at.x - x as F32, at.y - z as F32)
+        let first = z * settings.samples + x
+        let second = first + settings.samples
+        let near = heights[first] + (heights[first + 1] - heights[first]) * alongX
+        let far = heights[second] + (heights[second + 1] - heights[second]) * alongX
+        return near + (far - near) * alongZ
+    }
+}

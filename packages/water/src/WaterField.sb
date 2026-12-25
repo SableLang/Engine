@@ -1,0 +1,190 @@
+module Water
+
+import Sable.Math
+import Sable.Math.Geometry
+import Terrain
+
+/// The bodies in a window, by samples: what a shader has as a texture.
+///
+/// ```sable
+/// import Engine
+/// import Sable.Math.Geometry
+///
+/// let round = Spline(through: [Vector3(-10, 0, -10), Vector3(10, 0, -10), Vector3(10, 0, 10), Vector3(-10, 0, 10)], isClosed: true, tension: 1)
+/// let lake = WaterBody(.Lake, round, WaterProfile(depth: 3), surface: 5)
+/// let field = WaterField(WaterWindow(from: Vector2(-16, -16), side: 32, samples: 33))
+/// field.fill(with: [lake], on: FlatGround(4))
+/// assert(field.sample(at: .zero).depth == 3 && field.sample(at: Vector2(15, 15)).coverage == 0)
+/// ```
+public final class WaterField {
+    /// What it is of.
+    public private(set) var window: WaterWindow
+
+    // Surface, ground and flow of each sample, row by row, and how much of it is
+    // water. A dry one beside water has that water's surface, so that water goes
+    // on as it is to where it ends.
+    package private(set) var texels: Vector4[]
+    package private(set) var coverage: F32[]
+
+    /// How many samples have water.
+    public private(set) var wetCount: Int = 0
+
+    /// A field with nothing in it.
+    public init(_ window: WaterWindow) {
+        self.window = window
+        texels = Vector4[](repeating: .zero, count: window.samples * window.samples)
+        coverage = F32[](repeating: 0, count: texels.count)
+    }
+
+    /// Makes all of it.
+    public fn fill(with bodies: WaterBody[], on ground: any WaterGround) {
+        fill(window.bounds, WaterMix.ordered(bodies), ground)
+        finish()
+    }
+
+    /// Has it be of another window of the same size. What both have is kept, as
+    /// long as the bodies and the ground are as they were.
+    public fn move(to next: WaterWindow, with bodies: WaterBody[], on ground: any WaterGround) {
+        precondition(next.samples == window.samples && next.side == window.side, "a window of another size is another field")
+        let by = (next.origin - window.origin) / window.step
+        window = next
+        let samples = window.samples
+        let limit = samples as F32
+        if !(by.x.abs() < limit) || !(by.y.abs() < limit) || by.x != by.x.rounded() || by.y != by.y.rounded() {
+            fill(with: bodies, on: ground)
+            return
+        }
+
+        let (x, z) = (by.x as Int, by.y as Int)
+        shift(x, z)
+        let ordered = WaterMix.ordered(bodies)
+        // The rows that are new, and of the others the columns.
+        let kept = samples - z.abs()
+        fill(TerrainRect(x: 0, z: z > 0 ? kept : 0, width: samples, depth: z.abs()), ordered, ground)
+        fill(TerrainRect(x: x > 0 ? samples - x : 0, z: z > 0 ? 0 : -z, width: x.abs(), depth: kept), ordered, ground)
+        finish()
+    }
+
+    fn shift(_ x: Int, _ z: Int) {
+        let samples = window.samples
+        // Towards where they come from, so that none is lost before it was moved.
+        for step in 0..<(samples - z.abs()) {
+            let to = z >= 0 ? step : samples - 1 - step
+            for place in 0..<(samples - x.abs()) {
+                let at = to * samples + (x >= 0 ? place : samples - 1 - place)
+                texels[at] = texels[at + z * samples + x]
+                coverage[at] = coverage[at + z * samples + x]
+            }
+        }
+    }
+
+    fn fill(_ rect: TerrainRect, _ bodies: WaterBody[], _ ground: any WaterGround) {
+        if rect.isEmpty {
+            return
+        }
+
+        let step = window.step
+        var mixes: WaterMix[] = []
+        mixes.reserveCapacity(rect.count)
+        for z in rect.z..<rect.endZ {
+            for x in rect.x..<rect.endX {
+                mixes.append(WaterMix(ground.height(at: window.origin.x + x as F32 * step, window.origin.y + z as F32 * step)))
+            }
+        }
+
+        for (index, body) in bodies.enumerated() {
+            if index > 0 && bodies[index - 1].priority != body.priority {
+                for at in 0..<mixes.count {
+                    mixes[at].descend()
+                }
+            }
+
+            let trace = WaterTrace(body, from: window.origin, step: step, rect)
+            for z in trace.rect.z..<trace.rect.endZ {
+                for x in trace.rect.x..<trace.rect.endX {
+                    mixes[(z - rect.z) * rect.width + x - rect.x].add(trace.share(x, z), isIsland: body.kind == .Island)
+                }
+            }
+        }
+
+        for z in 0..<rect.depth {
+            for x in 0..<rect.width {
+                let at = z * rect.width + x
+                mixes[at].descend()
+                let sample = mixes[at].sample()
+                let to = (rect.z + z) * window.samples + rect.x + x
+                texels[to] = Vector4(sample.surface, sample.ground, sample.flow.x, sample.flow.y)
+                coverage[to] = sample.coverage
+            }
+        }
+    }
+
+    // Takes the surface of what is dry from the water beside it.
+    fn finish() {
+        let samples = window.samples
+        wetCount = 0
+        // Whether there is water in a column of this row and those beside it. Most
+        // of what is dry is far from any.
+        var isNear = Bool[](repeating: false, count: samples)
+        for z in 0..<samples {
+            let row = z * samples
+            let above = (z - 1).max(other: 0) * samples
+            let below = (z + 1).min(other: samples - 1) * samples
+            for x in 0..<samples {
+                isNear[x] = coverage[above + x] + coverage[row + x] + coverage[below + x] > 0
+            }
+
+            for x in 0..<samples {
+                let at = row + x
+                if coverage[at] > 0 {
+                    wetCount += 1
+                } else if isNear[x] || (x > 0 && isNear[x - 1]) || (x + 1 < samples && isNear[x + 1]) {
+                    texels[at].x = surface(beside: x, z)
+                } else {
+                    texels[at].x = texels[at].y
+                }
+            }
+        }
+    }
+
+    fn surface(beside x: Int, _ z: Int) -> F32 {
+        let samples = window.samples
+        var (sum, count) = (F32.zero, F32.zero)
+        for besideZ in (z - 1).max(other: 0)...(z + 1).min(other: samples - 1) {
+            for besideX in (x - 1).max(other: 0)...(x + 1).min(other: samples - 1) where coverage[besideZ * samples + besideX] > 0 {
+                sum += texels[besideZ * samples + besideX].x
+                count += 1
+            }
+        }
+
+        return sum / count
+    }
+
+    /// One of its samples.
+    public subscript(x: Int, z: Int) -> WaterFieldSample {
+        get {
+            precondition(window.bounds.contains(x, z), "there is no sample \(x), \(z)")
+            return sample(texels[z * window.samples + x], coverage[z * window.samples + x])
+        }
+    }
+
+    fn sample(_ texel: Vector4, _ coverage: F32) -> WaterFieldSample => WaterFieldSample(coverage: coverage, surface: texel.x, flow: Vector2(texel.z, texel.w), ground: texel.y)
+
+    /// What there is at a place, between its samples; nothing outside.
+    public fn sample(at place: Vector2) -> WaterFieldSample {
+        if !window.contains(place) {
+            return .nothing
+        }
+
+        let (at, last) = ((place - window.origin) / window.step, window.samples - 2)
+        let (x, z) = ((at.x as Int).min(other: last), (at.y as Int).min(other: last))
+        let (alongX, alongZ) = (at.x - x as F32, at.y - z as F32)
+        let first = z * window.samples + x
+        let second = first + window.samples
+        let near = texels[first] + (texels[first + 1] - texels[first]) * alongX
+        let far = texels[second] + (texels[second + 1] - texels[second]) * alongX
+        let nearWet = coverage[first] + (coverage[first + 1] - coverage[first]) * alongX
+        let farWet = coverage[second] + (coverage[second + 1] - coverage[second]) * alongX
+        return sample(near + (far - near) * alongZ, nearWet + (farWet - nearWet) * alongZ)
+    }
+}
