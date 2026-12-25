@@ -1,0 +1,181 @@
+module WaterBetweenTests
+
+// Water before what is drawn after it: glass, particles, and fog that isn't in it.
+
+import Platform.Graphics.Vulkan.Testing
+import PostEffects
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestWaters
+import Vfx
+import VfxRendering
+import Water
+import WaterRendering
+
+// Two panes that shine, near and far, for an eye under water, and then the same without
+// any: what is left of each is what the water between lets through.
+@test(tags: ["nightly"])
+fn glassUnderWaterIsSeenThroughIt() throws {
+    try VulkanTestDevice.run { device in
+        fn panes(_ isWet: Bool) throws -> (near: Vector4, far: Vector4) {
+            let scene = try Scene(device, .Medium, side: 128)
+            try scene.keep("SceneWatered")
+            scene.light(Vector3(0, -1, 0), 0)
+            try scene.box(Vector3(-1, -5, 4), half: Vector3(0.6, 1, 0.05), .one, emissive: 5, isGlass: true)
+            try scene.box(Vector3(3, -5, 12), half: Vector3(1, 1, 0.05), .one, emissive: 5, isGlass: true)
+            // So that there is a frame of it, which begins under water or doesn't.
+            let (_, water) = try scene.add(pool(half: 40, depth: 20))
+            scene.look(from: Vector3(0, -5, 0), at: Vector3(0, -5, 10))
+            scene.waters.eye = isWet ? (water, WaterEye(level: .zero)) : none
+            try scene.draw(3)
+            expect(scene.complaints == "", scene.complaints)
+            let picture = try scene.read("SceneWatered")
+            return (picture[scene.texel(of: Vector3(-1, -5, 3.95))], picture[scene.texel(of: Vector3(3, -5, 11.95))])
+        }
+
+        let (dry, wet) = (try panes(false), try panes(true))
+        let look = WaterLook()
+        let lost = look.absorption + look.scattering
+        fn left(_ metres: F32) -> F32 => .exp(-lost.x * metres)
+        expectClose(wet.near.x / dry.near.x, left(Vector3(1, 0, 3.95).length), within: 0.02)
+        expectClose(wet.far.x / dry.far.x, left(Vector3(3, 0, 11.95).length), within: 0.02)
+        device.waitIdle()
+    }
+}
+
+// The same from above, where only the water from the surface on counts, and what the
+// surface throws back is lost.
+@test(tags: ["nightly"])
+fn glassIsSeenUnderTheSurfaceAndOverIt() throws {
+    try VulkanTestDevice.run { device in
+        for quality in [QualityTier.Low, .Medium] {
+            let scene = try Scene(device, quality, side: 128)
+            try scene.keep("SceneWatered")
+            scene.light(Vector3(0, -1, 0), 0)
+            try scene.box(Vector3(-3, -2, 0), half: Vector3(1, 0.05, 1), .one, emissive: 5, isGlass: true)
+            try scene.box(Vector3(3, 2, 0), half: Vector3(1, 0.05, 1), .one, emissive: 5, isGlass: true)
+            // As one that begins over it and ends under it.
+            try scene.box(Vector3(0, 0, 4), half: Vector3(0.5, 3, 0.5), .one, emissive: 5, isGlass: true)
+            var look = WaterLook()
+            look.chop = 0
+            try scene.add(pool(half: 40, depth: 20), look: look)
+            scene.look(from: Vector3(0, 10, 0), at: Vector3(0, 0, 0.01), fieldOfView: 1.2)
+            try scene.draw(3)
+            expect(scene.complaints == "", scene.complaints)
+            let picture = try scene.read("SceneWatered")
+            let (under, over) = (picture[scene.texel(of: Vector3(-3, -1.95, 0))], picture[scene.texel(of: Vector3(3, 2.05, 0))])
+            let metres = 1.95 * Vector3(3, 11.95, 0).length / 11.95
+            let left = F32.exp(-(look.absorption.x + look.scattering.x) * metres) * 0.98
+            expect(over.x > 1, "\(over)")
+            if quality == .Low {
+                expect(under.x < over.x * 0.05, "\(under) \(over)")
+            } else {
+                expectClose(under.x / over.x, left, within: 0.03)
+            }
+
+            expect(picture[scene.texel(of: Vector3(0, 3, 4))].x > over.x * 0.9)
+        }
+
+        device.waitIdle()
+    }
+}
+
+// Of one particle, near or far, what a camera under water sees and one without any.
+@test(tags: ["nightly"], arguments: [3 as F32, 9])
+fn particlesUnderWaterAreSeenThroughIt(_ away: F32) throws {
+    try VulkanTestDevice.run { device in
+        fn spark(_ isWet: Bool) throws -> Vector4 {
+            let scene = try Scene(device, side: 128)
+            try scene.keep("SceneWatered")
+            scene.light(Vector3(0, -1, 0), 0)
+            let particles = scene.setup.system.add(ParticleRenderFeature(scene.resources))
+            let system = VfxSystem(try VfxEffect(
+                capacity: 4, initializers: [.Position(Vector3(0, -5, away)), .Size(from: 1, to: 1), .Color(.one)], renderer: .billboard).compiled())
+            system.emit(1, at: .zero)
+            let id = scene.setup.system.objects.add(RenderObject(
+                BoundingSphere(Vector3(0, -5, away), 2), stages: scene.setup.system.stages(for: .Transparent), featureIndex: particles.index))
+            var material = ParticleMaterial(emissive: 5)
+            material.hasSoftEdge = false
+            particles.setSource(id, .Host(system))
+            particles.materials.assign(id, material.material(for: .Billboard))
+            let (_, water) = try scene.add(pool(half: 40, depth: 20))
+            scene.look(from: Vector3(0, -5, 0), at: Vector3(0, -5, 10))
+            scene.waters.eye = isWet ? (water, WaterEye(level: .zero)) : none
+            try scene.draw(3)
+            expect(scene.complaints == "" && particles.degraded == none, "\(scene.complaints) \(particles.degraded ?? "")")
+            return try scene.read("SceneWatered")[scene.texel(of: Vector3(0, -5, away))]
+        }
+
+        let look = WaterLook()
+        let (dry, wet) = (try spark(false), try spark(true))
+        expect(dry.x == 5, "\(dry)")
+        for axis in 0..<3 {
+            expectClose(wet[axis] / dry[axis], F32.exp(-(look.absorption[axis] + look.scattering[axis]) * away), within: 0.02)
+        }
+
+        device.waitIdle()
+    }
+}
+
+// A camera that is half in water: there is fog in the upper half of the picture alone.
+@test(tags: ["nightly"])
+fn thereIsNoFogUnderWater() throws {
+    try VulkanTestDevice.run { device in
+        let post = PostProcessing()
+        var settings = PostProcessSettings()
+        settings.fogDensity = 0.1
+        settings.fogColour = Vector3(50, 50, 50)
+        post.overlay.add(settings)
+        let scene = try Scene(device, side: 128, with: [PostEffectsPackage(post)])
+        try scene.keep("SceneWatered")
+        try scene.keep("SceneFogged")
+        try scene.box(Vector3(0, 0, 30), half: Vector3(100, 100, 1), .one, emissive: 5)
+        var look = WaterLook()
+        look.chop = 0
+        let (_, water) = try scene.add(pool(half: 40, depth: 20), look: look)
+        scene.waters.eye = (water, WaterEye(level: .zero))
+        scene.look(from: Vector3(0, 0, 0), at: Vector3(0, 0, 10))
+        try scene.draw(3)
+        expect(scene.complaints == "", scene.complaints)
+        let (before, after) = (try scene.read("SceneWatered"), try scene.read("SceneFogged"))
+        let (above, below) = (20 * 128 + 64, 108 * 128 + 64)
+        expect(after[above].x > before[above].x * 3, "\(before[above]) \(after[above])")
+        expect(before[below].z > 0 && (after[below] - before[below]).length < 0.001, "\(before[below]) \(after[below])")
+        device.waitIdle()
+    }
+}
+
+// A pane that covers all behind it is as good as solid, whoever puts the water before it:
+// `WaterView` or `WaterBetween`.
+@test(tags: ["nightly"])
+fn glassLooksAsWhatIsSolidDoes() throws {
+    try VulkanTestDevice.run { device in
+        fn pane(_ isGlass: Bool, _ eye: Vector3, _ place: Vector3) throws -> Vector4 {
+            let scene = try Scene(device, .Medium, side: 128)
+            try scene.keep("SceneWatered")
+            try scene.sky(Vector3(0.3, 0.5, 0.8))
+            scene.light(Vector3(0.3, -1, 0.4), 4)
+            try scene.box(place, half: Vector3(1.5, 1.5, 1.5), .zero, isGlass: isGlass)
+            var look = WaterLook()
+            (look.chop, look.caustics, look.glitter) = (0, 0, 0)
+            let (_, water) = try scene.add(pool(half: 40, depth: 20), look: look)
+            scene.look(from: eye, at: place)
+            scene.waters.eye = eye.y < 0 ? (water, WaterEye(level: .zero)) : none
+            try scene.draw(3)
+            expect(scene.complaints == "", scene.complaints)
+            return try scene.read("SceneWatered")[64 * 128 + 64]
+        }
+
+        let below = (try pane(false, Vector3(0, -4, 0), Vector3(0, -4, 12)), try pane(true, Vector3(0, -4, 0), Vector3(0, -4, 12)))
+        let above = (try pane(false, Vector3(0, 8, 0), Vector3(0, -5, 1)), try pane(true, Vector3(0, 8, 0), Vector3(0, -5, 1)))
+        for axis in 1..<3 {
+            expectClose(below.1[axis] / below.0[axis], 1, within: 0.03, "\(below)")
+            // Without the little that the surface mirrors there.
+            expectClose(above.1[axis] / above.0[axis], 0.97, within: 0.05, "\(above)")
+        }
+
+        device.waitIdle()
+    }
+}
