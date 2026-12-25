@@ -6,6 +6,7 @@ module TestDevices
 import Platform.Graphics
 import Platform.Graphics.Vulkan.Testing
 import Rendering
+import Rendering.Meshes
 import Sable.Math.Geometry
 import Shaders
 import TestShaders
@@ -94,4 +95,90 @@ public final class TestDevice {
 
     /// The same, by their identifiers.
     public fn particles(_ simulation: VfxDeviceSimulation) throws -> Particle[] => try unordered(simulation).sorted { $0.identifier < $1.identifier }
+}
+
+/// Particles alone, seen from the origin along +z, in a picture 64 texels wide.
+public final class Scene {
+    public static const side: Int = 64
+
+    public let test: TestDevice
+    public let system: RenderSystem = RenderSystem(threads: 1)
+    public let particles: ParticleRenderFeature
+    public let stage: RenderStage
+    public let view: RenderView = RenderView("Camera")
+
+    let target: TextureHandle
+    let targetView: TextureViewHandle
+    var state: ResourceState = .Undefined
+
+    public init(_ device: any GraphicsDevice, _ graphs: VfxGraph[] = []) throws {
+        test = TestDevice(device, graphs)
+        particles = system.add(ParticleRenderFeature(test.resources))
+        stage = system.add(RenderStage("Transparent", .BackToFront, draws: .Transparent))
+        stage.blend = .premultipliedAlpha
+        stage.depthStencil = .disabled
+        view.stages = stage.mask
+        view.camera = RenderCamera(position: .zero, forward: Vector3(0, 0, 1), fieldOfView: F32.pi / 2, aspectRatio: 1)
+        system.setViews([view])
+        target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: Scene.side, height: Scene.side, usage: TextureUsage.ColourTarget | .CopySource, name: "Target"))
+        targetView = try device.createTextureView(target)
+    }
+
+    @discardable
+    public fn add(_ source: ParticleSource, _ material: ParticleMaterial = ParticleMaterial(), mesh: MeshDraw = MeshDraw(), at center: Vector3 = Vector3(0, 0, 10)) -> RenderObjectId {
+        let id = system.objects.add(RenderObject(BoundingSphere(center, 5), stages: stage.mask, featureIndex: particles.index))
+        particles.setSource(id, source, mesh: mesh)
+        particles.materials.assign(id, material.material(for: source.graph.source.renderer!.shape))
+        return id
+    }
+
+    /// Draws a frame.
+    public fn draw() throws {
+        try test.frame { commands in
+            try system.work(commands)
+            try system.draw()
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: state, after: .ColourTarget)]))
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: targetView)], name: "Particles"))
+            let context = RenderDrawContext(commands, test.resources)
+            context.output = RenderOutput([.Rgba8UNorm])
+            commands.setViewport(Viewport(width: Scene.side as F32, height: Scene.side as F32))
+            commands.setScissor(ScissorRect(x: 0, y: 0, width: Scene.side, height: Scene.side))
+            try system.record(view, stage, context)
+            commands.endRenderPass()
+            state = .ColourTarget
+        }
+    }
+
+    /// The colors of the last frame, row by row from the top, 0 to 255.
+    public fn picture() throws -> Int4[] {
+        let device = test.device
+        let size = Scene.side * Scene.side * 4
+        let buffer = try device.createBuffer(BufferDescription(size: size, usage: .CopyDestination, access: .HostReadback, name: "Picture"))
+        try test.frame { commands in
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: state, after: .CopySource)]))
+            commands.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(Scene.side), I32(Scene.side), 1), to: buffer, destinationOffset: 0)
+        }
+
+        state = .CopySource
+        let bytes = U8[](repeating: 0, count: size)
+        var all = bytes[0...]
+        try device.read(buffer, offset: 0, into: &all)
+        device.destroy(buffer)
+        return (0..<Scene.side * Scene.side).map { Int4(I32(all[$0 * 4]), I32(all[$0 * 4 + 1]), I32(all[$0 * 4 + 2]), I32(all[$0 * 4 + 3])) }
+    }
+}
+
+/// A plate of a mesh, as wide as 1 and square to z, or to y.
+public fn plate(_ device: any GraphicsDevice, isFlat: Bool = false) throws -> MeshDraw {
+    let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] as (F32, F32)[]
+    let vertices = corners.map { at in
+        SurfaceVertex(position: isFlat ? Vector3(at.0, 0, at.1) : Vector3(at.0, at.1, 0), normal: .unitZ, tangent: Vector4(1, 0, 0, 1), texCoord: .zero)
+    }
+
+    let list: U16[] = [0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2]
+    let buffer = try device.createBuffer(BufferDescription(size: vertices[0...].bytes.count, usage: .Vertex, access: .HostUpload, name: "Plate"))
+    let indices = try device.createBuffer(BufferDescription(size: list[0...].bytes.count, usage: .Index, access: .HostUpload, name: "Plate"))
+    try device.write(buffer, offset: 0, vertices[0...].bytes)
+    try device.write(indices, offset: 0, list[0...].bytes)
+    return MeshDraw(vertexBuffer: buffer, indexBuffer: indices, indexFormat: .UInt16, count: 12)
 }

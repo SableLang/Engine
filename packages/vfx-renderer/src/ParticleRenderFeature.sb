@@ -1,0 +1,378 @@
+module VfxRendering
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Rendering.Sprites
+import Sable.Math.Geometry
+import Shaders
+import Vfx
+
+/// Draws particles: each object those of one effect, with a material whose
+/// shader is one of this package (`ParticleMaterial`).
+///
+/// What the host simulates is copied to the device as it is, once a frame, and
+/// what the device does is there already. The shader reads the particles and
+/// makes their quads, for each view its own.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let particles = RenderSystem().add(ParticleRenderFeature(resources))
+/// assert(particles.particleCount == 0)
+/// ```
+public final class ParticleRenderFeature: RootRenderFeature {
+    let resources: RenderResources
+    let pipelines: SchemaPipelines
+    let indices: QuadIndices
+    let pages: UploadBuffer<F32>
+    let orders: UploadBuffer<U32>
+    let order: ParticleOrder = ParticleOrder()
+
+    // A page of the host, number by number.
+    var spread: F32[] = []
+
+    /// What each object is drawn with.
+    public let materials: MaterialRenderFeature
+
+    // By object: what it is of, the mesh of its particles, and its draw in
+    // this frame, counted from 1.
+    var sources: ParticleSource?[] = []
+    var meshes: MeshDraw[] = []
+    var places: I32[] = []
+    var draws: ParticleDraw[] = []
+
+    // For each draw and then each view, where its order begins, or -1.
+    var starts: I32[] = []
+
+    /// How many particles of the host the last frame has. How many the device
+    /// has only it knows.
+    public private(set) var particleCount: Int = 0
+
+    /// What else is to be said of the frame, for `degraded`.
+    public var note: String? = none
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        pipelines = SchemaPipelines(resources)
+        indices = QuadIndices(resources.device, "Particle.Indices")
+        pages = UploadBuffer(resources.device, "Particle.Pages")
+        orders = UploadBuffer(resources.device, "Particle.Orders")
+        materials = MaterialRenderFeature(resources)
+        super.init("Particle")
+        for shader in ["ParticleSprite", "ParticleRibbon"] {
+            materials.register(PermutationKey("\(shader).SoftEdge", default: true).any)
+        }
+
+        add(materials)
+        add(ParticleNote(self))
+    }
+
+    /// Says whose particles an object is, and of what mesh they are, where
+    /// their effect draws meshes; or that it is none any more, which is to be
+    /// said before the object is removed.
+    public fn setSource(_ object: RenderObjectId, _ source: ParticleSource?, mesh: MeshDraw = MeshDraw()) {
+        while sources.count <= object.index {
+            sources.append(none)
+            meshes.append(MeshDraw())
+        }
+
+        sources[object.index] = source
+        meshes[object.index] = mesh
+        if let source, case .Device(let simulation, _) = source {
+            simulation.draw = simulation.graph.source.renderer?.shape == .Mesh
+                ? VfxDeviceDraw(indexCount: mesh.count, firstIndex: mesh.firstIndex, vertexOffset: mesh.vertexOffset) : .quads
+        }
+    }
+
+    public fn source(of object: RenderObjectId) -> ParticleSource? => object.index < sources.count ? sources[object.index] : none
+
+    public override fn sortGroups(in stage: RenderStage) -> RenderDataKey<U32>? => materials.sortGroups(in: stage)
+
+    // What the device simulates goes on, seen or not, and is sorted for the
+    // first view that may show it.
+    public override fn work(_ system: RenderSystem, _ commands: any CommandList) throws {
+        var simulations: VfxDeviceSimulation[] = []
+        var sorts: VfxDeviceSort[] = []
+        for (index, source) in sources.enumerated() {
+            if let source, case .Device(let simulation, let sort) = source {
+                simulations.append(simulation)
+                if let sort {
+                    let stages = system.objects[RenderObjectId(index)].stages
+                    if let view = system.views.first(where: { $0.stages.intersects(stages) }) {
+                        sort.camera = view.position
+                    }
+
+                    sorts.append(sort)
+                }
+            }
+        }
+
+        try VfxDeviceSimulation.record(simulations, commands)
+        try VfxDeviceSort.record(sorts, commands)
+    }
+
+    public override fn prepare(_ system: RenderSystem) throws {
+        pages.begin()
+        orders.begin()
+        // There is one to bind where nothing is sorted.
+        _ = orders.add(0)
+        draws.removeAll(keepingCapacity: true)
+        starts.removeAll(keepingCapacity: true)
+        places.removeAll(keepingCapacity: true)
+        particleCount = 0
+        var quads = 0
+        for (index, source) in sources.enumerated() {
+            places.append(0)
+            let id = RenderObjectId(index)
+            guard let source, let renderer = source.graph.source.renderer, renderer.shape != .Light,
+                system.views.contains(where: { system.visibility.isVisible(id, in: $0.index) }) else {
+                continue
+            }
+
+            guard let draw = prepare(id, source, renderer, system) else {
+                continue
+            }
+
+            draws.append(draw)
+            places[index] = I32(draws.count)
+            if !draw.isMesh {
+                quads = quads.max(other: draw.count)
+            }
+        }
+
+        try pages.upload()
+        try orders.upload()
+        try indices.reserve(quads)
+    }
+
+    // What is drawn of an object in this frame, if anything is. Appends where
+    // its order begins for each view.
+    fn prepare(_ id: RenderObjectId, _ source: ParticleSource, _ renderer: VfxRenderer, _ system: RenderSystem) -> ParticleDraw? {
+        let graph = source.graph
+        let isMesh = renderer.shape == .Mesh
+        if isMesh && !meshes[id.index].isDrawable {
+            return none
+        }
+
+        var constants = ParticleConstants(
+            first: 0, pageSize: I32(graph.pageSize), columns: I32(graph.columns), firstOrder: -1,
+            places: ParticleConstants.pack(graph.column(of: .Position), graph.column(of: .Velocity), graph.column(of: .Size), graph.column(of: .Rotation)),
+            otherPlaces: ParticleConstants.pack(graph.column(of: .Color), graph.column(of: .Age), graph.column(of: .Lifetime), none),
+            alignment: renderer.alignment == .Velocity ? 1 : renderer.alignment == .Axis ? 2 : 0, stretch: renderer.stretch, axis: renderer.axis)
+        match source {
+            case .Device(let simulation, let sort) => {
+                if !simulation.particles.isValid {
+                    return none
+                }
+
+                constants.pageSize = I32(VfxDeviceSimulation.pageSize)
+                constants.columns = I32(simulation.columns)
+                for _ in system.views {
+                    starts.append(sort?.order.isValid == true ? 0 : -1)
+                }
+
+                // As many quads as there may be.
+                return ParticleDraw(constants: constants, count: graph.source.capacity, isMesh: isMesh, device: simulation, order: sort?.order ?? .null)
+            }
+            case .Host(let playing) => {
+                if playing.particles.count == 0 {
+                    return none
+                }
+
+                var count = playing.particles.count
+                let before = starts.count
+                if renderer.shape == .Ribbon {
+                    let band = order.byStrip(playing, graph.slot(of: renderer.strip)!, into: orders)
+                    if band.quads == 0 {
+                        return none
+                    }
+
+                    count = band.quads
+                    for _ in system.views {
+                        starts.append(I32(band.first))
+                    }
+                } else {
+                    let once = renderer.order == .Age ? I32(order.byAge(playing, into: orders)) : -1
+                    for view in system.views {
+                        let isSorted = renderer.order == .Depth && system.visibility.isVisible(id, in: view.index)
+                        starts.append(isSorted ? I32(order.byDepth(playing, from: view.position, into: orders)) : once)
+                    }
+                }
+
+                precondition(starts.count == before + system.views.count, "each view has an order")
+                constants.first = I32(pages.count)
+                for page in 0..<playing.particles.pageCount {
+                    // Seen as bytes once a vector has them: Rikarin/Sable#3617.
+                    let numbers = playing.particles.numbers(ofPage: page)
+                    while spread.count < numbers.count * 8 {
+                        spread.append(0)
+                    }
+
+                    for index in 0..<numbers.count {
+                        spread.store(numbers[index], at: index * 8)
+                    }
+
+                    _ = pages.add(spread[..<(numbers.count * 8)])
+                }
+
+                particleCount += playing.particles.count
+                return ParticleDraw(constants: constants, count: count, isMesh: isMesh, device: none, order: .null)
+            }
+        }
+    }
+
+    public override fn draw(_ system: RenderSystem, _ context: RenderDrawContext, _ nodes: RenderNode[:]) throws {
+        guard let stage = context.stage, let view = context.view else {
+            return
+        }
+
+        let commands = context.commands
+        let binder = MaterialBinder(resources, materials, context)
+        var pipeline = PipelineHandle.null
+        var layout = -1
+        var place: PushConstantPlace? = none
+        // What is bound: the particles of which simulation, or of the host, and
+        // the triangles of which mesh.
+        var particles: BufferHandle = .null
+        var vertices: BufferHandle = .null
+        var triangles: BufferHandle = .null
+        for node in nodes {
+            let object = node.object
+            let number = object.index < places.count ? Int(places[object.index]) : 0
+            if number == 0 {
+                continue
+            }
+
+            let draw = draws[number - 1]
+            let mesh = meshes[object.index]
+            let isOther = binder.use(materials.number(of: object, in: stage))
+            guard let variant = binder.variant else {
+                continue
+            }
+
+            // A quad has no vertices but those its shader makes.
+            let own = draw.isMesh ? mesh.vertexLayout : 0
+            if isOther || layout != own {
+                layout = own
+                place = PushConstantPlace.of("first", in: variant)
+                // Bound anew: it may have another layout.
+                particles = .null
+                let made = try pipelines.get(variant, stage, context.output, [SurfaceVertex.schema], own)
+                if made != pipeline {
+                    context.bindPipeline(made)
+                    pipeline = made
+                }
+            }
+
+            guard let place, try binder.bind() else {
+                continue
+            }
+
+            let source = draw.device?.particles ?? pages.buffer
+            if source != particles {
+                try bind(draw, variant, commands)
+                particles = source
+            }
+
+            var constants = draw.constants
+            constants.firstOrder = starts[(number - 1) * system.views.count + view.index]
+            place.push(constants, commands)
+            let list = draw.isMesh ? mesh.indexBuffer : indices.buffer
+            if list != triangles {
+                commands.bindIndexBuffer(list, format: draw.isMesh ? mesh.indexFormat : .UInt32, offset: 0)
+                triangles = list
+            }
+
+            if draw.isMesh && mesh.vertexBuffer != vertices {
+                commands.bindVertexBuffer(0, mesh.vertexBuffer, offset: 0)
+                vertices = mesh.vertexBuffer
+            }
+
+            if let device = draw.device {
+                commands.drawIndexedIndirect(device.arguments, offset: VfxDeviceSimulation.drawOffset)
+            } else if draw.isMesh {
+                commands.drawIndexed(mesh.count, instanceCount: draw.count, firstIndex: mesh.firstIndex, vertexOffset: mesh.vertexOffset, firstInstance: 0)
+            } else {
+                commands.drawIndexed(draw.count * SpriteGeometry.indicesPerQuad)
+            }
+        }
+    }
+
+    fn bind(_ draw: ParticleDraw, _ variant: Effect, _ commands: any CommandList) throws {
+        var writes: DescriptorWrite[] = []
+        for binding in variant.data.bindings where binding.slot == .PerDraw {
+            if binding.name == "order" {
+                writes.append(
+                    draw.order.isValid ? .storage(binding.binding, draw.order) : .storage(binding.binding, orders.buffer, offset: orders.offset, size: orders.count * 4))
+            } else if let device = draw.device {
+                writes.append(.storage(binding.binding, device.particles))
+            } else {
+                writes.append(.storage(binding.binding, pages.buffer, offset: pages.offset, size: pages.count * 4))
+            }
+        }
+
+        commands.bindDescriptorSet(.PerDraw, try resources.descriptors.allocate(variant.setLayouts[DescriptorSetSlot.PerDraw as Int], writes[0...]))
+    }
+}
+
+// What an object is drawn as in a frame.
+struct ParticleDraw {
+    let constants: ParticleConstants
+
+    // How many quads or instances, or the most of them.
+    let count: Int
+    let isMesh: Bool
+
+    // Who has the particles, if that is the device, and in which order.
+    let device: VfxDeviceSimulation?
+    let order: BufferHandle
+}
+
+// As `ParticleView` has them.
+// sable:allow unused_internal
+struct ParticleConstants: PlainData {
+    var first: I32
+    var pageSize: I32
+    var columns: I32
+    var firstOrder: I32
+    let places: U32
+    let otherPlaces: U32
+    let alignment: I32
+    let stretch: F32
+    let axis: Vector3
+
+    // Four columns, a byte each, 255 for one there is none of.
+    static fn pack(_ a: Int?, _ b: Int?, _ c: Int?, _ d: Int?) -> U32 {
+        var packed: U32 = 0
+        for (index, column) in [a, b, c, d].enumerated() {
+            packed |= U32(column ?? 255) << U32(index * 8)
+        }
+
+        return packed
+    }
+}
+
+// Joins what is to be said to what the materials say, which they do before.
+final class ParticleNote: SubRenderFeature {
+    weak var feature: ParticleRenderFeature?
+
+    init(_ feature: ParticleRenderFeature) {
+        self.feature = feature
+        super.init("Note")
+    }
+
+    override fn prepare(_ _system: RenderSystem) throws {
+        guard let feature else {
+            return
+        }
+
+        let said = [feature.degraded, feature.note].compactMap { $0 }
+        feature.degraded = said.isEmpty ? none : said.joined(separator: " ")
+    }
+}

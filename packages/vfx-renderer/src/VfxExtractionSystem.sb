@@ -1,0 +1,301 @@
+module VfxRendering
+
+import Ecs
+import Engine
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Vfx
+import Vfx.Systems
+import WorldRendering
+
+@query
+struct PlayingEffects {
+    let entity: Entity
+    let emitter: VfxEmitter
+    let world: WorldTransform
+    let playback: VfxPlayback
+}
+
+@query(none: [VfxPlayback.self])
+struct OtherEffects {
+    let entity: Entity
+    let emitter: VfxEmitter
+    let world: WorldTransform
+}
+
+/// Has the renderer of a world draw the effects that a `VfxEmitterSystem`
+/// plays, and simulates on the device those that prefer it, where it can.
+///
+/// The renderer knows nothing of particles until it is given to one of these,
+/// which adds the feature that draws them.
+///
+/// ```sable
+/// import Engine
+/// import Platform.Graphics.Null
+/// import Shaders
+/// import Vfx.Systems
+/// import WorldRendering
+///
+/// let device = NullDevice()
+/// let renderer = try! WorldRenderer(device, EffectSystem(EffectLoader(device)), vertexCapacity: 4096, indexCapacity: 4096)
+/// let emitters = VfxEmitterSystem()
+/// var loop = EngineLoop()
+/// loop.add(TransformSystem())
+/// loop.add(emitters)
+/// renderer.register(in: &loop)
+/// let effects = VfxExtractionSystem(renderer, emitters)
+/// loop.add(effects)
+/// loop.frame(.milliseconds(16))
+/// assert(effects.count == 0 && effects.particles.particleCount == 0)
+/// ```
+@system(.PreRender, after: [VfxEmitterSystem.self, CameraExtractionSystem.self, LightExtractionSystem.self])
+public final class VfxExtractionSystem {
+    let renderer: WorldRenderer
+    let emitters: VfxEmitterSystem
+    var shown: [Entity: ShownEffect] = [:]
+    var defaults: [VfxShape: Material] = [:]
+    var turn: Int = 0
+
+    /// What draws them.
+    public let particles: ParticleRenderFeature
+
+    /// Where the materials that emitters name come from. Those are of this
+    /// package's shaders (`ParticleMaterial`), so it is not the source of the
+    /// meshes'. Without one, all have the shape's own.
+    public var materialSource: (any MaterialSource)? = none
+
+    /// How many particles may be lights at a time. What is over it is not lit,
+    /// and `particles.degraded` says so.
+    public var lightBudget: Int = 256
+
+    /// How many effects are drawn or shine.
+    public private(set) var count: Int = 0
+
+    /// How many of them the device simulates.
+    public private(set) var deviceCount: Int = 0
+
+    /// How many wait for a mesh or a material they name.
+    public private(set) var waitingCount: Int = 0
+
+    /// How many draw meshes and name none.
+    public private(set) var meshlessCount: Int = 0
+
+    /// How many have a mesh that there was no room for.
+    public private(set) var droppedCount: Int = 0
+
+    /// How many particles were lights in the last frame, and how many more
+    /// would have been.
+    public private(set) var lightCount: Int = 0
+    public private(set) var refusedLightCount: Int = 0
+
+    public init(_ renderer: WorldRenderer, _ emitters: VfxEmitterSystem) {
+        self.renderer = renderer
+        self.emitters = emitters
+        particles = renderer.system.add(ParticleRenderFeature(renderer.resources))
+        emitters.leavesToDevice = renderer.resources.device.features.hasCompute
+        for shape in [.Billboard, .Ribbon, .Mesh] as VfxShape[] {
+            defaults[shape] = ParticleMaterial().material(for: shape)
+        }
+    }
+
+    /// Says what a shape is drawn with where an emitter names nothing.
+    public fn setMaterial(_ material: Material, for shape: VfxShape) {
+        defaults[shape] = material
+    }
+
+    /// The object that an entity's effect is drawn as, if it is.
+    public fn object(of entity: Entity) -> RenderObjectId? => shown[entity]?.object
+
+    /// Lets go of all that is drawn, for when the world is no longer.
+    public fn clear() {
+        for (_, one) in shown {
+            remove(one)
+        }
+
+        shown.removeAll()
+    }
+
+    fn update(_ playing: Query<PlayingEffects>, _ others: Query<OtherEffects>, _ time: GameTime) {
+        turn += 1
+        (count, deviceCount, waitingCount, meshlessCount, droppedCount) = (0, 0, 0, 0, 0)
+        (lightCount, refusedLightCount) = (0, 0)
+        let stages = renderer.system.stages(for: .Transparent)
+        playing.forEach { entity, emitter, world, playback in
+            let system = playback.system
+            guard let shape = system.graph.source.renderer?.shape else {
+                return
+            }
+
+            if shape == .Light {
+                shine(system)
+            } else if let one = show(entity, emitter, .Host(system)) {
+                place(one, ParticleBounds.measure(system, meshRadius: one.meshRadius) ?? BoundingSphere(world.position, 0), stages)
+            }
+        }
+
+        if emitters.leavesToDevice {
+            others.forEach { entity, emitter, world in
+                if let asset = emitter.asset, let graph = emitters.graph(of: asset), emitters.isLeftToDevice(graph) {
+                    simulate(entity, emitter, graph, world.position, time.deltaSeconds, stages)
+                }
+            }
+        }
+
+        if shown.contains(where: { $0.1.turn != turn }) {
+            for (entity, one) in shown where one.turn != turn {
+                remove(one)
+                shown.remove(entity)
+            }
+        }
+
+        particles.note = refusedLightCount == 0 ? none : "Not lit: \(refusedLightCount) particles more than the \(lightBudget) that may be lights."
+    }
+
+    fn shine(_ system: VfxSystem) {
+        let there = system.particles.count
+        let refused = ParticleLights.collect(system, into: &renderer.lighting.lights.lights, atMost: lightBudget - lightCount)
+        lightCount += there - refused
+        refusedLightCount += refused
+        count += 1
+    }
+
+    fn simulate(_ entity: Entity, _ emitter: VfxEmitter, _ graph: VfxGraph, _ position: Vector3, _ seconds: F32, _ stages: RenderStageMask) {
+        let seed = emitters.seed(emitter, entity)
+        var source: ParticleSource? = none
+        if let there = shown[entity], case .Device(let simulation, _) = there.source, simulation.graph === graph && simulation.seed == seed {
+            source = there.source
+        }
+
+        if source == none {
+            let made = VfxDeviceSimulation(renderer.resources, graph, seed: seed)
+            source = .Device(made, graph.source.renderer!.order == .Any ? none : VfxDeviceSort(made))
+        }
+
+        let playing = source!
+        guard let one = show(entity, emitter, playing), case .Device(let simulation, _) = playing else {
+            return
+        }
+
+        simulation.origin = position
+        simulation.isEmitting = emitter.isPlaying
+        simulation.step(seconds)
+        deviceCount += 1
+        // The host can't tell where they are but by what the effect says.
+        let reach = graph.source.reach
+        place(one, BoundingSphere(position, reach > 0 ? reach : VfxExtractionSystem.everywhere), stages)
+    }
+
+    // So far that no view leaves it out, and yet a number to count with.
+    static const everywhere: F32 = 1e9
+
+    fn place(_ one: ShownEffect, _ bounds: BoundingSphere, _ stages: RenderStageMask) {
+        renderer.system.objects[one.object].bounds = bounds
+        renderer.system.objects[one.object].stages = stages
+        count += 1
+    }
+
+    // ---- What an effect is drawn as ----------------------------------------
+
+    // The object of an entity's effect, as it is to be drawn now; or as it was,
+    // while something it names is not there; or none, while it was not drawn.
+    fn show(_ entity: Entity, _ emitter: VfxEmitter, _ source: ParticleSource) -> ShownEffect? {
+        let shape = source.graph.source.renderer!.shape
+        var there = shown[entity]
+        if let old = there, !old.source.isSame(source) {
+            remove(old)
+            shown.remove(entity)
+            there = none
+        }
+
+        there?.turn = turn
+        var material = defaults[shape]
+        if let named = emitter.material, let materialSource {
+            guard let found = materialSource.material(for: named) else {
+                waitingCount += 1
+                return there
+            }
+
+            material = found
+        }
+
+        if let there, there.emitter.mesh == emitter.mesh || shape != .Mesh {
+            if there.material !== material {
+                there.material = material
+                particles.materials.assign(there.object, material!)
+            }
+
+            return there
+        }
+
+        var draw = MeshDraw()
+        var radius = ShownEffect.quadRadius
+        var claimed: GeometryKey? = none
+        if shape == .Mesh {
+            guard let named = emitter.mesh else {
+                meshlessCount += 1
+                if let there {
+                    remove(there)
+                    shown.remove(entity)
+                }
+
+                return none
+            }
+
+            let key = GeometryKey.Asset(named)
+            guard let mesh = claim(key) else {
+                return there
+            }
+
+            claimed = key
+            draw = renderer.extraction.residency.buffer.draw(mesh.slice)
+            radius = mesh.bounds.center.length + mesh.bounds.radius
+        }
+
+        if let there {
+            remove(there)
+        }
+
+        let object = renderer.system.objects.add(RenderObject(BoundingSphere(.zero, 0), stages: .empty, featureIndex: particles.index))
+        particles.setSource(object, source, mesh: draw)
+        particles.materials.assign(object, material!)
+        let made = ShownEffect(object, source, emitter, claimed, meshRadius: radius)
+        made.material = material
+        made.turn = turn
+        shown[entity] = made
+        return made
+    }
+
+    fn claim(_ key: GeometryKey) -> ResidentMesh? {
+        let residency = renderer.extraction.residency
+        if let there = residency.claim(key) {
+            return there
+        }
+
+        guard case .Asset(let reference) = key, let source = renderer.extraction.meshSource, let mesh = source.mesh(for: reference) else {
+            waitingCount += 1
+            return none
+        }
+
+        // Refused for now, or for good: it is asked again either way.
+        guard let made = try? residency.add(key, mesh) else {
+            droppedCount += 1
+            return none
+        }
+
+        source.release(reference)
+        return made
+    }
+
+    fn remove(_ one: ShownEffect) {
+        particles.setSource(one.object, none)
+        renderer.system.objects.remove(one.object)
+        if let claimed = one.claimed {
+            renderer.extraction.residency.release(claimed)
+        }
+    }
+}

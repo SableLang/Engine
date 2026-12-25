@@ -1,0 +1,171 @@
+module VfxRendering
+
+import Rendering
+import Sable.Math.Geometry
+import Vfx
+
+// Finds the order the particles of a system are drawn in. It keeps its memory,
+// so that a frame like the last allocates nothing.
+package final class ParticleOrder {
+    // What is no particle, before and after each strip of a ribbon. The shader
+    // has the same.
+    package static const nothing: U32 = 0xFFFFFFFF
+
+    // Fewer are sorted sooner by comparing them.
+    static const leastCounted = 1024
+
+    // Each a key, and below it a slot.
+    var items: U64[] = []
+    var spare: U64[] = []
+    var counts: Int[] = []
+    var slots: U32[] = []
+
+    package init() { }
+
+    // The furthest from a place first.
+    package fn byDepth(_ system: VfxSystem, from camera: Vector3, into orders: UploadBuffer<U32>) -> Int {
+        let (graph, particles) = (system.graph, system.particles)
+        let (blocks, x) = (graph.pageSize / 8, graph.column(of: .Position)! * (graph.pageSize / 8))
+        items.removeAll(keepingCapacity: true)
+        for page in 0..<particles.pageCount {
+            let numbers = particles.numbers(ofPage: page)
+            let first = page * graph.pageSize
+            for block in 0..<blocks {
+                let dx = numbers[x + block] - Lanes(repeating: camera.x)
+                let dy = numbers[x + blocks + block] - Lanes(repeating: camera.y)
+                let dz = numbers[x + blocks * 2 + block] - Lanes(repeating: camera.z)
+                add(dx * dx + dy * dy + dz * dz, first + block * 8, particles.count)
+            }
+        }
+
+        sort()
+        return write(into: orders)
+    }
+
+    // The oldest first.
+    package fn byAge(_ system: VfxSystem, into orders: UploadBuffer<U32>) -> Int {
+        collectAges(system)
+        sort()
+        return write(into: orders)
+    }
+
+    // Each strip of a ribbon, from the oldest on, as pairs of a slot and how
+    // far along the strip that is, with nothing before and after each. Returns
+    // where the first point is, and how many quads there are from it on.
+    package fn byStrip(_ system: VfxSystem, _ strip: Int, into orders: UploadBuffer<U32>) -> (first: Int, quads: Int) {
+        collectAges(system)
+        sort()
+        // Sorted again by strip, with the place that each has by its age: so
+        // that those of a strip stay as they are.
+        slots.removeAll(keepingCapacity: true)
+        for index in 0..<items.count {
+            slots.append(.truncating(items[index]))
+        }
+
+        for (place, slot) in slots.enumerated() {
+            let bits = system.particles.custom(strip, at: Int(slot)).x.bits
+            items[place] = (bits as U64) << 32 | place as U64
+        }
+
+        sort()
+        let nothing = [ParticleOrder.nothing, 0]
+        let first = orders.add(nothing[0...])
+        var index = 0
+        while index < items.count {
+            var end = index + 1
+            while end < items.count && items[end] >> 32 == items[index] >> 32 {
+                end += 1
+            }
+
+            // One alone is no band.
+            if end - index > 1 {
+                for place in index..<end {
+                    _ = orders.add(slots[Int(items[place] & 0xFFFFFFFF)])
+                    _ = orders.add((((place - index) as F32) / ((end - index - 1) as F32)).bits)
+                }
+
+                _ = orders.add(nothing[0...])
+            }
+
+            index = end
+        }
+
+        let points = (orders.count - first) / 2
+        return (first: first + 2, quads: (points - 3).max(other: 0))
+    }
+
+    fn collectAges(_ system: VfxSystem) {
+        let (graph, particles) = (system.graph, system.particles)
+        let (blocks, column) = (graph.pageSize / 8, graph.column(of: .Age)! * (graph.pageSize / 8))
+        items.removeAll(keepingCapacity: true)
+        for page in 0..<particles.pageCount {
+            let numbers = particles.numbers(ofPage: page)
+            for block in 0..<blocks {
+                add(numbers[column + block], page * graph.pageSize + block * 8, particles.count)
+            }
+        }
+    }
+
+    // Keys of which the largest number is the smallest; no number is below 0,
+    // so that they are in the order of their bits.
+    @inline(always)
+    fn add(_ numbers: Lanes, _ first: Int, _ count: Int) {
+        for lane in 0..<8.min(other: count - first) {
+            items.append(((0x7FFFFFFF - (numbers[lane].bits & 0x7FFFFFFF)) as U64) << 32 | (first + lane) as U64)
+        }
+    }
+
+    fn write(into orders: UploadBuffer<U32>) -> Int {
+        slots.removeAll(keepingCapacity: true)
+        for index in 0..<items.count {
+            slots.append(.truncating(items[index]))
+        }
+
+        return orders.add(slots[0...])
+    }
+
+    // By the keys, and those of one key by what is below it.
+    fn sort() {
+        if items.count < ParticleOrder.leastCounted {
+            items.sort()
+            return
+        }
+
+        // They come in the order of what is below, and stay so.
+        for shift in [32, 43, 54] as U64[] {
+            counts.removeAll(keepingCapacity: true)
+            for _ in 0..<2048 {
+                counts.append(0)
+            }
+
+            for index in 0..<items.count {
+                counts[Int(items[index] >> shift & 2047)] += 1
+            }
+
+            // All have the same digit.
+            if counts[Int(items[0] >> shift & 2047)] == items.count {
+                continue
+            }
+
+            var sum = 0
+            for digit in 0..<2048 {
+                let here = counts[digit]
+                counts[digit] = sum
+                sum += here
+            }
+
+            while spare.count < items.count {
+                spare.append(0)
+            }
+
+            for index in 0..<items.count {
+                let digit = Int(items[index] >> shift & 2047)
+                spare[counts[digit]] = items[index]
+                counts[digit] += 1
+            }
+
+            spare.removeLast(spare.count - items.count)
+            Memory.swap(&items, &spare)
+        }
+    }
+}

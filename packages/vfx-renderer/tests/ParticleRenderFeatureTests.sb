@@ -1,0 +1,131 @@
+module ParticleRenderFeatureTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+import Vfx
+import VfxRendering
+
+fn scene(_ graphs: VfxGraph[] = []) throws -> (Scene, NullDevice) {
+    let device = NullDevice(NullDeviceOptions(record: true))
+    return (try Scene(device, graphs), device)
+}
+
+fn system(_ renderer: VfxRenderer?, _ count: Int, customs: VfxCustomAttribute[] = []) -> VfxSystem {
+    var initializers: VfxOperation[] = [.PositionInSphere(center: Vector3(0, 0, 10), radius: 2), .VelocityAnyWay(from: 1, to: 2), .Size(from: 1, to: 1), .Color(.one), .Lifetime(from: 5, to: 9)]
+    for custom in customs {
+        initializers.append(.Custom(custom.name, .zero))
+    }
+
+    let made = VfxSystem(try! VfxEffect(capacity: 1000, initializers: initializers, customs: customs, renderer: renderer).compiled())
+    made.emit(count, at: .zero)
+    return made
+}
+
+fn draws(_ device: NullDevice) -> RecordedCommand[] => device.recorder!.ofKind(.DrawIndexed)
+
+@test
+fn aQuadIsSixIndices() throws {
+    let (scene, device) = try scene()
+    scene.add(.Host(system(.billboard, 40)))
+    scene.add(.Host(system(.sorted, 7)))
+    try scene.draw()
+    expect(scene.particles.degraded == none, scene.particles.degraded ?? "")
+    expect(draws(device).map { $0.a }.sorted() == [42, 240] && draws(device).allSatisfy { $0.b == 1 && $0.c == 0 && $0.d == 0 })
+    // The particles of all are in one buffer, bound once, and so are the indices.
+    expect(device.recorder!.ofKind(.BindIndexBuffer).count == 1 && device.recorder!.ofKind(.BindVertexBuffer).isEmpty && scene.particles.particleCount == 47)
+    expect(device.recorder!.ofKind(.BindDescriptorSet).count(where: { $0.a == DescriptorSetSlot.PerDraw as Int }) == 1)
+}
+
+@test
+fn withNothingToDrawNothingIsDrawn() throws {
+    let (scene, device) = try scene()
+    scene.add(.Host(system(.billboard, 0)))
+    let gone = scene.add(.Host(system(.billboard, 5)))
+    scene.particles.setSource(gone, none)
+    scene.add(.Host(system(.billboard, 5)), at: Vector3(0, 0, -50))
+    scene.add(.Host(system(VfxRenderer(.Mesh), 5)))
+    try scene.draw()
+    expect(draws(device).isEmpty && scene.particles.particleCount == 0 && scene.particles.source(of: gone) == none)
+}
+
+@test
+fn theCountFollowsTheEffect() throws {
+    let (scene, device) = try scene()
+    let playing = system(.billboard, 5)
+    scene.add(.Host(playing))
+    try scene.draw()
+    playing.emit(3, at: .zero)
+    try scene.draw()
+    expect(draws(device).map { $0.a } == [30, 48])
+}
+
+@test
+fn aBandIsAQuadBetweenEachTwo() throws {
+    let (scene, device) = try scene()
+    scene.add(.Host(system(.ribbon("strip"), 5, customs: [VfxCustomAttribute("strip", .Float)])))
+    try scene.draw()
+    expect(scene.particles.degraded == none, scene.particles.degraded ?? "")
+    expect(draws(device).map { $0.a } == [24])
+}
+
+@test
+fn aMeshIsAnInstanceForEach() throws {
+    let (scene, device) = try scene()
+    let mesh = try plate(device)
+    scene.add(.Host(system(VfxRenderer(.Mesh), 5)), mesh: mesh)
+    scene.add(.Host(system(.billboard, 2)))
+    try scene.draw()
+    expect(scene.particles.degraded == none, scene.particles.degraded ?? "")
+    expect(draws(device).map { [$0.a, $0.b] }.sorted { $0[1] < $1[1] } == [[12, 1], [12, 5]])
+    expect(device.recorder!.ofKind(.BindVertexBuffer).count == 1 && device.recorder!.ofKind(.BindIndexBuffer).count == 2)
+}
+
+@test
+fn eachViewHasAnOrderOfItsOwn() throws {
+    let (scene, device) = try scene()
+    let other = RenderView("Other", stages: scene.stage.mask)
+    other.camera = RenderCamera(position: Vector3(0, 0, 20), forward: Vector3(0, 0, -1), aspectRatio: 1)
+    scene.system.setViews([scene.view, other])
+    scene.add(.Host(system(.sorted, 64)))
+    try scene.draw()
+    expect(draws(device).count == 1 && scene.particles.degraded == none)
+}
+
+@test
+fn whatTheDeviceSimulatesIsDrawnByItsCount() throws {
+    var described = VfxEffect(capacity: 1000, spawners: [.Rate(100)], initializers: [.Position(.unitZ), .Size(from: 1, to: 1), .Color(.one)], renderer: .sorted)
+    let quads = try described.compiled()
+    described.renderer = VfxRenderer(.Mesh)
+    let meshes = try described.compiled()
+    let (scene, device) = try scene([quads, meshes])
+    let first = VfxDeviceSimulation(scene.test.resources, quads)
+    let sort = VfxDeviceSort(first)
+    let second = VfxDeviceSimulation(scene.test.resources, meshes)
+    scene.view.camera!.position = Vector3(0, 0, -3)
+    scene.add(.Device(first, sort))
+    scene.add(.Device(second, none), mesh: try plate(device))
+    // Not before there is a step.
+    try scene.draw()
+    expect(device.recorder!.ofKind(.DrawIndexedIndirect).isEmpty && scene.particles.degraded == none, scene.particles.degraded ?? "")
+    first.step(0.1)
+    second.step(0.1)
+    try scene.draw()
+    expect(device.recorder!.ofKind(.DrawIndexedIndirect).count == 2 && draws(device).isEmpty && sort.camera == Vector3(0, 0, -3))
+    expect(second.draw == VfxDeviceDraw(indexCount: 12) && first.draw == .quads)
+}
+
+@test
+fn itsNoteIsSaidWithTheRest() throws {
+    let (scene, _) = try scene()
+    scene.particles.note = "Two are not lit."
+    try scene.draw()
+    expect(scene.particles.degraded == "Two are not lit.")
+    scene.particles.note = none
+    try scene.draw()
+    expect(scene.particles.degraded == none)
+}

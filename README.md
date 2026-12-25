@@ -46,8 +46,8 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `physics`, bodies, shapes, constraints, queries and characters, simulated by
 Jolt Physics, whose source is in the package, with the systems that have
 entities be them, and `audio-physics`, which has walls muffle sounds;
-`vfx`, particle effects compiled and simulated on the CPU, and `vfx-renderer`, which so far
-simulates them on the GPU and does not draw them yet; and
+`vfx`, particle effects compiled and simulated on the CPU, and `vfx-renderer`, which simulates
+them on the GPU as well and draws both, as quads, bands, meshes and lights; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).

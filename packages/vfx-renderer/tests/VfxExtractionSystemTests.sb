@@ -1,0 +1,275 @@
+module VfxExtractionSystemTests
+
+import Content
+import Ecs
+import Engine
+import Models
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestShaders
+import Vfx
+import Vfx.Systems
+import VfxRendering
+import WorldRendering
+
+fn reference(_ number: U64) -> AssetReference => AssetReference(AssetId(UUID(high: 1, low: number)))
+
+final class Assets: MeshSource, MaterialSource {
+    var meshes: [AssetReference: MeshData] = [:]
+    var materials: [AssetReference: Material] = [:]
+    var released: Int = 0
+
+    fn mesh(for reference: AssetReference) -> MeshData? => meshes[reference]
+
+    fn release(_ _reference: AssetReference) {
+        released += 1
+    }
+
+    fn material(for reference: AssetReference) -> Material? => materials[reference]
+}
+
+fn triangle() -> MeshData {
+    var mesh = MeshData()
+    mesh.name = "shard"
+    mesh.positions = [.zero, .unitX, .unitY]
+    mesh.normals = Vector3[](repeating: .unitZ, count: 3)
+    mesh.indices = [0, 1, 2]
+    return mesh
+}
+
+fn puff(_ renderer: VfxRenderer?, onDevice: Bool = false) -> VfxEffect {
+    var described = VfxEffect(
+        capacity: 500, spawners: [.Rate(1000)], initializers: [.Position(.unitY), .Velocity(.unitX), .Size(from: 1, to: 1), .Color(.one), .Lifetime(from: 1, to: 1), .Custom("strip", .zero)],
+        customs: [VfxCustomAttribute("strip", .Float)], renderer: renderer)
+    described.prefersDevice = onDevice
+    return described
+}
+
+// A world with its renderer, the frame's document as a game has it.
+final class Game {
+    let device: NullDevice
+    let renderer: WorldRenderer
+    let emitters: VfxEmitterSystem = VfxEmitterSystem(threads: 1)
+    let effects: VfxExtractionSystem
+    let assets: Assets = Assets()
+    var loop: EngineLoop = EngineLoop(threads: 1)
+    var nextId: U64 = 1
+
+    init(_ graphs: VfxEffect[] = [], vertices: Int = 4096) throws {
+        device = NullDevice(NullDeviceOptions(record: true))
+        let sources: (any EffectSource)[] = [ShaderSources(), MadeShaders(graphs.map { VfxShader(try! $0.compiled()).text })]
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: sources), vertexCapacity: vertices, indexCapacity: 8192, threads: 1)
+        effects = VfxExtractionSystem(renderer, emitters)
+        renderer.extraction.meshSource = assets
+        effects.materialSource = assets
+        loop.add(TransformSystem())
+        loop.add(emitters)
+        renderer.register(in: &loop)
+        loop.add(effects)
+        renderer.frameSize = Int2(64, 64)
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: 64, height: 64, usage: TextureUsage.ColourTarget | .Sampled, name: "Window")
+        let texture = try device.createTexture(description)
+        renderer.imports["SceneColour"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description)
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: Low }"))
+        let eye = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 0, 10)), in: &loop.world)
+        loop.world.add(Camera(), to: eye)
+    }
+
+    fn add(_ described: VfxEffect, at position: Vector3 = .zero, _ change: (inout VfxEmitter) -> Void = { _ in }) -> Entity {
+        var emitter = VfxEmitter(ContentReference(ObjectId(high: 7, low: nextId), loaded: LoadedContent(described)))
+        nextId += 1
+        change(&emitter)
+        let made = Hierarchy.createTransform(LocalTransform(position: position), in: &loop.world)
+        loop.world.add(emitter, to: made)
+        return made
+    }
+
+    // The second frame is the first that has what began in the first.
+    fn frames(_ count: Int = 2) {
+        for _ in 0..<count {
+            loop.frame(.milliseconds(16))
+        }
+    }
+
+    fn draw() throws {
+        device.recorder!.clear()
+        device.beginFrame()
+        let list = device.beginCommandList()
+        try renderer.draw(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+    }
+
+    // Draws until every shader is there, which no frame waits for.
+    fn load() async throws {
+        for _ in 0..<20 {
+            try draw()
+            if !renderer.isLoading {
+                return
+            }
+
+            await renderer.finishLoading()
+        }
+
+        expect(false, "it loads for ever")
+    }
+
+    var live: Int => renderer.system.objects.liveCount
+}
+
+@test
+fn anEmitterIsDrawnWhereItIs() async throws {
+    let game = try Game()
+    let entity = game.add(puff(.billboard), at: Vector3(3, 0, 0))
+    game.frames()
+    let object = game.effects.object(of: entity)!
+    expect(game.effects.count == 1 && game.live == 1 && game.effects.particles.source(of: object) != none)
+    let one = game.renderer.system.objects[object]
+    expect((one.bounds.center - Vector3(3, 1, 0)).length < 0.1 && one.bounds.radius < 1 && one.stages == game.renderer.system.stages(for: .Transparent) && one.stages != .empty)
+    try await game.load()
+    expect(game.effects.particles.degraded == none, game.effects.particles.degraded ?? "")
+    expect(game.effects.particles.particleCount == 32 && game.device.recorder!.ofKind(.DrawIndexed).contains(where: { $0.a == 32 * 6 }))
+}
+
+@test
+fn whatIsGoneIsNotDrawn() throws {
+    let game = try Game()
+    let (first, second) = (game.add(puff(.billboard)), game.add(puff(.ribbon("strip"))))
+    game.frames()
+    expect(game.live == 2)
+    game.loop.world.remove(VfxEmitter.self, from: first)
+    game.frames()
+    expect(game.live == 1 && game.effects.object(of: first) == none && game.effects.object(of: second) != none)
+    game.effects.clear()
+    expect(game.live == 0)
+}
+
+@test
+fn oneThatIsNotDrawnIsNoObject() throws {
+    let game = try Game()
+    _ = game.add(puff(none))
+    game.frames()
+    expect(game.live == 0 && game.effects.count == 0 && game.emitters.particleCount == 32)
+}
+
+@test
+fn lightsJoinThoseOfTheSceneWithinTheBudget() throws {
+    let game = try Game()
+    _ = game.add(puff(.light(intensity: 2, range: 3)))
+    game.effects.lightBudget = 20
+    let lamp = Hierarchy.createTransform(in: &game.loop.world)
+    game.loop.world.add(Light(.Point), to: lamp)
+    game.frames()
+    // Made anew in each frame.
+    expect(game.renderer.lighting.lights.lights.count == 21 && game.effects.lightCount == 20 && game.effects.refusedLightCount == 12 && game.live == 0)
+    try game.draw()
+    expect(game.effects.particles.degraded == "Not lit: 12 particles more than the 20 that may be lights.")
+    game.effects.lightBudget = 256
+    game.frames(1)
+    try game.draw()
+    expect(game.effects.lightCount == 48 && game.effects.particles.degraded == none)
+}
+
+@test
+fn meshesAreClaimedOnceAndLetGoOf() async throws {
+    let game = try Game()
+    let named = reference(1)
+    let first = game.add(puff(VfxRenderer(.Mesh))) { $0.mesh = named }
+    let second = game.add(puff(VfxRenderer(.Mesh))) { $0.mesh = named }
+    _ = game.add(puff(VfxRenderer(.Mesh)))
+    game.frames()
+    expect(game.effects.waitingCount == 2 && game.effects.meshlessCount == 1 && game.live == 0)
+    game.assets.meshes[named] = triangle()
+    game.frames(1)
+    let residency = game.renderer.extraction.residency
+    expect(game.effects.waitingCount == 0 && game.live == 2 && residency.count == 1 && residency.claimCount == 2 && game.assets.released == 1)
+    try await game.load()
+    expect(game.effects.particles.degraded == none && game.device.recorder!.ofKind(.DrawIndexed).count(where: { $0.a == 3 && $0.b == 48 }) == 2)
+    game.loop.world.remove(VfxEmitter.self, from: first)
+    // One that names none any more is not drawn.
+    var other = game.loop.world.read(VfxEmitter.self, of: second)
+    other.mesh = none
+    game.loop.world.set(other, on: second)
+    game.frames(1)
+    expect(game.live == 0 && residency.count == 0 && game.effects.meshlessCount == 2)
+}
+
+@test
+fn aMeshThereIsNoRoomForIsCounted() throws {
+    let game = try Game(vertices: 2)
+    game.assets.meshes[reference(1)] = triangle()
+    _ = game.add(puff(VfxRenderer(.Mesh))) { $0.mesh = reference(1) }
+    game.frames()
+    expect(game.effects.droppedCount == 1 && game.live == 0)
+}
+
+@test
+fn aMaterialIsFollowed() throws {
+    let game = try Game()
+    let named = reference(2)
+    let entity = game.add(puff(.billboard)) { $0.material = named }
+    game.frames()
+    expect(game.effects.waitingCount == 1 && game.effects.object(of: entity) == none)
+    let sparks = ParticleMaterial(emissive: 9).material(for: .Billboard)
+    game.assets.materials[named] = sparks
+    game.frames(1)
+    let object = game.effects.object(of: entity)!
+    expect(game.effects.particles.materials.material(of: object) === sparks)
+    var emitter = game.loop.world.read(VfxEmitter.self, of: entity)
+    emitter.material = none
+    game.loop.world.set(emitter, on: entity)
+    let plain = ParticleMaterial().material(for: .Billboard)
+    game.effects.setMaterial(plain, for: .Billboard)
+    game.frames(1)
+    expect(game.effects.object(of: entity) == object && game.effects.particles.materials.material(of: object) === plain)
+}
+
+@test
+fn anotherEffectIsAnotherObjectsSource() throws {
+    let game = try Game()
+    let entity = game.add(puff(.billboard))
+    game.frames()
+    var emitter = game.loop.world.read(VfxEmitter.self, of: entity)
+    emitter.asset = ContentReference(ObjectId(high: 8, low: 8), loaded: LoadedContent(puff(.sorted)))
+    game.loop.world.set(emitter, on: entity)
+    game.frames()
+    let source = game.effects.particles.source(of: game.effects.object(of: entity)!)!
+    expect(source.graph.source.renderer == .sorted && game.live == 1)
+}
+
+@test
+fn theDeviceSimulatesThoseThatPreferIt() async throws {
+    let described = puff(.sorted, onDevice: true)
+    let game = try Game([described])
+    var near = described
+    near.reach = 4
+    let (first, second) = (game.add(described, at: Vector3(5, 0, 0)), game.add(near) { $0.isPlaying = false })
+    _ = game.add(puff(.ribbon("strip"), onDevice: true))
+    game.frames(3)
+    // The host has the band alone.
+    expect(game.effects.count == 3 && game.effects.deviceCount == 2 && game.emitters.effectCount == 1)
+    let objects = game.renderer.system.objects
+    expect(objects[game.effects.object(of: first)!].bounds.radius > 1e6 && objects[game.effects.object(of: second)!].bounds.radius == 4)
+    guard case .Device(let simulation, let sort) = game.effects.particles.source(of: game.effects.object(of: first)!)! else {
+        expect(false, "it is not on the device")
+        return
+    }
+
+    expect(simulation.origin == Vector3(5, 0, 0) && simulation.isEmitting && sort != none && !simulation.particles.isValid)
+    try await game.load()
+    game.frames(3)
+    try game.draw()
+    expect(simulation.particles.isValid && simulation.time > 0.04 && game.effects.particles.degraded == none)
+    expect(game.device.recorder!.ofKind(.DrawIndexedIndirect).count >= 1)
+    game.loop.world.remove(VfxEmitter.self, from: first)
+    game.frames(1)
+    expect(game.effects.deviceCount == 1)
+}
