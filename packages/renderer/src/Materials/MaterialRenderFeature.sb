@@ -52,7 +52,8 @@ public final class MaterialRenderFeature: SubRenderFeature {
     var variants: (MaterialVariant?)[] = [none]
     var numbered: [VariantSlot: I32] = [:]
 
-    // For each variant and then each stage, that of the stage's own shader.
+    // For each variant and then each stage that draws it otherwise, that of
+    // the stage; -1 where the stage cannot draw it.
     var overrides: I32[] = []
     var groups: [EffectKey: U32] = [:]
     var records: [U32: MaterialRecords] = [:]
@@ -75,6 +76,7 @@ public final class MaterialRenderFeature: SubRenderFeature {
     public init(_ resources: RenderResources) {
         self.resources = resources
         super.init("Material")
+        register(PermutationKey("ForwardPlus.SplitOutputs", default: false).any)
     }
 
     deinit {
@@ -149,7 +151,7 @@ public final class MaterialRenderFeature: SubRenderFeature {
     public var materialCount: Int => materials.count
 
     /// How many ways there are to draw them.
-    public var variantCount: Int => variants.count - 1
+    public var variantCount: Int => variants.count(where: { $0?.isWanted == true })
 
     /// How often constants were sent, a material's own or its record: once
     /// for each change.
@@ -201,7 +203,7 @@ public final class MaterialRenderFeature: SubRenderFeature {
 
     /// How a stage's objects are grouped: those of one effect together.
     public fn sortGroups(in stage: RenderStage) -> RenderDataKey<U32>? {
-        return stage.shaderName != none && stage.index < stageGroupKeys.count ? stageGroupKeys[stage.index] ?? groupKey : groupKey
+        return stage.isParticular && stage.index < stageGroupKeys.count ? stageGroupKeys[stage.index] ?? groupKey : groupKey
     }
 
     /// The number of what an object is drawn with in a stage, for a
@@ -209,12 +211,12 @@ public final class MaterialRenderFeature: SubRenderFeature {
     @inline(always)
     public fn number(of object: RenderObjectId, in stage: RenderStage) -> Int {
         let own = Int(drawn!.values[object.index])
-        if own == 0 || stage.shaderName == none {
+        if own == 0 || !stage.isParticular {
             return own
         }
 
         let slot = own * basis.stages.count + stage.index
-        return slot < overrides.count ? Int(overrides[slot]) : 0
+        return slot < overrides.count ? Int(overrides[slot].max(other: 0)) : 0
     }
 
     package fn drawing(_ number: Int) -> MaterialVariant? => number < variants.count ? variants[number] : none
@@ -239,7 +241,7 @@ public final class MaterialRenderFeature: SubRenderFeature {
         settle(system, contributors)
         try indexTextures()
         for one in variants {
-            if let one, one.compiled?.isPlaceholder != false {
+            if let one, one.isWanted, one.compiled?.isPlaceholder != false {
                 let found = resources.effects.resolve(one.key)
                 if found !== one.compiled {
                     one.compiled = found
@@ -266,7 +268,7 @@ public final class MaterialRenderFeature: SubRenderFeature {
             stageGroupKeys.append(none)
         }
 
-        for stage in system.stages where stage.shaderName != none && stageGroupKeys[stage.index] == none {
+        for stage in system.stages where stage.isParticular && stageGroupKeys[stage.index] == none {
             stageGroupKeys[stage.index] = system.objects.data.register(U32.max)
         }
 
@@ -284,7 +286,8 @@ public final class MaterialRenderFeature: SubRenderFeature {
     // Each object that is seen, by its material and by each stage it is in.
     fn choose(_ system: RenderSystem, _ contributors: (any PermutationSubFeature)[], _ feature: Int) {
         let widths = contributors.map { U32($0.permutations.count) }
-        let imposing = system.stages.filter { $0.shaderName != none }
+        let imposing = system.stages.filter { $0.isParticular }
+        let plain = system.stages.filter { !$0.isParticular }.reduce(RenderStageMask.empty) { $0 | $1.mask }
         let columns = imposing.map { system.objects.data[stageGroupKeys[$0.index]!] }
         let assigned = column(assigned)
         let drawn = column(drawn)
@@ -322,6 +325,10 @@ public final class MaterialRenderFeature: SubRenderFeature {
                 let own = use(VariantSlot(material: material, flags: flags, stage: -1), none)
                 drawn[index] = own
                 groups[index] = variants[Int(own)]!.group
+                if all[index].stages.intersects(plain) {
+                    want(own)
+                }
+
                 for (i, stage) in imposing.enumerated() where all[index].stages.contains(stage.index) {
                     let slot = Int(own) * basis.stages.count + stage.index
                     while overrides.count <= slot {
@@ -329,33 +336,54 @@ public final class MaterialRenderFeature: SubRenderFeature {
                     }
 
                     if overrides[slot] == 0 {
-                        overrides[slot] = use(VariantSlot(material: material, flags: flags, stage: I32(stage.index)), stage)
+                        overrides[slot] = draws(material, in: stage) ? use(VariantSlot(material: material, flags: flags, stage: I32(stage.index)), stage) : -1
                     }
 
-                    let one = variants[Int(overrides[slot])]!
-                    one.frame = frame
-                    columns[i][index] = one.group
+                    if overrides[slot] > 0 {
+                        want(overrides[slot])
+                        columns[i][index] = variants[Int(overrides[slot])]!.group
+                    } else {
+                        columns[i][index] = .max
+                    }
                 }
             }
         }
     }
 
+    // Whether there is a shader for a material where the stage has its own.
+    fn draws(_ material: I32, in stage: RenderStage) -> Bool {
+        guard let passes = materials[Int(material) - 1].material.passes, let shader = stage.shaderName else {
+            return true
+        }
+
+        return passes[shader] != none
+    }
+
+    // One that is drawn with in this frame. Only then is it compiled.
+    fn want(_ number: I32) {
+        let one = variants[Int(number)]!
+        one.frame = frame
+        if !one.isWanted {
+            one.isWanted = true
+            one.compiled = resources.effects.resolve(one.key)
+        }
+    }
+
+    // The number of a way to draw, which is known before it is wanted.
     fn use(_ slot: VariantSlot, _ stage: RenderStage?) -> I32 {
         if let found = numbered[slot] {
-            variants[Int(found)]!.frame = frame
             return found
         }
 
         let material = materials[Int(slot.material) - 1].material
-        let shader = stage?.shaderName ?? material.shaderName
-        let composes = stage.map { $0.composesMaterials } ?? true
+        let passing = stage?.shaderName
+        let shader = passing.map { material.passes?[$0] ?? $0 } ?? material.shaderName
+        let composes = passing == none || stage!.composesMaterials
         let composition = composes ? material.composition.merged(with: basis.composition) : stage!.composition.count > 0 ? stage!.composition : MaterialCompiler.passComposition
-        let key = EffectKey(shader, choices(shader, material, slot.flags, composes), using: keys(shader, material, composes)[0...], composition: composition)
+        let key = EffectKey(shader, choices(shader, material, slot.flags, composes, stage?.permutations ?? []), using: keys(shader, material, composes)[0...], composition: composition)
         let group = groups[key] ?? U32(groups.count)
         groups[key] = group
-        let made = MaterialVariant(key, material, stage, group: group)
-        made.compiled = resources.effects.resolve(key)
-        made.frame = frame
+        let made = MaterialVariant(key, material, passing != none ? stage : none, group: group)
         variants.append(made)
         numbered[slot] = I32(variants.count - 1)
         return I32(variants.count - 1)
@@ -374,7 +402,7 @@ public final class MaterialRenderFeature: SubRenderFeature {
         return found
     }
 
-    fn choices(_ shader: String, _ material: Material, _ flags: U32, _ composes: Bool) -> ParameterCollection {
+    fn choices(_ shader: String, _ material: Material, _ flags: U32, _ composes: Bool, _ switched: String[]) -> ParameterCollection {
         let values = ParameterCollection()
         for (key, _) in material.parameters.permutations {
             if let own = translated(key, shader, material, composes) {
@@ -390,6 +418,10 @@ public final class MaterialRenderFeature: SubRenderFeature {
         }
 
         values.apply(chosen)
+        for name in switched where known.contains(where: { $0.name == "\(shader).\(name)" }) {
+            values.set(PermutationKey("\(shader).\(name)", default: false), true)
+        }
+
         return values
     }
 
@@ -567,11 +599,13 @@ struct StageShader {
     let name: String?
     let composition: ShaderComposition
     let composesMaterials: Bool
+    let permutations: String[]
 
     init(_ stage: RenderStage) {
         name = stage.shaderName
         composition = stage.composition
         composesMaterials = stage.composesMaterials
+        permutations = stage.permutations
     }
 }
 

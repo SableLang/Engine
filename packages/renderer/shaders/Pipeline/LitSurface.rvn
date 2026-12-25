@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package Renderer.Pipeline
+
+import Shaders.Core
+import Shaders.Geometry
+import Shaders.Shading
+import Renderer.FrameLighting
+import Renderer.Material
+
+// What `ForwardPlus` and any other forward pass share: a surface is made, lit by all there is, and
+// written to the frame's targets. How its vertices are found, and what the surface is made of, is all
+// that a shader deriving from this says: a mesh and its material in `ForwardPlus`, a height field and
+// its layers in the terrain's.
+//
+// The `compose` slots the packages of a frame fill are not here, but in each shader that is drawn
+// with, which overrides what is asked of them: a slot of a base shader does not bring what its filler
+// binds (#96). So is each stage: one that is only inherited is left out.
+
+/// The split pass's four answers, in attachment order — see `SplitOutputs`.
+///
+/// Declaration order is target order, `SurfaceCardCapture`'s rule. With the permutation off only
+/// `color` is ever written, and a target nothing writes is not an output — so the default variant
+/// still presents the single attachment every existing composition binds.
+///
+/// ⚠ **`specular` is appended, and appending is the only safe direction.** Member order *is*
+/// attachment order, so putting the new plane anywhere but last renumbers every existing one — and
+/// a document whose `colourTargets:` list still reads albedo, normal is then not a different
+/// layout but albedo shaded as radiance through the whole chain.
+struct ForwardTargets {
+    /// Direct light, emissive and specular ambient; the material's alpha rides in `a`.
+    var color: float4
+
+    /// Diffuse albedo, with the material's own occlusion in `a` — 1 where it has none.
+    var albedo: float4
+
+    /// The shading normal in world space, with perceptual roughness in `a`.
+    var normal: float4
+
+    /// Specular reflectance at normal incidence — `MaterialData.f0` — with `a` unused and zero.
+    ///
+    /// **Three channels, and it is `f0` rather than metalness because metalness is the one thing
+    /// this engine cannot put on a plane.** `MaterialData` keeps `diffuseColor` and `f0`; the pair
+    /// is underdetermined (`diffuse = base(1 - m)` and `f0 = lerp(0.04, base, m)` are two equations
+    /// in three unknowns), and the albedo plane holds `base(1 - m)`, which is **black at m = 1** —
+    /// so there is no base colour left for a consumer to rebuild a metal's `f0` from. The audit is
+    /// at the head of `AmbientCombine.rvn`, and `GBuffer.rvn` carries the same finding for the
+    /// deferred layout.
+    var specular: float4
+}
+shader LitSurface : ClusteredShading {
+
+    /// Whether the fragment splits its answer across four targets instead of summing one.
+    ///
+    /// **The ambient split — what screen-space GI application was blocked on.** A combined frame
+    /// has no normals plane for an AO or reflection pass to read, no albedo for a screen irradiance
+    /// plane to modulate, and no seam a combine could put the ambient term back through: once
+    /// direct and ambient are one number, occlusion can no longer reach only the half it belongs
+    /// to. On, the fragment writes `ForwardTargets` — and the AMBIENT term moves out of target 0:
+    ///
+    ///   0  direct light + emissive (+ specular ambient — see below), alpha carried
+    ///   1  diffuse albedo, material occlusion in alpha
+    ///   2  world normal, roughness in alpha
+    ///   3  specular reflectance at normal incidence — `f0` — alpha unused
+    ///
+    /// **Only *diffuse* ambient always moves — the environment, field and probe indirect diffuse
+    /// that `!AmbientCombine` rebuilds as albedo × irradiance × occlusion. Specular ambient (the
+    /// prefiltered environment and the reflection probes) stays in target 0** unless the frame has
+    /// a traced reflections plane to put in its place, which is what
+    /// `ClusteredShading.ambientSpecularScale` says and the only thing it says.
+    ///
+    /// ⚠ **That refinement is one change with the `f0` plane above, not an alternative to it** —
+    /// `AmbientCombine.rvn`'s head has the audit. Dropping this term is what lets the combine *add*
+    /// the traced reflection instead of lerping toward it, and lerping is only harmless while the
+    /// weight is a dielectric's four per cent; at a metal's fifty-five it would take half the
+    /// surface's direct sunlight with it. Neither half is safe on its own, so
+    /// `AmbientCombineRenderer.Build` turns both on together or neither.
+    ///
+    /// A permutation rather than a branch because the two variants have different *interfaces*:
+    /// off, the two extra members are never stored, and a target nothing writes is not an output —
+    /// so the pipeline this compiles to still matches every one-attachment pass that exists.
+    [Permutation] val SplitOutputs: bool = false
+
+    /// Whether to march that field for occlusion.
+    ///
+    /// Off, and off is the picture this pass already drew. A permutation rather than a branch, so a
+    /// frame that does not want it does not compile the march — which matters more here than it
+    /// usually does, because the march is the most expensive thing in this shader.
+    ///
+    /// ⚠ It is not enough on its own, and neither is the composition on its own. Turning this on
+    /// against a `NoDistanceField` slot marches nothing and costs nothing; naming the slot without
+    /// this compiles the field's bindings into set 0 and never reads them. Both, plus
+    /// `GlobalDistanceFieldRenderer.Passes` naming this pass so those bindings are actually filled.
+    [Permutation] val UseDistanceFieldOcclusion: bool = false
+
+    /// How much of the sky a field of distances leaves a point, asked for with
+    /// `UseDistanceFieldOcclusion`.
+    func FieldOcclusion(position: float3, n: float3, radius: float, samples: int, intensity: float): float {
+        return 1f
+    }
+
+    /// The surface at this pixel, begun by `MaterialDefaults`.
+    func Surface(inout d: MaterialData) {
+    }
+
+    stream var positionWS: float3
+
+    stream var normalWS: float3
+
+    stream var tangentWS: float4
+
+    stream var uv: float2
+
+
+    /// View-space position, for finding the fragment's cluster and its cascade.
+    ///
+    /// Carried from the vertex stage rather than recovered in the fragment stage, because a window
+    /// position is not one: recovering it would put the viewport's size and the projection's depth
+    /// mapping into the fragment stage to rebuild what the vertex stage already had.
+    stream var positionVS: float3
+
+
+    /// What a shader's fragment stage returns.
+    ///
+    /// An entry point has to be in the shader that is drawn with, and one it only inherits is left
+    /// out, so each has one that calls this.
+    func Lit(): ForwardTargets {
+        // ⚠ The view direction is computed BEFORE the chain runs and not after, because the chain now
+        // reads it: a coordinate feature walks along this ray to find where the height field the
+        // material carries actually intersects it. `Begin` rotates it into the tangent frame it builds
+        // in the same call. It is the same vector the BRDF uses below, moved rather than duplicated.
+        val v = Math.SafeNormalize(viewPosition - positionWS)
+
+        // The material fills the surface. Every feature reads what the previous one left, which is
+        // what `inout` buys: adding a feature to the chain changes no other feature's signature.
+        var d: MaterialData
+        MaterialDefaults.Begin(d, normalWS, tangentWS, uv, v)
+        Surface(d)
+
+        val n = Normals.FaceForward(Math.SafeNormalize(d.normalWS), v)
+        val alpha = Brdf.Alpha(d.perceptualRoughness)
+
+        // What lighting needs to know about where this pixel is. A resolve fills the same struct from a
+        // triangle.
+        var p: ShadingPoint
+        p.positionWS = positionWS
+        p.positionVS = positionVS
+
+        // ⚠ **Into `d.occlusion`, which is read by the ambient term and by nothing else.** That is the
+        // whole reason this is here rather than multiplied over the frame afterwards: `Ambient` hands
+        // it to `Ibl.Diffuse` and `Ibl.Specular`, and `Direct` and `Punctual` never see it. A lamp
+        // three metres away still lights the inside of a corner; the sky no longer does.
+        //
+        // Before `Direct` for readability only — occlusion cannot reach either of the two lines below.
+        //
+        // ⚠ **The radius is a room rather than a crease, and that is what makes this useful indoors.**
+        // A screen-space kernel measures half a metre and finds the join between a crate and the
+        // floor; five metres finds the *room* — so standing inside a closed box, most of the
+        // hemisphere is wall and the sky's contribution falls away, which is the thing a shadow map
+        // cannot do because the sky is not a shadow caster. The cost is that a wall darkens the floor
+        // for five metres out rather than for one, which is what ambient occlusion at a room scale
+        // looks like and is not a bug.
+        //
+        // Seven samples up the normal, against `DistanceFieldAoRenderer`'s five: the radius grew, so
+        // the step between samples would otherwise have grown with it and started stepping over
+        // whole crates.
+        if (UseDistanceFieldOcclusion) {
+            d.occlusion = d.occlusion * FieldOcclusion(positionWS, n, 5f, 7, 1f)
+        }
+
+        var color = Direct(d, p, n, v, alpha)
+        color += Punctual(d, p, n, v, alpha)
+
+        var targets: ForwardTargets
+
+        if (SplitOutputs) {
+            // Diffuse ambient is the combine's job now. The specular half stays here unless the
+            // frame has a traced plane to put in its place, which `ambientSpecularScale` says —
+            // see the permutation's own note and `AmbientSpecular`.
+            if (UseImageBasedLighting) {
+                color += AmbientSpecular(d, p, n, v)
+            }
+
+            targets.color = float4(color + d.emissive, d.alpha)
+
+            // `d.occlusion` is the material's own term times the field march above, when that ran —
+            // exactly the occlusion the ambient term would have seen here, handed to the combine
+            // to multiply into the ambient it rebuilds.
+            targets.albedo = float4(d.diffuseColor, d.occlusion)
+            targets.normal = float4(n, d.perceptualRoughness)
+
+            // `f0` itself and not metalness, and the whole of it — see `ForwardTargets.specular`.
+            // Alpha is written because a struct member the shader leaves alone is a target the
+            // compiler still counts, and an undefined alpha is a plane a reader cannot test.
+            targets.specular = float4(d.f0, 0f)
+        } else {
+            // Either source of ambient light brings the whole term in, and the term itself decides
+            // which halves it has. Gating on the IBL flag alone would make a project that has a
+            // field and no environment cube get no ambient at all.
+            if (UseImageBasedLighting || UseIrradianceField) {
+                color += Ambient(d, p, n, v)
+            }
+
+            targets.color = float4(color + d.emissive, d.alpha)
+        }
+
+        return targets
+    }
+}
