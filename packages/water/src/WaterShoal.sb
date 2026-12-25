@@ -1,0 +1,187 @@
+module Water
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// What the bed does to the waves of a sea, for each sample of a `WaterField`.
+///
+/// Where water is shallow waves are slower, and as they come as often as before they
+/// are shorter there. The end of a crest that is over deep water goes on faster, so
+/// that crests turn towards the shore. Both are in one number, how far behind they
+/// are: the bed held them back for as long as they went over it. They get higher as
+/// they are slower, until they are too high for the water and break.
+///
+/// It is by the longest waves, and the way the wind has them go.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let field = WaterField(WaterWindow(side: 64, samples: 33))
+/// let shoal = WaterShoal(WaterSea(WaterSpectrum()), over: field)
+/// assert(shoal.share(depth: 100) > 0.999 && shoal.share(depth: 0) == 0)
+/// ```
+@immutable
+public final class WaterShoal: Sendable {
+    // Of which window it is.
+    let window: WaterWindow
+
+    // By sample: how far waves are behind, in metres of open sea; how high they are and
+    // how long, both as a part of what they are there; and nothing.
+    package let texels: Vector4[]
+
+    // Which way they go.
+    package let way: Vector2
+
+    // How much of its height a sea has for each metre of water it is on, at most.
+    package let limit: F32
+
+    /// How high waves are anywhere at most, as a part of what they are on open sea.
+    public let most: F32
+
+    // The most a wave is high for the depth it is on: higher ones break.
+    static const highest: F64 = 0.6
+
+    // On what depth for each radian of a wave they get no shorter: a quarter as long as
+    // on open sea. At the very shore it would be without end.
+    static const least: F64 = 0.0638532
+
+    // How long what held them back is remembered, as a part of the window: what is
+    // before it isn't known, and is not to show when the window moves.
+    package static const memory: F32 = 0.1667
+
+    // How finely it is known what waves are like by depth.
+    static const steps: Int = 256
+
+    /// Of a sea, on the water of a field.
+    public init(_ sea: WaterSea, over field: WaterField) {
+        window = field.window
+        // To 32 bits, as the shader has it.
+        let (sin, cos) = WaterMath.turn(sea.spectrum.direction as F64 / (2 * WaterMath.pi))
+        way = Vector2(cos as F32, sin as F32)
+        limit = sea.isStill ? 0 : (WaterShoal.highest / sea.significantHeight as F64) as F32
+        if sea.isStill {
+            (texels, most) = ([], 1)
+            return
+        }
+
+        let number = 2 * WaterMath.pi / sea.spectrum.longest as F64
+        // As deep as they are long, they know of no bed.
+        let deep = sea.spectrum.longest
+        let table = (0...WaterShoal.steps).map { index in
+            let part = index as F64 / WaterShoal.steps as F64
+            return index == WaterShoal.steps ? (longer: 1 as F32, higher: 1 as F32) : WaterShoal.wave(number * deep as F64 * part * part)
+        }.toArray()
+
+        let samples = window.samples
+        var found = Vector4[](repeating: Vector4(0, 1, 1, 0), count: samples * samples)
+        var most: F32 = 1
+        for index in 0..<found.count where field.coverage[index] > 0 {
+            let depth = (field.texels[index].x - field.texels[index].y).maximum(0)
+            let at = (depth / deep).minimum(1).squareRoot() * WaterShoal.steps as F32
+            let first = (at as Int).min(other: WaterShoal.steps - 1)
+            let (one, other, along) = (table[first], table[first + 1], at - first as F32)
+            found[index].y = one.higher + (other.higher - one.higher) * along
+            found[index].z = one.longer + (other.longer - one.longer) * along
+            most = most.maximum(WaterShoal.share(depth, found[index].y, limit))
+        }
+
+        WaterShoal.hold(&found, window, way)
+        texels = found
+        self.most = most
+    }
+
+    // How long and how high a wave is, of what it is on open sea, by the depth for
+    // each radian of it there: that of `y tanh(y) = depth`.
+    package static fn wave(_ water: F64) -> (longer: F32, higher: F32) {
+        let depth = water.maximum(WaterShoal.least)
+        var y = depth.maximum(depth.squareRoot())
+        for _ in 0..<12 {
+            let tanh = WaterShoal.tanh(y)
+            y -= (y * tanh - depth) / (tanh + y * (1 - tanh * tanh))
+        }
+
+        let tanh = WaterShoal.tanh(y)
+        // The energy that goes by is the same, and it goes as fast as groups do.
+        let group = tanh * (1 + y * (1 - tanh * tanh) / tanh)
+        return ((depth / y) as F32, (1 / group).squareRoot() as F32)
+    }
+
+    static fn tanh(_ x: F64) -> F64 {
+        let away = WaterMath.exp(-2 * x)
+        return (1 - away) / (1 + away)
+    }
+
+    // Goes over all samples the way the waves do, and adds up what holds them back. Each
+    // has it from the row before, a little mixed with those beside it: crests do not
+    // break apart behind an island but go round it.
+    static fn hold(_ texels: inout Vector4[], _ window: WaterWindow, _ way: Vector2) {
+        let samples = window.samples
+        let isAlongX = way.x.abs() >= way.y.abs()
+        let (main, side) = isAlongX ? (way.x, way.y) : (way.y, way.x)
+        let (next, beside) = isAlongX ? (1, samples) : (samples, 1)
+        let far = window.step / main.abs()
+        let kept = WaterMath.exp((-far / (window.side * WaterShoal.memory)) as F64) as F32
+        // Where the row before is met, from the sample beside.
+        let slant = -side / main.abs()
+        let least = slant.floor()
+        let (low, along) = (least as Int, slant - least)
+        for step in 1..<samples {
+            let row = (main > 0 ? step : samples - 1 - step) * next
+            let before = main > 0 ? row - next : row + next
+            let held = { (place: Int) in texels[before + place.max(other: 0).min(other: samples - 1) * beside].x }
+            var (a, b, c) = (held(low - 1), held(low), held(low + 1))
+            for place in 0..<samples {
+                let d = held(place + low + 2)
+                let (near, other) = ((a + b * 2 + c) * 0.25, (b + c * 2 + d) * 0.25)
+                let at = row + place * beside
+                texels[at].x = (near + (other - near) * along) * kept + (1 / texels[at].z - 1) * far
+                (a, b, c) = (b, c, d)
+            }
+        }
+    }
+
+    // How high waves are, as a part of what they are on open sea, on water so deep. It
+    // is the lower of two, how high they would get and how high they can, and goes
+    // smoothly from the one to the other.
+    static fn share(_ depth: F32, _ higher: F32, _ limit: F32) -> F32 {
+        let part = (depth.maximum(0) * limit / higher).minimum(100)
+        let square = part * part
+        return higher * part / (1 + square * square).squareRoot().squareRoot()
+    }
+
+    fn share(_ depth: F32, _ higher: F32) -> F32 => WaterShoal.share(depth, higher, limit)
+
+    /// How high waves are on water so deep that has no slope, as a part of what they are
+    /// on open sea.
+    public fn share(depth: F32) -> F32 => WaterShoal.share(depth, 1, limit)
+
+    // What there is at a place, between its samples; open sea outside.
+    package fn sample(at place: Vector2) -> Vector4 {
+        if texels.isEmpty || !window.contains(place) {
+            return Vector4(0, 1, 1, 0)
+        }
+
+        let (at, last) = ((place - window.origin) / window.step, window.samples - 2)
+        let (x, z) = ((at.x as Int).min(other: last), (at.y as Int).min(other: last))
+        let (alongX, alongZ) = (at.x - x as F32, at.y - z as F32)
+        let first = z * window.samples + x
+        let second = first + window.samples
+        let near = texels[first] + (texels[first + 1] - texels[first]) * alongX
+        let far = texels[second] + (texels[second + 1] - texels[second]) * alongX
+        return near + (far - near) * alongZ
+    }
+
+    // How far they are behind changes along X and Z.
+    package fn slope(at place: Vector2) -> Vector2 {
+        if texels.isEmpty || !window.contains(place) {
+            return .zero
+        }
+
+        let (at, last) = ((place - window.origin) / window.step, window.samples - 2)
+        let (x, z) = ((at.x as Int).min(other: last), (at.y as Int).min(other: last))
+        let first = z * window.samples + x
+        let (a, b, c, d) = (texels[first].x, texels[first + 1].x, texels[first + window.samples].x, texels[first + window.samples + 1].x)
+        let (alongX, alongZ) = (at.x - x as F32, at.y - z as F32)
+        return Vector2((b - a) + ((d - c) - (b - a)) * alongZ, (c - a) + ((d - b) - (c - a)) * alongX) / window.step
+    }
+}
