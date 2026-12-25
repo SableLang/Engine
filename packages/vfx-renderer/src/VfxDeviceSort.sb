@@ -1,0 +1,176 @@
+module VfxRendering
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+import Vfx
+
+/// Has the device put the particles that it simulates in the order they are
+/// drawn in: from a camera the furthest first, or the oldest. `order` names
+/// them in it, and those there are none of come last.
+///
+/// The work is for the most particles there may be, whatever there are.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+/// import Vfx
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let graph = try! VfxEffect(capacity: 5000, initializers: [.Position(.zero)], renderer: .sorted).compiled()
+/// let sort = VfxDeviceSort(VfxDeviceSimulation(resources, graph))
+/// assert(sort.size == 8192 && !sort.order.isValid)
+/// ```
+public final class VfxDeviceSort {
+    // How many places a group sorts in its own memory.
+    static const localSize = 256
+
+    public let simulation: VfxDeviceSimulation
+
+    /// How many places are sorted: a power of two.
+    public let size: Int
+
+    /// Where the particles are seen from.
+    public var camera: Vector3 = .zero
+
+    let passes: SortPass[]
+    var keys: DeviceBuffer
+    var places: DeviceBuffer
+    var isSorted: Bool = false
+
+    public init(_ simulation: VfxDeviceSimulation) {
+        self.simulation = simulation
+        var size = VfxDeviceSort.localSize
+        while size < simulation.graph.source.capacity {
+            size *= 2
+        }
+
+        self.size = size
+        passes = SortPass.all(for: size)
+        keys = DeviceBuffer(simulation.resources.device, "Vfx.Keys", .Storage)
+        places = DeviceBuffer(simulation.resources.device, "Vfx.Order", BufferUsage.Storage | .CopySource)
+    }
+
+    deinit {
+        keys.destroy()
+        places.destroy()
+    }
+
+    /// Which particle is drawn when. Null until it was sorted.
+    public var order: BufferHandle => isSorted ? places.handle : .null
+
+    /// Sorts all of these, as their particles are after the last
+    /// `VfxDeviceSimulation.record`. Those that have none yet are left out.
+    public static fn record(_ sorts: VfxDeviceSort[], _ commands: any CommandList) throws {
+        let these = sorts.filter { $0.simulation.particles.isValid }
+        guard let resources = these.first?.simulation.resources, let kernels = try SortKernels.find(resources) else {
+            return
+        }
+
+        commands.pushDebugGroup("Vfx.Sort")
+        var round = 0
+        while true {
+            let due = these.filter { round <= $0.passes.count }
+            if due.isEmpty {
+                break
+            }
+
+            for one in due {
+                try one.keys.reserve(one.size * 4)
+                try one.places.reserve(one.size * 4)
+            }
+
+            commands.barrier(BarrierGroup(buffers: due.flatMap { [$0.keys.barrier(.ShaderWrite), $0.places.barrier(.ShaderWrite)] }))
+            for one in due {
+                if round == 0 {
+                    try one.seed(kernels.seed, commands)
+                } else {
+                    try one.sort(kernels, one.passes[round - 1], commands)
+                }
+            }
+
+            round += 1
+        }
+
+        commands.barrier(BarrierGroup(buffers: these.map { $0.places.barrier(.ShaderRead) }))
+        commands.popDebugGroup()
+        for one in these {
+            one.isSorted = true
+        }
+    }
+
+    fn seed(_ kernel: DeviceKernel, _ commands: any CommandList) throws {
+        let graph = simulation.graph
+        let byAge = graph.source.renderer?.order == .Age
+        commands.bindPipeline(kernel.pipeline)
+        try DispatchBindings(
+            kernel.variant, simulation.resources, [
+                "particles": .storage(0, simulation.particles), "counts": .storage(0, simulation.counts), "keys": .storage(0, keys.handle), "order": .storage(0, places.handle),
+            ], spare: keys.handle).bind(commands)
+        kernel.push(
+            SeedConstants(columns: I32(simulation.columns), column: I32(graph.column(of: byAge ? .Age : .Position) ?? 0), byAge: byAge ? 1 : 0, size: I32(size), camera: camera), commands)
+        commands.dispatch(size / 64)
+    }
+
+    fn sort(_ kernels: SortKernels, _ pass: SortPass, _ commands: any CommandList) throws {
+        let kernel = pass.reach == 0 ? kernels.local : kernels.step
+        commands.bindPipeline(kernel.pipeline)
+        try DispatchBindings(kernel.variant, simulation.resources, ["keys": .storage(0, keys.handle), "order": .storage(0, places.handle)], spare: keys.handle).bind(commands)
+        if pass.reach == 0 {
+            kernel.push(U32(pass.merge), commands)
+            commands.dispatch(size / VfxDeviceSort.localSize)
+        } else {
+            kernel.push(pass, commands)
+            commands.dispatch(size / 2 / 64)
+        }
+    }
+}
+
+// One dispatch of the network: a step that merges runs of `merge` between
+// places `reach` apart, or without a reach what is left of it within a group.
+@derive(Equatable, Debug)
+struct SortPass: PlainData {
+    let merge: U32
+    let reach: U32
+
+    static fn all(for size: Int) -> SortPass[] {
+        var passes = [SortPass(merge: 0, reach: 0)]
+        var merge = VfxDeviceSort.localSize * 2
+        while merge <= size {
+            var reach = merge / 2
+            while reach >= VfxDeviceSort.localSize {
+                passes.append(SortPass(merge: U32(merge), reach: U32(reach)))
+                reach /= 2
+            }
+
+            passes.append(SortPass(merge: U32(merge), reach: 0))
+            merge *= 2
+        }
+
+        return passes
+    }
+}
+
+struct SortKernels {
+    let seed: DeviceKernel
+    let local: DeviceKernel
+    let step: DeviceKernel
+
+    static fn find(_ resources: RenderResources) throws -> SortKernels? {
+        let found = try ["ParticleSortSeed", "ParticleSortLocal", "ParticleSortStep"].compactMap { try DeviceKernel.find(resources, $0) }
+        return found.count == 3 ? SortKernels(seed: found[0], local: found[1], step: found[2]) : none
+    }
+}
+
+// As `ParticleSortSeed` has them.
+// sable:allow unused_internal
+struct SeedConstants: PlainData {
+    let columns: I32
+    let column: I32
+    let byAge: I32
+    let size: I32
+    let camera: Vector3
+}

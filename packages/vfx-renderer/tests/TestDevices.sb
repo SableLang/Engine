@@ -1,0 +1,97 @@
+module TestDevices
+
+// What the tests simulate and draw with: a device that has the shaders of these
+// effects, and what it did to their particles.
+
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+import TestShaders
+import Vfx
+import VfxRendering
+
+/// A particle's numbers, wherever it was simulated.
+public struct Particle {
+    public let identifier: U32
+    public let numbers: F32[]
+}
+
+/// The particles of the host, by their identifiers.
+public fn particles(of system: VfxSystem) -> Particle[] {
+    let (graph, buffer) = (system.graph, system.particles)
+    var found: Particle[] = []
+    for index in 0..<buffer.count {
+        let (page, row) = (index / graph.pageSize, index % graph.pageSize)
+        let numbers = buffer.numbers(ofPage: page)
+        found.append(Particle(identifier: buffer.identifier(at: index), numbers: (0..<graph.columns).map { numbers[($0 * graph.pageSize + row) >> 3][row & 7] }))
+    }
+
+    return found.sorted { $0.identifier < $1.identifier }
+}
+
+/// A device with the shaders of these effects.
+public final class TestDevice {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+
+    public init(_ device: any GraphicsDevice, _ graphs: VfxGraph[]) {
+        self.device = device
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        resources.effects.add(ShaderSources())
+        resources.effects.add(MadeShaders(graphs.map { VfxShader($0).text }))
+    }
+
+    /// Runs a body with one, or skips the test where there is no Vulkan. What
+    /// the validation layer has to say fails it.
+    public static fn run(_ graphs: VfxGraph[], _ body: (TestDevice) throws -> Void) throws {
+        try VulkanTestDevice.run { device in
+            try body(TestDevice(device, graphs))
+            device.waitIdle()
+        }
+    }
+
+    /// One frame, and the device done with it.
+    public fn frame(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        resources.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    /// The words of a buffer, which was last used so.
+    public fn words(_ buffer: BufferHandle, _ count: Int, _ state: ResourceState = .ShaderRead) throws -> U32[] {
+        let target = try device.createBuffer(BufferDescription(size: count * 4, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try frame { commands in
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: state, after: .CopySource)]))
+            commands.copyBuffer(buffer, sourceOffset: 0, to: target, destinationOffset: 0, size: count * 4)
+            commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: .CopySource, after: state)]))
+        }
+
+        let bytes = U8[](repeating: 0, count: count * 4)
+        var all = bytes[0...]
+        try device.read(target, offset: 0, into: &all)
+        device.destroy(target)
+        return (0..<count).map { U32.read(from: all, at: $0 * 4) }
+    }
+
+    /// The particles the device has, in the order it has them.
+    public fn unordered(_ simulation: VfxDeviceSimulation) throws -> Particle[] {
+        let count = Int(try words(simulation.counts, 1)[0])
+        let all = try words(simulation.particles, simulation.bytes / 4)
+        let size = VfxDeviceSimulation.pageSize
+        return (0..<count).map { index in
+            let page = index / size * size * simulation.columns
+            let numbers = (0..<simulation.columns).map { all[page + $0 * size + index % size] }
+            return Particle(identifier: numbers[simulation.columns - 1], numbers: numbers.prefix(simulation.columns - 1).map { F32.fromBits($0) })
+        }
+    }
+
+    /// The same, by their identifiers.
+    public fn particles(_ simulation: VfxDeviceSimulation) throws -> Particle[] => try unordered(simulation).sorted { $0.identifier < $1.identifier }
+}

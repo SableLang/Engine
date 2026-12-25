@@ -1,0 +1,304 @@
+module VfxRendering
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+import Vfx
+
+/// An effect that the device simulates, as `VfxSystem` is one that the host
+/// does: from the same graph and seed come the same particles, but for the
+/// last digits of their numbers and which place each has.
+///
+/// `step` says how far to go, and `record` has the device go there. The host
+/// decides when particles come; how many there are only the device knows, and
+/// it writes what is to be drawn (`arguments`). There is nothing until the
+/// effect's shaders are there (`VfxShader`), and it begins then.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+/// import Vfx
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let graph = try! VfxEffect(capacity: 1024, spawners: [.Rate(100)], initializers: [.Position(.zero)]).compiled()
+/// let smoke = VfxDeviceSimulation(resources, graph, seed: 7)
+/// smoke.step(0.5)
+/// assert(!(try! smoke.prepare()) && smoke.time == 0)
+/// ```
+public final class VfxDeviceSimulation {
+    /// How many particles each page of its buffers has.
+    public static const pageSize: Int = 256
+
+    /// Where in `arguments` the draw is, in bytes.
+    public static const drawOffset: Int = 16
+
+    // The invocations of a group of the effect's shaders.
+    static const groupSize = 64
+
+    let resources: RenderResources
+
+    public let graph: VfxGraph
+    public let shader: VfxShader
+    public let seed: U32
+
+    /// Where new particles begin.
+    public var origin: Vector3 = .zero
+
+    /// Whether its spawners make any.
+    public var isEmitting: Bool = true
+
+    /// What is drawn of it.
+    public var draw: VfxDeviceDraw = .quads {
+        didSet { isRecounted = isRecounted || draw != oldValue }
+    }
+
+    // The particles as they are, and where the next step writes them.
+    var current: DeviceBuffer
+    var other: DeviceBuffer
+    var countBuffer: DeviceBuffer
+    var argumentBuffer: DeviceBuffer
+
+    var spawning: VfxSpawning
+    var steps: DeviceStep[] = []
+    var ready: DeviceKernels? = none
+
+    // Whether the buffers have something in them, and whether what is drawn is
+    // to be written again though nothing moved.
+    var hasPlayed: Bool = false
+    var isRecounted: Bool = false
+
+    public init(_ resources: RenderResources, _ graph: VfxGraph, seed: U32 = 1) {
+        self.resources = resources
+        self.graph = graph
+        self.seed = seed
+        shader = VfxShader(graph)
+        spawning = VfxSpawning(graph.source.spawners)
+        let device = resources.device
+        current = DeviceBuffer(device, "Vfx.Particles", BufferUsage.Storage | .CopySource)
+        other = DeviceBuffer(device, "Vfx.Particles", BufferUsage.Storage | .CopySource)
+        countBuffer = DeviceBuffer(device, "Vfx.Counts", BufferUsage.Storage | .CopySource | .CopyDestination)
+        argumentBuffer = DeviceBuffer(device, "Vfx.Arguments", BufferUsage.Storage | .Indirect | .CopySource)
+    }
+
+    deinit {
+        current.destroy()
+        other.destroy()
+        countBuffer.destroy()
+        argumentBuffer.destroy()
+    }
+
+    /// For how long it has played, in seconds.
+    public var time: F64 => spawning.time
+
+    /// How many numbers a particle has in `particles`: the graph's columns, and
+    /// its identifier as the last.
+    public var columns: Int => graph.columns + 1
+
+    /// How many bytes the particles take, as they are or as they were.
+    public var bytes: Int => (graph.source.capacity + VfxDeviceSimulation.pageSize - 1) / VfxDeviceSimulation.pageSize * VfxDeviceSimulation.pageSize * columns * 4
+
+    /// The particles after the last recorded step, in pages of `pageSize`, each
+    /// column after the other. Null until there is one.
+    public var particles: BufferHandle => hasPlayed ? current.handle : .null
+
+    /// How many there are, in its first 4 bytes.
+    public var counts: BufferHandle => hasPlayed ? countBuffer.handle : .null
+
+    /// The groups of a dispatch for each 64 of them, and at `drawOffset` the
+    /// indexed draw of them all.
+    public var arguments: BufferHandle => hasPlayed ? argumentBuffer.handle : .null
+
+    /// Goes on by so many seconds, with the next `record`.
+    public fn step(_ seconds: F32) {
+        if !(seconds > 0) {
+            return
+        }
+
+        let start = spawning.time as F32
+        let births = spawning.step(seconds, isEmitting: isEmitting).min(graph.source.capacity)
+        steps.append(DeviceStep(seconds: seconds, time: start, births: births, origin: origin))
+    }
+
+    /// Goes back to where it began, with none.
+    public fn reset() {
+        spawning.reset()
+        steps.removeAll()
+        hasPlayed = false
+    }
+
+    /// Whether the device can go on with it. If not, as its shaders are not
+    /// there yet, the steps that it was to go are forgotten.
+    @discardable
+    public fn prepare() throws -> Bool {
+        ready = try DeviceKernels.find(resources, shader)
+        if ready == none {
+            reset()
+            return false
+        }
+
+        if isRecounted && hasPlayed && steps.isEmpty {
+            // The draw is written at the end of a step, so there is one that
+            // changes nothing.
+            steps.append(DeviceStep(seconds: 0, time: spawning.time as F32, births: 0, origin: origin))
+        }
+
+        isRecounted = false
+        return true
+    }
+
+    /// Has the device go on with all of these. What reads them after it reads
+    /// `particles` and `counts` in a shader, and `arguments` for a draw.
+    public static fn record(_ simulations: VfxDeviceSimulation[], _ commands: any CommandList) throws {
+        var playing: VfxDeviceSimulation[] = []
+        for one in simulations {
+            if try one.prepare(), !one.steps.isEmpty {
+                playing.append(one)
+            }
+        }
+
+        if playing.isEmpty {
+            return
+        }
+
+        commands.pushDebugGroup("Vfx.Simulate")
+        try begin(playing, commands)
+        var round = 0
+        while true {
+            let these = playing.filter { round < $0.steps.count }
+            if these.isEmpty {
+                break
+            }
+
+            try step(these, round, commands)
+            round += 1
+        }
+
+        var last: BufferBarrier[] = []
+        for one in playing {
+            one.steps.removeAll(keepingCapacity: true)
+            last.append(one.current.barrier(.ShaderRead))
+            last.append(one.countBuffer.barrier(.ShaderRead))
+            last.append(one.argumentBuffer.barrier(.IndirectArgument))
+        }
+
+        commands.barrier(BarrierGroup(buffers: last))
+        commands.popDebugGroup()
+    }
+
+    // Sees to it that each has its buffers, and that new ones count from 0.
+    static fn begin(_ playing: VfxDeviceSimulation[], _ commands: any CommandList) throws {
+        let new = playing.filter { !$0.hasPlayed }
+        if new.isEmpty {
+            return
+        }
+
+        for one in new {
+            try one.current.reserve(one.bytes)
+            try one.other.reserve(one.bytes)
+            try one.countBuffer.reserve(16)
+            try one.argumentBuffer.reserve(36)
+        }
+
+        let zeros = UploadBuffer<U32>(new[0].resources.device, "Vfx.Zeros", usage: .CopySource)
+        zeros.begin()
+        _ = zeros.add([0, 0, 0, 0])
+        try zeros.upload()
+        commands.barrier(BarrierGroup(buffers: new.map { $0.countBuffer.barrier(.CopyDestination) }))
+        for one in new {
+            commands.copyBuffer(zeros.buffer, sourceOffset: zeros.offset, to: one.countBuffer.handle, destinationOffset: 0, size: 16)
+        }
+    }
+
+    // One step of each: what is there first, then what is new, then how many.
+    static fn step(_ these: VfxDeviceSimulation[], _ round: Int, _ commands: any CommandList) throws {
+        var barriers: BufferBarrier[] = []
+        for one in these {
+            (one.current, one.other) = (one.other, one.current)
+            barriers.append(one.other.barrier(.ShaderRead))
+            barriers.append(one.current.barrier(.ShaderWrite))
+            barriers.append(one.countBuffer.barrier(.ShaderWrite))
+            if one.hasPlayed {
+                barriers.append(one.argumentBuffer.barrier(.IndirectArgument))
+            }
+        }
+
+        commands.barrier(BarrierGroup(buffers: barriers))
+        for one in these where one.hasPlayed {
+            try one.bind(one.ready!.step, one.steps[round], commands)
+            commands.dispatchIndirect(one.argumentBuffer.handle)
+        }
+
+        commands.barrier(BarrierGroup(buffers: these.flatMap { [$0.current.barrier(.ShaderWrite), $0.countBuffer.barrier(.ShaderWrite)] }))
+        for one in these where one.steps[round].births > 0 {
+            try one.bind(one.ready!.spawn, one.steps[round], commands)
+            commands.dispatch((one.steps[round].births + groupSize - 1) / groupSize)
+        }
+
+        commands.barrier(BarrierGroup(buffers: these.flatMap { [$0.countBuffer.barrier(.ShaderWrite), $0.argumentBuffer.barrier(.ShaderWrite)] }))
+        for one in these {
+            let kernel = one.ready!.count
+            let draw = one.draw
+            commands.bindPipeline(kernel.pipeline)
+            try DispatchBindings(kernel.variant, one.resources, ["counts": .storage(0, one.countBuffer.handle), "arguments": .storage(0, one.argumentBuffer.handle)], spare: one.countBuffer.handle).bind(commands)
+            kernel.push(
+                CountConstants(
+                    births: I32(one.steps[round].births), capacity: I32(one.graph.source.capacity), indexCount: I32(draw.indexCount), firstIndex: I32(draw.firstIndex), vertexOffset: I32(draw.vertexOffset),
+                    isInstanced: draw.isInstanced ? 1 : 0), commands)
+            commands.dispatch(1)
+            one.hasPlayed = true
+        }
+    }
+
+    fn bind(_ kernel: DeviceKernel, _ step: DeviceStep, _ commands: any CommandList) throws {
+        commands.bindPipeline(kernel.pipeline)
+        try DispatchBindings(
+            kernel.variant, resources, ["before": .storage(0, other.handle), "after": .storage(0, current.handle), "counts": .storage(0, countBuffer.handle)], spare: countBuffer.handle).bind(commands)
+        kernel.push(StepConstants(deltaTime: step.seconds, time: step.time, seed: seed, births: I32(step.births), capacity: I32(graph.source.capacity), origin: step.origin), commands)
+    }
+}
+
+// A step that is not recorded yet.
+struct DeviceStep {
+    let seconds: F32
+    let time: F32
+    let births: Int
+    let origin: Vector3
+}
+
+// The shaders of an effect, once they are there.
+struct DeviceKernels {
+    let step: DeviceKernel
+    let spawn: DeviceKernel
+    let count: DeviceKernel
+
+    static fn find(_ resources: RenderResources, _ shader: VfxShader) throws -> DeviceKernels? {
+        // Each is asked for, so that all are fetched at once.
+        let found = try [shader.stepName, shader.spawnName, "ParticleCount"].compactMap { try DeviceKernel.find(resources, $0) }
+        return found.count == 3 ? DeviceKernels(step: found[0], spawn: found[1], count: found[2]) : none
+    }
+}
+
+// As `ParticleKernel` has them.
+// sable:allow unused_internal
+struct StepConstants: PlainData {
+    let deltaTime: F32
+    let time: F32
+    let seed: U32
+    let births: I32
+    let capacity: I32
+    let origin: Vector3
+}
+
+// As `ParticleCount` has them.
+// sable:allow unused_internal
+struct CountConstants: PlainData {
+    let births: I32
+    let capacity: I32
+    let indexCount: I32
+    let firstIndex: I32
+    let vertexOffset: I32
+    let isInstanced: I32
+}

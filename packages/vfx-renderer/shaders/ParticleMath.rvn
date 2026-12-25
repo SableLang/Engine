@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package VfxRenderer
+
+import Shaders.Core
+
+// What the operations of an effect do to a particle, for the shaders made of its graph: the other half
+// of `VfxRandom`, `VfxNoise`, `VfxBirth` and `VfxSweep` of `vfx`, step for step, so that an effect is
+// the same whoever simulates it. Change neither alone.
+
+struct ParticleMath {
+    // --- Random values ---------------------------------------------------
+
+    static func Hash(value: uint): uint {
+        var mixed = value + 0x9E3779B9u
+        mixed = mixed ^ (mixed >> 16)
+        mixed = mixed * 0x7FEB352Du
+        mixed = mixed ^ (mixed >> 15)
+        mixed = mixed * 0x846CA68Bu
+        return mixed ^ (mixed >> 16)
+    }
+
+    /// From 0 to just under 1.
+    static func Value(particle: uint, seed: uint, salt: uint): float {
+        return float(Hash(Hash(Hash(particle) ^ seed) ^ salt) >> 8) * 5.9604645e-8f
+    }
+
+    static func Range(particle: uint, seed: uint, salt: uint, low: float, high: float): float => low + Value(particle, seed, salt) * (high - low)
+
+    /// At a height, and that share of a turn around z.
+    static func Around(z: float, turn: float): float3 {
+        val radius = sqrt(max(1f - z * z, 0f))
+        val angle = turn * Const.TwoPi
+        return float3(radius * cos(angle), radius * sin(angle), z)
+    }
+
+    static func Direction(particle: uint, seed: uint, salt: uint): float3 {
+        return Around(Range(particle, seed, salt, -1f, 1f), Value(particle, seed, salt + 1u))
+    }
+
+    static func InSphere(particle: uint, seed: uint, salt: uint, radius: float): float3 {
+        // The largest of three is as far out as one of a ball's points is.
+        val share = max(max(Value(particle, seed, salt + 2u), Value(particle, seed, salt + 3u)), Value(particle, seed, salt + 4u))
+        return Direction(particle, seed, salt) * (share * radius)
+    }
+
+    static func InBox(particle: uint, seed: uint, salt: uint): float3 {
+        return float3(Value(particle, seed, salt), Value(particle, seed, salt + 1u), Value(particle, seed, salt + 2u))
+    }
+
+    /// Around an axis of length 1, and no further from it than an angle with this cosine.
+    static func InCone(particle: uint, seed: uint, salt: uint, axis: float3, edge: float): float3 {
+        val beside = abs(axis.y) < 0.99f ? float3(0f, 1f, 0f) : float3(1f, 0f, 0f)
+        val right = normalize(cross(beside, axis))
+        val way = Around(Range(particle, seed, salt, edge, 1f), Value(particle, seed, salt + 1u))
+        return right * way.x + cross(axis, right) * way.y + axis * way.z
+    }
+
+    // --- Forces ----------------------------------------------------------
+
+    /// How far through its life a particle is. One that lives for ever is at the end of it.
+    static func Fraction(age: float, lifetime: float): float => lifetime > 0f ? saturate(age / lifetime) : 1f
+
+    /// A push along a way, less towards a radius unless that is 0.
+    static func Push(way: float3, amount: float, radius: float): float3 {
+        val distance = length(way)
+
+        if (distance <= 0f) {
+            return float3(0f, 0f, 0f)
+        }
+
+        var share = amount / distance
+
+        if (radius > 0f) {
+            val left = max(1f - distance / radius, 0f)
+            share = share * left * left
+        }
+
+        return way * share
+    }
+
+    /// A push around an axis of length 1.
+    static func Swirl(offset: float3, axis: float3, amount: float, radius: float): float3 {
+        val away = offset - axis * dot(offset, axis)
+        val distance = length(away)
+
+        if (distance <= 0f) {
+            return float3(0f, 0f, 0f)
+        }
+
+        var share = amount / distance
+
+        if (radius > 0f) {
+            val left = max(1f - distance / radius, 0f)
+            share = share * left * left
+        }
+
+        return cross(axis, away) * share
+    }
+
+    /// How fast a particle leaves what it ran into. What already leaves goes on as it did.
+    static func Bounce(velocity: float3, normal: float3, bounce: float, friction: float): float3 {
+        val approach = dot(velocity, normal)
+        val along = velocity - normal * approach
+        return along * (1f - friction) + normal * (approach < 0f ? approach * -bounce : approach)
+    }
+
+    // --- Noise -----------------------------------------------------------
+
+    static func Blend(t: float3): float3 => t * t * t * (t * (t * 6f - 15f) + 10f)
+
+    static func Slope(t: float3): float3 => t * t * (t * (t - 2f) + 1f) * 30f
+
+    /// Ten bits of each corner's.
+    static func Corners(hashes: uint4, shift: int): float4 {
+        return float4(
+            float((hashes.x >> shift) & 1023u), float((hashes.y >> shift) & 1023u), float((hashes.z >> shift) & 1023u), float((hashes.w >> shift) & 1023u)
+        ) * 0.0009775171f
+    }
+
+    /// How a field changes along each axis: its corners are at (x, y) of 00, 01, 10 and 11.
+    static func Gradient(near: float4, far: float4, blend: float3, slope: float3): float3 {
+        val across = far - near
+        val here = near + across * blend.z
+        val y0 = here.y - here.x
+        val y1 = here.w - here.z
+        val x = (here.z + y1 * blend.y) - (here.x + y0 * blend.y)
+        val y = y0 + (y1 - y0) * blend.x
+        val z0 = across.x + (across.y - across.x) * blend.y
+        val z1 = across.z + (across.w - across.z) * blend.y
+        return float3(x, y, z0 + (z1 - z0) * blend.x) * slope
+    }
+
+    static func Curl(point: float3, field: uint): float3 {
+        val floors = floor(point)
+        val inside = point - floors
+        val blend = Blend(inside)
+        val slope = Slope(inside)
+        val x = uint(int(floors.x))
+        val y = uint(int(floors.y))
+        val z = uint(int(floors.z))
+        val low = Hash(x ^ field)
+        val high = Hash((x + 1u) ^ field)
+        val h00 = Hash(low ^ y)
+        val h01 = Hash(low ^ (y + 1u))
+        val h10 = Hash(high ^ y)
+        val h11 = Hash(high ^ (y + 1u))
+        val near = uint4(Hash(h00 ^ z), Hash(h01 ^ z), Hash(h10 ^ z), Hash(h11 ^ z))
+        val far = uint4(Hash(h00 ^ (z + 1u)), Hash(h01 ^ (z + 1u)), Hash(h10 ^ (z + 1u)), Hash(h11 ^ (z + 1u)))
+        val a = Gradient(Corners(near, 0), Corners(far, 0), blend, slope)
+        val b = Gradient(Corners(near, 10), Corners(far, 10), blend, slope)
+        val c = Gradient(Corners(near, 20), Corners(far, 20), blend, slope)
+        return float3(c.y - b.z, a.z - c.x, b.x - a.y)
+    }
+
+    /// Each octave twice as fine as the last and half as strong, and moved, as a field is still in the
+    /// corners of its cells.
+    static func Turbulence(point: float3, field: uint, octaves: int): float3 {
+        var total = float3(0f, 0f, 0f)
+        var scale = 1f
+        var share = 1f
+
+        for (octave in 0 .. octaves - 1) {
+            total = total + Curl(point * scale + float3(float(octave + 1) * 0.37f), field + uint(octave)) * share
+            scale = scale * 2f
+            share = share * 0.5f
+        }
+
+        return total
+    }
+}

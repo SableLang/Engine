@@ -92,7 +92,7 @@ Platform's CI does, or the layer's warning of an extension it does not know
 fails every one:
 
 ```bash
-sable test -p gpu-culling -p virtual-shadows -p post-effects -p distance-fields -p global-illumination -p ray-tracing --filter 'tag:nightly'
+sable test -p gpu-culling -p virtual-shadows -p post-effects -p distance-fields -p global-illumination -p ray-tracing -p vfx-renderer --filter 'tag:nightly'
 ```
 
 MoltenVK traces no rays, so there `ray-tracing`'s are skipped; lavapipe does. On

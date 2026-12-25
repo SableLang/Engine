@@ -1,0 +1,139 @@
+module VfxDeviceTests
+
+// What a device makes of an effect is held to what the host makes of it: the
+// same particles, and their numbers within a thousandth.
+
+import Platform.Graphics
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+import Vfx
+import VfxRendering
+
+// Of the larger of two numbers, or of 1.
+const tolerance: F32 = 0.001
+
+fn graph(_ described: VfxEffect) -> VfxGraph => try! described.compiled()
+
+// How far the two are apart, or that they are not the same particles.
+fn difference(_ host: Particle[], _ device: Particle[]) -> F32 {
+    if host.map({ $0.identifier }) != device.map({ $0.identifier }) {
+        return .infinity
+    }
+
+    var most: F32 = 0
+    for (one, other) in zip(host, device) {
+        for (a, b) in zip(one.numbers, other.numbers) {
+            most = most.maximum((a - b).abs() / a.abs().maximum(b.abs()).maximum(1))
+        }
+    }
+
+    return most
+}
+
+let fountain: VfxEffect = VfxEffect(
+    capacity: 3000, spawners: [.Rate(1500), .Burst(300, at: 0.25, every: 0.5)],
+    initializers: [.PositionInSphere(center: Vector3(0, 2, 0), radius: 0.5), .VelocityInCone(axis: Vector3(1, 3, 0), angle: 0.4, from: 2, to: 6), .Lifetime(from: 0.3, to: 1.2), .Size(from: 0.1, to: 0.3), .Rotation(from: 0, to: 6), .AngularVelocity(from: -2, to: 2)],
+    updaters: [.Gravity(Vector3(0, -9.81, 0)), .Drag(0.4), .Integrate, .Rotate, .CollidePlane(normal: .up, distance: 0, bounce: 0.5, friction: 0.2), .ColorOverLife(from: .one, to: Vector4(1, 0, 0, 0))])
+
+let field: VfxEffect = VfxEffect(
+    capacity: 700, spawners: [.Burst(700, at: 0, every: 0)],
+    initializers: [.PositionInBox(from: -Vector3.one * 3, to: Vector3.one * 3), .VelocityAnyWay(from: 0.5, to: 1), .RandomCustom("tone", from: .zero, to: .one), .Custom("heat", .one)],
+    updaters: [.Attract(center: .up, strength: 3, radius: 4), .Vortex(center: .zero, axis: .up, strength: 2, radius: 5), .Turbulence(frequency: Vector3.one * 0.5, strength: 1.5, drift: 0.3, octaves: 3), .CollideSphere(center: .zero, radius: 1, bounce: 0.3, friction: 0.1), .Integrate],
+    customs: [VfxCustomAttribute("tone", .Vector4), VfxCustomAttribute("heat", .Float)])
+
+// More than there is room for.
+let crowd: VfxEffect = VfxEffect(
+    capacity: 100, spawners: [.Rate(1000)], initializers: [.PositionInSphere(center: .zero, radius: 1), .Velocity(.unitX), .Lifetime(from: 0.05, to: 0.4)], updaters: [.Integrate])
+
+@test(arguments: ["fountain", "field", "crowd"], tags: ["nightly"])
+fn theDeviceAgreesWithTheHost(_ name: String) throws {
+    let graph = graph(name == "fountain" ? fountain : name == "field" ? field : crowd)
+    try TestDevice.run([graph]) { test in
+        let host = VfxSystem(graph, seed: 42)
+        let device = VfxDeviceSimulation(test.resources, graph, seed: 42)
+        host.origin = Vector3(1, 2, 3)
+        device.origin = host.origin
+        for step in 1...60 {
+            host.step(1 / 60)
+            device.step(1 / 60)
+            // Several at once, as a slow frame has them.
+            if step % 3 == 0 {
+                try test.frame { commands in try VfxDeviceSimulation.record([device], commands) }
+            }
+
+            if step % 15 == 0 {
+                let apart = difference(particles(of: host), try test.particles(device))
+                expect(apart <= tolerance, "\(name) after \(step): \(apart), \(host.particles.count) particles")
+            }
+        }
+
+        expect(host.particles.count > 50)
+    }
+}
+
+@test(tags: ["nightly"])
+fn itWritesWhatIsDrawnAndWhatIsNext() throws {
+    let graph = graph(field)
+    try TestDevice.run([graph]) { test in
+        let device = VfxDeviceSimulation(test.resources, graph)
+        device.step(0.1)
+        try test.frame { commands in try VfxDeviceSimulation.record([device], commands) }
+        let words = try test.words(device.arguments, 9, .IndirectArgument)
+        expect(words[0] == 11 && words[1] == 1 && words[2] == 1 && words[4] == 4200 && words[5] == 1)
+        // A mesh from now on, though nothing moves.
+        device.draw = VfxDeviceDraw(indexCount: 36, firstIndex: 12, vertexOffset: 5)
+        try test.frame { commands in try VfxDeviceSimulation.record([device], commands) }
+        let mesh = try test.words(device.arguments, 9, .IndirectArgument)
+        expect(mesh[4...].toArray() == [36, 700, 12, 5, 0] && device.time > 0.09)
+    }
+}
+
+@test(arguments: [100, 700, 3000, 5000], tags: ["nightly"])
+fn theFurthestComeFirst(_ count: Int) throws {
+    let graph = graph(VfxEffect(capacity: count, spawners: [.Burst(count - 10, at: 0, every: 0)], initializers: [.PositionInBox(from: -Vector3.one * 9, to: Vector3.one * 9)], renderer: .sorted))
+    try TestDevice.run([graph]) { test in
+        let device = VfxDeviceSimulation(test.resources, graph)
+        let sort = VfxDeviceSort(device)
+        sort.camera = Vector3(3, 1, -20)
+        device.step(0.1)
+        try test.frame { commands in
+            try VfxDeviceSimulation.record([device], commands)
+            try VfxDeviceSort.record([sort], commands)
+        }
+
+        let particles = try test.unordered(device)
+        let order = try test.words(sort.order, count - 10)
+        expect(order.sorted() == (0..<count - 10).map { U32($0) })
+        let distances = order.map { slot in
+            let at = particles[Int(slot)].numbers
+            return (Vector3(at[0], at[1], at[2]) - sort.camera).lengthSquared
+        }
+
+        expect(zip(distances, distances[1...]).allSatisfy { $0.0 >= $0.1 - 0.001 })
+    }
+}
+
+@test(tags: ["nightly"])
+fn theOldestComeFirst() throws {
+    var described = crowd
+    described.renderer = VfxRenderer(.Billboard, .Camera, .Age)
+    let graph = graph(described)
+    try TestDevice.run([graph]) { test in
+        let device = VfxDeviceSimulation(test.resources, graph)
+        let sort = VfxDeviceSort(device)
+        for _ in 0..<20 {
+            device.step(1 / 60)
+        }
+
+        try test.frame { commands in
+            try VfxDeviceSimulation.record([device], commands)
+            try VfxDeviceSort.record([sort], commands)
+        }
+
+        let particles = try test.unordered(device)
+        let ages = try test.words(sort.order, particles.count).map { particles[Int($0)].numbers[graph.column(of: .Age)!] }
+        expect(ages.count > 50 && zip(ages, ages[1...]).allSatisfy { $0.0 >= $0.1 })
+    }
+}

@@ -1,0 +1,239 @@
+module VfxRendering
+
+import Sable.Math
+import Sable.Math.Geometry
+import Vfx
+
+// Writes the shaders of a graph. Each particle is read into variables, which
+// its operations change, and written from them.
+final class VfxShaderWriter {
+    // In place of the name, which is known once all is written.
+    static const name = "Particles@"
+
+    let graph: VfxGraph
+    var lines: String[] = []
+
+    // Numbers the variables of the operations.
+    var number: Int = 0
+
+    init(_ graph: VfxGraph) {
+        self.graph = graph
+    }
+
+    var text: String => lines.joined(separator: "\n") + "\n"
+
+    // ---- The two shaders ---------------------------------------------------
+
+    fn writeStep() {
+        begin("Step")
+        line("val slot = int(id.x)")
+        lines.append("")
+        line("if (slot >= int(counts[0])) {")
+        line("    return")
+        line("}")
+        lines.append("")
+        for one in values {
+            line("var \(one.name) = \(one.type.reader)(slot, \(one.column), \(graph.columns + 1))")
+        }
+
+        line("val identifier = Bits(slot, \(graph.columns), \(graph.columns + 1))")
+        if graph.attributes.contains(.Age) {
+            line("age = age + deltaTime")
+        }
+
+        for step in graph.updaters {
+            write(step, seconds: "deltaTime", time: "time")
+        }
+
+        if graph.attributes.contains(.Age) && graph.attributes.contains(.Lifetime) {
+            line("")
+            line("if (age >= lifetime) {")
+            line("    return")
+            line("}")
+        }
+
+        line("")
+        line("val place = int(atomicAdd(counts[1], 1u))")
+        end()
+    }
+
+    fn writeSpawn() {
+        begin("Spawn")
+        line("val index = int(id.x)")
+        line("val place = int(counts[1]) + index")
+        lines.append("")
+        line("if (index >= births || place >= capacity) {")
+        line("    return")
+        line("}")
+        lines.append("")
+        line("val identifier = counts[2] + uint(index)")
+        for one in values {
+            line("var \(one.name) = \(one.type.zero)")
+        }
+
+        for step in graph.initializers {
+            // One that is for each step is done as if no time went by.
+            write(step, seconds: "0f", time: "0f")
+        }
+
+        if graph.attributes.contains(.Age) {
+            line("age = 0f")
+        }
+
+        end()
+    }
+
+    fn begin(_ kind: String) {
+        lines.append("")
+        lines.append("shader \(VfxShaderWriter.name)\(kind) : ParticleKernel {")
+        lines.append("    [ComputeShader(64)]")
+        lines.append("    func Main([Semantic(\"SV_DispatchThreadID\")] id: uint3) {")
+    }
+
+    fn end() {
+        for one in values {
+            line("Write\(one.type.reader)(place, \(one.column), \(graph.columns + 1), \(one.name))")
+        }
+
+        line("WriteBits(place, \(graph.columns), \(graph.columns + 1), identifier)")
+        lines.append("    }")
+        lines.append("}")
+    }
+
+    fn line(_ text: String) {
+        lines.append(text.isEmpty ? "" : "        " + text)
+    }
+
+    // ---- What a particle has -----------------------------------------------
+
+    var values: VfxShaderValue[] {
+        get {
+            var values: VfxShaderValue[] = []
+            for (attribute, name) in [
+                (.Position, "position"), (.Velocity, "velocity"), (.Size, "size"), (.Color, "color"),
+                (.Lifetime, "lifetime"), (.Age, "age"), (.Rotation, "rotation"), (.AngularVelocity, "angularVelocity"),
+            ] as (VfxAttribute, String)[] {
+                if let column = graph.column(of: attribute) {
+                    values.append(VfxShaderValue(name: name, type: attribute.type, column: column))
+                }
+            }
+
+            for (slot, custom) in graph.source.customs.enumerated() {
+                values.append(VfxShaderValue(name: "custom\(slot)", type: custom.type, column: graph.column(ofCustom: slot)))
+            }
+
+            return values
+        }
+    }
+
+    // ---- What is done to it ------------------------------------------------
+
+    fn write(_ step: VfxStep, seconds: String, time: String) {
+        let salt = "\(step.salt)u"
+        let who = "identifier, seed, \(salt)"
+        number += 1
+        match step.operation {
+            case .Position(let at)                         => line("position = Origin() + \(literal(at))")
+            case .PositionInSphere(let center, let radius) => line("position = Origin() + \(literal(center)) + ParticleMath.InSphere(\(who), \(literal(radius)))")
+            case .PositionInBox(let from, let to)          => line("position = Origin() + \(literal(from)) + \(literal(to - from)) * ParticleMath.InBox(\(who))")
+            case .Velocity(let velocity)                   => line("velocity = \(literal(velocity))")
+            case .VelocityAnyWay(let from, let to)         => line("velocity = ParticleMath.Direction(\(who)) * \(range(step.salt + 2, from, to))")
+            case .VelocityInCone(let axis, let angle, let from, let to) => {
+                line("velocity = ParticleMath.InCone(\(who), \(literal(axis.normalized())), \(literal(.cos(angle)))) * \(range(step.salt + 2, from, to))")
+            }
+            case .Lifetime(let from, let to)        => line("lifetime = \(range(step.salt, from, to))")
+            case .Size(let from, let to)            => line("size = \(range(step.salt, from, to))")
+            case .Rotation(let from, let to)        => line("rotation = \(range(step.salt, from, to))")
+            case .AngularVelocity(let from, let to) => line("angularVelocity = \(range(step.salt, from, to))")
+            case .Color(let color)                  => line("color = \(literal(color, .Vector4))")
+            case .Custom(_, let value)              => line("custom\(step.slot) = \(literal(value, type(step)))")
+            case .RandomCustom(_, let from, let to) => {
+                let (low, high) = (parts(from), parts(to))
+                let draws = (0..<type(step).floats).map { range(step.salt + ($0 as U32), low[$0], high[$0]) }
+                line("custom\(step.slot) = \(draws.count == 1 ? draws[0] : "\(type(step).shaderName)(\(draws.joined(separator: ", ")))")")
+            }
+            case .Integrate                           => line("position = position + velocity * \(seconds)")
+            case .Gravity(let gravity)                => line("velocity = velocity + \(literal(gravity)) * \(seconds)")
+            case .Drag(let drag)                      => line("velocity = velocity * exp(\(literal(-drag)) * \(seconds))")
+            case .Rotate                              => line("rotation = rotation + angularVelocity * \(seconds)")
+            case .SizeOverLife(let from, let to)      => line("size = \(literal(from)) + \(literal(to - from)) * ParticleMath.Fraction(age, lifetime)")
+            case .ColorOverLife(let from, let to)     => line("color = \(overLife(from, to, .Vector4))")
+            case .CustomOverLife(_, let from, let to) => line("custom\(step.slot) = \(overLife(from, to, type(step)))")
+            case .Attract(let center, let strength, let radius) => {
+                line("velocity = velocity + ParticleMath.Push(\(literal(center)) - position, \(literal(strength)) * \(seconds), \(literal(radius)))")
+            }
+            case .Vortex(let center, let axis, let strength, let radius) => {
+                line("velocity = velocity + ParticleMath.Swirl(position - \(literal(center)), \(literal(axis.normalized())), \(literal(strength)) * \(seconds), \(literal(radius)))")
+            }
+            case .Turbulence(let frequency, let strength, let drift, let octaves) => {
+                let point = "position * \(literal(frequency)) + float3(\(literal(drift)) * \(time))"
+                line("velocity = velocity + ParticleMath.Turbulence(\(point), \(salt), \(octaves.clamped(to: 1...4))) * (\(literal(strength)) * \(seconds))")
+            }
+            case .CollidePlane(let normal, let distance, let bounce, let friction) => {
+                line("val height\(number) = dot(position, \(literal(normal))) - \(literal(distance))")
+                line("")
+                line("if (height\(number) < 0f) {")
+                line("    velocity = ParticleMath.Bounce(velocity, \(literal(normal)), \(share(bounce)), \(share(friction)))")
+                line("    position = position - \(literal(normal)) * height\(number)")
+                line("}")
+                line("")
+            }
+            case .CollideSphere(let center, let radius, let bounce, let friction) => {
+                line("val offset\(number) = position - \(literal(center))")
+                line("val distance\(number) = length(offset\(number))")
+                line("")
+                line("if (distance\(number) < \(literal(radius))) {")
+                line("    val normal\(number) = distance\(number) > 0f ? offset\(number) / distance\(number) : float3(0f, 1f, 0f)")
+                line("    velocity = ParticleMath.Bounce(velocity, normal\(number), \(share(bounce)), \(share(friction)))")
+                line("    position = \(literal(center)) + normal\(number) * \(literal(radius))")
+                line("}")
+                line("")
+            }
+        }
+    }
+
+    fn type(_ step: VfxStep) -> VfxAttributeType => graph.source.customs[step.slot].type
+
+    fn range(_ salt: U32, _ from: F32, _ to: F32) -> String => "ParticleMath.Range(identifier, seed, \(salt)u, \(literal(from)), \(literal(to)))"
+
+    fn overLife(_ from: Vector4, _ to: Vector4, _ type: VfxAttributeType) -> String {
+        return "\(literal(from, type)) + \(literal(to - from, type)) * ParticleMath.Fraction(age, lifetime)"
+    }
+
+    fn share(_ value: F32) -> String => literal(value.clamped(to: 0...1))
+
+    fn parts(_ value: Vector4) -> F32[] => [value.x, value.y, value.z, value.w]
+
+    // As many digits as the number needs to be the same one again.
+    fn literal(_ value: F32) -> String => value < 0 ? "(\(value)f)" : "\(value)f"
+
+    fn literal(_ value: Vector3) -> String => literal(Vector4(value, 0), .Vector3)
+
+    fn literal(_ value: Vector4, _ type: VfxAttributeType) -> String {
+        let numbers = parts(value).prefix(type.floats).map { literal($0) }
+        return numbers.count == 1 ? numbers[0] : "\(type.shaderName)(\(numbers.joined(separator: ", ")))"
+    }
+}
+
+struct VfxShaderValue {
+    let name: String
+    let type: VfxAttributeType
+    let column: Int
+}
+
+extension VfxAttributeType {
+    var shaderName: String => match self {
+        case .Float   => "float"
+        case .Vector3 => "float3"
+        case .Vector4 => "float4"
+    }
+
+    var zero: String => self == .Float ? "0f" : "\(shaderName)(0f)"
+
+    // What `ParticleKernel` calls the function that reads one.
+    var reader: String => match self {
+        case .Float   => "Number"
+        case .Vector3 => "Vector"
+        case .Vector4 => "Color"
+    }
+}
