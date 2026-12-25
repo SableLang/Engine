@@ -7,27 +7,8 @@ import Shaders.Core
 import Shaders.Geometry
 import Shaders.Shading
 
-// The frame's lighting, reachable from the ground's own descriptor set.
-//
-// `TerrainLit` and `GrassLit` light with the same sun, the same cascade atlas and the same culled
-// cluster lists the scene's `ForwardPlus` pass reads — and they cannot inherit that pass's code,
-// because `ClusteredShading` declares its bindings in set 0 and the terrain stack is deliberately
-// self-contained in set 2: its host fills one set by hand, with ring-offset node buffers
-// `EffectSetWriter` cannot express, and owes the frame's machinery nothing. So the *arithmetic* lives
-// here as plain struct functions taking every resource as a parameter, and each ground shader
-// declares the bindings in its own set and hands them in.
-//
-// ⚠ **`ClusteredShading.rvn` is the reference, and these are transliterations, not variations.** The
-// cascade selection, the edge blend and the bias arithmetic must answer exactly what the scene pass
-// answers, or the ground's shadows part company with every wall's at the terrain boundary. The
-// shared pieces — `Lighting.ShadowBias`, `Lighting.ShadowPcf3x3`, `Lighting.NormalOffset`,
-// `Lighting.CascadeFade` — are called rather than copied, so what is duplicated is only the
-// selection; `TerrainShaderParityTests` holds the load-bearing lines against drift.
-//
-// ⚠ **Four cascades, fixed.** `ClusteredShading` sizes its array by a permutation because a block's
-// size is per variant; a struct function's parameter cannot be, so the array is
-// `ShadowCascades.MaxCascades` and a frame that fitted fewer fills the tail with degenerate
-// matrices — `clip.w == 0` fails `Containing`'s depth test, so a padded slot can never be selected.
+// Where the frame's lights and the sun's shadows are kept, for all that reads them: which cluster a
+// place is in, and which part of the shadow atlas a cascade has.
 
 /// The froxel grid the frame's lights are sorted into, and how a pixel finds its own.
 ///
@@ -87,20 +68,14 @@ struct FrameClusters {
     }
 }
 
-/// The sun's cascaded shadow term, transliterated from `ClusteredShading`'s cascade functions.
-///
-/// What is *not* here is the virtual shadow map: `ClusteredShading.Shadow` consults a composed
-/// virtual lookup first and falls through to the cascades, and the ground has no composition to hang
-/// one on — so a frame running virtual shadows shadows its terrain from the cascades alone, which is
-/// the same picture every pass drew before phase 7 and is owed rather than wrong.
+/// Where the cascades of the sun's shadow are in their atlas. `SunCascades` reads them.
 struct FrameShadow {
     /// How many cascades the atlas has room for. `ShadowCascades.count` is the host's half.
     const val Cascades = 4
 
     /// Where cascade `index` sits in the atlas: offset in `xy`, size in `zw`.
     ///
-    /// `ClusteredShading.CascadeTile` at a count of four — the fold has always been two columns,
-    /// which is the arithmetic `ShadowCascades.AtlasTile` owns on the host.
+    /// Two columns of them, as `ShadowCascades` has it on the host.
     static func Tile(index: int): float4 {
         return float4(float(index % 2) * 0.5f, float(index / 2) * 0.5f, 0.5f, 0.5f)
     }
@@ -117,113 +92,5 @@ struct FrameShadow {
         val horizontal = uv.x >= low.x && uv.x <= high.x
         val vertical = uv.y >= low.y && uv.y <= high.y
         return depthInside && horizontal && vertical
-    }
-
-    /// The finest cascade whose tile actually contains a point, or −1 when none does.
-    ///
-    /// ⚠ **Containment, not depth** — `ClusteredShading.CascadeContaining`'s hard-won distinction.
-    /// A fragment at the right distance but off to the side is outside its cascade's box, and
-    /// sampling anyway reads a *neighbouring* cascade's texels through the folded matrix.
-    static func Containing(cascades: ShadowCascade[4], offset: float3): int {
-        var found = -1
-
-        for (i in 0 .. 3) {
-            if (found < 0 && Contains(cascades[i], Tile(i), offset)) {
-                found = i
-            }
-        }
-
-        return found
-    }
-
-    /// One cascade's shadow term at a point already known to be inside it.
-    ///
-    /// `ClusteredShading.SampleCascade`: the bias is a distance scaled by the cascade's own depth
-    /// scale, and it is **added** — under reverse-Z a larger depth is nearer the light, so moving
-    /// the receiver toward the light moves it numerically up. `Lighting.ShadowTap` holds the
-    /// `depth >= stored` compare itself.
-    static func Sample(
-        map: Texture2D,
-        s: Sampler,
-        cascades: ShadowCascade[4],
-        index: int,
-        offset: float3,
-        NdotL: float,
-        texel: float2,
-        constantBias: float,
-        slopeBias: float
-    ): float {
-        val clip = cascades[index].viewProjection * float4(offset, 1f)
-        val ndc = Math.ClipToNdc(clip)
-        val uv = Transform.NdcToUv(ndc)
-        val tile = Tile(index)
-
-        // Two texels: one for the filter's step, and one for the four it blends.
-        val slope = slopeBias + 2f * cascades[index].texelWorldSize
-        val bias = Lighting.ShadowBias(NdotL, constantBias, slope) * cascades[index].depthScale
-
-        // A texel and a half inside, so the filter cannot step across the seam into the next tile.
-        val margin = texel * 1.5f
-        val tap = clamp(uv, tile.xy + margin, tile.xy + tile.zw - margin)
-
-        return Lighting.ShadowPcf3x3(map, s, tap, ndc.z + bias, texel)
-    }
-
-    /// How far into a cascade's outer band a point is: zero well inside, one at the very edge.
-    static func Edge(cascades: ShadowCascade[4], index: int, offset: float3): float {
-        val clip = cascades[index].viewProjection * float4(offset, 1f)
-        val ndc = Math.ClipToNdc(clip)
-        val tile = Tile(index)
-        val local = (Transform.NdcToUv(ndc) - tile.xy) / max(tile.zw, float2(Const.Epsilon, Const.Epsilon))
-        val fromCentre = abs(local - float2(0.5f, 0.5f)) * 2f
-
-        return saturate((max(fromCentre.x, fromCentre.y) - 0.8f) / 0.2f)
-    }
-
-    /// The whole term: select, blend across the last tenth, fade out at the shadow distance.
-    ///
-    /// `ClusteredShading.Shadow` minus the virtual map, on the same offsets: the normal offset moves
-    /// the *sample* rather than the comparison, and the edge blend is what stops the cascade seam
-    /// drawing itself as a line across open ground.
-    static func Term(
-        map: Texture2D,
-        s: Sampler,
-        cascades: ShadowCascade[4],
-        positionWS: float3,
-        n: float3,
-        NdotL: float,
-        viewDepth: float,
-        texel: float2,
-        constantBias: float,
-        slopeBias: float,
-        fadeRange: float
-    ): float {
-        val offset = Lighting.NormalOffset(positionWS, n, NdotL, texel.x * 64f)
-        val index = Containing(cascades, offset)
-
-        var shadow = 1f
-
-        if (index >= 0) {
-            shadow = Sample(map, s, cascades, index, offset, NdotL, texel, constantBias, slopeBias)
-
-            val edge = Edge(cascades, index, offset)
-
-            // Only where the next one reaches. It is fitted to a later slice of the view, and need not hold
-            // the start of this one: read there, it answers with the edge of its tile.
-            if (edge > 0f && index + 1 < 4) {
-                if (Contains(cascades[index + 1], Tile(index + 1), offset)) {
-                    val next = Sample(map, s, cascades, index + 1, offset, NdotL, texel, constantBias, slopeBias)
-                    shadow = lerp(shadow, next, edge)
-                }
-            }
-
-            if (edge > 0f && index + 1 >= 4) {
-                shadow = lerp(shadow, 1f, edge)
-            }
-        }
-
-        val fade = Lighting.CascadeFade(viewDepth, cascades[3].split, fadeRange)
-
-        return lerp(1f, shadow, fade)
     }
 }

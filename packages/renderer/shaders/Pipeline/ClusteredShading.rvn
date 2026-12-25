@@ -42,7 +42,7 @@ struct ShadingPoint {
     var positionVS: float3
 }
 
-shader ClusteredShading : Surroundings {
+shader ClusteredShading : SunCascades {
     /// What the surface does with a light, chosen per material.
     ///
     /// The second half of the idea that a material's `surface` slot is the first of: that decides what the
@@ -67,15 +67,6 @@ shader ClusteredShading : Surroundings {
     /// ⚠ The bindings the filler brings into set 0 have to be filled too: a set is written wholly or not at
     /// all, so one written short is every draw refused rather than a shadow that is missing.
     compose val punctualShadow: IPunctualShadowSource = NoPunctualShadows
-
-    /// Where the sun's shadow comes from, on exactly those terms: a virtual shadow map, where there is one.
-    ///
-    /// **`found` in its answer is the point.** A virtual map covers what its levels reach and what has
-    /// actually been *drawn* — which on the frame a page was allocated is not yet that page — so "no
-    /// answer" is a real and frequent outcome, and it is a different thing from "fully lit". `Shadow`
-    /// below falls through to the cascades where this did not answer, and `NoDirectionalShadows` never
-    /// does, so without a virtual map the shadows are the cascades'.
-    compose val directionalShadow: IDirectionalShadowSource = NoDirectionalShadows
 
     /// Whether to add image-based ambient. Off gives a pure punctual-lit look, and folds the IBL
     /// arithmetic out of the variant — though not its bindings, which are declared rather than
@@ -103,7 +94,7 @@ shader ClusteredShading : Surroundings {
     /// contains, or from something downstream that is not a shadow at all — and reasoning about which
     /// has been wrong repeatedly. This answers it in one screenshot: red, green, blue and yellow are
     /// cascades zero to three, and **magenta is a fragment inside none of them**, which is the case
-    /// `Shadow` answers "fully lit" and would draw a hard edge doing it.
+    /// `SunVisibility` answers "fully lit" and would draw a hard edge doing it.
     ///
     /// Scaled by the sun's own radiance and darkened where the shadow term says so, so the tint sits
     /// in the same range the frame already exposes for and the shadows stay legible inside it.
@@ -144,29 +135,6 @@ shader ClusteredShading : Surroundings {
     [PerFrame] var nearPlane: float = 0.1f
 
     [PerFrame] var farPlane: float = 1000f
-
-    /// The directional light's cascades, near first, each mapping into its own quarter of the atlas.
-    ///
-    /// Always `FrameShadow.Cascades` of them. A host that fits fewer repeats its last, which maps
-    /// into a quarter it has already, so a fragment is never found in the repeats; and one that draws
-    /// no shadows leaves them zero, which contains nothing.
-    [PerFrame] var cascades: ShadowCascade[FrameShadow.Cascades]
-
-    /// Over what distance shadows fade out at the last cascade's end.
-    ///
-    /// Without it the shadow term stops at a line across the ground, which reads as a rendering
-    /// error rather than as the end of the shadow distance. `Lighting.CascadeFade` is the ramp.
-    [PerFrame] var shadowFadeRange: float = 10f
-
-    [PerFrame] var shadowMap: Texture2D
-
-    [PerFrame] var shadowSampler: Sampler
-
-    [PerFrame] var shadowTexelSize: float2 = float2(0.0009765625f, 0.0009765625f)
-
-    [PerFrame] var shadowConstantBias: float = 0.008f
-
-    [PerFrame] var shadowSlopeBias: float = 0.01f
 
     /// How much of the split path's specular ambient this pass keeps — 1 normally, 0 where a
     /// reflections plane replaces it. Read by `AmbientSpecular` and by nothing else.
@@ -224,7 +192,7 @@ shader ClusteredShading : Surroundings {
             // light, so that is the side the lookup is for.
             if (Math.MaxComponent(shaded) > 0f) {
                 val facing = dot(n, light.l)
-                visibility = Shadow(p, facing < 0f ? -n : n, abs(facing))
+                visibility = SunVisibility(p.positionWS, p.positionVS, facing < 0f ? -n : n, abs(facing))
             }
         }
 
@@ -318,74 +286,6 @@ shader ClusteredShading : Surroundings {
         return reflectedLight * visibility
     }
 
-    /// The finest cascade whose tile actually contains a point, or −1 when none does.
-    ///
-    /// ⚠ **Containment, not depth**, and that distinction is a defect this file carried for its whole
-    /// life. A cascade is fitted to a *sphere* around a slice of the frustum, so depth alone does not
-    /// decide it: a fragment at the right distance but far off to the side — near the edges of a wide
-    /// screen, which is most of the visible ground — is outside that cascade's box while its depth
-    /// says otherwise. Being outside used to sample anyway, and with the tile folded into the matrix
-    /// that means a *neighbouring cascade's* texels: real depths, from a map fitted to a different
-    /// centre at a different scale, bounded by a hard straight line where the box ends.
-    ///
-    /// −1 rather than a fallback to the last cascade, because the two are different answers. A point
-    /// no cascade covers has no shadow information at all, and saying so lets `ShowCascades` paint it
-    /// and a reader distinguish "outside every cascade" from "cascade three".
-    func CascadeContaining(offset: float3): int {
-        var found = -1
-
-        for (i in 0 .. FrameShadow.Cascades - 1) {
-            if (found < 0 && FrameShadow.Contains(cascades[i], FrameShadow.Tile(i), offset)) {
-                found = i
-            }
-        }
-
-        return found
-    }
-
-    /// One cascade's shadow term at a point already known to be inside it.
-    func SampleCascade(index: int, offset: float3, NdotL: float): float {
-        val clip = cascades[index].viewProjection * float4(offset, 1f)
-        val ndc = Math.ClipToNdc(clip)
-        val uv = Transform.NdcToUv(ndc)
-        val tile = FrameShadow.Tile(index)
-        val low = tile.xy
-        val high = tile.xy + tile.zw
-
-        // ⚠ **Times the cascade's own depth scale, because a bias is a distance.** The two constants
-        // are metres; a cascade's orthographic range is sixty metres for the nearest and several
-        // hundred for the furthest, so without this one number is centimetres in one cascade and
-        // metres in the next — acne where it lands short, and light through a wall where it lands
-        // long.
-        // Two texels: one for the filter's step, and one for the four it blends.
-        val slope = shadowSlopeBias + 2f * cascades[index].texelWorldSize
-        val bias = Lighting.ShadowBias(NdotL, shadowConstantBias, slope) * cascades[index].depthScale
-
-        // A texel and a half inside, so the filter cannot step across the seam into the next
-        // cascade — the same clamp the punctual atlas takes, and for the same reason.
-        val margin = shadowTexelSize * 1.5f
-        val tap = clamp(uv, low + margin, high - margin)
-
-        // Added, not subtracted: under reverse-Z a larger depth is nearer the light, so moving the
-        // receiver toward the light — which is what a shadow bias does — moves it numerically up.
-        return Lighting.ShadowPcf3x3(shadowMap, shadowSampler, tap, ndc.z + bias, shadowTexelSize)
-    }
-
-    /// How far into a cascade's outer band a point is: zero well inside, one at the very edge.
-    ///
-    /// Measured in the tile's own coordinates, so it is the fraction of the way from the middle of
-    /// the cascade to the side of it — which is the thing a fragment is about to leave, rather than a
-    /// distance from the camera that only correlates with it.
-    func CascadeEdge(index: int, offset: float3): float {
-        val clip = cascades[index].viewProjection * float4(offset, 1f)
-        val ndc = Math.ClipToNdc(clip)
-        val tile = FrameShadow.Tile(index)
-        val local = (Transform.NdcToUv(ndc) - tile.xy) / max(tile.zw, float2(Const.Epsilon, Const.Epsilon))
-        val fromCentre = abs(local - float2(0.5f, 0.5f)) * 2f
-
-        return saturate((max(fromCentre.x, fromCentre.y) - 0.8f) / 0.2f)
-    }
-
     /// A flat colour per cascade, for `ShowCascades`. Magenta is "inside none of them".
     func CascadeColour(index: int): float3 {
         if (index == 0) {
@@ -405,77 +305,6 @@ shader ClusteredShading : Surroundings {
         }
 
         return float3(1f, 0f, 1f)
-    }
-
-    /// The shadow term for this pixel, biased both ways — see `Lighting.ShadowBias`.
-    ///
-    /// The cascade is chosen from where the fragment is — the finest whose tile contains it, see
-    /// `CascadeContaining` — rather than handed to the draw, which is what makes one atlas cover a whole frustum: a fragment two metres away and one two
-    /// hundred metres away read different tiles of the same texture, at the resolution each needs.
-    func Shadow(p: ShadingPoint, n: float3, NdotL: float): float {
-        val viewDepth = FrameClusters.DepthOf(p.positionVS)
-
-        // The virtual map first, where a pass composed one. It answers at the resolution this pixel
-        // needs rather than at whichever cascade's the pixel's distance landed in, which is the whole
-        // of phase 7 — and it answers `found = 0` for a point no level reaches or no page has been
-        // drawn for, which is what the cascades below are still here to cover.
-        //
-        // ⚠ **`length(p.positionVS)` and not `viewDepth`, because the marking pass measures the radial
-        // distance.** `VirtualShadowMark.Main` computes its footprint from
-        // `length(world - viewPosition)`; this handed the lookup the view-space *depth*, which is that
-        // distance times the cosine of the angle off the view axis and up to 1.55 times smaller in the
-        // corners of a 16:9 frame at 60° vertical. `Vsm.LevelFor` rounds up through a `log2`, so that
-        // is up to a whole level of disagreement between the pass that asks for a page and the lookup
-        // that reads one — over a wide band of the screen, systematically, and covered up by the
-        // fallback to `level + 1` landing on precisely the level the marking pass had asked for. The
-        // cascade splits below stay on the depth, which is what they are fitted in.
-        val virtual = directionalShadow.Sample(p.positionWS, n, NdotL, length(p.positionVS))
-
-        if (virtual.found > 0f) {
-            return virtual.visibility
-        }
-
-        val offset = Lighting.NormalOffset(p.positionWS, n, NdotL, shadowTexelSize.x * 64f)
-        val index = CascadeContaining(offset)
-
-        var shadow = 1f
-
-        if (index >= 0) {
-            shadow = SampleCascade(index, offset, NdotL)
-
-            // ⚠ **Blended across the last tenth of the cascade, because the seam is the artefact.**
-            // Two cascades give different answers at the same point and always will: their texels
-            // differ eightfold in world size, so the filter is wider in one and the acne threshold
-            // lower in the other, and no bias makes two resolutions agree. Switching between them at
-            // a line therefore draws that line — a hard straight edge across open floor, moving with
-            // the camera because the cascades are fitted to it, and looking for all the world like a
-            // shadow of something that is not there.
-            //
-            // The ramp is in the cascade's own normalised extent rather than in view depth, which is
-            // what makes it follow the box a fragment is actually leaving instead of a distance that
-            // has nothing to do with it.
-            val edge = CascadeEdge(index, offset)
-
-            // Only where the next one reaches: it is fitted to a later slice of the view, and need not hold
-            // the start of this one.
-            if (edge > 0f && index + 1 < FrameShadow.Cascades) {
-                if (FrameShadow.Contains(cascades[index + 1], FrameShadow.Tile(index + 1), offset)) {
-                    shadow = lerp(shadow, SampleCascade(index + 1, offset, NdotL), edge)
-                }
-            }
-
-            // ⚠ And the outermost cascade fades to lit over the same band, because there is nothing
-            // to blend into. Leaving the last box *sideways* is not the same as passing the shadow
-            // distance — `CascadeFade` measures view depth, so it does nothing for a fragment that is
-            // near enough and simply off to the side — and without this the shadow stops at the edge
-            // of the box with a hard line, which is the same artefact one cascade in.
-            if (edge > 0f && index + 1 >= FrameShadow.Cascades) {
-                shadow = lerp(shadow, 1f, edge)
-            }
-        }
-
-        val fade = Lighting.CascadeFade(viewDepth, cascades[FrameShadow.Cascades - 1].split, shadowFadeRange)
-        return lerp(1f, shadow, fade)
     }
 
     /// Image-based ambient: a prefiltered environment for specular, spherical harmonics for diffuse.
