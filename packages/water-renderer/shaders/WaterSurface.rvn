@@ -32,8 +32,14 @@ struct WaterBed {
     /// and how high they are, and the short ones.
     var shares: float2
 
-    /// Which part of the height that water so deep carries they would have: from 1 on they break.
+    /// Which part of the height that water so deep carries they would have: from 1 on they break,
     var full: float
+
+    /// and lean over by so much for each metre they are high.
+    var lean: float
+
+    /// How high they run up a beach at least; 0 but near a shoreline.
+    var run: float
 }
 
 /// What waves are like at a place.
@@ -46,6 +52,9 @@ struct WaterSlope {
 
     /// How high the long ones are.
     var high: float
+
+    /// How steep they are the way they go: below 0 at the front of one.
+    var front: float
 
     /// How much foam broken waves have left.
     var white: float
@@ -77,6 +86,9 @@ shader WaterSurface {
     /// By sample, what the bed does to waves (`WaterShoal`).
     var shoal: Buffer<float4>
 
+    /// By sample, how high waves run up beside a shoreline.
+    var runs: Buffer<float>
+
     /// By sample, how high ripples are.
     var ripples: Buffer<float>
 
@@ -101,6 +113,9 @@ shader WaterSurface {
     /// From the window's corner, where the water of this pixel is while it rests.
     stream var at: float2
 
+    /// Where waves brought it, from the window's corner but for its height.
+    stream var moved: float3
+
     /// 1 for the sea beyond the window.
     stream var far: float
     stream var currentClip: float4
@@ -115,6 +130,9 @@ shader WaterSurface {
     const val Smaller = 7.31f
     const val TurnCos = 0.9205f
     const val TurnSin = 0.3907f
+
+    /// As `WaterShoal.lean`.
+    const val Lean = 0.8f
 
     // ---- What the host knows ---------------------------------------------------------------------
 
@@ -202,6 +220,8 @@ shader WaterSurface {
         bed.longer = 1f
         bed.shares = float2(1f)
         bed.full = 0f
+        bed.lean = 0f
+        bed.run = 0f
         if (numbers[3].x == 0f) {
             return bed
         }
@@ -219,6 +239,12 @@ shader WaterSurface {
         val part = min(float2(max(depth, 0f) * numbers[1].x) / high, float2(100f))
         bed.shares = there.yw * part / sqrt(sqrt(float2(1f) + part * part * part * part))
         bed.full = 1f / max(part.x, 0.01f)
+        bed.lean = Lean * Smooth(0.5f, 1.2f, there.y / max(max(depth, 0f) * numbers[1].x, 0.0001f))
+        if (numbers[1].z > 0f) {
+            bed.run = lerp(lerp(runs[first], runs[first + 1], along.x), lerp(runs[first + samples], runs[first + samples + 1], along.x), along.y)
+            bed.shares = float2(max(bed.shares.x, bed.run), bed.shares.y)
+        }
+
         return bed
     }
 
@@ -268,11 +294,15 @@ shader WaterSurface {
         val less = float3(bed.longer, 1f, bed.longer) * bed.shares.x
         val firstLevel = max(log2(apart / (numbers[FirstSquare].w * bed.longer)) - 1f, 0f)
         val secondLevel = max(log2(apart / numbers[FirstSquare + SquareWords].w) - 1f, 0f)
+        var long = moves0.SampleLevel(waveSampler, first, firstLevel).xyz
+        var short = moves1.SampleLevel(waveSampler, second, secondLevel).xyz
         if (before) {
-            return before0.SampleLevel(waveSampler, first, firstLevel).xyz * less + before1.SampleLevel(waveSampler, second, secondLevel).xyz * bed.shares.y
+            long = before0.SampleLevel(waveSampler, first, firstLevel).xyz
+            short = before1.SampleLevel(waveSampler, second, secondLevel).xyz
         }
 
-        return moves0.SampleLevel(waveSampler, first, firstLevel).xyz * less + moves1.SampleLevel(waveSampler, second, secondLevel).xyz * bed.shares.y
+        val over = numbers[6].xy * (long.y * bed.lean * bed.shares.x)
+        return long * less + short * bed.shares.y + float3(over.x, 0f, over.y)
     }
 
     /// Which level of a square a pixel sees that is so wide in it. The sampler looks along the longer
@@ -299,6 +329,7 @@ shader WaterSurface {
         slope.up = float2(0f)
         slope.sideways = float4(0f)
         slope.high = 0f
+        slope.front = 0f
         slope.lost = 0f
         slope.white = 0f
         if (numbers[3].x == 0f) {
@@ -322,10 +353,13 @@ shader WaterSurface {
         val long = moves0.SampleLevel(waveSampler, first, firstLevel) * bed.shares.x
         val moves = long.w * bed.longer
         val across = moves + moves1.SampleLevel(waveSampler, second, secondLevel).w * bed.shares.y
-        val up = longSlopes.xy + others.xy + falling * dot(longSlopes.xy, way)
+        val steep = longSlopes.xy + falling * dot(longSlopes.xy, way)
+        val up = steep + others.xy
+        val over = way * bed.lean
         val spread = longSlopes.zw * bed.longer
         val along = float2(spread.x * way.x + moves * way.y, moves * way.x + spread.y * way.y)
         slope.high = long.y
+        slope.front = dot(steep, way)
         slope.lost = Lost(0, firstLevel) * bed.shares.x * bed.shares.x + Lost(1, secondLevel) * bed.shares.y * bed.shares.y
 
         // Waves shorter than any the host has are as steep as those, and so are the same once more, but
@@ -340,7 +374,8 @@ shader WaterSurface {
         // And what is a good deal lower than on open sea doesn't break.
         slope.white = max(broken * Smooth(0.5f, 0.95f, bed.shares.x), little * Smooth(0.5f, 0.95f, bed.shares.y) * Smooth(-0.2f, 0.8f, long.y * numbers[3].w))
         slope.up = up + float2(small.x * TurnCos + small.y * TurnSin, small.y * TurnCos - small.x * TurnSin)
-        slope.sideways = float4(others.z + spread.x + along.x * falling.x, others.w + spread.y + along.y * falling.y, across + along.x * falling.y, across + along.y * falling.x)
+        val held = float4(others.z + spread.x + along.x * falling.x, others.w + spread.y + along.y * falling.y, across + along.x * falling.y, across + along.y * falling.x)
+        slope.sideways = held + float4(over.x * steep.x, over.y * steep.y, over.x * steep.y, over.y * steep.x)
         return slope
     }
 
@@ -361,18 +396,20 @@ shader WaterSurface {
         val place = float2(float(grid & 255), float(grid >> 8))
         val flat = patch.xy + place * patch.z
         val away = length(float3(flat.x - eye.x, eye.y, flat.y - eye.z))
-        val moved = saturate((away - morph.x) * morph.y)
+        val morphed = saturate((away - morph.x) * morph.y)
         val odd = float2(float(grid & 1), float((grid >> 8) & 1))
         val side = numbers[0].z * (numbers[0].w - 1f)
-        at = min(flat - odd * (moved * patch.z), float2(side))
+        at = min(flat - odd * (morphed * patch.z), float2(side))
         far = 0f
 
         val rest = Rest(at)
         val bed = Bed(at, rest.x - rest.y)
         val share = Ending(at)
         val still = float3(numbers[0].x + at.x, rest.x + Lift(at).x, numbers[0].y + at.y)
-        val apart = patch.z * (1f + moved)
-        currentClip = viewProjection * float4(still + Offset(at, bed, apart, false) * share, 1f)
+        val apart = patch.z * (1f + morphed)
+        val world = still + Offset(at, bed, apart, false) * share
+        moved = world - float3(numbers[0].x, 0f, numbers[0].y)
+        currentClip = viewProjection * float4(world, 1f)
         previousClip = currentClip
         if (WritesMotion) {
             previousClip = previousViewProjection * float4(still + Offset(at, bed, apart, true) * share, 1f)
@@ -385,7 +422,10 @@ shader WaterSurface {
     func Beyond(grid: int, patch: float4): float4 {
         val place = float2(float(grid & 255), float(grid >> 8)) / 16f
         val half = numbers[0].z * (numbers[0].w - 1f) * 0.5f
-        val out = half + patch.y * pow(place.y, 4f)
+        // It begins a little within the window and under it: they have other vertices along its
+        // edge, and there would be pixels between them that neither has.
+        val under = place.y == 0f ? 1f : 0f
+        val out = half + patch.y * pow(place.y, 4f) - under * 0.25f
         val along = (place.x * 2f - 1f) * out
 
         // Turned by a quarter for each side.
@@ -404,7 +444,8 @@ shader WaterSurface {
 
         at = ring + float2(half)
         far = 1f
-        val position = float4(numbers[0].x + at.x, patch.z, numbers[0].y + at.y, 1f)
+        moved = float3(at.x, patch.z, at.y)
+        val position = float4(numbers[0].x + at.x, patch.z - under * 0.02f, numbers[0].y + at.y, 1f)
         currentClip = viewProjection * position
         previousClip = previousViewProjection * position
         return currentClip
@@ -438,15 +479,13 @@ shader WaterSurface {
         var rest = float4(0f, -1000f, 0f, 0f)
         var lift = float3(0f)
         if (!isFar) {
-            if (Wetness(at) <= 0f) {
-                discard
-            }
-
             rest = Rest(at)
             lift = Lift(at)
         }
 
         val depth = max(rest.x - rest.y, 0f)
+        // And with the waves that are on it.
+        var sheet = max(moved.y - rest.y, 0f)
         // The normal goes on beyond the window though the height does not: far away it is all that is seen.
         var bed = Bed(at, depth)
         if (isFar) {
@@ -454,6 +493,17 @@ shader WaterSurface {
             bed.longer = 1f
             bed.shares = float2(1f)
             bed.full = 0f
+            bed.lean = 0f
+            bed.run = 0f
+        } else {
+            // A beach is wet as far as waves run up on it.
+            if (bed.run > 0f) {
+                sheet = moved.y - Rest(moved.xz).y
+            }
+
+            if (bed.run > 0f ? sheet <= 0f : Wetness(at) <= 0f) {
+                discard
+            }
         }
 
         val waves = Slope(at, bed, dx, dy)
@@ -481,12 +531,14 @@ shader WaterSurface {
         if (!isFar) {
             froth = max(froth, Drifting(at))
             if (numbers[3].y > 0f) {
-                froth = max(froth, 1f - Smooth(0f, numbers[3].y, depth))
+                froth = max(froth, 1f - Smooth(0f, numbers[3].y, sheet))
             }
 
             // Where water carries no higher waves, crests spill over.
             if (numbers[3].z > 0f && bed.full > 0.5f) {
-                froth = max(froth, Smooth(0.12f, 0.3f, waves.high / max(depth, 0.05f)) * Smooth(0.5f, 1.2f, bed.full))
+                // The front of one is white all over, and what runs back has less and less.
+                val broken = Smooth(0.12f, 0.3f, waves.high / max(depth, 0.05f)) * Smooth(0.5f, 1.2f, bed.full)
+                froth = max(froth, broken * lerp(0.45f, 1f, 1f - Smooth(-0.06f, 0.02f, waves.front)))
             }
         }
 
@@ -503,8 +555,8 @@ shader WaterSurface {
         if (WritesMotion) {
             val here = currentClip.xy / max(currentClip.w, Const.Epsilon)
             val there = previousClip.xy / max(previousClip.w, Const.Epsilon)
-            val moved = (there - here) * float2(0.5f, -0.5f)
-            targets.motion = float4(moved.x, moved.y, 0f, 1f)
+            val motion = (there - here) * float2(0.5f, -0.5f)
+            targets.motion = float4(motion.x, motion.y, 0f, 1f)
         }
 
         return targets
