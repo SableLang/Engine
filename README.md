@@ -57,8 +57,8 @@ which draws it with its shadows and motion, each view of a terrain in one draw;
 for the same seed on every system, and `foliage-renderer`, which draws both in the wind,
 those that the GPU finds are seen, and as pictures where they are far;
 `water`, oceans, lakes and rivers with a sea by the wind, and one answer for how high
-they are, `water-physics`, which has bodies float on them and boats leave wakes, and `water-renderer`,
-which draws them from above and from below; and
+they are, `water-physics`, which has bodies float on them and boats leave wakes, `water-vfx`, the spray of what breaks,
+cuts and falls into them, and `water-renderer`, which draws them from above and from below; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).
@@ -144,6 +144,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `audio-physics` | sound blocked by bodies | `ecs`, `engine`, `audio`, `physics` | [#34](https://github.com/SableLang/Engine/issues/34) |
 | `terrain-physics` | terrain to stand on | `ecs`, `engine`, `terrain`, `physics` | [#37](https://github.com/SableLang/Engine/issues/37) |
 | `water-physics` | what floats | `ecs`, `engine`, `water`, `physics` | [#39](https://github.com/SableLang/Engine/issues/39) |
+| `water-vfx` | spray | `ecs`, `engine`, `water`, `vfx` | [#103](https://github.com/SableLang/Engine/issues/103) |
 | `ai-nodes` | perception, and nodes that move, animate and sound | `ecs`, `engine`, `ai`, `animation`, `audio`, `navigation`, `physics` | [#43](https://github.com/SableLang/Engine/issues/43) |
 | `app` | from `main` to a running game | `ecs`, `engine`, `content`, `assets`, `input`, `renderer`, `world-renderer`; Platform | [#44](https://github.com/SableLang/Engine/issues/44) |
 

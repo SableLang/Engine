@@ -1,0 +1,177 @@
+module WaterEffects
+
+import Sable.Math
+import Sable.Math.Geometry
+import Vfx
+import Water
+
+/// Where drops fly from water, and how many. It is asked for each frame, and what it
+/// found is in `bursts` until it is cleared.
+///
+/// With the same water, seed and frames it is the same.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+/// import Vfx
+/// import Water
+///
+/// let spray = WaterSpray(seed: 1)
+/// spray.splash(WaterDisturbance(.Splash, at: .zero, height: 0, radius: 1, speed: -6))
+/// let system = VfxSystem(try! WaterSpray.drops.compiled())
+/// assert(spray.emit(into: system) > 50 && system.particles.count > 50)
+/// ```
+public final class WaterSpray {
+    /// What tells it from others on the same water.
+    public let seed: U32
+
+    /// What there is to be made.
+    public private(set) var bursts: SprayBurst[] = []
+
+    var drawn: U32 = 0
+
+    // From how fast on something throws drops, in m/s: what falls in, and what goes
+    // through.
+    static const falling: F32 = 1
+    static const cutting: F32 = 2.5
+
+    // How many: for each square metre and m/s that something fell in with, for each
+    // metre and squared m/s that a hull is wide and fast in a second, and for each
+    // square metre of a wave that breaks in a second.
+    static const splashed: F32 = 150
+    static const cut: F32 = 60
+    static const broken: F32 = 20
+
+    // At how many places around what fell in, and at most how many drops from one thing.
+    static const sides: Int = 24
+    static const most: F32 = 1500
+
+    /// None yet.
+    public init(seed: U32) {
+        self.seed = seed
+    }
+
+    /// Drops: small, white, and gone in a second or two.
+    public static let drops: VfxEffect = { () in
+        var renderer = VfxRenderer.streak(0.02)
+        renderer.order = .Depth
+        let (white, gone) = (Vector4(0.85, 0.9, 0.95, 0.7), Vector4(0.85, 0.9, 0.95, 0))
+        return VfxEffect(
+            capacity: 16384, initializers: [.PositionInSphere(center: .zero, radius: 0.25), .VelocityAnyWay(from: 0, to: 1.6), .Lifetime(from: 0.5, to: 1.6), .Size(from: 0.008, to: 0.035)],
+            updaters: [.Gravity(Vector3(0, -9.81, 0)), .Drag(0.5), .Integrate, .ColorOverLife(from: white, to: gone)], renderer: renderer)
+    }()
+
+    /// What is too fine to be seen as drops: it hangs in the air for a while and grows as
+    /// it thins. `WaterSprayer.mist` is as much of it as goes with the drops.
+    public static let mist: VfxEffect = { () in
+        let (white, gone) = (Vector4(0.8, 0.86, 0.92, 0.05), Vector4(0.8, 0.86, 0.92, 0))
+        return VfxEffect(
+            capacity: 6144, initializers: [.PositionInSphere(center: .zero, radius: 0.45), .VelocityAnyWay(from: 0, to: 1.2), .Lifetime(from: 0.7, to: 2.2)],
+            updaters: [.Gravity(Vector3(0, -3, 0)), .Drag(1.5), .Integrate, .SizeOverLife(from: 0.25, to: 1.3), .ColorOverLife(from: white, to: gone)], renderer: .sorted)
+    }()
+
+    /// Forgets what it found.
+    public fn clear() {
+        bursts.removeAll(keepingCapacity: true)
+    }
+
+    // The next value from 0 to just under 1.
+    fn draw() -> F32 {
+        drawn = drawn &+ 1
+        return VfxRandom.value(drawn, seed: seed, salt: 0)
+    }
+
+    // As many as that in the mean.
+    fn add(_ expected: F32, _ place: Vector3, _ velocity: Vector3) {
+        let count = (expected.minimum(WaterSpray.most) + draw()) as Int
+        if count > 0 {
+            bursts.append(SprayBurst(count, at: place, velocity: velocity))
+        }
+    }
+
+    /// What something throws that fell in: a crown about it, the higher the faster it
+    /// was. Of what only went through the water there is none.
+    public fn splash(_ one: WaterDisturbance, _ share: F32 = 1) {
+        let speed = one.speed.abs()
+        if one.kind != .Splash || speed <= WaterSpray.falling {
+            return
+        }
+
+        let expected = (WaterSpray.splashed * one.radius * one.radius * (speed - WaterSpray.falling)).minimum(WaterSpray.most) * share / WaterSpray.sides as F32
+        let first = draw()
+        for side in 0..<WaterSpray.sides {
+            let angle = (side as F32 + first) / WaterSpray.sides as F32 * 2 * F32.pi
+            let way = Vector3(.cos(angle), 0, .sin(angle))
+            add(expected, Vector3(one.place.x, one.height, one.place.y) + way * (one.radius * 0.8), way * (speed * (0.1 + 0.25 * draw())) + .up * (speed * (0.25 + 0.6 * draw())))
+        }
+    }
+
+    /// What hulls throw to both sides that go through the water, in so many seconds: the
+    /// first of what lies in one line, as the others are in its wake.
+    public fn cut(_ loads: WaterLoad[], _ seconds: F32, _ share: F32 = 1) {
+        for one in loads {
+            let speed = one.velocity.length
+            if speed <= WaterSpray.cutting || loads.contains(where: { WaterSpray.isBehind(one, $0) }) {
+                continue
+            }
+
+            let way = Vector3(one.velocity.x, 0, one.velocity.y) / speed
+            let aside = Vector3(-way.z, 0, way.x)
+            let over = speed - WaterSpray.cutting
+            let expected = WaterSpray.cut * one.radius * over * over * seconds * share * 0.5
+            let bow = Vector3(one.place.x, one.height, one.place.y) + way * (one.radius * 0.8)
+            for side in [-1, 1] as F32[] {
+                add(expected, bow + aside * (side * one.radius * 0.5), way * (speed * 0.35) + aside * (side * speed * 0.3) + .up * (speed * (0.15 + 0.2 * draw())))
+            }
+        }
+    }
+
+    // Whether another goes the same way close before it.
+    static fn isBehind(_ one: WaterLoad, _ other: WaterLoad) -> Bool {
+        let (way, to) = (one.velocity.normalized(), other.place - one.place)
+        let ahead = to.dot(way)
+        return ahead > one.radius * 0.5 && ahead < one.radius * 8 && (to - way * ahead).lengthSquared < one.radius * one.radius && other.velocity.dot(way) > 0
+    }
+
+    /// What waves throw that break within `reach` metres of a place, in so many seconds.
+    /// That is looked for at `looks` places, more of them near: the farther one is, the
+    /// more water it stands for.
+    public fn crests(_ surface: WaterSurface, about centre: Vector2, _ seconds: F32, reach: F32 = 60, looks: Int = 256, _ share: F32 = 1) {
+        if surface.waves.sea.isStill || looks <= 0 || !(share > 0) || !(seconds > 0) {
+            return
+        }
+
+        let spectrum = surface.waves.sea.spectrum
+        let wind = Vector3(.cos(spectrum.direction), 0, .sin(spectrum.direction)) * spectrum.wind
+        for index in 0..<looks {
+            let away = (index as F32 + draw()) / looks as F32 * reach
+            let angle = draw() * 2 * F32.pi
+            let place = centre + Vector2(.cos(angle), .sin(angle)) * away
+            let breaking = surface.breaking(at: place)
+            if !(breaking > 0) {
+                continue
+            }
+
+            // Of the ring that it stands for.
+            let area = 2 * F32.pi * away * reach / looks as F32
+            guard let height = surface.height(at: place) else {
+                continue
+            }
+
+            // The wind tears them off, and water that falls over throws them up again.
+            let fall = (height - surface.rest(at: place).surface).maximum(0)
+            let up = 0.4 + (fall * 19.62).squareRoot() * (0.2 + 0.4 * draw())
+            add(WaterSpray.broken * breaking * area * seconds * share, Vector3(place.x, height, place.y), wind * (0.2 + 0.2 * draw()) + .up * up)
+        }
+    }
+
+    /// Has a system make them, and says for how many there was room.
+    @discardable
+    public fn emit(into system: VfxSystem) -> Int {
+        var made = 0
+        for burst in bursts {
+            made += system.emit(burst.count, at: burst.place, velocity: burst.velocity)
+        }
+
+        return made
+    }
+}
