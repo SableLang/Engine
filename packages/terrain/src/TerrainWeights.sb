@@ -1,0 +1,242 @@
+module Terrain
+
+import Sable.Math
+
+/// How much of each kind of ground there is at each sample of a terrain, 0 to
+/// 255. Those that share are 255 together, always and to the unit.
+///
+/// ```sable
+/// var weights = TerrainWeights(TerrainDescription())
+/// let grass = weights.add(TerrainLayer("grass"))
+/// let rock = weights.add(TerrainLayer("rock"))
+/// weights.paint(rock, 10, 10, by: 100)
+/// assert(weights[grass, 10, 10] == 155 && weights.sum(10, 10) == 255)
+/// ```
+public struct TerrainWeights: Sendable {
+    /// What those that share come to.
+    public static const total = 255
+
+    /// How many kinds of ground there can be.
+    public static const most = 32
+
+    public let description: TerrainDescription
+
+    /// What each is.
+    public private(set) var layers: TerrainLayer[] = []
+
+    /// Which of them share.
+    public private(set) var sharing: TerrainSharing[] = []
+
+    // By layer, then by sample.
+    package private(set) var channels: U8[][] = []
+
+    public init(_ description: TerrainDescription) {
+        self.description = description
+    }
+
+    public var count: Int => layers.count
+
+    /// Adds a kind of ground, and says which it is. The first that shares is
+    /// everywhere, others nowhere yet.
+    @discardable
+    public mutating fn add(_ layer: TerrainLayer, _ sharing: TerrainSharing = .Shared) -> Int {
+        let isAll = sharing == .Shared && !self.sharing.contains(.Shared)
+        return add(layer, sharing, U8[](repeating: isAll ? 255 : 0, count: description.sampleCount))
+    }
+
+    // As it was stored.
+    package mutating fn add(_ layer: TerrainLayer, _ sharing: TerrainSharing, _ channel: U8[]) -> Int {
+        precondition(count < TerrainWeights.most, "a terrain has \(TerrainWeights.most) kinds of ground at most")
+        layers.append(layer)
+        self.sharing.append(sharing)
+        channels.append(channel)
+        return layers.count - 1
+    }
+
+    /// Takes one away. The rest have what it had.
+    public mutating fn remove(_ layer: Int) {
+        layers.remove(at: layer)
+        channels.remove(at: layer)
+        if sharing.remove(at: layer) == .Shared {
+            balance()
+        }
+    }
+
+    /// Has a layer be another kind of ground, painted where it was.
+    public mutating fn set(_ description: TerrainLayer, _ layer: Int) {
+        layers[layer] = description
+    }
+
+    /// How much there is of one at a sample; nothing outside.
+    public subscript(layer: Int, x: Int, z: Int) -> Int {
+        get => description.bounds.contains(x, z) ? Int(channels[layer][z * description.samplesX + x]) : 0
+    }
+
+    /// All weights of one, row by row.
+    public fn channel(_ layer: Int) -> U8[:] => channels[layer][0...]
+
+    /// Puts so much more of one at a sample, or less, and the rest of those that
+    /// share make room in proportion.
+    public mutating fn paint(_ layer: Int, _ x: Int, _ z: Int, by amount: Int) {
+        if description.bounds.contains(x, z) {
+            paint(layer, at: z * description.samplesX + x, by: amount)
+        }
+    }
+
+    /// Has one be so much at a sample.
+    public mutating fn set(_ weight: Int, _ layer: Int, _ x: Int, _ z: Int) {
+        paint(layer, x, z, by: weight - self[layer, x, z])
+    }
+
+    mutating fn paint(_ layer: Int, at index: Int, by amount: Int) {
+        let before = Int(channels[layer][index])
+        let after = (before + amount).clamped(to: 0...TerrainWeights.total)
+        if after == before {
+            return
+        }
+
+        channels[layer][index] = after as U8
+        if sharing[layer] == .Shared {
+            share(TerrainWeights.total - after, at: index, but: layer)
+        }
+    }
+
+    /// What those that share come to at a sample.
+    public fn sum(_ x: Int, _ z: Int) -> Int => (0..<count).reduce(0) { $0 + (sharing[$1] == .Shared ? self[$1, x, z] : 0) }
+
+    /// The first sample where those that share aren't a whole; none if there is
+    /// none, as there should be.
+    public fn firstUnbalanced() -> (x: Int, z: Int)? {
+        if !sharing.contains(.Shared) {
+            return none
+        }
+
+        for index in 0..<description.sampleCount where sum(at: index) != TerrainWeights.total {
+            return (index % description.samplesX, index / description.samplesX)
+        }
+
+        return none
+    }
+
+    fn sum(at index: Int) -> Int {
+        var sum = 0
+        for layer in 0..<count where sharing[layer] == .Shared {
+            sum += Int(channels[layer][index])
+        }
+
+        return sum
+    }
+
+    /// How much of the terrain one covers, of 0...1.
+    public fn coverage(of layer: Int) -> F32 {
+        var total = 0
+        for weight in channels[layer] {
+            total += Int(weight)
+        }
+
+        return (total as F64 / (description.sampleCount * TerrainWeights.total) as F64) as F32
+    }
+
+    /// The layer there is most of at a quad's four corners: what is walked on
+    /// there. None without layers and outside.
+    public fn ground(quad x: Int, _ z: Int) -> Int? {
+        if !description.bounds.contains(x, z) {
+            return none
+        }
+
+        var (best, most) = (none as Int?, -1)
+        for layer in 0..<count {
+            let weight = self[layer, x, z] + self[layer, x + 1, z] + self[layer, x, z + 1] + self[layer, x + 1, z + 1]
+            if weight > most {
+                (best, most) = (layer, weight)
+            }
+        }
+
+        return best
+    }
+
+    // The weights of some samples, all in the terrain, layer by layer.
+    package fn block(_ rect: TerrainRect) -> U8[] {
+        var result: U8[] = []
+        result.reserveCapacity(rect.count * count)
+        for channel in channels {
+            for z in rect.z..<rect.endZ {
+                let first = z * description.samplesX + rect.x
+                result.append(contentsOf: channel[first..<(first + rect.width)])
+            }
+        }
+
+        return result
+    }
+
+    package mutating fn setBlock(_ weights: U8[], _ rect: TerrainRect) {
+        var at = 0
+        for layer in 0..<count {
+            for z in rect.z..<rect.endZ {
+                let first = z * description.samplesX + rect.x
+                for index in 0..<rect.width {
+                    channels[layer][first + index] = weights[at + index]
+                }
+
+                at += rect.width
+            }
+        }
+    }
+
+    // Has those that share be a whole again wherever they aren't.
+    package mutating fn balance() {
+        if !sharing.contains(.Shared) {
+            return
+        }
+
+        for index in 0..<description.sampleCount where sum(at: index) != TerrainWeights.total {
+            share(TerrainWeights.total, at: index, but: none)
+        }
+    }
+
+    // Divides a sum among those that share, but one, as they are now, without
+    // losing a unit to rounding: those that lost most get what is left.
+    mutating fn share(_ whole: Int, at index: Int, but one: Int?) {
+        var others = 0
+        for layer in 0..<count where layer != one && sharing[layer] == .Shared {
+            others += Int(channels[layer][index])
+        }
+
+        var left = whole
+        if others == 0 {
+            // Nobody to go by: the first has it. One alone can't give any away.
+            if let heir = (0..<count).first(where: { $0 != one && sharing[$0] == .Shared }) {
+                channels[heir][index] = whole as U8
+            } else if let one {
+                channels[one][index] = TerrainWeights.total as U8
+            }
+
+            return
+        }
+
+        // What a layer lost is kept, one after the other, by its weight before.
+        var lost: Int[..32] = []
+        for layer in 0..<count {
+            if layer == one || sharing[layer] == .Alone {
+                lost.append(0)
+                continue
+            }
+
+            let wanted = Int(channels[layer][index]) * whole
+            channels[layer][index] = (wanted / others) as U8
+            lost.append(wanted % others)
+            left -= wanted / others
+        }
+
+        while left > 0 {
+            var most = 0
+            for layer in 0..<count where lost[layer] > lost[most] {
+                most = layer
+            }
+
+            channels[most][index] += 1
+            lost[most] = 0
+            left -= 1
+        }
+    }
+}

@@ -1,0 +1,142 @@
+module Terrain
+
+import Sable.Math
+import Sable.Math.Geometry
+
+extension TerrainMap {
+    /// The first ground that a ray meets from above, from the terrain's corner. One
+    /// that begins in the ground meets it there. It goes through holes, unless it
+    /// is for a brush, which has to get at them: `throughHoles`.
+    ///
+    /// It goes from quad to quad, and past tiles that it is above, so that a long
+    /// one costs what it crosses near the ground.
+    public fn cast(_ ray: Ray, within limit: F32 = .infinity, throughHoles: Bool = true) -> TerrainHit? {
+        let length = ray.direction.length
+        if !(length > 0) || !(limit > 0) || !length.isFinite || !ray.origin.isFinite {
+            return none
+        }
+
+        let step = ray.direction / length
+        guard let (near, far) = reach(ray.origin, step, limit) else {
+            return none
+        }
+
+        let scale = description.metresPerQuad
+        // In quads, so that the numbers of a cell are small.
+        let (fromX, fromZ) = (ray.origin.x / scale, ray.origin.z / scale)
+        let (alongX, alongZ) = (step.x / scale, step.z / scale)
+        let planar = (step.x * step.x + step.z * step.z).squareRoot()
+        let least = scale * 0.0001
+        let quads = description.tileQuads
+        var at = near
+        var wasAbove = false
+        var isFirst = true
+        while at <= far {
+            // A little further on, where it is in the next cell for certain.
+            let ahead = at + least * 0.5
+            let cellX = ((fromX + alongX * ahead) as Int).clamped(to: 0...(description.samplesX - 2))
+            let cellZ = ((fromZ + alongZ * ahead) as Int).clamped(to: 0...(description.samplesZ - 2))
+            if staleCount == 0 && !isFirst && wasAbove {
+                let (tileX, tileZ) = (cellX / quads, cellZ / quads)
+                let past = leaving(tileX * quads, tileZ * quads, quads, fromX, fromZ, alongX, alongZ).minimum(far)
+                let lowest = (ray.origin.y + step.y * at).minimum(ray.origin.y + step.y * past)
+                if lowest > heightRange(ofTile: tileX, tileZ).high {
+                    if past >= far {
+                        return none
+                    }
+
+                    at = past.maximum(at + least)
+                    continue
+                }
+            }
+
+            let end = leaving(cellX, cellZ, 1, fromX, fromZ, alongX, alongZ).minimum(far).maximum(at)
+            let (a, b) = (metres(cellX, cellZ), metres(cellX + 1, cellZ))
+            let (c, d) = (metres(cellX, cellZ + 1), metres(cellX + 1, cellZ + 1))
+            let (u, v) = (fromX + alongX * at - cellX as F32, fromZ + alongZ * at - cellZ as F32)
+            let y = ray.origin.y + step.y * at
+            // How high it is over the ground, so far into the cell: both go up by
+            // the square of the way at most.
+            let twist = a - b - c + d
+            let start = y - (a + (b - a) * u + (c - a) * v + twist * u * v)
+            let slope = step.y - ((b - a) * alongX + (c - a) * alongZ + twist * (u * alongZ + v * alongX))
+            let bend = -twist * alongX * alongZ
+            let isGround = !throughHoles || holes.isEmpty || !holes.isMissing(quad: cellX, cellZ)
+            if isGround {
+                if start <= 0 && (isFirst || wasAbove) {
+                    return hit(ray.origin, step, at)
+                }
+
+                if start > 0, let into = TerrainMap.firstRoot(bend, slope, start), into <= end - at {
+                    return hit(ray.origin, step, at + into)
+                }
+            }
+
+            let over = end - at
+            wasAbove = start + (slope + bend * over) * over > 0
+            isFirst = false
+            if end >= far || !(planar > 0) {
+                return none
+            }
+
+            at = end.maximum(at + least)
+        }
+
+        return none
+    }
+
+    @inline(always)
+    fn metres(_ x: Int, _ z: Int) -> F32 => staleCount == 0 ? heights.metres(x, z) : description.height(of: stored(x, z))
+
+    fn hit(_ origin: Vector3, _ step: Vector3, _ distance: F32) -> TerrainHit {
+        let place = origin + step * distance
+        return TerrainHit(position: Vector3(place.x, height(at: place.x, place.z), place.z), normal: normal(at: place.x, place.z), distance: distance)
+    }
+
+    // Between which distances it is within the terrain's box.
+    fn reach(_ origin: Vector3, _ step: Vector3, _ limit: F32) -> (F32, F32)? {
+        var (near, far) = (0 as F32, limit)
+        for (from, along, low, high) in [(origin.x, step.x, 0 as F32, description.width), (origin.y, step.y, description.minHeight, description.maxHeight), (origin.z, step.z, 0 as F32, description.depth)] {
+            if along.abs() < 1e-9 {
+                if from < low || from > high {
+                    return none
+                }
+
+                continue
+            }
+
+            let (first, second) = ((low - from) / along, (high - from) / along)
+            near = near.maximum(first.minimum(second))
+            far = far.minimum(first.maximum(second))
+        }
+
+        return near <= far ? (near, far) : none
+    }
+
+    // How far along it leaves a square of quads.
+    @inline(always)
+    fn leaving(_ x: Int, _ z: Int, _ quads: Int, _ fromX: F32, _ fromZ: F32, _ alongX: F32, _ alongZ: F32) -> F32 {
+        let edgeX = (alongX > 0 ? x + quads : x) as F32
+        let edgeZ = (alongZ > 0 ? z + quads : z) as F32
+        let outX = alongX == 0 ? .infinity : (edgeX - fromX) / alongX
+        let outZ = alongZ == 0 ? .infinity : (edgeZ - fromZ) / alongZ
+        return outX.minimum(outZ)
+    }
+
+    // The least x above 0 with a·x² + b·x + c = 0, where c is above 0.
+    static fn firstRoot(_ a: F32, _ b: F32, _ c: F32) -> F32? {
+        if a.abs() < 1e-12 {
+            return b < 0 ? -c / b : none
+        }
+
+        let under = b * b - 4 * a * c
+        if under < 0 {
+            return none
+        }
+
+        let half = (b + (b < 0 ? -under.squareRoot() : under.squareRoot())) * -0.5
+        let (first, second) = (half / a, half == 0 ? .infinity : c / half)
+        let (low, high) = (first.minimum(second), first.maximum(second))
+        return low > 0 ? low : high > 0 ? high : none
+    }
+}

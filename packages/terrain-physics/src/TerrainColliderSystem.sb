@@ -1,0 +1,187 @@
+module TerrainPhysics
+
+import Ecs
+import Engine
+import Physics
+import Physics.Shapes
+import Physics.Systems
+import Sable.Math.Geometry
+import Terrain
+import Terrain.Systems
+
+@query
+struct Standing {
+    let entity: Entity
+    let instance: TerrainInstance
+    let world: WorldTransform
+}
+
+/// Has the terrains of a world be solid in a `PhysicsWorld`. A tile that was
+/// edited is made anew in the next step, and what slept on it wakes.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Physics
+/// import Sable.Math.Geometry
+/// import Terrain
+/// import Terrain.Systems
+///
+/// let physics = PhysicsWorld()
+/// let map = TerrainMap(TerrainDescription(tilesX: 1, tilesZ: 1), height: 5)
+/// var world = World()
+/// let ground = world.create(TerrainInstance(map), WorldTransform(.identity))
+/// let system = TerrainColliderSystem(physics)
+/// system.apply(in: &world)
+/// let hit = physics.raycast(from: Vector3(9, 50, 9), towards: Vector3(0, -1, 0), distance: 100)!
+/// assert((hit.position.y - 5).abs() < 0.01 && system.entity(of: hit.body) == ground)
+/// ```
+@system(.FixedUpdate, before: [PhysicsSystem.self])
+public final class TerrainColliderSystem {
+    public let world: PhysicsWorld
+
+    /// What tiles that are made from here on are: the layer they are in, and how
+    /// little slides on them.
+    public var layer: PhysicsLayer = .first
+    public var friction: F32 = 0.8
+
+    /// How many terrains are solid, and tiles of them.
+    public var terrainCount: Int => terrains.count
+    public private(set) var tileCount: Int = 0
+
+    /// How many tiles were made anew as they were edited.
+    public private(set) var rebuildCount: Int = 0
+
+    var terrains: TerrainTiles[] = []
+    var frame: U32 = 0
+
+    public init(_ world: PhysicsWorld) {
+        self.world = world
+    }
+
+    deinit {
+        for terrain in terrains {
+            release(terrain)
+        }
+    }
+
+    /// Which terrain a body is of; `Entity.null` for one that is of none.
+    public fn entity(of body: BodyHandle) -> Entity {
+        if !body.isNothing {
+            for terrain in terrains where terrain.bodies.contains(body) {
+                return terrain.entity
+            }
+        }
+
+        return .null
+    }
+
+    /// Does what it does before a step, for what has a world and no frame loop.
+    public fn apply(in world: inout World) {
+        step(world.query(Standing.self))
+        _ = world.advanceVersion()
+    }
+
+    fn update(_ standing: Query<Standing>) {
+        step(standing)
+    }
+
+    fn step(_ standing: Query<Standing>) {
+        frame = frame &+ 1
+        standing.forEach { entity, instance, place in
+            let map = instance.map
+            // An entity can be given another terrain.
+            var index = terrains.firstIndex { $0.entity == entity && $0.map === map }
+            if index == none {
+                terrains.append(TerrainTiles(entity, map, place.position))
+                index = terrains.count - 1
+            }
+
+            terrains[index!].seen = frame
+            follow(&terrains[index!], place.position)
+        }
+
+        for index in stride(from: terrains.count - 1, through: 0, by: -1) where terrains[index].seen != frame {
+            release(terrains[index])
+            terrains.swapRemove(at: index)
+        }
+    }
+
+    fn follow(_ terrain: inout TerrainTiles, _ origin: Vector3) {
+        terrain.map.resolve()
+        if terrain.origin != origin {
+            terrain.origin = origin
+            for (tile, body) in terrain.bodies.enumerated() where !body.isNothing {
+                wake(on: body)
+                world.place(body, at: terrain.corner(tile), rotation: .identity)
+                wake(on: body)
+            }
+        }
+
+        let tilesX = terrain.map.description.tilesX
+        for tile in 0..<terrain.bodies.count {
+            let revision = terrain.map.revision(ofTile: tile % tilesX, tile / tilesX)
+            if terrain.revisions[tile] != revision {
+                rebuildCount += terrain.revisions[tile] == 0 ? 0 : 1
+                terrain.revisions[tile] = revision
+                build(&terrain, tile)
+            }
+        }
+    }
+
+    fn build(_ terrain: inout TerrainTiles, _ tile: Int) {
+        let map = terrain.map
+        let shape = map.description
+        let heights = map.collisionHeights(ofTile: tile % shape.tilesX, tile / shape.tilesX, hole: HeightField.hole)
+        let field = HeightField(side: shape.tileSamples, heights: heights, scale: Vector3(shape.metresPerQuad, 1, shape.metresPerQuad))
+        let (old, body) = (terrain.shapes[tile], terrain.bodies[tile])
+        // All there is to refuse is a tile that is all hole.
+        let new = (try? world.shapes.heightField(field)) ?? .nothing
+        terrain.shapes[tile] = new
+        if new == .nothing {
+            if !body.isNothing {
+                drop(&terrain, tile)
+            }
+        } else if body.isNothing {
+            var description = BodyDescription(new, at: terrain.corner(tile), motion: .Static)
+            description.layer = layer
+            description.friction = friction
+            terrain.bodies[tile] = world.createBody(description)
+            tileCount += terrain.bodies[tile].isNothing ? 0 : 1
+        } else {
+            wake(on: body)
+            world.setShape(new, of: body)
+            wake(on: body)
+        }
+
+        if old != .nothing {
+            world.shapes.remove(old)
+        }
+    }
+
+    fn drop(_ terrain: inout TerrainTiles, _ tile: Int) {
+        wake(on: terrain.bodies[tile])
+        world.destroyBody(terrain.bodies[tile])
+        terrain.bodies[tile] = .nothing
+        tileCount -= 1
+    }
+
+    // What lies on it may have nothing under it any more.
+    fn wake(on body: BodyHandle) {
+        let box = world.bounds(of: body)
+        world.wakeBodies(in: BoundingBox(box.minimum - Vector3.one, box.maximum + Vector3.one))
+    }
+
+    fn release(_ terrain: TerrainTiles) {
+        var gone = terrain
+        for tile in 0..<gone.bodies.count {
+            if !gone.bodies[tile].isNothing {
+                drop(&gone, tile)
+            }
+
+            if gone.shapes[tile] != .nothing {
+                world.shapes.remove(gone.shapes[tile])
+            }
+        }
+    }
+}

@@ -1,0 +1,150 @@
+module HeightmapTests
+
+import Grounds
+import Sable.Drawing
+import Sable.Math
+import Sable.Testing
+import Terrain
+import Terrain.Editing
+
+fn ramp(_ width: Int, _ height: Int) -> Heightmap => Heightmap(width: width, height: height, (0..<width * height).map { (($0 % width) * 65535 / (width - 1)) as U16 })
+
+fn jumble(_ width: Int, _ height: Int) -> Heightmap => Heightmap(width: width, height: height, (0..<width * height).map { ($0 * 7919 % 65536) as U16 })
+
+@test
+fn oneOfTheSameSizeIsTakenAsItIs() {
+    let map = ground(8, 1)
+    map.take(ramp(8, 8))
+    for x in 0..<8 {
+        expect(map.heights[x, 3] == (x * 65535 / 7) as U16)
+    }
+}
+
+@test
+fn whatIsWrittenIsWhatIsRead() throws {
+    let map = ground(8)
+    map.sculpt(map.add("sculpt"), brush(4), stamp(7, 7), by: 30)
+    let picture = map.picture()
+    // All layers, not the base.
+    expect(picture.samples != map.base.stored && picture.samples == map.heights.stored)
+    for bigEndian in [true, false] {
+        let read = try Heightmap(width: 15, height: 15, raw: picture.raw(bigEndian: bigEndian), bigEndian: bigEndian)
+        let other = ground(8)
+        other.take(read)
+        expect(other.heights == map.heights)
+        expect(try Heightmap(width: 15, height: 15, raw: picture.raw(bigEndian: bigEndian), bigEndian: !bigEndian) != picture)
+    }
+}
+
+@test
+fn oneOfAnotherSizeGoesFromEdgeToEdge() {
+    for (tiles, size) in [(1, 15), (4, 4)] {
+        let map = ground(8, tiles)
+        map.take(ramp(size, size))
+        let last = map.description.samplesX - 1
+        expect(map.heights[0, 0] == 0 && map.heights[last, 0] == 65535)
+        for x in 1...last {
+            expect(map.heights[x, 3] > map.heights[x - 1, 3])
+        }
+    }
+}
+
+@test
+fn oneForALayerIsWhatAllComeTo() {
+    let map = ground(8, 1)
+    let (sculpt, imported) = (map.add("sculpt"), map.add("imported"))
+    sculpt[2, 2] = 5000
+    imported.strength = 0.5
+    map.invalidateAll()
+    let base = map.base
+    let picture = Heightmap(width: 8, height: 8, (0..<64).map { (20000 + $0 * 300) as U16 })
+    // Again it is the same.
+    for _ in 0..<2 {
+        map.take(picture, into: imported)
+        for index in 0..<64 {
+            expect((Int(map.heights.stored[index]) - Int(picture.samples[index])).magnitude <= 1)
+        }
+    }
+
+    expect(map.base == base && sculpt[2, 2] == 5000)
+    imported.isVisible = false
+    map.invalidate(imported)
+    map.resolve()
+    expect(map.heights[2, 2] == map.base[2, 2] + 5000)
+}
+
+@test(traps: "made by something else")
+fn aLayerThatNoBrushMayChangeTakesNone() {
+    let map = ground(8, 1)
+    map.take(ramp(8, 8), into: map.layer(for: .Splines))
+}
+
+@test
+fn tooFewBytesAreRefused() {
+    let error = expectThrows(TerrainError.self) {
+        _ = try Heightmap(width: 64, height: 64, raw: [0, 0, 0])
+    }
+    expect(error?.description().contains("width") == true)
+}
+
+@test(arguments: [0, 1, -4, 1 << 40])
+fn aSizeThatIsNoneIsRefused(_ size: Int) {
+    let bytes = U8[](repeating: 0, count: 4096)
+    expectThrows(TerrainError.self) {
+        _ = try Heightmap(width: size, height: 8, raw: bytes)
+    }
+    expectThrows(TerrainError.self) {
+        _ = try Heightmap(width: 8, height: size, raw: bytes)
+    }
+}
+
+@test
+fn aPngLosesNothing() throws {
+    let picture = jumble(37, 23)
+    let file = picture.png()
+    expect(try Heightmap(png: file) == picture)
+    let info = try ImageInfo.read(file)
+    expect(info.format == .Png && info.bitDepth == 16 && info.png?.colourType == 0)
+}
+
+@test
+fn aSmoothOneIsSmallerThanItsSamples() {
+    let picture = Heightmap(width: 128, height: 128, (0..<128 * 128).map { index in
+        let (x, y) = ((index % 128) as F32, (index / 128) as F32)
+        return (30000 + 2000 * F32.sin(x * 0.05) * F32.cos(y * 0.05)) as U16
+    })
+
+    expect(picture.png().count < 128 * 128)
+}
+
+@test
+fn aPngOfAnotherKindIsRefused() {
+    let grey = Png.encode(Image(width: 2, height: 2, pixels: L8[](repeating: L8(5), count: 4)))
+    let colour = Png.encode(Image(width: 2, height: 2, pixels: Rgba16[](repeating: Rgba16(r: 1, g: 2, b: 3), count: 4)))
+    let jpeg: U8[] = [0xff, 0xd8, 0xff, 0xe0]
+    for file in [grey, colour, jpeg, [1, 2, 3], []] as U8[][] {
+        let error = expectThrows(TerrainError.self) {
+            _ = try Heightmap(png: file)
+        }
+        expect(error?.description().contains("no height map") == true)
+    }
+}
+
+@test
+fn aBrokenPngIsRefusedAndNothingWorse() {
+    let whole = jumble(8, 8).png()
+    expectThrows(TerrainError.self) {
+        _ = try Heightmap(png: whole[..<40])
+    }
+    // One number of it at a time is another.
+    for at in [8, 16, 20, 24, 33, 37, 41, 45] {
+        for value in [0, 1, 0x7f, 0x80, 0xff] as U8[] {
+            var file = whole
+            for index in at..<(at + 4) {
+                file[index] = value
+            }
+
+            _ = try? Heightmap(png: file)
+        }
+    }
+}

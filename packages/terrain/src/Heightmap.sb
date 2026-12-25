@@ -1,0 +1,134 @@
+module Terrain
+
+import Sable.Drawing
+import Sable.Math
+
+/// A picture of heights: 16 bits each, from raw files and grey PNGs, and to them.
+///
+/// ```sable
+/// let picture = Heightmap(width: 2, height: 2, [0, 100, 200, 300])
+/// assert(try! Heightmap(png: picture.png()) == picture)
+/// assert(picture.resized(3, 3).samples[4] == 150)
+/// ```
+@derive(Equatable)
+public struct Heightmap: Sendable {
+    public let width: Int
+    public let height: Int
+
+    /// Row by row.
+    public let samples: U16[]
+
+    public init(width: Int, height: Int, _ samples: U16[]) {
+        precondition(width >= 1 && height >= 1 && samples.count == width * height, "\(samples.count) samples are no \(width) × \(height)")
+        self.width = width
+        self.height = height
+        self.samples = samples
+    }
+
+    /// Of a file with nothing but samples, which doesn't say how wide it is.
+    public init(width: Int, height: Int, raw: U8[:], bigEndian: Bool = false) throws(TerrainError) {
+        // As wide as a PNG can say it is, so that their product is a number.
+        if width < 2 || height < 2 || width > Int(I32.max) || height > Int(I32.max) {
+            throw .BadPicture(reason: "a height map is 2 × 2 at least, and not \(width) × \(height)")
+        }
+
+        if raw.count < width * height * 2 {
+            throw .BadPicture(reason: "a height map of \(width) × \(height) has \(width * height * 2) bytes, and there are \(raw.count); with a wrong width the ground is sheared")
+        }
+
+        let (low, high) = bigEndian ? (1, 0) : (0, 1)
+        self.init(width: width, height: height, (0..<width * height).map { (raw[$0 * 2 + low] as U16) | ((raw[$0 * 2 + high] as U16) << 8) })
+    }
+
+    /// Of a grey PNG of 16 bits. One of 8 is refused: its 256 heights are a
+    /// staircase on every slope.
+    public init(png: U8[:]) throws(TerrainError) {
+        let image: Image<GreyPixel>
+        do {
+            let info = try ImageInfo.read(png)
+            guard info.format == .Png, let colours = info.png else {
+                throw ImageError.UnknownFormat
+            }
+
+            if info.bitDepth != 16 || colours.colourType != 0 {
+                throw ImageError.Unsupported("a height map is grey and has 16 bits a sample")
+            }
+
+            image = try Png.decode(png)
+        } catch {
+            throw .BadPicture(reason: "that is no height map: \(error)")
+        }
+
+        self.init(width: image.width, height: image.height, image.pixels.map { $0.value })
+    }
+
+    /// Nothing but the samples.
+    public fn raw(bigEndian: Bool = false) -> U8[] {
+        var bytes: U8[] = []
+        bytes.reserveCapacity(samples.count * 2)
+        for sample in samples {
+            let (low, high) = ((sample & 0xff) as U8, (sample >> 8) as U8)
+            bytes.append(bigEndian ? high : low)
+            bytes.append(bigEndian ? low : high)
+        }
+
+        return bytes
+    }
+
+    /// As a grey PNG of 16 bits.
+    public fn png() -> U8[] => Png.encode(Image(width: width, height: height, pixels: samples.map { GreyPixel(value: $0) }))
+
+    /// The same from edge to edge, with more samples or fewer.
+    public fn resized(_ width: Int, _ height: Int) -> Heightmap {
+        if width == self.width && height == self.height {
+            return self
+        }
+
+        let grid = PictureGrid(self.width, self.height, width, height)
+        return Heightmap(width: width, height: height, (0..<width * height).map { index in
+            return grid.sample(index % width, index / width) { samples[$0] as F32 }.roundedToNearestOrEven() as U16
+        })
+    }
+}
+
+extension TerrainMap {
+    /// Takes the heights of a picture, for the ground under all layers or as what
+    /// a layer adds to what is under it. Black is the lowest there can be.
+    ///
+    /// ```sable
+    /// let map = TerrainMap(TerrainDescription(tilesX: 1, tilesZ: 1, minHeight: 0, maxHeight: 10))
+    /// map.take(Heightmap(width: 2, height: 1, [0, 65535]))
+    /// assert(map.heights.metres(0, 5) == 0 && map.heights.metres(127, 5) == 10)
+    /// ```
+    public fn take(_ picture: Heightmap, into layer: TerrainEditLayer? = none) {
+        let fitted = picture.resized(description.samplesX, description.samplesZ)
+        guard let layer else {
+            base.stored = fitted.samples
+            invalidateAll()
+            resolve()
+            return
+        }
+
+        precondition(layer.acceptsBrush, "the layer '\(layer.name)' is locked, or made by something else")
+        invalidate(layer)
+        layer.clear()
+        resolve()
+        // What it adds is there whether it is seen or not.
+        let scale = layer.strength == 0 ? 1 : 1 / layer.strength
+        for z in 0..<description.samplesZ {
+            for x in 0..<description.samplesX {
+                let steps = Int(fitted.samples[z * fitted.width + x]) - Int(heights[x, z])
+                layer[x, z] = (steps as F32 * scale).roundedToNearestOrEven() as Int
+            }
+        }
+
+        invalidateAll()
+        resolve()
+    }
+
+    /// What all layers come to, as a picture.
+    public fn picture() -> Heightmap {
+        resolve()
+        return Heightmap(width: description.samplesX, height: description.samplesZ, heights.stored)
+    }
+}

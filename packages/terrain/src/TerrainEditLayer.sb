@@ -1,0 +1,219 @@
+module Terrain
+
+import Sable.Math
+
+/// What one layer of edits adds to the heights under it, or takes away. Only the
+/// squares of 64 samples that it changes take memory.
+///
+/// ```sable
+/// let layer = TerrainEditLayer(TerrainDescription(), "hills")
+/// layer.add(300, 10, 10)
+/// assert(layer[10, 10] == 300 && layer[11, 10] == 0 && layer.chunkCount == 1)
+/// ```
+public final class TerrainEditLayer {
+    /// How many samples a chunk has a side.
+    public static const chunkSide = 64
+    static const chunkSamples = 4096
+
+    public let description: TerrainDescription
+    public var name: String
+    public let kind: TerrainLayerKind
+
+    /// How much of it counts: below 0 a hill is a hollow.
+    public var strength: F32 = 1
+
+    /// Whether it counts at all.
+    public var isVisible: Bool = true
+
+    /// Whether brushes leave it alone.
+    public var isLocked: Bool = false
+
+    let columns: Int
+
+    // Where the chunk of each place is in `steps`, or -1; and whose it is.
+    var places: I32[]
+    var owners: I32[] = []
+
+    // The chunks, one after the other, each row by row.
+    var steps: I16[] = []
+
+    public init(_ description: TerrainDescription, _ name: String, _ kind: TerrainLayerKind = .Manual) {
+        self.description = description
+        self.name = name
+        self.kind = kind
+        columns = (description.samplesX + 63) / 64
+        places = I32[](repeating: -1, count: columns * ((description.samplesZ + 63) / 64))
+    }
+
+    /// Whether a brush may change it.
+    public var acceptsBrush: Bool => kind == .Manual && !isLocked
+
+    /// How many chunks it has,
+    public var chunkCount: Int => owners.count
+
+    /// and how much memory they take.
+    public var bytes: Int => steps.count * 2
+    public var isEmpty: Bool => owners.isEmpty
+
+    /// Another with the same in it.
+    public fn copy() -> TerrainEditLayer {
+        let copy = TerrainEditLayer(description, name, kind)
+        copy.strength = strength
+        copy.isVisible = isVisible
+        copy.isLocked = isLocked
+        copy.places = places
+        copy.owners = owners
+        copy.steps = steps
+        return copy
+    }
+
+    /// What it adds at a sample, in steps of the terrain's height. 0 outside, and
+    /// writing there does nothing.
+    public subscript(x: Int, z: Int) -> Int {
+        get {
+            if !description.bounds.contains(x, z) {
+                return 0
+            }
+
+            let chunk = places[(z >> 6) * columns + (x >> 6)]
+            return chunk < 0 ? 0 : Int(steps[Int(chunk) * TerrainEditLayer.chunkSamples + (z & 63) * 64 + (x & 63)])
+        }
+        set {
+            if !description.bounds.contains(x, z) {
+                return
+            }
+
+            let place = (z >> 6) * columns + (x >> 6)
+            if places[place] < 0 {
+                if newValue == 0 {
+                    return
+                }
+
+                open(place)
+            }
+
+            steps[Int(places[place]) * TerrainEditLayer.chunkSamples + (z & 63) * 64 + (x & 63)] = newValue.clamped(to: -32768...32767) as I16
+        }
+    }
+
+    /// Adds to it at a sample.
+    public fn add(_ steps: Int, _ x: Int, _ z: Int) {
+        if steps != 0 {
+            self[x, z] = self[x, z] + steps
+        }
+    }
+
+    /// Has it change nothing.
+    public fn clear() {
+        places.fill(-1)
+        owners.removeAll()
+        steps.removeAll()
+    }
+
+    /// The same for some samples.
+    public fn clear(_ rect: TerrainRect) {
+        let inside = rect.clipped(to: description.bounds)
+        for z in inside.z..<inside.endZ {
+            for x in inside.x..<inside.endX {
+                self[x, z] = 0
+            }
+        }
+    }
+
+    /// The samples of each chunk it has, within the terrain.
+    public var chunks: TerrainRect[] => owners.map { place in
+        let (x, z) = (Int(place) % columns * 64, Int(place) / columns * 64)
+        return TerrainRect(x: x, z: z, width: 64, depth: 64).clipped(to: description.bounds)
+    }
+
+    // Which chunks have any of these samples, all of them in the terrain.
+    package fn places(of rect: TerrainRect) -> Int[] {
+        var result: Int[] = []
+        for z in (rect.z >> 6)...((rect.endZ - 1) >> 6) {
+            for x in (rect.x >> 6)...((rect.endX - 1) >> 6) {
+                result.append(z * columns + x)
+            }
+        }
+
+        return result
+    }
+
+    // What a chunk has, or nothing.
+    package fn chunk(at place: Int) -> I16[]? {
+        if places[place] < 0 {
+            return none
+        }
+
+        let first = Int(places[place]) * TerrainEditLayer.chunkSamples
+        return steps[first..<(first + TerrainEditLayer.chunkSamples)].toArray()
+    }
+
+    // Has it have that, or nothing.
+    package fn setChunk(_ values: I16[]?, at place: Int) {
+        guard let values else {
+            close(place)
+            return
+        }
+
+        if places[place] < 0 {
+            open(place)
+        }
+
+        let first = Int(places[place]) * TerrainEditLayer.chunkSamples
+        for index in 0..<TerrainEditLayer.chunkSamples {
+            steps[first + index] = values[index]
+        }
+    }
+
+    // The last chunk takes the place of the one that goes.
+    fn close(_ place: Int) {
+        let gone = Int(places[place])
+        if gone < 0 {
+            return
+        }
+
+        let last = owners.count - 1
+        if gone != last {
+            for index in 0..<TerrainEditLayer.chunkSamples {
+                steps[gone * TerrainEditLayer.chunkSamples + index] = steps[last * TerrainEditLayer.chunkSamples + index]
+            }
+
+            owners[gone] = owners[last]
+            places[Int(owners[gone])] = gone as I32
+        }
+
+        places[place] = -1
+        owners.removeLast()
+        steps.removeLast(TerrainEditLayer.chunkSamples)
+    }
+
+    fn open(_ place: Int) {
+        places[place] = owners.count as I32
+        owners.append(place as I32)
+        steps.append(contentsOf: I16[](repeating: 0, count: TerrainEditLayer.chunkSamples))
+    }
+
+    // Adds what it has of a row of samples, one after the other.
+    fn add(to row: inout I32[], from x: Int, _ z: Int) {
+        var at = 0
+        while at < row.count {
+            let within = (x + at) & 63
+            let count = (64 - within).min(other: row.count - at)
+            let chunk = places[(z >> 6) * columns + ((x + at) >> 6)]
+            if chunk >= 0 {
+                let from = Int(chunk) * TerrainEditLayer.chunkSamples + (z & 63) * 64 + within
+                if strength == 1 {
+                    for index in 0..<count {
+                        row[at + index] += steps[from + index] as I32
+                    }
+                } else {
+                    for index in 0..<count {
+                        row[at + index] += (steps[from + index] as F32 * strength).roundedToNearestOrEven() as I32
+                    }
+                }
+            }
+
+            at += count
+        }
+    }
+}

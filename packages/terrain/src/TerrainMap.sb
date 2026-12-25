@@ -1,0 +1,312 @@
+module Terrain
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A terrain: its first heights, the layers of edits over them, paint and holes.
+///
+/// `heights` is what the layers come to. It is made anew by `resolve`, tile by
+/// tile, for those that `invalidate` was told of, as the brushes do.
+///
+/// ```sable
+/// let map = TerrainMap(TerrainDescription(tilesX: 1, tilesZ: 1), height: 10)
+/// let hills = map.add("hills")
+/// hills[5, 5] = map.description.steps(for: 3)
+/// map.invalidate(TerrainRect(x: 5, z: 5, width: 1, depth: 1))
+/// assert(map.resolve() == 1)
+/// assert((map.heights.metres(5, 5) - 13).abs() < 0.01)
+/// ```
+public final class TerrainMap {
+    public let description: TerrainDescription
+
+    /// The heights under all layers: of a height map, or flat.
+    public var base: TerrainSamples
+
+    /// What all come to, as of the last `resolve`.
+    public private(set) var heights: TerrainSamples
+
+    /// What the ground is of.
+    public var weights: TerrainWeights
+
+    /// Where there is none.
+    public var holes: TerrainHoles
+
+    /// The layers, from the lowest.
+    public private(set) var layers: TerrainEditLayer[] = []
+
+    // By tile.
+    var isStale: Bool[]
+    var revisions: U32[]
+    var ranges: (low: U16, high: U16)[]
+    var row: I32[] = []
+
+    /// How many tiles wait for `resolve`.
+    public private(set) var staleCount: Int = 0
+
+    /// A flat one. It has to be a shape that can be (`TerrainDescription.problem`).
+    public init(_ description: TerrainDescription, height: F32 = 0) {
+        precondition(description.problem == none, description.problem ?? "")
+        self.description = description
+        base = TerrainSamples(description, height: height)
+        heights = base
+        weights = TerrainWeights(description)
+        holes = TerrainHoles(description)
+        isStale = Bool[](repeating: false, count: description.tileCount)
+        revisions = U32[](repeating: 1, count: description.tileCount)
+        ranges = (low: U16, high: U16)[](repeating: (base.stored[0], base.stored[0]), count: description.tileCount)
+    }
+
+    // --- layers ---
+
+    /// Adds a layer over all others.
+    @discardable
+    public fn add(_ name: String, _ kind: TerrainLayerKind = .Manual) -> TerrainEditLayer {
+        let layer = TerrainEditLayer(description, name, kind)
+        layers.append(layer)
+        return layer
+    }
+
+    fn append(_ layer: TerrainEditLayer) {
+        layers.append(layer)
+    }
+
+    /// The layer that something other than a brush edits, added if there is none.
+    public fn layer(for kind: TerrainLayerKind) -> TerrainEditLayer {
+        precondition(kind != .Manual, "there can be any number of layers for brushes")
+        return layers.first { $0.kind == kind } ?? add("\(kind)", kind)
+    }
+
+    /// Puts a layer of a terrain of this shape in a place: one taken away, or a copy.
+    public fn insert(_ layer: TerrainEditLayer, at index: Int) {
+        precondition(layer.description == description, "the layer is of a terrain of another shape")
+        layers.insert(layer, at: index)
+        invalidate(layer)
+    }
+
+    @discardable
+    public fn remove(_ layer: TerrainEditLayer) -> Bool {
+        guard let index = layers.firstIndex(where: { $0 === layer }) else {
+            return false
+        }
+
+        layers.remove(at: index)
+        invalidate(layer)
+        return true
+    }
+
+    /// Moves a layer to another place among them. As heights end at the highest
+    /// there is, the order counts.
+    public fn move(from: Int, to: Int) {
+        if from != to {
+            let layer = layers.remove(at: from)
+            layers.insert(layer, at: to)
+            invalidateAll()
+        }
+    }
+
+    /// Makes one of a layer and the one under it.
+    public fn merge(down index: Int) {
+        precondition(index > 0 && index < layers.count, "there is no layer under the lowest")
+        let (upper, lower) = (layers[index], layers[index - 1])
+        if upper.isVisible {
+            // The lower's strength counts for what it is given as well.
+            let scale = lower.strength == 0 ? 0 : upper.strength / lower.strength
+            for chunk in upper.chunks {
+                for z in chunk.z..<chunk.endZ {
+                    for x in chunk.x..<chunk.endX {
+                        lower.add((upper[x, z] as F32 * scale).roundedToNearestOrEven() as Int, x, z)
+                    }
+                }
+            }
+        }
+
+        layers.remove(at: index)
+        invalidate(upper)
+    }
+
+    // --- what has changed ---
+
+    /// Has the tiles with any of these samples be made anew.
+    public fn invalidate(_ rect: TerrainRect) {
+        let tiles = description.tiles(of: rect)
+        for z in tiles.z..<tiles.endZ {
+            for x in tiles.x..<tiles.endX where !isStale[z * description.tilesX + x] {
+                isStale[z * description.tilesX + x] = true
+                staleCount += 1
+            }
+        }
+    }
+
+    /// Those that a layer reaches: after a change of its strength, or whether it
+    /// can be seen.
+    public fn invalidate(_ layer: TerrainEditLayer) {
+        for chunk in layer.chunks {
+            invalidate(chunk)
+        }
+    }
+
+    public fn invalidateAll() {
+        invalidate(description.bounds)
+    }
+
+    public fn isStale(tile x: Int, _ z: Int) -> Bool => isStale[z * description.tilesX + x]
+
+    /// Another number each time a tile is made anew, for whoever made something
+    /// of it.
+    public fn revision(ofTile x: Int, _ z: Int) -> U32 => revisions[z * description.tilesX + x]
+
+    /// Makes the tiles anew that wait for it, and says how many those were.
+    @discardable
+    public fn resolve() -> Int {
+        let count = staleCount
+        if count == 0 {
+            return 0
+        }
+
+        for z in 0..<description.tilesZ {
+            for x in 0..<description.tilesX where isStale[z * description.tilesX + x] {
+                resolve(tile: x, z)
+            }
+        }
+
+        staleCount = 0
+        return count
+    }
+
+    fn resolve(tile x: Int, _ z: Int) {
+        let tile = z * description.tilesX + x
+        let rect = description.samples(ofTile: x, z)
+        let shown = layers.filter { $0.isVisible && $0.strength != 0 && !$0.isEmpty }
+        if row.count != rect.width {
+            row = I32[](repeating: 0, count: rect.width)
+        }
+
+        var (low, high) = (I32(65535), I32(0))
+        for z in rect.z..<rect.endZ {
+            let first = z * base.width + rect.x
+            for index in 0..<rect.width {
+                row[index] = base.stored[first + index] as I32
+            }
+
+            for layer in shown {
+                layer.add(to: &row, from: rect.x, z)
+            }
+
+            for index in 0..<rect.width {
+                let height = row[index].max(other: 0).min(other: 65535)
+                heights.stored[first + index] = height as U16
+                low = low.min(other: height)
+                high = high.max(other: height)
+            }
+        }
+
+        ranges[tile] = (low as U16, high as U16)
+        revisions[tile] = revisions[tile] &+ 1
+        isStale[tile] = false
+    }
+
+    // --- what it is ---
+
+    /// The stored height that the layers come to at a sample now, whether it is
+    /// resolved or not. The nearest there is, for a place outside.
+    public fn stored(_ x: Int, _ z: Int) -> U16 {
+        let insideX = x.clamped(to: 0...(description.samplesX - 1))
+        let insideZ = z.clamped(to: 0...(description.samplesZ - 1))
+        var height = Int(base[insideX, insideZ])
+        for layer in layers where layer.isVisible {
+            let steps = layer[insideX, insideZ]
+            if steps != 0 {
+                height += layer.strength == 1 ? steps : (steps as F32 * layer.strength).roundedToNearestOrEven() as Int
+            }
+        }
+
+        return height.clamped(to: 0...65535) as U16
+    }
+
+    /// The height at a place, in metres from the terrain's corner, between the
+    /// samples around it. At the edge's height outside.
+    public fn height(at x: F32, _ z: F32) -> F32 {
+        let atX = (x / description.metresPerQuad).maximum(0).minimum((description.samplesX - 1) as F32)
+        let atZ = (z / description.metresPerQuad).maximum(0).minimum((description.samplesZ - 1) as F32)
+        let (x0, z0) = (atX as Int, atZ as Int)
+        let (fx, fz) = (atX - x0 as F32, atZ - z0 as F32)
+        if staleCount == 0 {
+            return between(heights[x0, z0], heights[x0 + 1, z0], heights[x0, z0 + 1], heights[x0 + 1, z0 + 1], fx, fz)
+        }
+
+        return between(stored(x0, z0), stored(x0 + 1, z0), stored(x0, z0 + 1), stored(x0 + 1, z0 + 1), fx, fz)
+    }
+
+    @inline(always)
+    fn between(_ a: U16, _ b: U16, _ c: U16, _ d: U16, _ fx: F32, _ fz: F32) -> F32 {
+        let near = a as F32 + (b as F32 - a as F32) * fx
+        let far = c as F32 + (d as F32 - c as F32) * fx
+        return description.minHeight + (near + (far - near) * fz) * description.metresPerStep
+    }
+
+    /// Which way is up from the ground at a place.
+    public fn normal(at x: F32, _ z: F32) -> Vector3 {
+        let step = description.metresPerQuad
+        let slopeX = height(at: x + step, z) - height(at: x - step, z)
+        let slopeZ = height(at: x, z + step) - height(at: x, z - step)
+        return Vector3(-slopeX, step * 2, -slopeZ).normalized()
+    }
+
+    /// Whether there is ground at a place: it is not outside, and in no hole.
+    public fn hasGround(at x: F32, _ z: F32) -> Bool {
+        if !(x >= 0) || !(z >= 0) || x > description.width || z > description.depth {
+            return false
+        }
+
+        return holes.isEmpty || !holes.isMissing(quad: (x / description.metresPerQuad) as Int, (z / description.metresPerQuad) as Int)
+    }
+
+    /// The lowest and highest of a tile, in metres.
+    public fn heightRange(ofTile x: Int, _ z: Int) -> (low: F32, high: F32) {
+        let range = ranges[z * description.tilesX + x]
+        return (description.height(of: range.low), description.height(of: range.high))
+    }
+
+    /// The same for the tiles that some samples are in, which is as good as for
+    /// those where they aren't fewer.
+    public fn heightRange(of rect: TerrainRect) -> (low: F32, high: F32) {
+        let inside = rect.clipped(to: description.bounds)
+        let quads = description.tileQuads
+        var (low, high) = (U16.max, U16.min)
+        // Not the tile that only shares the last sample.
+        let endX = ((inside.endX - 2).max(other: inside.x) / quads).min(other: description.tilesX - 1)
+        let endZ = ((inside.endZ - 2).max(other: inside.z) / quads).min(other: description.tilesZ - 1)
+        for z in (inside.z / quads)...endZ {
+            for x in (inside.x / quads)...endX {
+                let range = ranges[z * description.tilesX + x]
+                low = low.min(other: range.low)
+                high = high.max(other: range.high)
+            }
+        }
+
+        return (description.height(of: low), description.height(of: high))
+    }
+
+    /// The heights of a tile in metres, as physics takes them, with another number
+    /// where there is a hole. As of the last `resolve`.
+    public fn collisionHeights(ofTile x: Int, _ z: Int, hole: F32) -> F32[] {
+        let rect = description.samples(ofTile: x, z)
+        var result: F32[] = []
+        result.reserveCapacity(rect.count)
+        for z in rect.z..<rect.endZ {
+            for height in heights.row(rect.x, z, rect.width) {
+                result.append(description.height(of: height))
+            }
+        }
+
+        if !holes.isEmpty {
+            for z in 0..<rect.depth {
+                for x in 0..<rect.width where holes.contains(rect.x + x, rect.z + z) {
+                    result[z * rect.width + x] = hole
+                }
+            }
+        }
+
+        return result
+    }
+}

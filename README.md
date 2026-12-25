@@ -49,7 +49,9 @@ entities be them, and `audio-physics`, which has walls muffle sounds;
 `vfx`, particle effects compiled and simulated on the CPU, and `vfx-renderer`, which simulates
 them on the GPU as well and draws both, as quads, bands, meshes and lights;
 `navigation`, paths over a mesh of tiles that Geometry baked, crowds that walk it
-round each other, and the systems that have entities be of one; and
+round each other, and the systems that have entities be of one;
+`terrain`, ground of heights, layers of paint and holes, with its brushes, roads and
+levels of detail, and `terrain-physics`, which has it be solid; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).

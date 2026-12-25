@@ -1,0 +1,196 @@
+module Terrain.Editing
+
+import Sable.Math
+import Sable.Math.Geometry
+import Terrain
+
+extension TerrainMap {
+    /// Raises the ground under a stamp by so many metres, or lowers it. Gives the
+    /// samples it may have changed, as the others do; none for a layer that no
+    /// brush may change.
+    ///
+    /// ```sable
+    /// import Sable.Math.Geometry
+    /// import Terrain
+    ///
+    /// let map = TerrainMap(TerrainDescription(tilesX: 1, tilesZ: 1))
+    /// let hills = map.add("hills")
+    /// map.sculpt(hills, TerrainBrush(radius: 10), BrushStamp(Vector2(50, 50)), by: 4)
+    /// assert((map.height(at: 50, 50) - 4).abs() < 0.01 && map.height(at: 70, 50).abs() < 0.01)
+    /// ```
+    @discardable
+    public fn sculpt(_ layer: TerrainEditLayer, _ brush: TerrainBrush, _ stamp: BrushStamp, by metres: F32) -> TerrainRect {
+        let steps = metres / description.metresPerStep
+        return edit(layer, brush, stamp) { _, _, weight in steps * weight }
+    }
+
+    /// Moves the ground under a stamp to a height.
+    @discardable
+    public fn flatten(_ layer: TerrainEditLayer, _ brush: TerrainBrush, _ stamp: BrushStamp, to height: F32, _ direction: FlattenDirection = .Both) -> TerrainRect {
+        let target = description.stored(height) as F32
+        return edit(layer, brush, stamp) { x, z, weight in
+            let away = target - heights[x, z] as F32
+            return (direction == .Raise && away < 0) || (direction == .Lower && away > 0) ? 0 : away * weight
+        }
+    }
+
+    /// Moves each sample to the mean of it and those around it.
+    @discardable
+    public fn smooth(_ layer: TerrainEditLayer, _ brush: TerrainBrush, _ stamp: BrushStamp) -> TerrainRect => edit(layer, brush, stamp) { x, z, weight in
+        // The heights stay as they were until all is done.
+        var sum = 0
+        for atZ in (z - 1)...(z + 1) {
+            sum += Int(heights[x - 1, atZ]) + Int(heights[x, atZ]) + Int(heights[x + 1, atZ])
+        }
+
+        return (sum as F32 * (1.0 / 9 as F32) - heights[x, z] as F32) * weight
+    }
+
+    /// Adds noise, so many metres high.
+    @discardable
+    public fn addNoise(_ layer: TerrainEditLayer, _ brush: TerrainBrush, _ stamp: BrushStamp, _ noise: TerrainNoise, by metres: F32) -> TerrainRect {
+        let steps = metres / description.metresPerStep
+        let scale = description.metresPerQuad
+        return edit(layer, brush, stamp) { x, z, weight in noise.value(at: x as F32 * scale, z as F32 * scale) * steps * weight }
+    }
+
+    /// Lets ground slide down where it is steeper than `talus`, in metres down for
+    /// each along, until it isn't. What one sample loses its neighbours have, so
+    /// that rubble lies at the foot of a cliff. `rate`, of 0...1, is how fast.
+    @discardable
+    public fn erode(_ layer: TerrainEditLayer, _ brush: TerrainBrush, _ stamp: BrushStamp, talus: F32, rate: F32 = 1) -> TerrainRect {
+        let straight = talus.maximum(0) * description.metresPerQuad / description.metresPerStep
+        // An eighth of what is too much, to each of eight, can't go too far.
+        let share = rate.maximum(0).minimum(1) * 0.125
+        return edit(layer, brush, stamp) { x, z, weight in
+            let here = heights[x, z] as F32
+            var sum = 0 as F32
+            for atZ in (z - 1)...(z + 1) {
+                for atX in (x - 1)...(x + 1) where atX != x || atZ != z {
+                    let away = heights[atX, atZ] as F32 - here
+                    let steepest = atX == x || atZ == z ? straight : straight * 1.4142135
+                    if away > steepest {
+                        sum += away - steepest
+                    } else if away < -steepest {
+                        sum += away + steepest
+                    }
+                }
+            }
+
+            return sum * share * weight
+        }
+    }
+
+    /// Wears the ground as rain does: towards the lowest beside it, and a little
+    /// is left from the highest. `rate` is of 0...1.
+    @discardable
+    public fn wash(_ layer: TerrainEditLayer, _ brush: TerrainBrush, _ stamp: BrushStamp, rate: F32 = 0.5) -> TerrainRect {
+        let flow = rate.maximum(0).minimum(1)
+        return edit(layer, brush, stamp) { x, z, weight in
+            let here = Int(heights[x, z])
+            var (lowest, highest) = (here, here)
+            for atZ in (z - 1)...(z + 1) {
+                for atX in (x - 1)...(x + 1) {
+                    let height = Int(heights[atX, atZ])
+                    lowest = lowest.min(other: height)
+                    highest = highest.max(other: height)
+                }
+            }
+
+            return ((highest - here) as F32 * 0.05 - (here - lowest) as F32 * 0.25) * flow * weight
+        }
+    }
+
+    /// Makes a slope from one height to another between two places, so wide to
+    /// each side, the outer part of which, of 0...1, goes over into the ground.
+    @discardable
+    public fn ramp(_ layer: TerrainEditLayer, from: Vector2, _ fromHeight: F32, to: Vector2, _ toHeight: F32, halfWidth: F32, falloff: F32 = 0.5) -> TerrainRect {
+        let axis = to - from
+        let length = axis.length
+        if !layer.acceptsBrush || !(halfWidth > 0) || !(length > 0) {
+            return .empty
+        }
+
+        resolve()
+        let direction = axis / length
+        let away = Vector2(halfWidth, halfWidth)
+        let rect = description.samples(from: from.min(to) - away, to: from.max(to) + away)
+        let faded = falloff.maximum(0).minimum(1)
+        let flat = halfWidth * (1 - faded)
+        let whole = layer.strength == 0 ? 1 : 1 / layer.strength
+        for z in rect.z..<rect.endZ {
+            for x in rect.x..<rect.endX {
+                let place = Vector2(x as F32, z as F32) * description.metresPerQuad - from
+                let along = place.dot(direction)
+                let across = (place.y * direction.x - place.x * direction.y).abs()
+                if along < 0 || along > length || across >= halfWidth {
+                    continue
+                }
+
+                let weight = across <= flat ? 1 : 0.5 + 0.5 * F32.cos(F32.pi * (across - flat) / (halfWidth - flat))
+                let target = description.stored(fromHeight + (toHeight - fromHeight) * (along / length)) as F32
+                layer.add(((target - heights[x, z] as F32) * weight * whole).roundedToNearestOrEven() as Int, x, z)
+            }
+        }
+
+        invalidate(rect)
+        return rect
+    }
+
+    /// Makes holes where a stamp does at least so much, or fills them.
+    ///
+    /// ```sable
+    /// import Sable.Math.Geometry
+    /// import Terrain
+    ///
+    /// let map = TerrainMap(TerrainDescription(tilesX: 1, tilesZ: 1))
+    /// map.paintHoles(TerrainBrush(radius: 2), BrushStamp(Vector2(20, 20)))
+    /// assert(!map.hasGround(at: 20, 20) && map.hasGround(at: 30, 20))
+    /// ```
+    @discardable
+    public fn paintHoles(_ brush: TerrainBrush, _ stamp: BrushStamp, _ isHole: Bool = true, threshold: F32 = 0.5) -> TerrainRect {
+        let rect = brush.samples(stamp, of: description)
+        let kernel = StampKernel(brush, stamp)
+        let scale = description.metresPerQuad
+        for z in rect.z..<rect.endZ {
+            for x in rect.x..<rect.endX where kernel.weight(x as F32 * scale, z as F32 * scale) >= threshold {
+                holes.set(isHole, x, z)
+            }
+        }
+
+        // Whoever made something of these tiles has to make it anew.
+        invalidate(rect)
+        return rect
+    }
+
+    // Adds to a layer what `steps` says for each sample that a stamp has a weight
+    // at, in steps of what all layers come to.
+    @inline(always)
+    fn edit(_ layer: TerrainEditLayer, _ brush: TerrainBrush, _ stamp: BrushStamp, _ steps: (Int, Int, F32) -> F32) -> TerrainRect {
+        if !layer.acceptsBrush {
+            return .empty
+        }
+
+        let rect = brush.samples(stamp, of: description)
+        if rect.isEmpty {
+            return rect
+        }
+
+        resolve()
+        let kernel = StampKernel(brush, stamp)
+        let scale = description.metresPerQuad
+        // Half a layer has to say twice as much.
+        let whole = layer.strength == 0 ? 1 : 1 / layer.strength
+        for z in rect.z..<rect.endZ {
+            for x in rect.x..<rect.endX {
+                let weight = kernel.weight(x as F32 * scale, z as F32 * scale)
+                if weight > 0 {
+                    layer.add((steps(x, z, weight) * whole).roundedToNearestOrEven() as Int, x, z)
+                }
+            }
+        }
+
+        invalidate(rect)
+        return rect
+    }
+}

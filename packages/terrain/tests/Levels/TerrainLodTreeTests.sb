@@ -1,0 +1,131 @@
+module TerrainLodTreeTests
+
+import Grounds
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Terrain
+import Terrain.Editing
+import Terrain.Levels
+
+fn everything() -> BoundingFrustum {
+    let view = Matrix4x4.lookAt(eye: Vector3(0, 5000, 0), target: .zero, up: Vector3(0, 0, 1))
+    return BoundingFrustum(view * .perspectiveFieldOfView(F32.pi * 0.9, aspectRatio: 1, near: 0.1, far: 100000))
+}
+
+fn select(_ tree: TerrainLodTree, _ eye: Vector3) -> Patch[] {
+    var patches: Patch[] = []
+    let count = tree.select(from: eye, within: everything(), into: &patches)
+    expect(count == patches.count)
+    return patches
+}
+
+@test
+fn patchesCoverAllGroundOnce() {
+    for tiles in [3, 4] {
+        let map = ground(128, tiles)
+        let tree = TerrainLodTree(map, LodRanges(near: 32), grid: 8)
+        let side = map.description.samplesX - 1
+        for eye in [Vector3(0, 10, 0), Vector3(254, 10, 254), Vector3(120, 400, 200)] {
+            var covered = U8[](repeating: 0, count: side * side)
+            for patch in select(tree, eye) {
+                expect(patch.x < side && patch.z < side && patch.level < tree.selector.levels)
+                for z in patch.z..<(patch.z + patch.quads).min(other: side) {
+                    for x in patch.x..<(patch.x + patch.quads).min(other: side) {
+                        covered[z * side + x] += 1
+                    }
+                }
+            }
+
+            expect(covered.allSatisfy { $0 == 1 })
+        }
+    }
+}
+
+@test
+fn whatIsNearIsFiner() {
+    let tree = TerrainLodTree(ground(128, 4), LodRanges(near: 32), grid: 8)
+    let patches = select(tree, Vector3(0, 2, 0))
+    let first = patches.first { $0.rect.contains(0, 0) }!
+    let last = patches.first { $0.rect.contains(500, 500) }!
+    expect(first.level == 0 && last.level > first.level && last.quads > first.quads)
+    expect(patches == select(tree, Vector3(0, 2, 0)))
+}
+
+@test
+fn whatIsNotSeenIsNotChosen() {
+    let tree = TerrainLodTree(ground(128, 4), LodRanges(near: 32), grid: 8)
+    let eye = Vector3(128, 60, 128)
+    let view = Matrix4x4.lookAt(eye: eye, target: Vector3(200, 0, 128), up: .up)
+    var narrow: Patch[] = []
+    tree.select(from: eye, within: BoundingFrustum(view * .perspectiveFieldOfView(F32.pi / 12, aspectRatio: 1, near: 0.1, far: 400)), into: &narrow)
+    expect(!narrow.isEmpty && narrow.count < select(tree, eye).count / 2)
+}
+
+// The rule all of it is for. Where two patches meet, the finer one's vertices
+// have to be at the coarser one's, wherever one looks from.
+@test
+fn patchesMeetWithoutGaps() {
+    let map = ground(64, 4)
+    map.addNoise(map.add("hills"), brush(1000, falloff: 0), stamp(100, 100), TerrainNoise(frequency: 0.03), by: 25)
+    map.resolve()
+    let tree = TerrainLodTree(map, LodRanges(near: 20), grid: 8)
+    var (dice, seams) = (Dice(11), 0)
+    for _ in 0..<12 {
+        let eye = Vector3(dice.unit() * 252, dice.unit() * 80 - 5, dice.unit() * 252)
+        let patches = select(tree, eye)
+        for fine in patches {
+            for coarse in patches where coarse.level > fine.level {
+                // One is right of the other, or left, and so on; else they don't touch.
+                let (beside, below) = (coarse.x == fine.x + fine.quads || fine.x == coarse.x + coarse.quads, coarse.z == fine.z + fine.quads || fine.z == coarse.z + coarse.quads)
+                let overlapsZ = fine.z < coarse.z + coarse.quads && coarse.z < fine.z + fine.quads
+                let overlapsX = fine.x < coarse.x + coarse.quads && coarse.x < fine.x + fine.quads
+                if !(beside && overlapsZ) && !(below && overlapsX) {
+                    continue
+                }
+
+                expect(coarse.level == fine.level + 1, "two levels apart")
+                let isBeside = beside && overlapsZ
+                let fineEdge = isBeside ? (coarse.x > fine.x ? 8 : 0) : (coarse.z > fine.z ? 8 : 0)
+                let coarseEdge = 8 - fineEdge
+                let there = (0...8).map { isBeside ? tree.position(coarse, coarseEdge, $0, from: eye) : tree.position(coarse, $0, coarseEdge, from: eye) }
+                for index in 0...8 {
+                    let place = isBeside ? tree.position(fine, fineEdge, index, from: eye) : tree.position(fine, index, fineEdge, from: eye)
+                    expect(there.contains { ($0 - place).length < 0.01 })
+                    seams += 1
+                }
+            }
+        }
+    }
+
+    expect(seams > 1000)
+}
+
+@test
+fn vertexesMoveWithoutAJump() {
+    let map = ground(64, 4)
+    let tree = TerrainLodTree(map, LodRanges(near: 20), grid: 8)
+    let patch = Patch(x: 0, z: 0, quads: 16, level: 1)
+    let range = tree.selector.ranges.end(of: 1)
+    var last = tree.sample(patch, 3, 3, from: .zero)
+    expect(last == Vector2(6, 6))
+    for step in 1...400 {
+        let place = tree.sample(patch, 3, 3, from: Vector3(-range * 1.2 * step as F32 / 400, 0, 0))
+        expect((place - last).length < 0.1)
+        last = place
+    }
+
+    expect(last == Vector2(4, 4))
+}
+
+@test
+fn aVertexIsOnTheGround() {
+    let map = ground(64, 1, height: 12)
+    let tree = TerrainLodTree(map, LodRanges(levels: 20), grid: 32)
+    let place = tree.position(Patch(x: 0, z: 0, quads: 32, level: 0), 4, 4, from: .zero)
+    expect(near(place.x, 4) && near(place.y, 12) && near(place.z, 4))
+    // Not past the edge.
+    expect(tree.position(Patch(x: 32, z: 0, quads: 32, level: 0), 32, 0, from: Vector3(60, 12, 0)).x == 63)
+    expect(tree.selector.levels == 2 && !select(tree, Vector3(10, 10, 10)).isEmpty)
+}
