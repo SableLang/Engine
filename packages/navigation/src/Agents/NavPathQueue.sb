@@ -1,0 +1,204 @@
+module Navigation.Agents
+
+import Navigation
+import Sable.Collections
+import Sable.Concurrency
+
+/// Searches for many that ask at once, a few polygons an update, so that none
+/// of them costs a frame. Some are worked on side by side, on several threads if
+/// that is worth it; how many there are changes nothing about what is done.
+///
+/// ```sable
+/// import Geometry.Navigation
+/// import Navigation
+/// import Sable.Math.Geometry
+///
+/// let queue = NavPathQueue(NavMesh(.single))
+/// let nowhere = NavLocation(.zero, .null)
+/// let request = queue.submit(from: nowhere, to: nowhere)!
+/// assert(queue.state(of: request) == .Waiting)
+/// queue.update(64)
+/// var path: NavPolyRef[] = []
+/// assert(queue.take(request, into: &path) == .Failed)
+/// assert(queue.state(of: request) == none)
+/// ```
+public final class NavPathQueue {
+    /// How many polygons a search has to look at for a thread of its own to be
+    /// worth it. None looks at more than the mesh has.
+    public var parallelThreshold: Int = 1024
+
+    /// What is searched.
+    public let mesh: NavMesh
+
+    /// How many searches it has at a time, those done and not taken included.
+    public let capacity: Int
+
+    /// How many threads search; 0 for as many as there are.
+    public var threads: Int
+
+    /// How many are not done.
+    public private(set) var pendingCount: Int = 0
+
+    /// How many polygons the last update looked at.
+    public private(set) var lookedAt: Int = 0
+
+    let queries: NavMeshQuery[]
+
+    // The slot each of those searches for, or -1.
+    var working: I32[]
+    var slots: NavPathSlot[] = []
+    var free: I32[] = []
+    let waiting: Deque<NavPathRequest> = Deque()
+    var nextGeneration: U32 = 1
+
+    /// One that works on so many searches side by side.
+    public init(_ mesh: NavMesh, capacity: Int = 4096, sideBySide: Int = 4, threads: Int = 0) {
+        precondition(capacity > 0 && sideBySide > 0, "a queue has room for a search")
+        self.mesh = mesh
+        self.capacity = capacity
+        self.threads = threads
+        queries = (0..<sideBySide).map { _ in NavMeshQuery(mesh) }
+        working = I32[](repeating: -1, count: sideBySide)
+    }
+
+    /// Asks for a path. None if the queue is full.
+    public fn submit(from start: NavLocation, to end: NavLocation, _ filter: NavQueryFilter = NavQueryFilter()) -> NavPathRequest? {
+        var slot = slots.count
+        if let last = free.popLast() {
+            slot = Int(last)
+        } else if slot == capacity {
+            return none
+        } else {
+            slots.append(NavPathSlot())
+        }
+
+        let request = NavPathRequest(slot, nextGeneration)
+        nextGeneration = nextGeneration == .max ? 1 : nextGeneration + 1
+        slots[slot].generation = request.generation
+        slots[slot].state = .Waiting
+        slots[slot].start = start
+        slots[slot].end = end
+        slots[slot].filter = filter
+        waiting.append(request)
+        pendingCount += 1
+        return request
+    }
+
+    /// Gives a search up. False if there is none of that name.
+    @discardable
+    public fn cancel(_ request: NavPathRequest) -> Bool {
+        guard let state = state(of: request) else {
+            return false
+        }
+
+        if state != .Ready {
+            pendingCount -= 1
+        }
+
+        for index in 0..<working.count where working[index] == request.slot {
+            working[index] = -1
+        }
+
+        release(request)
+        return true
+    }
+
+    /// How far it is with a search; none if it was taken or given up.
+    public fn state(of request: NavPathRequest) -> NavPathRequestState? {
+        let slot = Int(request.slot)
+        return slot < slots.count && slots[slot].generation == request.generation ? slots[slot].state : none
+    }
+
+    /// Takes a path that is ready, in place of what `path` had. None if it is not.
+    @discardable
+    public fn take(_ request: NavPathRequest, into path: inout NavPolyRef[]) -> NavPathStatus? {
+        if state(of: request) != .Ready {
+            return none
+        }
+
+        let slot = Int(request.slot)
+        // Whoever takes it has room for the next.
+        Memory.swap(&path, &slots[slot].path)
+        release(request)
+        return slots[slot].status
+    }
+
+    /// Looks at so many polygons, at most, over all searches.
+    public fn update(_ polygons: Int) {
+        lookedAt = 0
+        while lookedAt < polygons {
+            let count = begin()
+            if count == 0 {
+                return
+            }
+
+            // The same for each, so that a long one keeps nobody waiting. Every
+            // round one of them ends or nothing is left.
+            let share = ((polygons - lookedAt) / count).max(other: 1)
+            advance(share, count)
+            for index in 0..<queries.count where working[index] >= 0 {
+                lookedAt += done[index]
+                if queries[index].status != .Searching {
+                    let slot = Int(working[index])
+                    slots[slot].status = queries[index].finish(into: &slots[slot].path)
+                    slots[slot].state = .Ready
+                    working[index] = -1
+                    pendingCount -= 1
+                }
+            }
+        }
+    }
+
+    // How many polygons each has just looked at.
+    var done: Int[] = []
+
+    // Gives those who have none a search. Returns how many have one.
+    fn begin() -> Int {
+        var count = 0
+        for index in 0..<queries.count {
+            while working[index] < 0, let request = waiting.removeFirst() {
+                // One given up is still in the line.
+                if state(of: request) != .Waiting {
+                    continue
+                }
+
+                let slot = Int(request.slot)
+                queries[index].begin(from: slots[slot].start, to: slots[slot].end, slots[slot].filter ?? NavQueryFilter())
+                slots[slot].state = .Searching
+                working[index] = request.slot
+            }
+
+            count += working[index] >= 0 ? 1 : 0
+        }
+
+        return count
+    }
+
+    fn advance(_ share: Int, _ count: Int) {
+        done = Int[](repeating: 0, count: queries.count)
+        if threads == 1 || count == 1 || share.min(other: mesh.polyCount) < parallelThreshold {
+            for index in 0..<queries.count where working[index] >= 0 {
+                done[index] = queries[index].advance(share)
+            }
+
+            return
+        }
+
+        unsafe {
+            // Each search is one thread's alone, and only reads the mesh.
+            Runtime.share(self)
+            done.parallelModifyChunks(of: 1, degree: threads) { chunk in
+                if self.working[chunk.startIndex] >= 0 {
+                    chunk[0] = self.queries[chunk.startIndex].advance(share)
+                }
+            }
+        }
+    }
+
+    fn release(_ request: NavPathRequest) {
+        let slot = Int(request.slot)
+        slots[slot].generation = 0
+        slots[slot].filter = none
+        free.append(request.slot)
+    }
+}

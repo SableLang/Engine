@@ -1,0 +1,206 @@
+module Navigation
+
+import Geometry.Navigation
+import Sable.Math.Geometry
+
+extension NavMesh {
+    /// Whether a polygon is still there.
+    public fn contains(_ poly: NavPolyRef) -> Bool => tile(of: poly) != none
+
+    /// Whether an agent with this filter can stand on a polygon that is there.
+    public fn contains(_ poly: NavPolyRef, _ filter: NavQueryFilter) -> Bool {
+        return tile(of: poly).map { filter.passes($0.polys[poly.poly]) } ?? false
+    }
+
+    /// A polygon's corners, counterclockwise with z up; the ends of a
+    /// connection; none of what is not there.
+    public fn corners(of poly: NavPolyRef) -> Vector3[:] {
+        guard let tile = tile(of: poly) else {
+            return []
+        }
+
+        return tile.corners[tile.polys[poly.poly].corners]
+    }
+
+    /// The ways out of a polygon or a connection.
+    public fn links(of poly: NavPolyRef) -> NavLink[:] {
+        guard let tile = tile(of: poly) else {
+            return []
+        }
+
+        return tile.links[tile.polys[poly.poly].links]
+    }
+
+    /// The area of a polygon; `NavArea.null` of what is not there.
+    public fn area(of poly: NavPolyRef) -> U8 => tile(of: poly).map { $0.polys[poly.poly].area } ?? NavArea.null
+
+    /// The flags of a polygon.
+    public fn flags(of poly: NavPolyRef) -> NavPolyFlags => tile(of: poly).map { $0.polys[poly.poly].flags } ?? .None
+
+    /// The connection it names; none if it is a polygon.
+    public fn connection(_ poly: NavPolyRef) -> NavOffMeshConnectionData? {
+        guard let tile = tile(of: poly), poly.poly >= tile.data.polys.count else {
+            return none
+        }
+
+        return tile.data.offMeshConnections[poly.poly - tile.data.polys.count]
+    }
+
+    /// What is crossed between one polygon and the next.
+    public fn portal(from: NavPolyRef, to: NavPolyRef) -> (left: Vector3, right: Vector3)? {
+        guard let tile = tile(of: from) else {
+            return none
+        }
+
+        for index in tile.polys[from.poly].links where tile.links[index].neighbour == to {
+            return (left: tile.links[index].left, right: tile.links[index].right)
+        }
+
+        return none
+    }
+
+    /// How high a polygon's ground is at a place, whatever its y; none beside it.
+    public fn height(of poly: NavPolyRef, at place: Vector3) -> F32? => tile(of: poly).flatMap { $0.height(poly.poly, at: place) }
+
+    /// The place on a polygon nearest to one; none if it is not there.
+    public fn nearest(on poly: NavPolyRef, to place: Vector3) -> Vector3? => tile(of: poly).map { $0.nearest(poly.poly, to: place) }
+
+    /// The place on the mesh nearest to one, no further away on any axis than
+    /// `reach`.
+    public fn nearest(to place: Vector3, within reach: Vector3, _ filter: NavQueryFilter = NavQueryFilter()) -> NavLocation? {
+        let box = BoundingBox(place - reach, place + reach)
+        let (low, high) = (self.place(of: box.minimum), self.place(of: box.maximum))
+        var found: NavLocation? = none
+        var least: F32 = .infinity
+        for z in low.z...high.z {
+            for x in low.x...high.x {
+                guard let tile = tile(x, z) else {
+                    continue
+                }
+
+                _ = tile.tree.visit(overlapping: box) { number in
+                    let poly = Int(number)
+                    if filter.passes(tile.polys[poly]) {
+                        let nearest = tile.nearest(poly, to: place)
+                        let away = nearest - place
+                        // Its box may reach further than it does.
+                        if away.x.abs() <= reach.x && away.y.abs() <= reach.y && away.z.abs() <= reach.z && away.lengthSquared < least {
+                            least = away.lengthSquared
+                            found = NavLocation(nearest, NavPolyRef(tile.salt, tile.slot, poly))
+                        }
+                    }
+
+                    return true
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// How far one can walk straight ahead over the ground. A connection is not
+    /// used. None if the polygon to begin on is not there.
+    public fn raycast(from start: NavLocation, to end: Vector3, _ filter: NavQueryFilter = NavQueryFilter()) -> NavRaycastHit? {
+        var passed: NavPolyRef[..16] = []
+        return cast(start, end, filter, &passed)
+    }
+
+    /// Walks towards a place, along the walls in its way, and stays on the
+    /// ground. None if the polygon to begin on is not there.
+    public fn walk(from start: NavLocation, to end: Vector3, _ filter: NavQueryFilter = NavQueryFilter()) -> NavLocation? {
+        var passed: NavPolyRef[..16] = []
+        return walk(start, end, filter, &passed)
+    }
+
+    // The same, with the polygons it goes over, the first of them if there are
+    // more than fit.
+    package fn cast(_ start: NavLocation, _ end: Vector3, _ filter: NavQueryFilter, _ passed: inout NavPolyRef[..16]) -> NavRaycastHit? {
+        guard var tile = tile(of: start.poly) else {
+            return none
+        }
+
+        var poly = start.poly
+        var travelled: F32 = 0
+        let way = end - start.position
+        // No polygon is entered twice, but for a mesh that is broken.
+        for _ in 0..<4096 {
+            if passed.count < 16 && passed.last != poly {
+                passed.append(poly)
+            }
+
+            let own = tile.polys[poly.poly]
+            guard own.count > 2, let exit = NavGeometry.exit(start.position, end, tile.corners[own.corners]) else {
+                break
+            }
+
+            if exit.edge < 0 {
+                return NavRaycastHit(didHit: false, distance: 1, position: end, normal: .zero, poly: poly)
+            }
+
+            travelled = travelled.maximum(exit.at)
+            let place = start.position + way * exit.at
+            let first = Int(own.first)
+            let (from, to) = (tile.corners[first + exit.edge], tile.corners[first + (exit.edge + 1) % Int(own.count)])
+            var ahead: NavMeshTile? = none
+            for index in own.links where Int(tile.links[index].edge) == exit.edge {
+                let link = tile.links[index]
+                let along = NavGeometry.nearest(place, from, to).along
+                if along < link.low - 1e-4 || along > link.high + 1e-4 {
+                    continue
+                }
+
+                if let other = self.tile(of: link.neighbour), filter.passes(other.polys[link.neighbour.poly]) {
+                    ahead = other
+                    poly = link.neighbour
+                    break
+                }
+            }
+
+            guard let next = ahead else {
+                return NavRaycastHit(didHit: true, distance: travelled, position: place, normal: -NavGeometry.outward(from, to), poly: poly)
+            }
+
+            tile = next
+        }
+
+        return NavRaycastHit(didHit: true, distance: travelled, position: start.position + way * travelled, normal: .zero, poly: poly)
+    }
+
+    package fn walk(_ start: NavLocation, _ end: Vector3, _ filter: NavQueryFilter, _ passed: inout NavPolyRef[..16]) -> NavLocation? {
+        var place = start
+        var target = end
+        for _ in 0..<4 {
+            if NavGeometry.distanceSquared(place.position, target) < 1e-10 {
+                break
+            }
+
+            guard let hit = cast(place, target, filter, &passed) else {
+                return none
+            }
+
+            place.poly = hit.poly
+            if !hit.didHit {
+                place.position = hit.position
+                break
+            }
+
+            // A little before the wall: on its very edge nobody can tell which
+            // side one is on.
+            let way = target - place.position
+            let length = way.length
+            let left = target - hit.position
+            place.position = place.position + way * ((hit.distance * length - 0.01).maximum(0) / length)
+            if hit.normal == .zero {
+                break
+            }
+
+            target = place.position + left - hit.normal * left.dot(hit.normal)
+        }
+
+        if let height = height(of: place.poly, at: place.position) {
+            place.position.y = height
+        }
+
+        return place
+    }
+}

@@ -1,0 +1,228 @@
+module NavigationBench
+
+// Against Vixen's Vixen.Benchmarks.Navigation: the same meshes, baked by Vixen,
+// in a loop of a stopwatch there. Medians of both, on one M1 Max that was busy
+// with other work.
+//
+//                                  Vixen      here
+//   the nearest polygon, 40 m      188 ns     146 ns
+//   80 m                           1.28 µs    483 ns
+//   a path, 40 m                   2.41 µs    1.49 µs
+//   80 m                           11.3 µs    7.30 µs
+//   with its corners, 40 m         2.79 µs    1.73 µs
+//   80 m                           12.6 µs    7.96 µs
+//   a ray, 40 m                    94 ns      58 ns
+//   80 m                           94 ns      58 ns
+//   32 paths, 2 side by side       558 µs     380 µs
+//   4                              567 µs     382 µs
+//   8                              583 µs     399 µs
+//   16 agents                      24.8 µs    7.2 µs
+//   64                             402 µs     54.7 µs
+//   256                            1.39 ms    327 µs
+//   16 without avoidance           15.0 µs    5.9 µs
+//   64                             60.3 µs    26.2 µs
+//   256                            275 µs     194 µs
+//
+// `allSentAnew` is not to be compared: Vixen's agents stand still while they are
+// sent anew in every update, as each target threw away the search for the last.
+// Here they walk (16 in 16 µs, 256 in 430 µs; Vixen's 3.4 and 123 µs).
+//
+// Memory: a crowd of 16, 64 or 256 that walked for four seconds holds 277, 494
+// or 1,343 KB there; here all it ever allocated is 173, 354 or 1,019 KB (`made`).
+//
+// The machine had no core to spare: threads made nothing faster in either.
+// Measure on a quiet one where they begin to pay.
+
+import Geometry.Navigation
+import Navigation
+import Navigation.Agents
+import Sable.Collections
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// The levels of the tests, as `Levels.sb` there reads them.
+fn mesh(_ name: String) -> NavMesh {
+    let lines = (try! File.read("packages/navigation/tests/data/\(name).txt")).split("\n").map { String($0) }
+    let polys = numbers(lines[3])
+    let detail = numbers(lines[6])
+    let mesh = NavMesh(.single)
+    try! mesh.add(NavMeshTileData(
+        vertices: points(lines[2]),
+        polys: (0..<polys.count / 4).map { NavMeshPolyData(firstVertex: polys[$0 * 4], vertexCount: polys[$0 * 4 + 1] as U8, area: polys[$0 * 4 + 2] as U8, flags: .Walk) },
+        polyVertices: numbers(lines[4]),
+        polyNeighbours: numbers(lines[5]),
+        detail: (0..<detail.count / 4).map { NavMeshDetailData(firstVertex: detail[$0 * 4], vertexCount: detail[$0 * 4 + 1], firstTriangle: detail[$0 * 4 + 2], triangleCount: detail[$0 * 4 + 3]) },
+        detailVertices: points(lines[7]),
+        detailTriangles: numbers(lines[8]),
+    ))
+    return mesh
+}
+
+fn numbers(_ line: String) -> I32[] => line.split(" ").filter { !$0.isEmpty }.map { try! I32.parse($0) }
+
+fn points(_ line: String) -> Vector3[] {
+    let all = line.split(" ").filter { !$0.isEmpty }.map { try! F32.parse($0) }
+    return (0..<all.count / 3).map { Vector3(all[$0 * 3], all[$0 * 3 + 1], all[$0 * 3 + 2]) }
+}
+
+let reach: Vector3 = Vector3(2, 4, 2)
+
+fn spot(_ mesh: NavMesh, _ x: F32, _ z: F32) -> NavLocation => mesh.nearest(to: Vector3(x, 0, z), within: reach)!
+
+@bench(arguments: [40, 80])
+fn nearest(_ b: Bencher, _ size: Int) {
+    let mesh = mesh("pillars\(size)")
+    let filter = NavQueryFilter()
+    let place = Vector3(size as F32 * 0.5, 0, size as F32 * 0.5)
+    b.iterate { mesh.nearest(to: place, within: reach, filter) }
+}
+
+@bench(arguments: [40, 80])
+fn path(_ b: Bencher, _ size: Int) {
+    let mesh = mesh("pillars\(size)")
+    let query = NavMeshQuery(mesh)
+    let filter = NavQueryFilter()
+    let (start, end) = (spot(mesh, 2, 2), spot(mesh, size as F32 - 2, size as F32 - 2))
+    var path: NavPolyRef[] = []
+    b.iterate { query.findPath(from: start, to: end, filter, into: &path) }
+}
+
+@bench(arguments: [40, 80])
+fn pathAndCorners(_ b: Bencher, _ size: Int) {
+    let mesh = mesh("pillars\(size)")
+    let query = NavMeshQuery(mesh)
+    let filter = NavQueryFilter()
+    let (start, end) = (spot(mesh, 2, 2), spot(mesh, size as F32 - 2, size as F32 - 2))
+    var path: NavPolyRef[] = []
+    b.iterate {
+        query.findPath(from: start, to: end, filter, into: &path)
+        var funnel = NavFunnel(mesh, from: start.position, to: end.position, along: path[0...])
+        var count = 0
+        while funnel.next() != none {
+            count += 1
+        }
+
+        return count
+    }
+}
+
+@bench(arguments: [40, 80])
+fn raycast(_ b: Bencher, _ size: Int) {
+    let mesh = mesh("pillars\(size)")
+    let filter = NavQueryFilter()
+    let start = spot(mesh, 2, 2)
+    let end = spot(mesh, size as F32 - 2, size as F32 - 2).position
+    b.iterate { mesh.raycast(from: start, to: end, filter) }
+}
+
+fn queue(_ b: Bencher, _ sideBySide: Int, threads: Int) {
+    let mesh = mesh("pillars80")
+    let queue = NavPathQueue(mesh, sideBySide: sideBySide, threads: threads)
+    queue.parallelThreshold = 1
+    let filter = NavQueryFilter()
+    let ends = (0..<32).map { index in
+        return (spot(mesh, 3 + (index % 8) as F32 * 3, 3 + (index / 8) as F32 * 3), spot(mesh, 76 - (index % 7) as F32 * 4, 76 - (index / 7) as F32 * 4))
+    }
+
+    var requests: NavPathRequest[] = []
+    var path: NavPolyRef[] = []
+    b.iterate {
+        requests.removeAll(keepingCapacity: true)
+        for (start, end) in ends {
+            requests.append(queue.submit(from: start, to: end, filter)!)
+        }
+
+        while queue.pendingCount > 0 {
+            queue.update(1_000_000)
+        }
+
+        for request in requests {
+            queue.take(request, into: &path)
+        }
+    }
+}
+
+@bench(arguments: [2, 4, 8])
+fn paths32(_ b: Bencher, _ sideBySide: Int) {
+    queue(b, sideBySide, threads: 1)
+}
+
+@bench(arguments: [2, 4, 8])
+fn paths32OnThreads(_ b: Bencher, _ sideBySide: Int) {
+    queue(b, sideBySide, threads: 0)
+}
+
+let north: Vector3 = Vector3(76, 0, 76)
+let south: Vector3 = Vector3(4, 0, 4)
+
+fn step(_ crowd: Crowd, _ agents: CrowdAgent[]) {
+    crowd.update(1.0 / 60)
+    for agent in agents {
+        let state = crowd.state(of: agent)!
+        if state.state == .Arrived || state.state == .Failed {
+            crowd.send(agent, to: state.target == north ? south : north)
+        }
+    }
+}
+
+fn crowd(_ count: Int, avoids: Bool = true, threads: Int = 1, on level: NavMesh? = none) -> (Crowd, CrowdAgent[]) {
+    let crowd = Crowd(level ?? mesh("pillars80"), threads: threads)
+    crowd.parallelThreshold = 1
+    var settings = CrowdAgentSettings()
+    settings.radius = 0.5
+    settings.maxSpeed = 3
+    settings.avoids = avoids
+    let columns = (1...count).first { $0 * $0 >= count }!
+    let agents = (0..<count).compactMap { crowd.add(at: Vector3(6 + ($0 % columns) as F32 * 1.4, 0, 6 + ($0 / columns) as F32 * 1.4), settings) }
+    for agent in agents {
+        crowd.send(agent, to: north)
+    }
+
+    for _ in 0..<240 {
+        step(crowd, agents)
+    }
+
+    return (crowd, agents)
+}
+
+@bench(arguments: [16, 64, 256, 2048])
+fn walk(_ b: Bencher, _ count: Int) {
+    let (crowd, agents) = crowd(count)
+    b.iterate { step(crowd, agents) }
+}
+
+@bench(arguments: [16, 64, 256])
+fn walkWithoutAvoidance(_ b: Bencher, _ count: Int) {
+    let (crowd, agents) = crowd(count, avoids: false)
+    b.iterate { step(crowd, agents) }
+}
+
+@bench(arguments: [64, 256, 512, 2048])
+fn walkOnThreads(_ b: Bencher, _ count: Int) {
+    let (crowd, agents) = crowd(count, threads: 0)
+    b.iterate { step(crowd, agents) }
+}
+
+@bench(arguments: [16, 64, 256])
+fn allSentAnew(_ b: Bencher, _ count: Int) {
+    let (crowd, agents) = crowd(count)
+    let (up, down) = (spot(crowd.mesh, 76, 76), spot(crowd.mesh, 4, 4))
+    var goesUp = false
+    b.iterate {
+        goesUp = !goesUp
+        for agent in agents {
+            crowd.send(agent, to: goesUp ? up : down)
+        }
+
+        crowd.update(1.0 / 60)
+    }
+}
+
+// For its memory: a new crowd that walks for four seconds.
+@bench(arguments: [16, 64, 256])
+fn made(_ b: Bencher, _ count: Int) {
+    let mesh = mesh("pillars80")
+    b.iterate { crowd(count, on: mesh) }
+}

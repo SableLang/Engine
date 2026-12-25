@@ -1,0 +1,199 @@
+module Navigation
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Searches a `NavMesh` for a path: the polygons to go through, which a
+/// `NavFunnel` makes the corners of. All at once, or a few polygons at a time
+/// with other work between. It keeps its memory for the next search, so it is
+/// for one thread at a time; the mesh may not change while it searches.
+///
+/// ```sable
+/// import Geometry.Navigation
+/// import Sable.Math.Geometry
+///
+/// let mesh = NavMesh(.single)
+/// try! mesh.add(NavMeshTileData(
+///     vertices: [Vector3(0, 0, 0), Vector3(4, 0, 0), Vector3(4, 0, 4), Vector3(0, 0, 4)],
+///     polys: [
+///         NavMeshPolyData(firstVertex: 0, vertexCount: 3, area: NavArea.walkable, flags: .Walk),
+///         NavMeshPolyData(firstVertex: 3, vertexCount: 3, area: NavArea.walkable, flags: .Walk),
+///     ], polyVertices: [0, 1, 2, 0, 2, 3], polyNeighbours: [-1, -1, 1, 0, -1, -1]))
+/// let reach = Vector3(1, 1, 1)
+/// let query = NavMeshQuery(mesh)
+/// var path: NavPolyRef[] = []
+/// let from = mesh.nearest(to: Vector3(3, 0, 1), within: reach)!
+/// let to = mesh.nearest(to: Vector3(1, 0, 3), within: reach)!
+/// assert(query.findPath(from: from, to: to, into: &path) == .Complete && path.count == 2)
+/// ```
+public final class NavMeshQuery {
+    /// What it searches.
+    public let mesh: NavMesh
+
+    /// How it goes with the search that was begun last.
+    public private(set) var status: NavPathStatus = .Failed
+
+    /// How many polygons that one has looked at.
+    public private(set) var lookedAt: Int = 0
+
+    var filter: NavQueryFilter = NavQueryFilter()
+    var end: NavLocation = NavLocation(.zero, .null)
+    var scale: F32 = 1
+
+    var nodes: NavSearchNode[] = []
+    var table: NavNodeTable = NavNodeTable()
+    let open: PriorityQueue<NavOpenNode> = PriorityQueue()
+
+    // The one nearest to the end, and how near.
+    var best: I32 = 0
+    var bestLeft: F32 = 0
+
+    public init(_ mesh: NavMesh) {
+        self.mesh = mesh
+    }
+
+    /// Finds a path and puts its polygons into `path`, `limit` of them at most.
+    @discardable
+    public fn findPath(from start: NavLocation, to end: NavLocation, _ filter: NavQueryFilter = NavQueryFilter(), into path: inout NavPolyRef[], limit: Int = .max) -> NavPathStatus {
+        begin(from: start, to: end, filter)
+        advance(.max)
+        return finish(into: &path, limit: limit)
+    }
+
+    /// Begins a search, in place of the one there was.
+    @discardable
+    public fn begin(from start: NavLocation, to end: NavLocation, _ filter: NavQueryFilter = NavQueryFilter()) -> NavPathStatus {
+        lookedAt = 0
+        nodes.removeAll(keepingCapacity: true)
+        table.clear()
+        open.removeAll()
+        self.filter = filter
+        self.end = end
+        // A little less than the way is long, so that of two that are as short
+        // the one that is nearer its end goes first.
+        scale = 0.999 * filter.least
+        guard mesh.contains(start.poly), mesh.contains(end.poly) else {
+            status = .Failed
+            return status
+        }
+
+        var node = NavSearchNode(start.poly, start.position)
+        node.cost = 0
+        bestLeft = NavGeometry.distance(start.position, end.position) * scale
+        node.total = bestLeft
+        best = 0
+        nodes.append(node)
+        _ = table.node(of: start.poly, orAdd: 0)
+        open.push(NavOpenNode(total: node.total, node: 0))
+        status = .Searching
+        return status
+    }
+
+    /// Looks at so many polygons more, if that many are left. Returns how many.
+    @discardable
+    public fn advance(_ count: Int) -> Int {
+        var done = 0
+        while status == .Searching && done < count {
+            guard let next = open.pop() else {
+                // All that can be got to was looked at.
+                status = .Partial
+                break
+            }
+
+            if next.total > nodes[Int(next.node)].total {
+                continue
+            }
+
+            done += 1
+            if nodes[Int(next.node)].poly == end.poly {
+                best = next.node
+                status = .Complete
+                break
+            }
+
+            expand(next.node)
+        }
+
+        lookedAt += done
+        return done
+    }
+
+    /// Puts the polygons of the path into `path`: to the end, or of a search that
+    /// has not got there, to the one nearest to it. Of more than `limit` it has
+    /// the first.
+    @discardable
+    public fn finish(into path: inout NavPolyRef[], limit: Int = .max) -> NavPathStatus {
+        path.removeAll(keepingCapacity: true)
+        if status == .Failed || limit <= 0 {
+            return .Failed
+        }
+
+        var length = 0
+        var at = best
+        while at >= 0 {
+            length += 1
+            at = nodes[Int(at)].parent
+        }
+
+        at = best
+        for _ in 0..<(length - limit).max(other: 0) {
+            at = nodes[Int(at)].parent
+        }
+
+        while at >= 0 {
+            path.append(nodes[Int(at)].poly)
+            at = nodes[Int(at)].parent
+        }
+
+        path.reverse()
+        return length > limit || status == .Searching ? .Partial : status
+    }
+
+    fn expand(_ number: I32) {
+        let node = nodes[Int(number)]
+        let from = node.parent >= 0 ? nodes[Int(node.parent)].poly : .null
+        guard let tile = mesh.tile(of: node.poly) else {
+            return
+        }
+
+        let own = tile.polys[node.poly.poly]
+        let cost = filter.cost(of: own.area)
+        for index in own.links {
+            let neighbour = tile.links[index].neighbour
+            if neighbour == from {
+                continue
+            }
+
+            // Mostly a polygon of the same tile.
+            guard let other = neighbour.isWith(node.poly) ? tile : mesh.tile(of: neighbour), filter.passes(other.polys[neighbour.poly]) else {
+                continue
+            }
+
+            let next = table.node(of: neighbour, orAdd: nodes.count as I32)
+            if Int(next) == nodes.count {
+                nodes.append(NavSearchNode(neighbour, tile.links[index].middle))
+            }
+
+            // The way to it is over the polygon it is entered from.
+            let position = nodes[Int(next)].position
+            var spent = node.cost + NavGeometry.distance(node.position, position) * cost
+            var left: F32 = 0
+            if neighbour == end.poly {
+                spent += NavGeometry.distance(position, end.position) * filter.cost(of: other.polys[neighbour.poly].area)
+            } else {
+                left = NavGeometry.distance(position, end.position) * scale
+            }
+
+            if spent + left < nodes[Int(next)].total {
+                nodes[Int(next)].cost = spent
+                nodes[Int(next)].total = spent + left
+                nodes[Int(next)].parent = number
+                open.push(NavOpenNode(total: spent + left, node: next))
+                if left < bestLeft {
+                    bestLeft = left
+                    best = next
+                }
+            }
+        }
+    }
+}

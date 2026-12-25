@@ -1,0 +1,248 @@
+module Navigation
+
+import Geometry.Navigation
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Where agents can walk: the tiles of a bake, which may come, go and be
+/// replaced at any time between questions. `NavMesh+Queries.sb` has the
+/// questions, which any number of threads may ask at once.
+///
+/// ```sable
+/// import Geometry.Navigation
+/// import Sable.Math.Geometry
+///
+/// // A square of 4 metres.
+/// let square = NavMeshTileData(
+///     vertices: [Vector3(0, 0, 0), Vector3(4, 0, 0), Vector3(4, 0, 4), Vector3(0, 0, 4)],
+///     polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 4, area: NavArea.walkable, flags: .Walk)], polyVertices: [0, 1, 2, 3], polyNeighbours: [-1, -1, -1, -1])
+/// let mesh = NavMesh(.single)
+/// try! mesh.add(square)
+/// let place = mesh.nearest(to: Vector3(1, 0.5, 5), within: Vector3(2, 2, 2))
+/// assert(place!.position == Vector3(1, 0, 4))
+/// ```
+public final class NavMesh {
+    // Towards less x, more z, more x and less z.
+    static let sides: (x: Int, z: Int)[] = [(-1, 0), (0, 1), (1, 0), (0, -1)]
+
+    /// Where its tiles are.
+    public let params: NavMeshParams
+
+    // By slot, which a reference has the number of.
+    var slots: NavMeshTile?[] = []
+    var free: Int[] = []
+    var places: [NavTilePlace: Int] = [:]
+
+    // Those that have connections, whose far ends may be in any other.
+    var connecting: NavMeshTile[] = []
+    var nextSalt: U32 = 1
+
+    /// How many tiles it has.
+    public var tileCount: Int => places.count
+
+    /// How many polygons and connections all of them have.
+    public private(set) var polyCount: Int = 0
+
+    /// Goes up whenever a tile or a polygon's flags change, so that who found no
+    /// way knows when to look again.
+    public private(set) var version: U64 = 0
+
+    /// One without tiles.
+    public init(_ params: NavMeshParams) {
+        precondition(params.tileWidth > 0 && params.tileDepth > 0, "a tile has a width and a depth")
+        self.params = params
+    }
+
+    /// All of a bake.
+    public convenience init(_ baked: NavMeshBakeResult) throws(NavMeshTileError) {
+        self.init(baked.params)
+        for tile in baked.tiles {
+            try add(tile)
+        }
+    }
+
+    /// Its tiles, in no order.
+    public var tiles: NavMeshTile[] => slots.compactMap { $0 }
+
+    /// Which tile a place is in, whether it is there or not.
+    public fn place(of position: Vector3) -> (x: Int, z: Int) => params.tileCoordinates(of: position)
+
+    /// The tile of these coordinates.
+    public fn tile(_ x: Int, _ z: Int) -> NavMeshTile? {
+        guard let slot = places[NavTilePlace(x: x, z: z)] else {
+            return none
+        }
+
+        return slots[slot]
+    }
+
+    /// Adds a tile, in the place of the one there was: what names a polygon of
+    /// that one names none from then on. Throws for arrays that don't fit
+    /// together.
+    @discardable
+    public fn add(_ data: NavMeshTileData) throws(NavMeshTileError) -> NavMeshTile {
+        try data.validate()
+        precondition(data.polys.count + data.offMeshConnections.count <= NavPolyRef.most, "a tile has \(NavPolyRef.most) polygons at most")
+        remove(Int(data.x), Int(data.z))
+        let slot = free.popLast() ?? slots.count
+        precondition(slot < NavPolyRef.most, "a mesh has \(NavPolyRef.most) tiles at most")
+        let tile = NavMeshTile(data, params, slot: slot, salt: nextSalt)
+        // It has 24 bits, and 0 would make a reference to the first polygon null.
+        nextSalt = nextSalt == 0xff_ffff ? 1 : nextSalt + 1
+        if slot == slots.count {
+            slots.append(tile)
+        } else {
+            slots[slot] = tile
+        }
+
+        places[NavTilePlace(x: Int(data.x), z: Int(data.z))] = slot
+        if !data.offMeshConnections.isEmpty {
+            connecting.append(tile)
+        }
+
+        polyCount += tile.polys.count
+        relink(tile)
+        relink(around: Int(data.x), Int(data.z), but: tile)
+        version += 1
+        return tile
+    }
+
+    /// Takes a tile away. False if there is none.
+    @discardable
+    public fn remove(_ x: Int, _ z: Int) -> Bool {
+        guard let slot = places.remove(NavTilePlace(x: x, z: z)), let tile = slots[slot] else {
+            return false
+        }
+
+        slots[slot] = none
+        free.append(slot)
+        polyCount -= tile.polys.count
+        relink(around: x, z, but: none, leaving: tile)
+        version += 1
+        return true
+    }
+
+    // The tile a polygon is in, if it still is.
+    @inline(always)
+    package fn tile(of poly: NavPolyRef) -> NavMeshTile? {
+        let slot = poly.slot
+        guard slot < slots.count, let tile = slots[slot], tile.salt == poly.salt, poly.poly < tile.polys.count else {
+            return none
+        }
+
+        return tile
+    }
+
+    /// Changes what a polygon is, as a door does that closes. False if it is no
+    /// longer there. It is as baked again when its tile is replaced.
+    @discardable
+    public fn setFlags(_ flags: NavPolyFlags, of poly: NavPolyRef) -> Bool {
+        guard let tile = tile(of: poly) else {
+            return false
+        }
+
+        tile.polys[poly.poly].flags = flags
+        version += 1
+        return true
+    }
+
+    // Those next to a tile, and those that a connection of or into it has an
+    // end in.
+    fn relink(around x: Int, _ z: Int, but done: NavMeshTile?, leaving: NavMeshTile? = none) {
+        var changed: NavMeshTile[] = []
+        fn add(_ tile: NavMeshTile?) {
+            if let tile, tile !== done, !changed.contains(where: { $0 === tile }) {
+                changed.append(tile)
+            }
+        }
+
+        for side in NavMesh.sides {
+            add(tile(x + side.x, z + side.z))
+        }
+
+        for owner in connecting {
+            for connection in owner.data.offMeshConnections {
+                let (start, end) = (place(of: connection.start), place(of: connection.end))
+                if start == (x, z) || end == (x, z) {
+                    add(owner)
+                    add(tile(start.x, start.z))
+                    add(tile(end.x, end.z))
+                }
+            }
+        }
+
+        connecting.removeAll(where: { $0 === leaving })
+        for tile in changed where tile !== leaving {
+            relink(tile)
+        }
+    }
+
+    fn relink(_ tile: NavMeshTile) {
+        var links: (poly: Int, link: NavLink)[] = []
+        for (index, side) in NavMesh.sides.enumerated() where !tile.borders[index].isEmpty {
+            if let other = self.tile(Int(tile.data.x) + side.x, Int(tile.data.z) + side.z) {
+                join(tile.borders[index], other.borders[(index + 2) % 4], other, &links)
+            }
+        }
+
+        for owner in connecting {
+            for (index, connection) in owner.data.offMeshConnections.enumerated() {
+                guard let start = ground(at: connection.start, connection.radius), let end = ground(at: connection.end, connection.radius) else {
+                    continue
+                }
+
+                // In at the start and out at the end; each link is of the tile
+                // it leads out of.
+                let number = owner.data.polys.count + index
+                let own = NavPolyRef(owner.salt, owner.slot, number)
+                if owner === tile {
+                    links.append((poly: number, link: NavLink(end, at: connection.end)))
+                    if connection.bidirectional {
+                        links.append((poly: number, link: NavLink(start, at: connection.start)))
+                    }
+                }
+
+                if start.slot == tile.slot {
+                    links.append((poly: start.poly, link: NavLink(own, at: connection.start)))
+                }
+
+                if connection.bidirectional && end.slot == tile.slot {
+                    links.append((poly: end.poly, link: NavLink(own, at: connection.end)))
+                }
+            }
+        }
+
+        tile.link(links)
+    }
+
+    fn join(_ edges: NavBorderEdge[], _ others: NavBorderEdge[], _ tile: NavMeshTile, _ links: inout (poly: Int, link: NavLink)[]) {
+        for edge in edges {
+            for other in others {
+                let low = edge.start.minimum(edge.end).maximum(other.start.minimum(other.end))
+                let high = edge.start.maximum(edge.end).minimum(other.start.maximum(other.end))
+                // To share a corner is no way through.
+                if high - low <= params.borderTolerance || (edge.height - other.height).abs() > params.climbTolerance {
+                    continue
+                }
+
+                let span = edge.end - edge.start
+                let (first, second) = ((low - edge.start) / span, (high - edge.start) / span)
+                links.append((
+                    poly: Int(edge.poly),
+                    link: NavLink(NavPolyRef(tile.salt, tile.slot, Int(other.poly)), edge.from, edge.to, Int(edge.edge), low: first.minimum(second), high: first.maximum(second)),
+                ))
+            }
+        }
+    }
+
+    // The polygon a connection ends on.
+    fn ground(at position: Vector3, _ radius: F32) -> NavPolyRef? {
+        let place = place(of: position)
+        guard let tile = tile(place.x, place.z) else {
+            return none
+        }
+
+        let found = tile.tree.nearest(to: position, within: radius * radius) { poly, _ in tile.nearest(Int(poly), to: position).distanceSquared(to: position) }
+        return found.map { NavPolyRef(tile.salt, tile.slot, Int($0.payload)) }
+    }
+}

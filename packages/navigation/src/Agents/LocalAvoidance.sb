@@ -1,0 +1,157 @@
+module Navigation.Agents
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Chooses a velocity: of some it could have, the one that is most like what it
+/// wants and has, and that hits others last. Every agent does the same, and
+/// counts on the others to do their half.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let avoidance = LocalAvoidance()
+/// let own = CrowdBody(.zero, radius: 0.5, velocity: Vector3(3, 0, 0))
+/// let wanted = Vector3(3, 0, 0)
+/// assert(avoidance.velocity(of: own, wanting: wanted, maxSpeed: 3, among: []) == wanted)
+/// let ahead = CrowdBody(Vector3(2, 0, 0), radius: 0.5, velocity: Vector3(-3, 0, 0))
+/// assert(avoidance.velocity(of: own, wanting: wanted, maxSpeed: 3, among: [ahead]) != wanted)
+/// ```
+@derive(Equatable)
+public struct LocalAvoidance: Sendable {
+    /// How many seconds ahead it looks.
+    public var horizon: F32 = 2.5
+
+    /// How many speeds it tries, up to the greatest: eight ways each.
+    public var rings: Int = 3
+
+    /// How often it then looks around the best of them, nearer every time: eight
+    /// ways each again.
+    public var refinements: Int = 2
+
+    /// What it minds: not to go where it wants to,
+    public var desiredWeight: F32 = 2
+
+    /// to turn,
+    public var currentWeight: F32 = 0.75
+
+    /// to hit someone soon,
+    public var timeWeight: F32 = 2.5
+
+    /// to pass on the side where the other does not expect it.
+    public var sideWeight: F32 = 0.75
+
+    public init() { }
+
+    /// The best velocity on the ground.
+    public fn velocity(of body: CrowdBody, wanting desired: Vector3, maxSpeed: F32, among others: CrowdBody[:]) -> Vector3 {
+        if others.isEmpty || maxSpeed <= 0 {
+            return desired
+        }
+
+        // Eight ways at once, one of which is straight ahead. To stand still is
+        // not among them: it is often the best and stays so, and two that chose
+        // it would face each other for ever.
+        let heading = desired.x * desired.x + desired.z * desired.z > 1e-6 ? desired : body.velocity
+        let length = (heading.x * heading.x + heading.z * heading.z).squareRoot()
+        let (x, z) = length > 1e-3 ? (heading.x / length, heading.z / length) : (1, 0)
+        var best = desired
+        var least = cost(Lanes(repeating: desired.x), Lanes(repeating: desired.z), body, desired, maxSpeed, others)[0]
+        let count = rings.max(other: 1)
+        for ring in 1...count {
+            // Every other ring is turned by half a step.
+            let speed = maxSpeed * ring as F32 / count as F32
+            attempt(x * speed, z * speed, .zero, isTurned: ring % 2 == 0, &best, &least, body, desired, maxSpeed, others)
+        }
+
+        var reach = maxSpeed / count as F32
+        for _ in 0..<refinements {
+            reach *= 0.5
+            attempt(x * reach, z * reach, best, isTurned: false, &best, &least, body, desired, maxSpeed, others)
+        }
+
+        return best
+    }
+
+    // Eight around a velocity, the first of them this much from it.
+    @inline(always)
+    fn attempt(
+        _ x: F32,
+        _ z: F32,
+        _ middle: Vector3,
+        isTurned: Bool,
+        _ best: inout Vector3,
+        _ least: inout F32,
+        _ body: CrowdBody,
+        _ desired: Vector3,
+        _ maxSpeed: F32,
+        _ others: CrowdBody[:],
+    ) {
+        let cosines = isTurned ? Lanes([0.92387953, 0.38268343, -0.38268343, -0.92387953, -0.92387953, -0.38268343, 0.38268343, 0.92387953]) : Lanes([1, 0.70710678, 0, -0.70710678, -1, -0.70710678, 0, 0.70710678])
+        let sines = isTurned ? Lanes([0.38268343, 0.92387953, 0.92387953, 0.38268343, -0.38268343, -0.92387953, -0.92387953, -0.38268343]) : Lanes([0, 0.70710678, 1, 0.70710678, 0, -0.70710678, -1, -0.70710678])
+        let candidateX = cosines * x - sines * z + middle.x
+        let candidateZ = sines * x + cosines * z + middle.z
+        let costs = cost(candidateX, candidateZ, body, desired, maxSpeed, others)
+        if costs.reduceMin() >= least {
+            return
+        }
+
+        let (slowest, fastest) = (maxSpeed * maxSpeed * 0.01, maxSpeed * maxSpeed * 1.0001)
+        for lane in 0..<8 where costs[lane] < least {
+            let speed = candidateX[lane] * candidateX[lane] + candidateZ[lane] * candidateZ[lane]
+            if speed >= slowest && speed <= fastest {
+                least = costs[lane]
+                best = Vector3(candidateX[lane], 0, candidateZ[lane])
+            }
+        }
+    }
+
+    @inline(always)
+    fn cost(_ x: Lanes, _ z: Lanes, _ body: CrowdBody, _ desired: Vector3, _ maxSpeed: F32, _ others: CrowdBody[:]) -> Lanes {
+        let zero = Lanes(repeating: 0)
+        let one = Lanes(repeating: 1)
+        var soonest = Lanes(repeating: horizon)
+        var side = zero
+        for other in others {
+            let (toX, toZ) = (other.position.x - body.position.x, other.position.z - body.position.z)
+            let distanceSquared = toX * toX + toZ * toZ
+            let distance = distanceSquared.squareRoot()
+            let (aheadX, aheadZ) = distance > 1e-6 ? (toX / distance, toZ / distance) : (1, 0)
+            // If each does half of what it takes, then this is how fast they come
+            // together.
+            let relativeX = x * 2 - (body.velocity.x + other.velocity.x)
+            let relativeZ = z * 2 - (body.velocity.z + other.velocity.z)
+
+            // The side it will pass on by what both want. The other sees the same,
+            // and chooses alike.
+            let isLeft = aheadX * (other.desired.z - desired.z) - aheadZ * (other.desired.x - desired.x) > -0.01
+            let (besideX, besideZ) = isLeft ? (-aheadZ, aheadX) : (aheadZ, -aheadX)
+            let towards = relativeX * aheadX + relativeZ * aheadZ
+            let beside = relativeX * besideX + relativeZ * besideZ
+            side = side + (towards * 0.5 + 0.5).min(beside * 2).max(zero).min(one)
+
+            // From when to when they touch.
+            let radii = body.radius + other.radius
+            let a = relativeX * relativeX + relativeZ * relativeZ
+            let b = relativeX * toX + relativeZ * toZ
+            let root = b * b - a * (distanceSquared - radii * radii)
+            let hits = a.lanesGreaterOrEqual(to: Lanes(repeating: 1e-6)) & root.lanesGreaterOrEqual(to: zero)
+            let square = root.max(zero).squareRoot()
+            let divisor = a.max(Lanes(repeating: 1e-6))
+            let enter = (b - square) / divisor
+            let exit = (b + square) / divisor
+            // They touch already: to get apart is urgent, but there still is a
+            // better and a worse way.
+            let isInside = enter.lanesLess(than: zero) & exit.lanesGreater(than: zero)
+            let time = Lanes.select(isInside, enter * -0.5, enter)
+            soonest = .select(hits & time.lanesGreaterOrEqual(to: zero), soonest.min(time), soonest)
+        }
+
+        let (wantedX, wantedZ) = (x - desired.x, z - desired.z)
+        let (turnX, turnZ) = (x - body.velocity.x, z - body.velocity.z)
+        let scale = 1 / maxSpeed
+        let wanted = (wantedX * wantedX + wantedZ * wantedZ).squareRoot() * (desiredWeight * scale)
+        let turn = (turnX * turnX + turnZ * turnZ).squareRoot() * (currentWeight * scale)
+        return wanted + turn + side * (sideWeight / others.count as F32) + Lanes(repeating: timeWeight) / (soonest * (1 / horizon) + 0.1)
+    }
+}

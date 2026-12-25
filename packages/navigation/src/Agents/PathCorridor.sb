@@ -1,0 +1,217 @@
+module Navigation.Agents
+
+import Navigation
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// The way of one agent: where it is, where it goes, and the polygons between.
+/// It stays a way while the agent is pushed about, without a new search.
+///
+/// ```sable
+/// import Navigation
+/// import Sable.Math.Geometry
+///
+/// var corridor = PathCorridor()
+/// assert(corridor.isEmpty && corridor.poly.isNull)
+/// corridor.reset(NavLocation(.one, .null))
+/// assert(corridor.position == .one && corridor.isEmpty)
+/// ```
+public struct PathCorridor {
+    // What was walked over is left in front of `first`.
+    var path: NavPolyRef[] = []
+    var first: Int = 0
+
+    /// Where the agent is.
+    public private(set) var position: Vector3 = .zero
+
+    /// Where it goes.
+    public private(set) var target: Vector3 = .zero
+
+    public init() { }
+
+    /// The polygons from the one it is on to the one it goes to.
+    public var polys: NavPolyRef[:] => path[first...]
+
+    /// Whether it is nowhere.
+    public var isEmpty: Bool => first >= path.count
+
+    /// The polygon it is on.
+    public var poly: NavPolyRef => isEmpty ? .null : path[first]
+
+    /// Where it is, and on what.
+    public var location: NavLocation => NavLocation(position, poly)
+
+    /// Puts it somewhere, with nowhere to go.
+    public mutating fn reset(_ place: NavLocation) {
+        path.removeAll(keepingCapacity: true)
+        first = 0
+        if !place.poly.isNull {
+            path.append(place.poly)
+        }
+
+        position = place.position
+        target = place.position
+    }
+
+    /// Has it go somewhere: `path` begins at `start` and may have been found
+    /// while the agent went on from there.
+    public mutating fn follow(_ path: NavPolyRef[], from start: Vector3, to target: Vector3) {
+        self.path.removeAll(keepingCapacity: true)
+        self.path.append(contentsOf: path)
+        first = 0
+        position = start
+        self.target = target
+    }
+
+    /// The next corner it has to walk to, and whether that is the end.
+    public fn corner(_ mesh: NavMesh) -> (position: Vector3, isLast: Bool)? {
+        if isEmpty {
+            return none
+        }
+
+        var funnel = NavFunnel(mesh, from: position, to: target, along: polys)
+        while let corner = funnel.next() {
+            // One it stands on is behind it.
+            if funnel.isDone || NavGeometry.distanceSquared(corner.position, position) > 0.0001 {
+                return (position: corner.position, isLast: funnel.isDone)
+            }
+        }
+
+        return none
+    }
+
+    /// Walks to a place, as far as walls let it. False if it is not on its way
+    /// any more, but beside it: it needs another.
+    @discardable
+    public mutating fn move(to place: Vector3, _ mesh: NavMesh, _ filter: NavQueryFilter) -> Bool {
+        var passed: NavPolyRef[..16] = []
+        guard !isEmpty, let moved = mesh.walk(location, place, filter, &passed) else {
+            return false
+        }
+
+        position = moved.position
+        if moved.poly == path[first] {
+            return true
+        }
+
+        // Mostly the next one.
+        for index in first..<path.count.min(other: first + 32) where path[index] == moved.poly {
+            first = index
+            return true
+        }
+
+        // Off it to the side: back over the way it came.
+        if passed.last == moved.poly, let (own, other) = meeting(passed) {
+            var way: NavPolyRef[..16] = []
+            for index in (own..<passed.count).reversed() {
+                way.append(passed[index])
+            }
+
+            replace(upTo: other, way)
+            return true
+        }
+
+        path.removeAll(keepingCapacity: true)
+        path.append(moved.poly)
+        first = 0
+        return false
+    }
+
+    /// Goes straight where it can, up to so many metres ahead: a search goes by
+    /// polygons, and knows no better than their edges' middles.
+    public mutating fn shorten(_ mesh: NavMesh, _ filter: NavQueryFilter, ahead: F32 = 6) {
+        if path.count - first < 3 {
+            return
+        }
+
+        var funnel = NavFunnel(mesh, from: position, to: target, along: polys)
+        guard let corner = funnel.next() else {
+            return
+        }
+
+        let way = corner.position - position
+        let length = way.length
+        if length < 0.01 {
+            return
+        }
+
+        // A little past the corner, if there is more behind it.
+        let far = funnel.isDone ? length : length + 0.5
+        var passed: NavPolyRef[..16] = []
+        guard let hit = mesh.cast(location, position + way * (far.minimum(ahead) / length), filter, &passed), !hit.didHit, let (own, other) = meeting(passed) else {
+            return
+        }
+
+        // Only if it is less than it was.
+        if own < other - first {
+            var straight: NavPolyRef[..16] = []
+            for index in 0...own {
+                straight.append(passed[index])
+            }
+
+            replace(upTo: other, straight)
+        }
+    }
+
+    /// Goes over a connection, if one is next and begins no further away than
+    /// `reach`: the corridor then begins at its other end, and the agent is to be
+    /// brought there.
+    public mutating fn cross(_ mesh: NavMesh, reach: F32) -> NavPolyRef? {
+        guard path.count - first >= 3, mesh.connection(path[first + 1]) != none else {
+            return none
+        }
+
+        let connection = path[first + 1]
+        guard let start = mesh.portal(from: path[first], to: connection), let end = mesh.portal(from: connection, to: path[first + 2]) else {
+            return none
+        }
+
+        if NavGeometry.distanceSquared(position, start.left) > reach * reach {
+            return none
+        }
+
+        first += 2
+        position = end.left
+        return connection
+    }
+
+    /// Whether all of it is still there and can be walked over.
+    public fn isOpen(_ mesh: NavMesh, _ filter: NavQueryFilter) -> Bool {
+        for index in first..<path.count where !mesh.contains(path[index], filter) {
+            return false
+        }
+
+        return !isEmpty
+    }
+
+    // The last of these that is on its way, and where there.
+    fn meeting(_ passed: NavPolyRef[..16]) -> (Int, Int)? {
+        for index in (0..<passed.count).reversed() {
+            for other in (first..<path.count.min(other: first + 32)).reversed() where path[other] == passed[index] {
+                return (index, other)
+            }
+        }
+
+        return none
+    }
+
+    // Has these for all of it up to one, with that one.
+    mutating fn replace(upTo last: Int, _ polys: NavPolyRef[..16]) {
+        let begin = last + 1 - polys.count
+        if begin >= 0 {
+            for index in 0..<polys.count {
+                path[begin + index] = polys[index]
+            }
+
+            first = begin
+            return
+        }
+
+        path.insert(contentsOf: NavPolyRef[](repeating: .null, count: -begin), at: 0)
+        for index in 0..<polys.count {
+            path[index] = polys[index]
+        }
+
+        first = 0
+    }
+}

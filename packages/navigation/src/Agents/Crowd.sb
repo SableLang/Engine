@@ -1,0 +1,616 @@
+module Navigation.Agents
+
+import Navigation
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Agents that walk a `NavMesh`. Each is sent somewhere, finds its way there and
+/// keeps out of the others'. In an update each goes by what all of them were
+/// before it, so it matters neither which is first nor how many threads there are.
+///
+/// ```sable
+/// import Geometry.Navigation
+/// import Navigation
+/// import Sable.Math.Geometry
+///
+/// let mesh = NavMesh(.single)
+/// try! mesh.add(NavMeshTileData(
+///     vertices: [Vector3(0, 0, 0), Vector3(9, 0, 0), Vector3(9, 0, 9), Vector3(0, 0, 9)],
+///     polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 4, area: NavArea.walkable, flags: .Walk)], polyVertices: [0, 1, 2, 3], polyNeighbours: [-1, -1, -1, -1]))
+/// let crowd = Crowd(mesh)
+/// let agent = crowd.add(at: Vector3(1, 0, 1))!
+/// assert(crowd.send(agent, to: Vector3(8, 0, 8)))
+/// for _ in 0..<300 {
+///     crowd.update(1.0 / 60)
+/// }
+///
+/// assert(crowd.state(of: agent)!.state == .Arrived)
+/// ```
+public final class Crowd {
+    static const grain = 16
+
+    // How often those that stand in each other are moved apart in a step.
+    static const separations = 4
+
+    // Every so many updates an agent looks whether there is a straighter way.
+    static const shortenEvery: U32 = 8
+
+    /// What they walk on.
+    public let mesh: NavMesh
+
+    /// Where their searches wait.
+    public let paths: NavPathQueue
+
+    /// Which polygons they can use; each agent says which of these is its own.
+    public var filters: NavQueryFilter[] = [NavQueryFilter()]
+
+    /// How they get past each other.
+    public var avoidance: LocalAvoidance = LocalAvoidance()
+
+    /// How many polygons are searched in an update, for all of them together. One
+    /// takes about a tenth of a microsecond.
+    public var searchBudget: Int = 256
+
+    /// How far from the mesh a place may be that is meant to be on it.
+    public var reach: Vector3 = Vector3(2, 4, 2)
+
+    /// How many threads they walk on; 0 for as many as there are.
+    public var threads: Int
+
+    /// With how many agents more than one thread is worth it.
+    public var parallelThreshold: Int = 512
+
+    var members: CrowdMember[] = []
+    var free: I32[] = []
+    var nextGeneration: U32 = 1
+    var version: U64 = 0
+    var updates: U32 = 0
+
+    // What they see of each other in an update.
+    var grid: CrowdGrid = CrowdGrid()
+    var unsorted: CrowdBody[] = []
+    var goals: CrowdGoal[] = []
+    var wanted: Vector3[] = []
+    var seconds: F32 = 0
+    var found: NavPolyRef[] = []
+
+    /// How many there are.
+    public private(set) var count: Int = 0
+
+    public init(_ mesh: NavMesh, threads: Int = 0) {
+        self.mesh = mesh
+        self.threads = threads
+        paths = NavPathQueue(mesh, threads: threads)
+        version = mesh.version
+    }
+
+    /// All of them.
+    public var agents: CrowdAgent[] => (0..<members.count).filter { members[$0].isThere }.map { CrowdAgent($0, members[$0].generation) }
+
+    /// Adds one, on the mesh as near to a place as can be. None if there is no
+    /// mesh there.
+    public fn add(at position: Vector3, _ settings: CrowdAgentSettings = CrowdAgentSettings()) -> CrowdAgent? {
+        guard let place = mesh.nearest(to: position, within: reach, filter(settings)) else {
+            return none
+        }
+
+        var member = CrowdMember()
+        member.generation = nextGeneration
+        nextGeneration = nextGeneration == .max ? 1 : nextGeneration + 1
+        member.settings = settings
+        member.corridor.reset(place)
+        member.target = place.position
+        member.goal = place
+        var slot = members.count
+        if let last = free.popLast() {
+            slot = Int(last)
+            members[slot] = member
+        } else {
+            members.append(member)
+        }
+
+        count += 1
+        return CrowdAgent(slot, member.generation)
+    }
+
+    /// Takes one out. False if it is not there, as with all below.
+    @discardable
+    public fn remove(_ agent: CrowdAgent) -> Bool {
+        guard let slot = slot(of: agent) else {
+            return false
+        }
+
+        cancel(slot)
+        members[slot] = CrowdMember()
+        free.append(agent.slot)
+        count -= 1
+        return true
+    }
+
+    /// Sends one to a place, or as near to it as the mesh is.
+    @discardable
+    public fn send(_ agent: CrowdAgent, to target: Vector3) -> Bool {
+        guard let slot = slot(of: agent) else {
+            return false
+        }
+
+        let goal = mesh.nearest(to: target, within: reach, filter(members[slot].settings))
+        send(slot, target, goal ?? NavLocation(target, .null))
+        return true
+    }
+
+    /// Sends one to a place on the mesh that is known, which saves looking for it.
+    @discardable
+    public fn send(_ agent: CrowdAgent, to goal: NavLocation) -> Bool {
+        guard let slot = slot(of: agent) else {
+            return false
+        }
+
+        send(slot, goal.position, goal)
+        return true
+    }
+
+    /// Has one stand still. On a connection it goes to the end first.
+    @discardable
+    public fn stop(_ agent: CrowdAgent) -> Bool {
+        guard let slot = slot(of: agent) else {
+            return false
+        }
+
+        cancel(slot)
+        let place = members[slot].corridor.location
+        members[slot].corridor.reset(place)
+        members[slot].target = place.position
+        members[slot].goal = place
+        members[slot].state = .None
+        return true
+    }
+
+    /// Puts one somewhere else. False too if there is no mesh there.
+    @discardable
+    public fn teleport(_ agent: CrowdAgent, to position: Vector3) -> Bool {
+        guard let slot = slot(of: agent), let place = mesh.nearest(to: position, within: reach, filter(members[slot].settings)) else {
+            return false
+        }
+
+        cancel(slot)
+        members[slot].corridor.reset(place)
+        members[slot].velocity = .zero
+        members[slot].crossing = none
+        if members[slot].state != .None {
+            members[slot].state = .Requested
+        }
+
+        return true
+    }
+
+    /// Says where one really is, if something else moves it: a body in a physics
+    /// world, an animation. It goes on from there, and keeps its way if that is on
+    /// it. False too if there is no mesh there.
+    @discardable
+    public fn correct(_ agent: CrowdAgent, at position: Vector3) -> Bool {
+        guard let slot = slot(of: agent) else {
+            return false
+        }
+
+        // On a connection nobody but the crowd knows where it is.
+        if members[slot].crossing != none || members[slot].corridor.position == position {
+            return true
+        }
+
+        // It may have gone through what is no way for it.
+        let wasOnWay = members[slot].corridor.move(to: position, mesh, filter(members[slot].settings))
+        let off = members[slot].corridor.position - position
+        if off.x * off.x + off.z * off.z > 0.01 || off.y.abs() > reach.y {
+            return teleport(agent, to: position)
+        }
+
+        if !wasOnWay && members[slot].state == .Following {
+            members[slot].state = .Requested
+        }
+
+        return true
+    }
+
+    /// Where one is and what it does.
+    public fn state(of agent: CrowdAgent) -> CrowdAgentState? {
+        guard let slot = slot(of: agent) else {
+            return none
+        }
+
+        let crossing = members[slot].crossing
+        return CrowdAgentState(
+            position: crossing?.position ?? members[slot].corridor.position,
+            velocity: members[slot].velocity,
+            desiredVelocity: members[slot].desired,
+            poly: members[slot].corridor.poly,
+            target: members[slot].target,
+            state: members[slot].state,
+            crossing: crossing,
+        )
+    }
+
+    /// The polygons ahead of one.
+    public fn path(of agent: CrowdAgent) -> NavPolyRef[:] => slot(of: agent).map { members[$0].corridor.polys } ?? []
+
+    /// What one is.
+    public fn settings(of agent: CrowdAgent) -> CrowdAgentSettings? => slot(of: agent).map { members[$0].settings }
+
+    /// Makes one something else.
+    @discardable
+    public fn set(_ settings: CrowdAgentSettings, of agent: CrowdAgent) -> Bool {
+        guard let slot = slot(of: agent) else {
+            return false
+        }
+
+        members[slot].settings = settings
+        return true
+    }
+
+    /// Has all of them walk for so long.
+    public fn update(_ seconds: F32) {
+        if seconds <= 0 || count == 0 {
+            return
+        }
+
+        self.seconds = seconds
+        updates = updates &+ 1
+        if version != mesh.version {
+            version = mesh.version
+            recheck()
+        }
+
+        paths.update(searchBudget)
+        plan()
+        look()
+        each(.Steer)
+        for _ in 0..<Crowd.separations {
+            remember()
+            each(.Separate)
+        }
+
+        each(.Move)
+    }
+
+    fn slot(of agent: CrowdAgent) -> Int? {
+        let slot = Int(agent.slot)
+        return slot < members.count && members[slot].generation == agent.generation ? slot : none
+    }
+
+    fn filter(_ settings: CrowdAgentSettings) -> NavQueryFilter => filters[settings.filter]
+
+    // A path it waits for is walked nevertheless until there is a better one: who
+    // follows what moves in every frame would otherwise never get any.
+    fn send(_ slot: Int, _ target: Vector3, _ goal: NavLocation) {
+        members[slot].target = target
+        members[slot].goal = goal
+        members[slot].state = .Requested
+    }
+
+    fn cancel(_ slot: Int) {
+        if let request = members[slot].request {
+            paths.cancel(request)
+            members[slot].request = none
+        }
+    }
+
+    // Does something with each of them, on several threads if there are many.
+    fn each(_ step: CrowdStep) {
+        if threads == 1 || count < parallelThreshold {
+            for slot in 0..<members.count where members[slot].isThere {
+                take(step, &members[slot], slot)
+            }
+
+            return
+        }
+
+        unsafe {
+            // Each changes itself alone, and reads only what is changed between.
+            Runtime.share(self)
+            members.parallelModifyChunks(of: Crowd.grain, degree: threads) { chunk in
+                for index in 0..<chunk.count where chunk[index].isThere {
+                    self.take(step, &chunk[index], chunk.startIndex + index)
+                }
+            }
+        }
+    }
+
+    @inline(always)
+    fn take(_ step: CrowdStep, _ member: inout CrowdMember, _ slot: Int) {
+        match step {
+            case .Steer    => steer(&member, slot)
+            case .Separate => separate(&member, slot)
+            case .Move     => move(&member)
+        }
+    }
+
+    // The mesh has changed: whose way is not there any more needs another, and
+    // who had none may have one now.
+    fn recheck() {
+        for slot in 0..<members.count where members[slot].isThere {
+            match members[slot].state {
+                case .Blocked, .Failed => members[slot].state = .Requested
+                case .Following => {
+                    if members[slot].isPartial || !members[slot].corridor.isOpen(mesh, filter(members[slot].settings)) {
+                        members[slot].state = .Requested
+                    }
+                }
+                case _ => { }
+            }
+
+            // What is being found goes over the mesh as it was.
+            if members[slot].request != none {
+                cancel(slot)
+                members[slot].state = .Requested
+            }
+        }
+    }
+
+    // Takes the paths that are found, and asks for those that are needed.
+    fn plan() {
+        for slot in 0..<members.count where members[slot].isThere {
+            if let request = members[slot].request {
+                if paths.state(of: request) == .Ready {
+                    begin(slot, paths.take(request, into: &found) ?? .Failed)
+                }
+
+                continue
+            }
+
+            // On a connection it already is where that ends, and asks from there.
+            if members[slot].state != .Requested || members[slot].crossing != none {
+                continue
+            }
+
+            let filter = filter(members[slot].settings)
+            if !mesh.contains(members[slot].corridor.poly, filter) {
+                guard let place = mesh.nearest(to: members[slot].corridor.position, within: reach, filter) else {
+                    members[slot].state = .Failed
+                    continue
+                }
+
+                members[slot].corridor.reset(place)
+            }
+
+            if !mesh.contains(members[slot].goal.poly, filter) {
+                guard let goal = mesh.nearest(to: members[slot].target, within: reach, filter) else {
+                    members[slot].state = .Failed
+                    continue
+                }
+
+                members[slot].goal = goal
+            }
+
+            let start = members[slot].corridor.location
+            members[slot].request = paths.submit(from: start, to: members[slot].goal, filter)
+            members[slot].requestStart = start.position
+            members[slot].requestGoal = members[slot].goal.position
+        }
+    }
+
+    // Has one walk what was found for it.
+    fn begin(_ slot: Int, _ status: NavPathStatus) {
+        members[slot].request = none
+        // It was sent elsewhere since, and asks again in the next update.
+        let goal = members[slot].requestGoal
+        let isOld = goal != members[slot].goal.position
+        if status == .Failed {
+            if !isOld {
+                members[slot].state = .Failed
+            }
+
+            return
+        }
+
+        // One with no way there goes to the nearest there is.
+        let end = status == .Complete ? goal : mesh.nearest(on: found[found.count - 1], to: goal) ?? goal
+        // It has gone on since it asked.
+        let position = members[slot].corridor.position
+        members[slot].corridor.follow(found, from: members[slot].requestStart, to: end)
+        members[slot].corridor.move(to: position, mesh, filter(members[slot].settings))
+        members[slot].isPartial = status != .Complete
+        members[slot].state = isOld ? .Requested : .Following
+    }
+
+    // Sorts all that are on the ground by where they are.
+    fn look() {
+        unsorted.removeAll(keepingCapacity: true)
+        var widest: F32 = 0
+        for slot in 0..<members.count where members[slot].isThere && members[slot].crossing == none {
+            var body = CrowdBody(members[slot].corridor.position, radius: members[slot].settings.radius, velocity: members[slot].velocity, desired: members[slot].desired)
+            body.slot = slot as I32
+            unsorted.append(body)
+            widest = widest.maximum(body.radius)
+        }
+
+        grid.build(unsorted, cell: range(widest))
+        goals.removeAll(keepingCapacity: true)
+        for body in grid.bodies {
+            let slot = Int(body.slot)
+            goals.append(CrowdGoal(target: members[slot].target, hasArrived: members[slot].state == .Arrived))
+        }
+    }
+
+    // How far one looks for others.
+    fn range(_ radius: F32) -> F32 => (radius * 6).maximum(2)
+
+    fn steer(_ member: inout CrowdMember, _ slot: Int) {
+        if member.crossing != none || (member.state == .Following && cross(&member)) {
+            carry(&member)
+            return
+        }
+
+        let settings = member.settings
+        var own = CrowdBody(member.corridor.position, radius: settings.radius, velocity: member.velocity)
+        own.slot = slot as I32
+        member.neighbours = grid.nearest(to: own, within: range(settings.radius))
+        // While it waits for another way it goes on along its own.
+        var wanted = Vector3.zero
+        if member.state == .Following || member.state == .Requested {
+            wanted = desired(&member, slot)
+        }
+
+        member.desired = wanted
+        if settings.avoids && wanted != .zero && member.neighbours.count > 0 {
+            var others: CrowdBody[..8] = []
+            for index in 0..<member.neighbours.count {
+                // It goes up to those who stand where it goes, not round them.
+                let other = Int(member.neighbours.indices[index])
+                if !hasTaken(member, other) {
+                    others.append(grid.bodies[other])
+                }
+            }
+
+            // Who it would only meet behind its target is not in its way.
+            var avoidance = avoidance
+            avoidance.horizon = avoidance.horizon.minimum(NavGeometry.distance(own.position, member.corridor.target) / settings.maxSpeed.maximum(0.01) + 0.25)
+            wanted = avoidance.velocity(of: own, wanting: wanted, maxSpeed: settings.maxSpeed, among: others[0...])
+        }
+
+        let change = wanted - member.velocity
+        let length = change.length
+        let most = settings.maxAcceleration * seconds
+        member.velocity = length <= most ? wanted : member.velocity + change * (most / length)
+        member.wanted = member.corridor.position + member.velocity * seconds
+    }
+
+    // Where one would go if it were alone. It may see that it is there.
+    fn desired(_ member: inout CrowdMember, _ slot: Int) -> Vector3 {
+        if (updates &+ slot as U32) % Crowd.shortenEvery == 0 {
+            member.corridor.shorten(mesh, filter(member.settings))
+        }
+
+        guard let corner = member.corridor.corner(mesh) else {
+            return .zero
+        }
+
+        let position = member.corridor.position
+        let way = Vector3(corner.position.x - position.x, 0, corner.position.z - position.z)
+        let length = way.length
+        if corner.isLast && member.state == .Following && (length <= member.settings.arrivalRadius || isTaken(member)) {
+            member.state = member.isPartial ? .Blocked : .Arrived
+            return .zero
+        }
+
+        if length < 1e-4 {
+            return .zero
+        }
+
+        var speed = member.settings.maxSpeed
+        if corner.isLast {
+            if length < member.settings.slowdownRadius {
+                speed *= length / member.settings.slowdownRadius
+            }
+
+            // No faster than it can still stop.
+            speed = speed.minimum((2 * member.settings.maxAcceleration * length).squareRoot())
+        }
+
+        return way * (speed / length)
+    }
+
+    // Whether it stands beside someone who has got to where it goes.
+    fn isTaken(_ member: CrowdMember) -> Bool {
+        for index in 0..<member.neighbours.count where hasTaken(member, Int(member.neighbours.indices[index])) {
+            let touching = (member.settings.radius + grid.bodies[Int(member.neighbours.indices[index])].radius) * 1.1
+            if member.neighbours.distances[index] < touching * touching {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Whether another stands where one goes, or beside who does.
+    @inline(always)
+    fn hasTaken(_ member: CrowdMember, _ other: Int) -> Bool {
+        return goals[other].hasArrived && NavGeometry.distance(goals[other].target, member.target) < member.settings.radius + grid.bodies[other].radius
+    }
+
+    // Puts one on the connection that is next, once it is there.
+    fn cross(_ member: inout CrowdMember) -> Bool {
+        let start = member.corridor.position
+        guard let poly = member.corridor.cross(mesh, reach: member.settings.radius.maximum(0.25)), let connection = mesh.connection(poly) else {
+            return false
+        }
+
+        let end = member.corridor.position
+        member.crossing = CrowdCrossing(userId: connection.userId, start: start, end: end, progress: 0)
+        member.crossingSeconds = ((end - start).length / member.settings.maxSpeed.maximum(0.01)).maximum(0.05)
+        member.crossingLeft = member.crossingSeconds
+        return true
+    }
+
+    // Brings one over its connection. It is in nobody's way.
+    fn carry(_ member: inout CrowdMember) {
+        member.neighbours = CrowdNeighbours()
+        member.crossingLeft -= seconds
+        guard let crossing = member.crossing, member.crossingLeft > 0 else {
+            member.crossing = none
+            member.velocity = .zero
+            member.wanted = member.corridor.position
+            return
+        }
+
+        member.velocity = (crossing.end - crossing.start) / member.crossingSeconds
+        member.crossing = CrowdCrossing(userId: crossing.userId, start: crossing.start, end: crossing.end, progress: 1 - member.crossingLeft / member.crossingSeconds)
+    }
+
+    // Has where each is to be, for the others to see.
+    fn remember() {
+        wanted.removeAll(keepingCapacity: true)
+        for body in grid.bodies {
+            wanted.append(members[Int(body.slot)].wanted)
+        }
+    }
+
+    // Moves one away from those it would stand in.
+    fn separate(_ member: inout CrowdMember, _ slot: Int) {
+        if member.settings.separationWeight <= 0 {
+            return
+        }
+
+        var push = Vector3.zero
+        var count: F32 = 0
+        for index in 0..<member.neighbours.count {
+            let other = Int(member.neighbours.indices[index])
+            let away = Vector3(member.wanted.x - wanted[other].x, 0, member.wanted.z - wanted[other].z)
+            let radii = member.settings.radius + grid.bodies[other].radius
+            let distance = away.length
+            if distance >= radii {
+                continue
+            }
+
+            // Of two in the same place one goes one way and one the other.
+            let direction = distance > 1e-4 ? away / distance : Vector3(slot < Int(grid.bodies[other].slot) ? 1 : -1, 0, 0)
+            push = push + direction * (radii - distance)
+            count += 1
+        }
+
+        if count > 0 {
+            member.wanted = member.wanted + push * (0.25 * member.settings.separationWeight / count)
+        }
+    }
+
+    // Takes one to where it is to be, as far as the mesh lets it.
+    fn move(_ member: inout CrowdMember) {
+        if member.crossing != none {
+            return
+        }
+
+        let before = member.corridor.position
+        if member.wanted == before {
+            member.velocity = .zero
+            return
+        }
+
+        if !member.corridor.move(to: member.wanted, mesh, filter(member.settings)) && member.state == .Following {
+            member.state = .Requested
+        }
+
+        // What it did, not what it wanted: the others go by it.
+        let moved = member.corridor.position - before
+        member.velocity = Vector3(moved.x, 0, moved.z) / seconds
+    }
+}

@@ -1,0 +1,187 @@
+module Navigation
+
+import Geometry.Navigation
+import Sable.Math.Geometry
+
+/// A tile that is in a `NavMesh`.
+public final class NavMeshTile {
+    /// What was baked.
+    public let data: NavMeshTileData
+
+    let slot: Int
+    let salt: U32
+
+    // The polygons, then the connections; and the corners of each, in a row.
+    var polys: NavPoly[]
+    let corners: Vector3[]
+    var links: NavLink[] = []
+
+    // Which polygons are where. A connection is not among them: nothing stands
+    // on one.
+    let tree: BoundingVolumeHierarchy<I32>
+
+    // The edges on each of its sides: towards less x, more z, more x, less z.
+    let borders: NavBorderEdge[][]
+
+    init(_ data: NavMeshTileData, _ params: NavMeshParams, slot: Int, salt: U32) {
+        self.data = data
+        self.slot = slot
+        self.salt = salt
+        var polys: NavPoly[] = []
+        polys.reserveCapacity(data.polys.count + data.offMeshConnections.count)
+        var corners = data.polyVertices.map { data.vertices[Int($0)] }
+        var boxes: BoundingBox[] = []
+        boxes.reserveCapacity(data.polys.count)
+        for (index, poly) in data.polys.enumerated() {
+            let made = NavPoly(first: Int(poly.firstVertex), count: Int(poly.vertexCount), area: poly.area, flags: poly.flags)
+            var box = BoundingBox(containing: corners[made.corners])
+            if !data.detail.isEmpty {
+                // The ground goes above the corners and below.
+                let detail = data.detail[index]
+                for added in detail.firstVertex..<detail.firstVertex + detail.vertexCount {
+                    box = box.merged(with: BoundingBox(data.detailVertices[Int(added)], data.detailVertices[Int(added)]))
+                }
+            }
+
+            polys.append(made)
+            boxes.append(box)
+        }
+
+        for connection in data.offMeshConnections {
+            polys.append(NavPoly(first: corners.count, count: 2, area: connection.area, flags: connection.flags))
+            corners.append(connection.start)
+            corners.append(connection.end)
+        }
+
+        tree = BoundingVolumeHierarchy((0..<data.polys.count).map { $0 as I32 }, bounds: boxes[0...])
+        borders = NavMeshTile.borders(data, params, polys, corners)
+        self.polys = polys
+        self.corners = corners
+    }
+
+    /// Its polygons.
+    public var polyCount: Int => data.polys.count
+
+    /// How many ways there are from its polygons and connections to others.
+    public var linkCount: Int => links.count
+
+    /// Names one of its polygons; or a connection, by a number from `polyCount` on.
+    public fn reference(to poly: Int) -> NavPolyRef {
+        precondition(poly >= 0 && poly < polys.count, "the tile has \(polys.count) polygons and connections")
+        return NavPolyRef(salt, slot, poly)
+    }
+
+    // On which side of its line an edge goes along with it.
+    static fn borders(_ data: NavMeshTileData, _ params: NavMeshParams, _ polys: NavPoly[], _ corners: Vector3[]) -> NavBorderEdge[][] {
+        let low = Vector3(params.origin.x + data.x as F32 * params.tileWidth, 0, params.origin.z + data.z as F32 * params.tileDepth)
+        let lines = [low.x, low.z + params.tileDepth, low.x + params.tileWidth, low.z]
+        var borders: NavBorderEdge[][] = [[], [], [], []]
+        for index in 0..<data.polys.count {
+            let range = polys[index].corners
+            for corner in range where data.polyNeighbours[corner] < 0 {
+                let (from, to) = (corners[corner], corners[corner + 1 == range.upperBound ? range.lowerBound : corner + 1])
+                for side in 0..<4 {
+                    let isAlongX = side % 2 == 1
+                    let away = isAlongX ? (from.z - lines[side]).abs().maximum((to.z - lines[side]).abs()) : (from.x - lines[side]).abs().maximum((to.x - lines[side]).abs())
+                    let (start, end) = isAlongX ? (from.x, to.x) : (from.z, to.z)
+                    if away <= params.borderTolerance && (end - start).abs() >= 1e-6 {
+                        borders[side].append(NavBorderEdge(poly: index as I32, edge: (corner - range.lowerBound) as I32, from: from, to: to, start: start, end: end))
+                    }
+                }
+            }
+        }
+
+        return borders
+    }
+
+    // Has these, given with the polygon of each, and those within the tile.
+    fn link(_ others: (poly: Int, link: NavLink)[]) {
+        // How many of each polygon there are, to have them side by side.
+        var next = I32[](repeating: 0, count: polys.count)
+        for other in others {
+            next[other.poly] += 1
+        }
+
+        var total: I32 = 0
+        var made: NavLink[] = []
+        for index in 0..<polys.count {
+            polys[index].firstLink = total
+            var inside: I32 = 0
+            if index < data.polys.count {
+                let range = polys[index].corners
+                for corner in range {
+                    let neighbour = data.polyNeighbours[corner]
+                    if neighbour >= 0 {
+                        let to = corner + 1 == range.upperBound ? range.lowerBound : corner + 1
+                        made.append(NavLink(NavPolyRef(salt, slot, Int(neighbour)), corners[corner], corners[to], corner - range.lowerBound))
+                        inside += 1
+                    }
+                }
+            }
+
+            let outside = next[index]
+            // To be replaced below.
+            for _ in 0..<Int(outside) {
+                made.append(NavLink(.null, at: .zero))
+            }
+
+            next[index] = total + inside
+            polys[index].linkCount = inside + outside
+            total += inside + outside
+        }
+
+        for other in others {
+            made[Int(next[other.poly])] = other.link
+            next[other.poly] += 1
+        }
+
+        links = made
+    }
+
+    // How high the ground is; none beside the polygon.
+    fn height(_ poly: Int, at place: Vector3) -> F32? {
+        let own = polys[poly]
+        if !data.detail.isEmpty && poly < data.detail.count {
+            let detail = data.detail[poly]
+            for triangle in 0..<Int(detail.triangleCount) {
+                let first = (Int(detail.firstTriangle) + triangle) * 3
+                let (a, b, c) = (vertex(own, detail, first), vertex(own, detail, first + 1), vertex(own, detail, first + 2))
+                if let height = NavGeometry.height(at: place, a, b, c) {
+                    return height
+                }
+            }
+        }
+
+        return NavGeometry.height(at: place, corners[own.corners])
+    }
+
+    /// The triangles of the ground of one of its polygons.
+    public fn ground(of poly: Int) -> (Vector3, Vector3, Vector3)[] {
+        if data.detail.isEmpty {
+            return []
+        }
+
+        let detail = data.detail[poly]
+        return (0..<Int(detail.triangleCount)).map {
+            let first = (Int(detail.firstTriangle) + $0) * 3
+            return (vertex(polys[poly], detail, first), vertex(polys[poly], detail, first + 1), vertex(polys[poly], detail, first + 2))
+        }
+    }
+
+    // The corner of a triangle of the ground: one of the polygon's, or its own.
+    fn vertex(_ poly: NavPoly, _ detail: NavMeshDetailData, _ index: Int) -> Vector3 {
+        let named = data.detailTriangles[index]
+        return named < I32(poly.count) ? corners[Int(poly.first + named)] : data.detailVertices[Int(detail.firstVertex + named - I32(poly.count))]
+    }
+
+    // The place of a polygon nearest to one: on the ground above or below it,
+    // or on an edge.
+    fn nearest(_ poly: Int, to place: Vector3) -> Vector3 {
+        let own = corners[polys[poly].corners]
+        if own.count > 2 && NavGeometry.contains(place, own), let height = height(poly, at: place) {
+            return Vector3(place.x, height, place.z)
+        }
+
+        return NavGeometry.nearestOfEdges(place, own)
+    }
+}

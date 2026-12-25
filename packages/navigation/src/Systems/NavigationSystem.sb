@@ -1,0 +1,191 @@
+module Navigation.Systems
+
+import Ecs
+import Engine
+import Navigation.Agents
+import Sable.Math.Geometry
+
+@query(none: [NavigationState.self])
+struct Joining {
+    let entity: Entity
+    let agent: NavigationAgent
+    let local: LocalTransform
+}
+
+@query
+struct Walking {
+    let entity: Entity
+    let agent: NavigationAgent
+    var state: NavigationState
+    var local: LocalTransform
+}
+
+@query(all: [NavigationAgent.self])
+struct Sent {
+    let destination: NavigationDestination
+    var state: NavigationState
+}
+
+@query(all: [NavigationAgent.self], none: [NavigationDestination.self])
+struct Unsent {
+    var state: NavigationState
+}
+
+@query(none: [NavigationAgent.self])
+struct Leaving {
+    let entity: Entity
+    let state: NavigationState
+}
+
+/// Has the entities with a `NavigationAgent` walk to their
+/// `NavigationDestination`s.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Geometry.Navigation
+/// import Navigation
+/// import Navigation.Agents
+/// import Sable.Math.Geometry
+///
+/// let mesh = NavMesh(.single)
+/// try! mesh.add(NavMeshTileData(
+///     vertices: [Vector3(0, 0, 0), Vector3(9, 0, 0), Vector3(9, 0, 9), Vector3(0, 0, 9)],
+///     polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 4, area: NavArea.walkable, flags: .Walk)], polyVertices: [0, 1, 2, 3], polyNeighbours: [-1, -1, -1, -1]))
+/// var world = World()
+/// let system = NavigationSystem(Crowd(mesh))
+/// let walker = world.create(LocalTransform(position: Vector3(1, 0, 1)), NavigationAgent(), NavigationDestination(Vector3(7, 0, 7)))
+/// for _ in 0..<300 {
+///     system.apply(in: &world, 1.0 / 60)
+/// }
+///
+/// assert(world.read(NavigationState.self, of: walker).state == .Arrived)
+/// ```
+@system(.Update)
+public final class NavigationSystem {
+    /// Who walks. More can be in it than entities.
+    public let crowd: Crowd
+
+    var entries: NavigationEntry[] = []
+    var free: I32[] = []
+    var frame: U32 = 0
+
+    public init(_ crowd: Crowd) {
+        self.crowd = crowd
+    }
+
+    /// Has them walk for so long, outside of a loop.
+    public fn apply(in world: inout World, _ seconds: F32) {
+        var commands = CommandBuffer()
+        step(world.query(Joining.self), world.query(Walking.self), world.query(Sent.self), world.query(Unsent.self), world.query(Leaving.self), &commands, seconds)
+        commands.playback(into: &world)
+        _ = world.advanceVersion()
+    }
+
+    fn update(_ joining: Query<Joining>, _ walking: Query<Walking>, _ sent: Query<Sent>, _ unsent: Query<Unsent>, _ leaving: Query<Leaving>, _ commands: inout CommandBuffer, _ time: GameTime) {
+        step(joining, walking, sent, unsent, leaving, &commands, time.deltaSeconds)
+    }
+
+    fn step(_ joining: Query<Joining>, _ walking: Query<Walking>, _ sent: Query<Sent>, _ unsent: Query<Unsent>, _ leaving: Query<Leaving>, _ commands: inout CommandBuffer, _ seconds: F32) {
+        frame = frame &+ 1
+        var copies = 0
+        walking.forEach { entity, agent, state, local in
+            // A copy of another walks next frame, once it has an agent.
+            if state.owner != entity {
+                copies += 1
+                return
+            }
+
+            entries[Int(state.entry)].seen = frame
+            if state.settings != agent.settings {
+                crowd.set(agent.settings, of: state.agent)
+                state.settings = agent.settings
+            }
+
+            // It was put somewhere else since.
+            if local.position != state.position {
+                crowd.correct(state.agent, at: local.position)
+            }
+        }
+
+        if copies > 0 {
+            var chunks = walking.chunks()
+            while let chunk = chunks.next() {
+                let states = chunk.values(NavigationState.self)
+                for (index, entity) in chunk.entities.enumerated() where states[index].owner != entity {
+                    commands.remove(NavigationState.self, from: entity)
+                }
+            }
+        }
+
+        reap()
+        sent.forEach { destination, state in
+            if state.destination != destination {
+                crowd.send(state.agent, to: destination.position)
+                state.destination = destination
+            }
+        }
+
+        unsent.forEach { state in
+            if state.destination != none {
+                crowd.stop(state.agent)
+                state.destination = none
+            }
+        }
+
+        crowd.update(seconds)
+        walking.forEach { entity, agent, state, local in
+            if state.owner == entity, let now = crowd.state(of: state.agent) {
+                state.velocity = now.velocity
+                state.desiredVelocity = now.desiredVelocity
+                state.state = now.state
+                state.crossing = now.crossing
+                if agent.moves {
+                    local.position = now.position
+                }
+
+                state.position = local.position
+            }
+        }
+
+        var others = joining.chunks()
+        while let chunk = others.next() {
+            let agents = chunk.values(NavigationAgent.self)
+            let places = chunk.values(LocalTransform.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                if let agent = crowd.add(at: places[index].position, agents[index].settings) {
+                    commands.add(NavigationState(agent, entity, enter(agent), agents[index].settings, places[index].position), to: entity)
+                }
+            }
+        }
+
+        var gone = leaving.chunks()
+        while let chunk = gone.next() {
+            for entity in chunk.entities {
+                commands.remove(NavigationState.self, from: entity)
+            }
+        }
+    }
+
+    fn enter(_ agent: CrowdAgent) -> Int {
+        if let entry = free.popLast() {
+            entries[Int(entry)] = NavigationEntry(agent: agent, seen: frame)
+            return Int(entry)
+        }
+
+        entries.append(NavigationEntry(agent: agent, seen: frame))
+        return entries.count - 1
+    }
+
+    // Takes out those whose entity is gone, or walks no more.
+    fn reap() {
+        for index in 0..<entries.count where entries[index].seen != frame {
+            // One that joined in the last frame is seen in this one.
+            if let agent = entries[index].agent {
+                crowd.remove(agent)
+                entries[index].agent = none
+                free.append(index as I32)
+            }
+        }
+    }
+}
