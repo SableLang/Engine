@@ -1,0 +1,152 @@
+module WaterRendering
+
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Sable.Math
+import Sable.Math.Geometry
+import Water
+
+// The scene as still water shows it: drawn once more, from a camera that is as
+// far under the surface as the frame's is above it.
+//
+// It is of one level, that of the nearest still water in the picture. Its camera
+// is turned over and not the picture, so that front faces stay front faces; the
+// shader finds a place in it by where that is in the world.
+package final class WaterMirror {
+    // The stage it draws.
+    static const stage: String = "WaterMirror"
+
+    // How high waves may be, in metres, for water to be still.
+    static const calm: F32 = 0.4
+
+    // How far under the surface what is mirrored begins, so that no gap is seen
+    // where a wave is lower than the level.
+    static const under: F32 = 0.05
+
+    let view: RenderView
+    let clusters: LightClusterCuller
+    let pass: RenderPassRenderer
+    let single: SingleStageRenderer
+    let resources: RenderResources
+
+    // Of this frame; none where no water is still.
+    var level: F32? = none
+
+    init(_ resources: RenderResources, _ name: String, _ stage: RenderStage) {
+        self.resources = resources
+        view = RenderView("\(name).Mirror")
+        single = SingleStageRenderer(view, stage)
+        clusters = LightClusterCuller(resources, view, into: "\(name).MirrorClusters")
+        pass = RenderPassRenderer(resources, [single])
+        pass.name = "\(name).Mirror"
+        pass.colourTargets = [colour]
+        pass.depthTarget = depth
+        // Where nothing is, the sky is seen.
+        pass.clearColour = .zero
+    }
+
+    deinit {
+        resources.views.forget(view)
+    }
+
+    var colour: String => "\(view.name).Colour"
+    var depth: String => "\(view.name).Depth"
+
+    // Looks for still water, and has the scene drawn for it.
+    fn collect(_ compositor: GraphicsCompositor, _ main: RenderView, _ waters: DrawnWater?[]) {
+        level = none
+        guard let camera = main.camera, let found = WaterMirror.level(of: waters, seenBy: main), let clipped = WaterMirror.projection(of: camera, over: found) else {
+            return
+        }
+
+        level = found
+        // It sets the matrix, which is then another.
+        view.camera = WaterMirror.camera(camera, over: found)
+        view.viewProjection = clipped
+        view.maximumDistance = camera.far.isFinite ? camera.far : 0
+        view.screenHeightScale = main.screenHeightScale
+        compositor.use(view, single.stage)
+    }
+
+    // A camera over water, as it would be seen in it.
+    package static fn camera(_ camera: RenderCamera, over level: F32) -> RenderCamera {
+        var other = camera
+        other.position.y = 2 * level - camera.position.y
+        other.forward.y = -camera.forward.y
+        other.up.y = -camera.up.y
+        other.jitter = .zero
+        return other
+    }
+
+    // What that sees over the surface and nothing under it, or none if that is
+    // nothing: its near plane is the surface.
+    //
+    // A depth is 1 there and 0 along the steepest line of the picture, as far as
+    // that goes. So it is no distance, but still in order and of a place.
+    package static fn projection(of camera: RenderCamera, over level: F32) -> Matrix4x4? {
+        let other = WaterMirror.camera(camera, over: level)
+        let forward = other.forward.normalized()
+        let right = other.up.cross(forward).normalized()
+        let up = forward.cross(right)
+        let high = F32.tan(other.fieldOfView / 2)
+        // How far up it goes at most, for each metre ahead.
+        let steepest = forward.y + up.y.abs() * high + right.y.abs() * high * other.aspectRatio
+        if !(steepest > 0.0001) {
+            return none
+        }
+
+        var clip = other.viewProjection
+        clip.m13 = clip.m14
+        clip.m23 = clip.m24 - 1 / steepest
+        clip.m33 = clip.m34
+        clip.m43 = clip.m44 + (level - WaterMirror.under) / steepest
+        return clip
+    }
+
+    // How high the nearest still water is that a view may see from above.
+    static fn level(of waters: DrawnWater?[], seenBy view: RenderView) -> F32? {
+        var best: (away: F32, level: F32)? = none
+        for water in waters {
+            guard let water, water.waves.sea.significantHeight <= calm else {
+                continue
+            }
+
+            for body in water.state?.bodies ?? [] where body.kind == .Lake || body.kind == .Ocean {
+                let rise = view.position.y - body.surface
+                let (low, high) = body.bounds
+                let box = BoundingBox(Vector3(low.x, body.surface, low.y), Vector3(high.x, body.surface, high.y))
+                if !(rise > 0) || !view.frustum.intersects(box) {
+                    continue
+                }
+
+                let across = Vector2(view.position.x.clamped(to: low.x...high.x) - view.position.x, view.position.z.clamped(to: low.y...high.y) - view.position.z)
+                let away = across.lengthSquared + rise * rise
+                if best == none || away < best!.away {
+                    best = (away, body.surface)
+                }
+            }
+        }
+
+        return best?.level
+    }
+
+    // Draws it, so large.
+    fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame, _ size: Int2, for node: SceneRenderer) throws(FrameError) {
+        try frame.make(colour, size, .Rgba16Float, for: node)
+        try frame.make(depth, size, .Depth32Float, TextureUsage.DepthStencilTarget | .Sampled, for: node)
+        // The lamps are in other parts of this view than of the frame's, whose
+        // clusters all that comes after reads again.
+        let own = LightClusterRenderer.bufferName
+        let isLit = frame.hasBuffer(own)
+        if isLit {
+            try clusters.build(compositor, frame)
+            clusters.publish(frame)
+        }
+
+        try pass.build(compositor, frame)
+        if isLit {
+            frame.publish("clusters", try frame.buffer(own, for: node))
+        }
+    }
+}
