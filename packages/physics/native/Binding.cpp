@@ -29,6 +29,7 @@
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/PlaneShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
@@ -710,6 +711,11 @@ const Shape *engine_physics_compound(const Child *children, int64 count) {
     return finish(settings.Create());
 }
 
+const Shape *engine_physics_weighted(const Shape *shape, Triple shift) {
+    start();
+    return keep(new OffsetCenterOfMassShape(shape, in(shift)));
+}
+
 // -------------------------------------------------------------------- The world
 
 // 'matrix' has 32 elements: for each layer, those it collides with.
@@ -899,6 +905,18 @@ float engine_physics_body_mass(World *world, uint32 id) {
     const Body &body = *world->body(id);
     return body.IsDynamic() ? 1 / body.GetMotionProperties()->GetInverseMass() : 0;
 }
+
+// 'against' is in N·m for each rad/s. About each axis that it turns evenly about, and
+// by where it would be at the end of the step, so that nothing is turned back.
+void engine_physics_body_slow_turning(World *world, uint32 id, float against, float seconds) {
+    Body &body = *world->body(id);
+    const MotionProperties &motion = *body.GetMotionProperties();
+    Quat axes = body.GetRotation() * motion.GetInertiaRotation();
+    Vec3 left = (Vec3::sOne() + motion.GetInverseInertiaDiagonal() * (against * seconds)).Reciprocal();
+    body.SetAngularVelocity(axes * (left * axes.InverseRotate(body.GetAngularVelocity())));
+}
+
+Triple engine_physics_body_centre(World *world, uint32 id) { return out(Vec3(world->body(id)->GetCenterOfMassPosition())); }
 
 void engine_physics_wake_around(World *world, Triple lower, Triple upper) { world->bodies().ActivateBodiesInAABox(AABox(in(lower), in(upper)), {}, {}); }
 
