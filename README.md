@@ -59,7 +59,8 @@ those that the GPU finds are seen, and as pictures where they are far;
 `water`, oceans, lakes and rivers with a sea by the wind, and one answer for how high
 they are, `water-physics`, which has bodies float on them, boats leave wakes and currents take swimmers along, `water-vfx`, the spray of what breaks,
 cuts and falls into them, `water-flow`, water that runs down slopes, over banks and into hollows and falls over cliffs by itself, fed by those bodies and held by walls, rocks and dams, once and for all for a river that never changes (`FlowBake`), or in a place of its own that is the same for every player, and `water-renderer`, which draws them from above and from below;
-`ground`, sand, snow and mud that take footprints, ruts and hollows, get wet and dry, `ground-renderer`, which draws that on terrain, and
+`ground`, sand, snow and mud that take footprints, ruts and hollows, get wet and dry, `ground-renderer`, which draws that on terrain,
+`ground-physics`, which has feet, wheels and bodies press into it by themselves, and
 `water-ground`, which has waves and rivers wet it and wipe its marks away; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
