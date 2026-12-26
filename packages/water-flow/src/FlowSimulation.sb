@@ -40,6 +40,19 @@ public final class FlowSimulation {
         didSet { wake() }
     }
 
+    /// What stands in the way of water. Where one is put into water, that is pushed aside;
+    /// where one is taken away, water falls into the place it had.
+    public var obstacles: FlowObstacle[] = [] {
+        didSet {
+            if obstacles != oldValue {
+                obstruct { _ in false }
+                surround()
+                wake()
+                revision += 1
+            }
+        }
+    }
+
     /// How much it rains, in metres a second.
     public var rain: F32 = 0 {
         didSet { wake() }
@@ -59,6 +72,12 @@ public final class FlowSimulation {
     let stride: Int
     package var ground: F32[]
     package var depths: F32[]
+
+    // How high the ground is without them, where obstacles are.
+    var covered: [Int: F32] = [:]
+
+    // The same cells as marks, for who goes through all. Empty before there was one.
+    var marks: Bool[] = []
 
     // How fast it flows on the side of each cell to the next along X, and Z, and how much
     // for a metre of that side; and the same once more, to write the next into.
@@ -80,6 +99,11 @@ public final class FlowSimulation {
 
     // Thinner than this, in metres, it stays where it is.
     static const thin: F32 = 0.0002
+
+    // How far above the ground, in metres, something can begin and still stand on it, and
+    // how many cells away water is pushed at most.
+    static const gap: F32 = 0.1
+    static const furthest: Int = 32
 
     // Slower than this, in m/s, for so many steps, it stands still.
     static const least: F32 = 0.002
@@ -155,9 +179,118 @@ public final class FlowSimulation {
             }
         }
 
+        covered.removeAll()
+        obstruct { _ in false }
         surround()
         wake()
         revision += 1
+    }
+
+    // Has the ground be as high as what stands on it. Water of cells that are new is only
+    // cut off, as it was never there; all other is pushed aside.
+    fn obstruct(_ isNew: (Int) -> Bool) {
+        if covered.isEmpty && obstacles.isEmpty {
+            return
+        }
+
+        let (samples, step) = (settings.samples, settings.step)
+        var raised: [Int: F32] = [:]
+        for obstacle in obstacles {
+            let half = obstacle.widened(for: step)
+            let reach = Vector2(half.length, half.length)
+            let middle = (Vector2(obstacle.place.x, obstacle.place.z) - origin) / step
+            let (low, high) = (middle - reach / step, middle + reach / step)
+            if !(high.x > 0) || !(high.y > 0) || !(low.x < samples as F32) || !(low.y < samples as F32) {
+                continue
+            }
+
+            let held = { (value: F32) in value.maximum(0).minimum((samples - 1) as F32) as Int }
+            for z in held(low.y)...held(high.y) {
+                for x in held(low.x)...held(high.x) {
+                    let index = index(x, z)
+                    let land = covered[index] ?? ground[index]
+                    guard land < FlowSimulation.wall, let (from, to) = obstacle.span(at: place(x, z), half) else {
+                        continue
+                    }
+
+                    if from <= land + FlowSimulation.gap && to > land {
+                        raised[index] = (raised[index] ?? land).maximum(to)
+                    }
+                }
+            }
+        }
+
+        // What is no longer covered is as low as it was, and then all that is.
+        for (index, land) in covered where raised[index] == none {
+            ground[index] = land
+        }
+
+        var pushed: (index: Int, depth: F32)[] = []
+        var lands: [Int: F32] = [:]
+        // In the order of cells, so that the same steps come to the same water.
+        for index in raised.map({ $0.0 }).sorted() {
+            let (top, was) = (raised[index]!, ground[index])
+            lands[index] = covered[index] ?? was
+            ground[index] = top
+            let over = depths[index].minimum(top - was)
+            if over > 0 {
+                depths[index] -= over
+                if !isNew(index) {
+                    pushed.append((index, over))
+                }
+            }
+        }
+
+        if marks.isEmpty {
+            marks = Bool[](repeating: false, count: ground.count)
+        } else {
+            marks.fill(false)
+        }
+
+        covered = lands
+        for (index, _) in lands {
+            marks[index] = true
+        }
+
+        for (index, depth) in pushed {
+            spread(depth, from: index)
+        }
+    }
+
+    // Gives water to the nearest cells that nothing stands on, those that are wet if any is.
+    fn spread(_ depth: F32, from index: Int) {
+        let (column, row) = (index % stride - 8, index / stride - 2)
+        for needsWet in [true, false] {
+            for ring in 1...FlowSimulation.furthest {
+                var open: Int[] = []
+                for z in (row - ring).max(other: 0)..<(row + ring + 1).min(other: settings.samples) {
+                    // Of the rows between the first and the last only both ends.
+                    let isWhole = (z - row).abs() == ring
+                    var x = column - ring
+                    while x <= column + ring {
+                        if x >= 0 && x < settings.samples {
+                            let at = self.index(x, z)
+                            if covered[at] == none && ground[at] < FlowSimulation.wall && (!needsWet || depths[at] > FlowSimulation.thin) {
+                                open.append(at)
+                            }
+                        }
+
+                        x += isWhole ? 1 : ring * 2
+                    }
+                }
+
+                if !open.isEmpty {
+                    for at in open {
+                        depths[at] += depth / open.count as F32
+                    }
+
+                    return
+                }
+            }
+        }
+
+        // There is nowhere to go but up.
+        depths[index] += depth
     }
 
     /// Has the water be as high as this says at each place, still, and dry where it says
@@ -235,6 +368,7 @@ public final class FlowSimulation {
         let next = field.window.origin + Vector2(step * 0.5, step * 0.5)
         let (x, z) = all ? (samples, samples) : shift(to: next)
         origin = next
+        covered.removeAll()
         for row in -1...samples {
             for column in -1...samples {
                 let index = index(column, row)
@@ -257,6 +391,11 @@ public final class FlowSimulation {
                     speeds.z[index] = there.flow.y
                 }
             }
+        }
+
+        obstruct { index in
+            let (column, row) = (index % stride - 8 + x, index / stride - 2 + z)
+            return column < 0 || column >= samples || row < 0 || row >= samples
         }
 
         for along in 0..<samples {
