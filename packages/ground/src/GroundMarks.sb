@@ -1,0 +1,456 @@
+module Ground
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// How far loose ground is pushed down or piled up, wherever it is. What is pressed out of
+/// a print is piled up beside it, and slides back until it is no steeper than it can stand.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let marks = GroundMarks(GroundSettings())
+/// let step = GroundStamp.foot(at: .zero, forward: Vector2(0, -1), isLeft: true, mass: 75, speed: 1.4)
+/// let deep = marks.press(step, into: .sand)
+/// assert(deep > 0.02 && marks.height(at: Vector2(-0.02, -0.08)) < -0.01 && marks.height(at: Vector2(2, 0)) == 0)
+/// ```
+public final class GroundMarks {
+    /// How fine they are, and how many.
+    public let settings: GroundSettings
+
+    /// Those who look or walk. Where there is no room left, the tiles that are farthest from
+    /// all of them go; without any, those that were pressed the longest ago.
+    public var eyes: Vector2[] = []
+
+    // Where each tile is, by its number in the arrays; and the numbers that are free.
+    var numbers: [Int2: Int] = [:]
+    var places: Int2?[] = []
+    var free: Int[] = []
+
+    // Heights in tenths of a millimetre, tile by tile and row by row, and when a tile
+    // changed last.
+    var heights: I16[] = []
+    var changes: Int[] = []
+    var change: Int = 0
+
+    // The piece of ground that is worked on, in one, so that a press doesn't look for a tile
+    // with each place it touches.
+    var piece: I32[] = []
+    var beside: F32[] = []
+
+    static const side: Int = 32
+    static const all: Int = 32 * 32
+    static const unit: F32 = 0.0001
+    static const most: I32 = 30_000
+
+    // How many places along a side one stamp reaches at most, and how often the ground is
+    // gone over until it stands.
+    static const widest: Int = 256
+    static const rounds: Int = 64
+
+    /// Ground without a mark, by settings that have no `problem`.
+    public init(_ settings: GroundSettings) {
+        precondition(settings.problem == none, settings.problem ?? "")
+        self.settings = settings
+    }
+
+    /// How many tiles have marks.
+    public var tileCount: Int => numbers.count
+
+    /// How much more there is than before, in m³: less than 0 where ground was packed.
+    public var volume: F64 {
+        get {
+            var sum = 0
+            for height in heights {
+                sum += height as Int
+            }
+
+            return sum as F64 * GroundMarks.unit as F64 * settings.step as F64 * settings.step as F64
+        }
+    }
+
+    /// How much higher the ground is at a place than without marks, in metres.
+    public fn height(at place: Vector2) -> F32 {
+        let (x, z) = (place.x / settings.step - 0.5, place.y / settings.step - 0.5)
+        if !(x.abs() < 1e9) || !(z.abs() < 1e9) {
+            return 0
+        }
+
+        let (column, row) = (x.floor(), z.floor())
+        let (right, down) = (x - column, z - row)
+        let (left, top) = (column as Int, row as Int)
+        let one = units(left, top) * (1 - right) + units(left + 1, top) * right
+        let other = units(left, top + 1) * (1 - right) + units(left + 1, top + 1) * right
+        return (one * (1 - down) + other * down) * GroundMarks.unit
+    }
+
+    /// Presses into the ground, and returns how far below where it stood before the middle of
+    /// it came to be at the deepest, in metres: 0 for a stamp that can't be, or is more than
+    /// 256 places wide with what it pushes about.
+    public fn press(_ stamp: GroundStamp, into material: GroundMaterial) -> F32 {
+        guard stamp.isSound else { return 0 }
+        let state = material.state(wetness: stamp.wetness)
+        let sink = (state.give * stamp.pressure / 100).minimum(material.deepest)
+        let step = settings.step
+        if !(sink >= GroundMarks.unit) {
+            return 0
+        }
+
+        // How wide a rim is, and how far that may slide.
+        let slope = (sink / state.repose.maximum(0.05)).minimum(16 * step)
+        let bank = stamp.shape.bank(sink: sink, state).minimum(32 * step)
+        let rim = bank.maximum(1.5 * step + sink)
+        // A rut has walls and banks that stand from the first. Its ends would slide, but there
+        // the wheel is, or the next piece.
+        let slides = !(bank > 0)
+        let reach = stamp.shape.reach + (rim + slope) * (slides ? 2 : 1)
+        let (middleX, middleZ) = (stamp.place.x / step, stamp.place.y / step)
+        let half = (reach / step).ceiling()
+        if !(half * 2 + 2 <= GroundMarks.widest as F32) || !(middleX.abs() < 1e8) || !(middleZ.abs() < 1e8) {
+            return 0
+        }
+
+        let (left, top) = (middleX.floor() as Int - half as Int, middleZ.floor() as Int - half as Int)
+        let wide = half as Int * 2 + 1
+        load(left, top, wide)
+        let deep = push(stamp, state, sink: sink, slope: slope, rim: rim, isBank: !slides, left, top, wide)
+        if slides {
+            settle(state.repose, stamp.tilt, wide)
+        }
+
+        store(left, top, wide)
+        return deep
+    }
+
+    /// Takes a share from 0 to 1 of every mark within a radius away, as a wave or the wind
+    /// does: hollows are filled and what is piled up is spread. That keeps no volume, as they
+    /// bring sand along. It takes a tenth of a millimetre at least, so a little of it is
+    /// better done seldom than in each frame.
+    public fn smooth(about place: Vector2, radius: F32, _ share: F32) {
+        if !(radius > 0) || !(share > 0) {
+            return
+        }
+
+        let long = settings.step * GroundMarks.side as F32
+        for number in 0..<places.count {
+            guard let tile = places[number] else { continue }
+            // The place of the tile that is nearest to the middle.
+            let low = Vector2(tile.x as F32, tile.y as F32) * long
+            let near = Vector2(place.x.maximum(low.x).minimum(low.x + long), place.y.maximum(low.y).minimum(low.y + long))
+            if (near - place).length <= radius {
+                smooth(number, low, place, radius, share.minimum(1))
+            }
+        }
+    }
+
+    /// Takes all marks away.
+    public fn clear() {
+        numbers.removeAll()
+        places.removeAll()
+        free.removeAll()
+        heights.removeAll()
+        changes.removeAll()
+    }
+
+    fn smooth(_ number: Int, _ low: Vector2, _ place: Vector2, _ radius: F32, _ share: F32) {
+        let (step, from) = (settings.step, number * GroundMarks.all)
+        var (isAny, isOther) = (false, false)
+        for row in 0..<GroundMarks.side {
+            let down = low.y + (row as F32 + 0.5) * step - place.y
+            for column in 0..<GroundMarks.side {
+                let index = from + row * GroundMarks.side + column
+                let height = heights[index]
+                if height == 0 {
+                    continue
+                }
+
+                let right = low.x + (column as F32 + 0.5) * step - place.x
+                if right * right + down * down > radius * radius {
+                    isAny = true
+                    continue
+                }
+
+                // Towards 0, or the last of it would stay for good.
+                let left = (height as F32 * (1 - share)) as I16
+                heights[index] = left
+                isOther = isOther || left != height
+                isAny = isAny || left != 0
+            }
+        }
+
+        if !isAny {
+            drop(number)
+        } else if isOther {
+            change += 1
+            changes[number] = change
+        }
+    }
+
+    // ---- One press ----
+
+    // Presses the shape in, and piles up what isn't packed beside it.
+    fn push(_ stamp: GroundStamp, _ state: GroundState, sink: F32, slope: F32, rim: F32, isBank: Bool, _ left: Int, _ top: Int, _ wide: Int) -> F32 {
+        let step = settings.step
+        let forward = stamp.forward / stamp.forward.length
+        let long = stamp.push.length
+        let push = long > 1 ? stamp.push / long : stamp.push
+        beside.removeAll(keepingCapacity: true)
+        beside.append(repeating: 0, count: wide * wide)
+
+        // How high the ground stands under it. Half of that is what it goes by: what was
+        // pressed is firmer, so that who steps on it again gets in twice as deep at most.
+        var (sum, shares) = (0 as F32, 0 as F32)
+        for row in 0..<wide {
+            for column in 0..<wide {
+                let away = Vector2((left + column) as F32 + 0.5, (top + row) as F32 + 0.5) * step - stamp.place
+                let ahead = away.dot(forward)
+                let (share, outside) = stamp.shape.press(away.y * forward.x - away.x * forward.y, ahead, sink: sink, step: step, slope: slope)
+                let index = row * wide + column
+                if share > 0 {
+                    beside[index] = -share
+                    sum += piece[index] as F32 * share
+                    shares += share
+                } else if outside < rim {
+                    let length = away.length
+                    let along = length > 0 ? 1 + away.dot(push) / length : 1
+                    let far = outside.maximum(0) / rim
+                    beside[index] = (isBank ? 1 - (far * 2 - 1).abs() : 1 - far) * along.maximum(0) * stamp.shape.lies(ahead, step: step)
+                }
+            }
+        }
+
+        if !(shares > 0) {
+            return 0
+        }
+
+        let level = sum / shares * 0.5
+        let depth = sink / GroundMarks.unit
+        var (pressed, lowest, weights) = (0, 0 as I32, 0 as F64)
+        for index in 0..<(wide * wide) {
+            let share = -beside[index]
+            if share > 0 {
+                let floor = (level - depth * share).rounded().maximum(-GroundMarks.most as F32) as I32
+                if piece[index] > floor {
+                    pressed += (piece[index] - floor) as Int
+                    lowest = max(lowest, piece[index] - floor)
+                    piece[index] = floor
+                }
+            } else {
+                weights += -share as F64
+            }
+        }
+
+        // To the last unit: what rounding leaves goes to the next place.
+        let piled = (pressed as F64 * (1 - state.packing) as F64).rounded()
+        if weights > 0 {
+            var (so, given) = (0 as F64, 0)
+            for index in 0..<(wide * wide) where beside[index] > 0 {
+                so += beside[index] as F64
+                let due = (piled * (so / weights)).rounded() as Int
+                piece[index] += (due - given) as I32
+                given = due
+            }
+        }
+
+        return lowest as F32 * GroundMarks.unit
+    }
+
+    // Has what is steeper than it can stand slide, until nothing is. What leaves one place
+    // comes to the one beside it, so that none is lost. Only the part that still moves is
+    // gone over: a slide comes to rest from its edges inwards.
+    fn settle(_ repose: F32, _ tilt: Vector2, _ wide: Int) {
+        // Ground that is itself as steep as that would never be done.
+        let most = tilt.length
+        let held = most > repose * 0.9 ? tilt * (repose * 0.9 / most) : tilt
+        let across = settings.step / GroundMarks.unit
+        let (right, down) = ((held.x * across).rounded() as I32, (held.y * across).rounded() as I32)
+        let straight = (repose * across).rounded().maximum(1) as I32
+        let slanted = (repose * across * F32.sqrt2).rounded().maximum(1) as I32
+        // By itself, and not through the class with each place.
+        var ground = piece
+        piece = []
+        var (first, last, low, high) = (0, wide - 1, 0, wide - 1)
+        for round in 0..<GroundMarks.rounds {
+            var (top, bottom, left, end) = (wide, -1, wide, -1)
+            // There and back in turns, or it would go farther one way than the other.
+            let (isBack, from, to) = (round % 2 == 1, low, min(high, wide - 2))
+            for line in first...last {
+                let row = isBack ? first + last - line : line
+                let hasNext = row + 1 < wide
+                var isMoving = false
+                for turn in from...to {
+                    let column = isBack ? from + to - turn : turn
+                    let index = row * wide + column
+                    var moved = GroundMarks.slide(&ground, index, index + 1, right, straight)
+                    if hasNext {
+                        moved = GroundMarks.slide(&ground, index, index + wide, down, straight) || moved
+                        moved = GroundMarks.slide(&ground, index, index + wide + 1, right + down, slanted) || moved
+                        moved = GroundMarks.slide(&ground, index + 1, index + wide, down - right, slanted) || moved
+                    }
+
+                    if moved {
+                        isMoving = true
+                        left = min(left, column)
+                        end = max(end, column)
+                    }
+                }
+
+                if isMoving {
+                    top = min(top, row)
+                    bottom = max(bottom, row)
+                }
+            }
+
+            if bottom < 0 {
+                break
+            }
+
+            (first, last, low, high) = (max(top - 1, 0), min(bottom + 1, wide - 1), max(left - 1, 0), min(end + 1, wide - 1))
+        }
+
+        piece = ground
+    }
+
+    // From one place to another that the ground rises to by so much, or back.
+    @inline(always)
+    static fn slide(_ ground: inout I32[], _ one: Int, _ other: Int, _ rise: I32, _ most: I32) -> Bool {
+        let drop = ground[one] - ground[other] - rise
+        // A hundredth more than it can stand is let be: the last of it takes the longest.
+        let slack = most / 100
+        if drop > most + slack {
+            let part = (drop - most + 1) / 2
+            ground[one] -= part
+            ground[other] += part
+            return true
+        }
+
+        if drop < -most - slack {
+            let part = (-drop - most + 1) / 2
+            ground[one] += part
+            ground[other] -= part
+            return true
+        }
+
+        return false
+    }
+
+    // ---- Tiles ----
+
+    // At a place, in tenths of a millimetre.
+    fn units(_ x: Int, _ z: Int) -> F32 {
+        guard let number = numbers[GroundMarks.tile(x, z)] else { return 0 }
+        return heights[number * GroundMarks.all + (z & 31) * GroundMarks.side + (x & 31)] as F32
+    }
+
+    static fn tile(_ x: Int, _ z: Int) -> Int2 => Int2((x >> 5) as I32, (z >> 5) as I32)
+
+    // Goes through the tiles of a square: which each is, and the part of the square's
+    // columns and rows that is in it.
+    static fn forEachTile(_ left: Int, _ top: Int, _ wide: Int, _ body: (Int2, Range<Int>, Range<Int>) -> Void) {
+        for z in (top >> 5)...((top + wide - 1) >> 5) {
+            for x in (left >> 5)...((left + wide - 1) >> 5) {
+                let columns = max(x * 32 - left, 0)..<min(x * 32 + 32 - left, wide)
+                let rows = max(z * 32 - top, 0)..<min(z * 32 + 32 - top, wide)
+                body(Int2(x as I32, z as I32), columns, rows)
+            }
+        }
+    }
+
+    fn load(_ left: Int, _ top: Int, _ wide: Int) {
+        piece.removeAll(keepingCapacity: true)
+        piece.append(repeating: 0, count: wide * wide)
+        GroundMarks.forEachTile(left, top, wide) { tile, columns, rows in
+            guard let number = numbers[tile] else { return }
+            for row in rows {
+                let from = number * GroundMarks.all + ((top + row) & 31) * GroundMarks.side
+                for column in columns {
+                    piece[row * wide + column] = heights[from + ((left + column) & 31)] as I32
+                }
+            }
+        }
+    }
+
+    fn store(_ left: Int, _ top: Int, _ wide: Int) {
+        change += 1
+        var missing: Int2[] = []
+        GroundMarks.forEachTile(left, top, wide) { tile, columns, rows in
+            if numbers[tile] == none && rows.contains(where: { row in
+                columns.contains(where: { piece[row * wide + $0] != 0 })
+            }) {
+                missing.append(tile)
+            }
+        }
+
+        if numbers.count + missing.count > settings.tiles {
+            makeRoom(for: missing.count, Int2((left >> 5) as I32, (top >> 5) as I32), Int2(((left + wide - 1) >> 5) as I32, ((top + wide - 1) >> 5) as I32))
+        }
+
+        for tile in missing {
+            take(tile)
+        }
+
+        GroundMarks.forEachTile(left, top, wide) { tile, columns, rows in
+            guard let number = numbers[tile] else { return }
+            var isOther = false
+            for row in rows {
+                let from = number * GroundMarks.all + ((top + row) & 31) * GroundMarks.side
+                for column in columns {
+                    let new = max(-GroundMarks.most, min(GroundMarks.most, piece[row * wide + column])) as I16
+                    let index = from + ((left + column) & 31)
+                    isOther = isOther || heights[index] != new
+                    heights[index] = new
+                }
+            }
+
+            if isOther {
+                changes[number] = change
+            }
+        }
+    }
+
+    fn take(_ tile: Int2) {
+        let number = free.popLast() ?? places.count
+        if number == places.count {
+            places.append(tile)
+            changes.append(change)
+            heights.append(repeating: 0, count: GroundMarks.all)
+        } else {
+            places[number] = tile
+            changes[number] = change
+        }
+
+        numbers[tile] = number
+    }
+
+    fn drop(_ number: Int) {
+        guard let tile = places[number] else { return }
+        numbers[tile] = none
+        places[number] = none
+        free.append(number)
+        for index in (number * GroundMarks.all)..<((number + 1) * GroundMarks.all) {
+            heights[index] = 0
+        }
+    }
+
+    // Lets go of the farthest tiles, or the oldest, but for those of the square that is
+    // worked on: some more than there have to be, so that it isn't done with each press.
+    fn makeRoom(for count: Int, _ low: Int2, _ high: Int2) {
+        let long = settings.step * GroundMarks.side as F32
+        var found: (worth: F32, number: Int)[] = []
+        for (number, place) in places.enumerated() {
+            guard let tile = place else { continue }
+            if tile.x >= low.x && tile.x <= high.x && tile.y >= low.y && tile.y <= high.y {
+                continue
+            }
+
+            let middle = Vector2(tile.x as F32 + 0.5, tile.y as F32 + 0.5) * long
+            let near = eyes.map { ($0 - middle).length }.min()
+            found.append((worth: near.map { -$0 } ?? (changes[number] - change) as F32, number: number))
+        }
+
+        found.sort { $0.worth != $1.worth ? $0.worth < $1.worth : $0.number < $1.number }
+        for one in found.prefix(numbers.count + count - settings.tiles + settings.tiles / 16) {
+            drop(one.number)
+        }
+    }
+}
