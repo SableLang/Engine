@@ -1,0 +1,143 @@
+module Water
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// How a river really goes over its ground, once and for all: how high and deep it is and
+/// how fast, by cells. A `WaterBody` that has one is as that says, instead of as high as
+/// its curve and as fast as its profile from side to side.
+///
+/// Only blocks of cells that have water are kept. It is in the world and not beside its
+/// curve, so a river that is moved, or ground that is another, needs another one.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let course = WaterCourse(from: .zero, step: 1, width: 20, depth: 20) { x, z in
+///     x == 10 ? WaterShare(surface: 3, depth: 0.5, flow: Vector2(0, 2)) : .nothing
+/// }
+/// assert(course.share(at: Vector2(10, 5)).surface == 3 && course.share(at: Vector2(10.5, 5)).coverage == 0.5)
+/// assert(course.share(at: Vector2(12, 5)).coverage == 0 && course.cellCount == 192)
+/// ```
+@derive(Equatable, Serializable)
+public struct WaterCourse: Sendable {
+    // How many cells a block has along each side.
+    static const block = 8
+
+    // How deep water is that covers all of a place, in metres.
+    static const full: F32 = 0.03
+
+    /// Where its first cell is.
+    public private(set) var origin: Vector2 = .zero
+
+    /// How far cells are apart, in metres.
+    public private(set) var step: F32 = 1
+
+    // How many blocks there are along X and Z, where the cells of each begin, less than 0
+    // for one that is dry, and what those are: the surface, the depth and the flow.
+    var width: Int = 0
+    var depth: Int = 0
+    var blocks: Int[] = []
+    var cells: Vector4[] = []
+
+    // What has water, along X and Z.
+    var low: Vector2 = .zero
+    var high: Vector2 = .zero
+
+    /// One that has so many cells along X and Z from a place on, with what this says each has.
+    public init(from origin: Vector2, step: F32, width: Int, depth: Int, _ cell: (Int, Int) -> WaterShare) {
+        precondition(step > 0 && step.isFinite && width > 0 && depth > 0, "\(width) by \(depth) cells of \(step) m are nothing to flow over")
+        self.origin = origin
+        self.step = step
+        let size = WaterCourse.block
+        self.width = (width + size - 1) / size
+        self.depth = (depth + size - 1) / size
+        blocks = Int[](repeating: -1, count: self.width * self.depth)
+        var (low, high) = (Vector2(.infinity, .infinity), Vector2(-F32.infinity, -F32.infinity))
+        var found = Vector4[](repeating: .zero, count: size * size)
+        for index in 0..<blocks.count {
+            let (fromX, fromZ) = (index % self.width * size, index / self.width * size)
+            var isWet = false
+            for at in 0..<found.count {
+                let (x, z) = (fromX + at % size, fromZ + at / size)
+                let share = x < width && z < depth ? cell(x, z) : .nothing
+                found[at] = share.coverage > 0 && share.bed > 0 ? Vector4(share.surface, share.bed, share.flow.x, share.flow.y) : .zero
+                if found[at].y > 0 {
+                    isWet = true
+                    let place = origin + Vector2(x as F32, z as F32) * step
+                    (low, high) = (low.min(place), high.max(place))
+                }
+            }
+
+            if isWet {
+                blocks[index] = cells.count
+                cells.append(contentsOf: found)
+            }
+        }
+
+        if !cells.isEmpty {
+            // Water goes on half way to the next cell, and fades until there.
+            (self.low, self.high) = (low - Vector2(step, step), high + Vector2(step, step))
+        }
+    }
+
+    /// How many cells are kept.
+    public var cellCount: Int => cells.count
+
+    /// What it is in, along X and Z; none if it is dry.
+    public var bounds: (low: Vector2, high: Vector2)? => cells.isEmpty ? none : (low, high)
+
+    /// Why it can't be one, as after it was read; none if it can.
+    public var problem: String? {
+        get {
+            let size = WaterCourse.block * WaterCourse.block
+            if !(step > 0) || !step.isFinite || width < 0 || depth < 0 || blocks.count != width * depth {
+                return "\(width) by \(depth) blocks of cells of \(step) m, and there are \(blocks.count)"
+            }
+
+            return blocks.allSatisfy { $0 < 0 || $0 + size <= cells.count } ? none : "blocks have cells that are not there"
+        }
+    }
+
+    // Surface, depth and flow of a cell.
+    @inline(always)
+    fn cell(_ x: Int, _ z: Int) -> Vector4 {
+        let size = WaterCourse.block
+        if x < 0 || z < 0 || x >= width * size || z >= depth * size {
+            return .zero
+        }
+
+        let first = blocks[z / size * width + x / size]
+        return first < 0 ? .zero : cells[first + z % size * size + x % size]
+    }
+
+    /// What it has at a place, between its cells.
+    public fn share(at place: Vector2) -> WaterShare {
+        if cells.isEmpty || !(place.x > low.x) || !(place.y > low.y) || !(place.x < high.x) || !(place.y < high.y) {
+            return .nothing
+        }
+
+        let at = (place - origin) / step
+        let (column, row) = (at.x.floor(), at.y.floor())
+        let (alongX, alongZ) = (at.x - column, at.y - row)
+        var (sum, wet, coverage) = (Vector4.zero, 0 as F32, 0 as F32)
+        for corner in 0..<4 {
+            let (right, far) = (corner & 1, corner >> 1)
+            let cell = cell(column as Int + right, row as Int + far)
+            if cell.y > 0 {
+                let much = (right == 1 ? alongX : 1 - alongX) * (far == 1 ? alongZ : 1 - alongZ)
+                sum += cell * much
+                wet += much
+                coverage += (cell.y / WaterCourse.full).minimum(1) * much
+            }
+        }
+
+        if !(coverage > 0) {
+            return .nothing
+        }
+
+        sum = sum / wet
+        return WaterShare(coverage: coverage, surface: sum.x, flow: Vector2(sum.z, sum.w), bed: sum.y, loudness: 0)
+    }
+}

@@ -1,0 +1,195 @@
+module WaterFlow
+
+import Sable.Math
+import Sable.Math.Geometry
+import Water
+
+/// Finds out how a river goes over its ground, once and for all: it runs until it is
+/// steady, and what it is then is a `WaterCourse`. A river that has one stands higher outside
+/// of its bends, is fast where it is steep and spills over low banks, and costs no more than
+/// its curve.
+///
+/// All of the river is on one grid, so this is for a tool and not for a frame: a step is
+/// about 6 ns for a cell with water, and it takes minutes of water's time.
+///
+/// ```sable
+/// import Engine
+/// import Sable.Math.Geometry
+/// import Water
+///
+/// let curve = Spline(through: [Vector3(0, 0, 0), Vector3(20, -0.2, 0), Vector3(40, -0.4, 0)])
+/// let river = WaterBody(.River, curve, WaterProfile(halfWidth: 3, depth: 1, speed: 1))
+/// let bake = FlowBake(river, on: FlatGround(1), step: 1, margin: 4)
+/// bake.advance(20)
+/// let known = river.along(bake.course())
+/// assert(known.share(at: Vector2(20, 0)).bed > 0.3)
+/// ```
+public final class FlowBake {
+    /// Whose course it is.
+    public let river: WaterBody
+
+    /// The water, which began as the river's curve and profiles have it.
+    public let simulation: FlowSimulation
+
+    /// How long water has flowed, in seconds.
+    public private(set) var seconds: F32 = 0
+
+    /// How much depths changed from the last `interval` to the one before, in metres: the
+    /// root of the mean square of all that is wet. None before there were two.
+    public private(set) var change: F32? = none
+
+    /// How much more water there is from one to the other, as a part of what came in.
+    public private(set) var gain: F32? = none
+
+    /// How long a time depths are the mean of, so that waves which go to and fro don't
+    /// count, in seconds.
+    public static const interval: F32 = 10
+
+    // When it is steady.
+    static const still: F32 = 0.003
+    static const kept: F32 = 0.03
+
+    // How many steps there are from one look to the next.
+    static const pause: Int = 6
+
+    // How much water comes in each second.
+    let rate: F32
+
+    // Cells of other water, which stays as high as it is.
+    var held: (index: Int, depth: F32)[] = []
+
+    // Depth, flow and how often that was looked at, now and the last time it was whole.
+    var sums: Vector4[]
+    var looks: Int = 0
+    var steps: Int = 0
+    var means: Vector4[] = []
+
+    /// A river among other water, on its ground. Cells are `step` apart and go on for
+    /// `margin` beside it, for what gets over its banks. `drag` is as `FlowSettings` has it.
+    public init(_ river: WaterBody, among others: WaterBody[] = [], on ground: any WaterGround, step: F32 = 0.5, margin: F32 = 24, drag: F32 = 0.01) {
+        precondition(river.kind == .River && step > 0 && margin >= 0, "only a river has a course, in cells of some size")
+        self.river = river.along(none)
+        let (low, high) = self.river.bounds
+        let size = high - low + Vector2(margin, margin) * 2
+        let cells = ((size.x.maximum(size.y) / step / 8).ceiling() as Int).max(other: 1) * 8
+        precondition(cells <= 8192, "a river of \(size) m has too many cells of \(step) m")
+        var settings = FlowSettings()
+        (settings.side, settings.samples, settings.drag) = (step * cells as F32, cells, drag)
+        // No faster than at half a metre, or what is coarser would take as many steps.
+        settings.seconds = (step / 30).minimum(1.0 / 30)
+        let middle = (low + high) * 0.5
+        let window = FlowSimulation.window(settings, about: middle)
+        var bodies = others.filter { $0 !== river }.toArray()
+        let rest = WaterField(window)
+        rest.fill(with: bodies.filter { $0.kind != .River }.toArray(), on: ground)
+        bodies.append(self.river)
+        let field = WaterField(window)
+        field.fill(with: bodies, on: ground)
+        simulation = FlowSimulation(settings, about: middle, on: FlatGround(), edge: .Drop)
+        simulation.take(field, on: ground, all: true)
+        sums = Vector4[](repeating: .zero, count: cells * cells)
+        for z in 0..<cells {
+            for x in 0..<cells where rest[x + 1, z + 1].coverage >= 1 {
+                held.append((simulation.index(x, z), rest[x + 1, z + 1].depth))
+            }
+        }
+
+        simulation.sources = FlowLayer.ends(of: self.river, among: bodies, in: window)
+        rate = FlowLayer.rate(of: self.river, at: 0)
+    }
+
+    /// Whether it is the same from one time to the next, and as much water goes as comes, but
+    /// for 3 parts in 100: a hollow that a trickle fills for hours doesn't keep it from that.
+    public var isSteady: Bool => change != none && change! <= FlowBake.still && gain!.abs() <= FlowBake.kept
+
+    /// Has water flow for some seconds more.
+    public fn advance(_ seconds: F32) {
+        let count = (seconds / simulation.settings.seconds).rounded().maximum(0) as Int
+        for _ in 0..<count {
+            simulation.advance()
+            for (index, depth) in held {
+                simulation.depths[index] = depth
+            }
+
+            steps += 1
+            if steps % FlowBake.pause == 0 {
+                look()
+            }
+        }
+
+        self.seconds += count as F32 * simulation.settings.seconds
+    }
+
+    /// Has it flow until it is steady, or for so many seconds, and says whether it is.
+    @discardable
+    public fn settle(within most: F32 = 1200) -> Bool {
+        while !isSteady && seconds < most {
+            advance(FlowBake.interval)
+        }
+
+        return isSteady
+    }
+
+    fn look() {
+        let samples = simulation.settings.samples
+        for z in 0..<samples {
+            for x in 0..<samples {
+                let depth = simulation.depths[simulation.index(x, z)]
+                if depth > FlowSimulation.thin {
+                    let flow = simulation.flow(x, z)
+                    // By how much water goes there, and not by how often there was any.
+                    sums[z * samples + x] += Vector4(depth, flow.x * depth, flow.y * depth, 0)
+                }
+            }
+        }
+
+        looks += 1
+        if (looks * FlowBake.pause) as F32 * simulation.settings.seconds < FlowBake.interval * 0.999 {
+            return
+        }
+
+        let was = means
+        means = sums.map { $0 / looks as F32 }.toArray()
+        sums.fill(.zero)
+        if !was.isEmpty {
+            compare(was)
+        }
+
+        looks = 0
+    }
+
+    fn compare(_ was: Vector4[]) {
+        var (squares, wet, more) = (0.0, 0, 0.0)
+        for index in 0..<means.count where means[index].x > 0 || was[index].x > 0 {
+            let by = (means[index].x - was[index].x) as F64
+            squares += by * by
+            more += by
+            wet += 1
+        }
+
+        change = wet > 0 ? (squares / wet as F64).squareRoot() as F32 : 0
+        let area = simulation.settings.step * simulation.settings.step
+        gain = more as F32 * area / (rate * FlowBake.interval).maximum(0.0001)
+    }
+
+    /// How the river goes, as the mean of the last whole `interval`, or as it is now before
+    /// there was one. Other water is no part of it.
+    public fn course() -> WaterCourse {
+        let samples = simulation.settings.samples
+        var isOther = Bool[](repeating: false, count: simulation.depths.count)
+        for (index, _) in held {
+            isOther[index] = true
+        }
+
+        return WaterCourse(from: simulation.place(0, 0), step: simulation.settings.step, width: samples, depth: samples) { x, z in
+            let index = simulation.index(x, z)
+            let mean = means.isEmpty ? Vector4(simulation.depths[index], 0, 0, 0) : means[z * samples + x]
+            if isOther[index] || !(mean.x > FlowSimulation.thin) {
+                return .nothing
+            }
+
+            let flow = means.isEmpty ? simulation.flow(x, z) : Vector2(mean.y, mean.z) / mean.x
+            return WaterShare(surface: simulation.ground[index] + mean.x, depth: mean.x, flow: flow)
+        }
+    }
+}
