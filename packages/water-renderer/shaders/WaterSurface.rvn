@@ -118,6 +118,10 @@ shader WaterSurface {
     /// By sample, how much of it is water.
     var coverage: Buffer<float>
 
+    /// The same of what was laid finer over it, if anything was.
+    var layer: Buffer<float4>
+    var layered: Buffer<float>
+
     /// By sample, what the bed does to waves (`WaterShoal`).
     var shoal: Buffer<float4>
 
@@ -165,11 +169,11 @@ shader WaterSurface {
 
     /// Of a square its scale, where the window's corner is in it and how wide a texel is, and then by
     /// level what slopes it has lost, with the next level's.
-    const val FirstSquare = 7
+    const val FirstSquare = 8
     const val SquareWords = 9
 
     /// After both squares, the points of a breaker's shape: two words for each.
-    const val Curls = 25
+    const val Curls = 26
     const val CurlPoints = 15
 
     /// How much smaller waves are that only the shader has, as `WaterSea.ratio`, and how they are turned.
@@ -193,6 +197,23 @@ shader WaterSurface {
 
     /// As `WaterField.sample(at:)`.
     func Rest(place: float2): float4 {
+        val much = Covered(place)
+        val there = much > 0f ? Fine(place) : float4(0f)
+        return much >= 1f ? there : lerp(Coarse(place), there, much)
+    }
+
+    /// How much of a place is that of what was laid over it.
+    func Covered(place: float2): float {
+        if (numbers[7].w == 0f) {
+            return 0f
+        }
+
+        val near = place - numbers[7].xy
+        val last = float2(numbers[7].z * (numbers[7].w - 1f)) - near
+        return saturate(min(min(near.x, near.y), min(last.x, last.y)) / numbers[0].z)
+    }
+
+    func Coarse(place: float2): float4 {
         val samples = int(numbers[0].w)
         val spot = clamp(place / numbers[0].z, float2(0f), float2(float(samples - 1)))
         val x = min(int(spot.x), samples - 2)
@@ -202,14 +223,84 @@ shader WaterSurface {
         return lerp(lerp(field[first], field[first + 1], along.x), lerp(field[first + samples], field[first + samples + 1], along.x), along.y)
     }
 
+    func Fine(place: float2): float4 {
+        val samples = int(numbers[7].w)
+        val spot = clamp((place - numbers[7].xy) / numbers[7].z, float2(0f), float2(float(samples - 1)))
+        val x = min(int(spot.x), samples - 2)
+        val z = min(int(spot.y), samples - 2)
+        val along = spot - float2(float(x), float(z))
+        val first = z * samples + x
+        return lerp(lerp(layer[first], layer[first + 1], along.x), lerp(layer[first + samples], layer[first + samples + 1], along.x), along.y)
+    }
+
     func Wetness(place: float2): float {
+        val much = Covered(place)
+        var there = 0f
+        if (much > 0f) {
+            val samples = int(numbers[7].w)
+            val spot = clamp((place - numbers[7].xy) / numbers[7].z, float2(0f), float2(float(samples - 1)))
+            val x = min(int(spot.x), samples - 2)
+            val z = min(int(spot.y), samples - 2)
+            val along = spot - float2(float(x), float(z))
+            val first = z * samples + x
+            there = lerp(lerp(layered[first], layered[first + 1], along.x), lerp(layered[first + samples], layered[first + samples + 1], along.x), along.y)
+            if (much >= 1f) {
+                return there
+            }
+        }
+
         val samples = int(numbers[0].w)
         val spot = clamp(place / numbers[0].z, float2(0f), float2(float(samples - 1)))
         val x = min(int(spot.x), samples - 2)
         val z = min(int(spot.y), samples - 2)
         val along = spot - float2(float(x), float(z))
         val first = z * samples + x
-        return lerp(lerp(coverage[first], coverage[first + 1], along.x), lerp(coverage[first + samples], coverage[first + samples + 1], along.x), along.y)
+        return lerp(lerp(lerp(coverage[first], coverage[first + 1], along.x), lerp(coverage[first + samples], coverage[first + samples + 1], along.x), along.y), there, much)
+    }
+
+    /// How high the surface is at a vertex. Only a sample beside water has its height while dry. Where
+    /// vertices are further apart, one on a steep bank would pull the water's edge up to it, so that it
+    /// has the height of the water around it instead.
+    func Level(place: float2, surface: float, apart: float): float {
+        val step = Covered(place) > 0f ? numbers[7].z : numbers[0].z
+        if (apart <= step * 1.001f || Wetness(place) > 0f) {
+            return surface
+        }
+
+        var sum = 0f
+        var count = 0f
+        for (z in -1..1) {
+            for (x in -1..1) {
+                val beside = place + float2(float(x), float(z)) * apart
+                if (Wetness(beside) > 0f) {
+                    sum += Rest(beside).x
+                    count += 1f
+                }
+            }
+        }
+
+        return count > 0f ? sum / count : surface
+    }
+
+    /// How much foam water has where it ends and where it runs into slower water or on to land, but for
+    /// the waves that run up a beach. A sheet that lies or runs over land has none, and what is
+    /// still has a thin line. `stirred` is how much waves move it, from 0 to 1.
+    func Edge(place: float2, rest: float4, stirred: float): float {
+        val step = numbers[7].w > 0f ? numbers[7].z : numbers[0].z
+        val east = Rest(place + float2(step, 0f))
+        val west = Rest(place - float2(step, 0f))
+        val south = Rest(place + float2(0f, step))
+        val north = Rest(place - float2(0f, step))
+        val thinner = length(float2(east.x - east.y - west.x + west.y, south.x - south.y - north.x + north.y)) / (2f * step)
+        val away = max(rest.x - rest.y, 0f) / max(thinner, 0.0001f)
+        val speed = length(rest.zw)
+        val stir = max(stirred, Smooth(0.3f, 2.5f, speed))
+        val line = (1f - Smooth(0f, lerp(0.3f, 1f, stir), away)) * lerp(0.3f, 0.75f, stir)
+        // By how much slower the water is that it runs into, each metre. It is white behind that too, so
+        // that what counts is how fast it came.
+        val came = max(max(length(east.zw), length(west.zw)), max(length(south.zw), length(north.zw)))
+        val slower = (west.z - east.z + north.w - south.w) / (2f * step)
+        return max(line, Smooth(0.5f, 2.5f, slower) * Smooth(0.6f, 2.5f, came))
     }
 
     /// As `WaterRipples.lift(at:)`, with how it changes along x and z.
@@ -600,11 +691,15 @@ shader WaterSurface {
         at = min(flat - odd * (morphed * patch.z), float2(side))
         far = 0f
 
-        val rest = Rest(at)
+        val apart = patch.z * (1f + morphed)
+        var rest = Rest(at)
         val bed = Bed(at, rest.x - rest.y)
+        if (bed.run <= 0f) {
+            rest.x = Level(at, rest.x, apart)
+        }
+
         val share = Ending(at)
         val still = float3(numbers[0].x + at.x, rest.x + Lift(at).x, numbers[0].y + at.y)
-        val apart = patch.z * (1f + morphed)
         var world = still + Offset(at, bed, apart, false) * share
         thrown = float4(0f)
         white = 0f
@@ -780,7 +875,12 @@ shader WaterSurface {
         if (!isFar) {
             froth = max(froth, Drifting(at))
             if (numbers[3].y > 0f) {
-                froth = max(froth, 1f - Smooth(0f, numbers[3].y, sheet))
+                if (bed.run > 0f) {
+                    froth = max(froth, 1f - Smooth(0f, numbers[3].y, sheet))
+                } else if (depth < numbers[3].y || dot(rest.zw, rest.zw) > 0.04f) {
+                    val stirred = numbers[3].w > 0f ? saturate(4f / numbers[3].w * bed.shares.y) : 0f
+                    froth = max(froth, Edge(at, rest, stirred))
+                }
             }
 
             // Where water carries no higher waves, crests spill over.

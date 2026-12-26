@@ -47,7 +47,11 @@ public final class FlowLayer {
     var remakes: Int = -1
     var centre: Vector2 = .zero
 
+    // How much of the water of a column or a row is what flows.
+    let shares: F32[]
+
     // What was laid over the zone last.
+    var layer: WaterLayer? = none
     var laid: (state: WaterZoneState, revision: Int, own: Int)? = none
 
     // How long it has still to go on, in seconds.
@@ -69,6 +73,12 @@ public final class FlowLayer {
     public init(_ settings: FlowSettings) {
         precondition(settings.problem == none, settings.problem ?? "")
         self.settings = settings
+        let samples = settings.samples
+        let rim = samples as F32 * FlowLayer.rim
+        shares = (0..<samples).map { index in
+            let inside = (index.min(other: samples - 1 - index) as F32 / rim).minimum(1)
+            return inside * inside * (3 - 2 * inside)
+        }.toArray()
     }
 
     /// Has it be about a place, some seconds later, in a zone that has been updated.
@@ -148,25 +158,85 @@ public final class FlowLayer {
             return
         }
 
-        let window = WaterWindow(from: simulation.origin, side: settings.side, samples: settings.samples + 1)
-        let rim = settings.side * FlowLayer.rim
-        state.lay(over: window) { place, was in
-            let there = simulation.sample(at: place)
-            let near = place - simulation.origin
-            let far = simulation.origin + Vector2(settings.side, settings.side) - place
-            let inside = (near.x.minimum(near.y).minimum(far.x).minimum(far.y) / rim).maximum(0).minimum(1)
-            let much = inside * inside * (3 - 2 * inside)
-            let wet = (there.depth / FlowLayer.full).minimum(1)
-            let covered = was.coverage + (wet - was.coverage) * much
-            if !(covered > 0) {
-                return WaterFieldSample(coverage: 0, surface: was.ground, flow: .zero, ground: was.ground)
+        let (samples, step) = (settings.samples, settings.step)
+        let window = WaterWindow(from: simulation.origin + Vector2(step * 0.5, step * 0.5), side: step * (samples - 1) as F32, samples: samples)
+        let layer = self.layer ?? WaterLayer(window)
+        self.layer = layer
+        layer.window = window
+        mix(simulation, field!, into: layer)
+        state.lay(layer)
+        laid = (state, state.revision, simulation.revision)
+    }
+
+    // What flows and what the bodies have, by how near the edge of the square is.
+    fn mix(_ simulation: FlowSimulation, _ field: WaterField, into layer: WaterLayer) {
+        let samples = settings.samples
+        // Out of there, so that each is only one's own.
+        var (texels, coverage) = (layer.texels, layer.coverage)
+        (layer.texels, layer.coverage) = ([], [])
+        let stride = samples + 2
+        // The first and last column of each row that has water.
+        var ends = (0..<samples).map { _ in (samples, -1) }.toArray()
+        for row in 0..<samples {
+            let depths = simulation.depths[simulation.index(0, row)..<simulation.index(samples, row)]
+            var isWet = false
+            for depth in depths {
+                isWet = isWet || depth > FlowSimulation.thin
             }
 
-            // One that is dry has no surface to go to.
-            let surface = !there.isWet ? was.surface + (was.ground.minimum(was.surface) - was.surface) * much : was.coverage > 0 ? was.surface + (there.surface - was.surface) * much : there.surface
-            return WaterFieldSample(coverage: covered, surface: surface, flow: was.flow + (there.flow - was.flow) * much, ground: was.ground)
+            for column in 0..<samples {
+                let (to, from) = (row * samples + column, (row + 1) * stride + column + 1)
+                let (was, covered) = (field.texels[from], field.coverage[from])
+                let depth = isWet ? depths[column] : 0
+                // Most of what is dry is dry in both.
+                if !(depth > FlowSimulation.thin) && !(covered > 0) {
+                    (texels[to], coverage[to]) = (was, 0)
+                    continue
+                }
+
+                let much = shares[column].minimum(shares[row])
+                let wet = depth > FlowSimulation.thin ? (depth / FlowLayer.full).minimum(1) : 0
+                let now = covered + (wet - covered) * much
+                coverage[to] = now
+                if now > 0 {
+                    ends[row] = (ends[row].0.min(other: column), column)
+                }
+
+                if !(now > 0) {
+                    texels[to] = Vector4(was.y, was.y, 0, 0)
+                } else {
+                    let flow = simulation.flow(column, row)
+                    // One that is dry has no surface to go to.
+                    let there = Vector4(wet > 0 ? was.y + depth : was.y.minimum(was.x), was.y, flow.x, flow.y)
+                    texels[to] = covered > 0 ? was + (there - was) * much : there
+                }
+            }
         }
 
-        laid = (state, state.revision, simulation.revision)
+        // Beside water the surface goes on to where the ground meets it.
+        for row in 0..<samples {
+            let (above, below) = (ends[(row - 1).max(other: 0)], ends[(row + 1).min(other: samples - 1)])
+            let first = (ends[row].0.min(other: above.0).min(other: below.0) - 1).max(other: 0)
+            let last = (ends[row].1.max(other: above.1).max(other: below.1) + 1).min(other: samples - 1)
+            if last <= 0 {
+                continue
+            }
+
+            for column in first...last where !(coverage[row * samples + column] > 0) {
+                var (sum, count) = (0 as F32, 0 as F32)
+                for z in (row - 1).max(other: 0)...(row + 1).min(other: samples - 1) {
+                    for x in (column - 1).max(other: 0)...(column + 1).min(other: samples - 1) where coverage[z * samples + x] > 0 {
+                        sum += texels[z * samples + x].x
+                        count += 1
+                    }
+                }
+
+                if count > 0 {
+                    texels[row * samples + column].x = sum / count
+                }
+            }
+        }
+
+        (layer.texels, layer.coverage) = (texels, coverage)
     }
 }

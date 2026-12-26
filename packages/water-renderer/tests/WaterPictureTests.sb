@@ -2,6 +2,7 @@ module WaterPictureTests
 
 // What a GPU draws.
 
+import Engine
 import Platform.Graphics.Vulkan.Testing
 import Rendering
 import Sable.Math
@@ -280,6 +281,122 @@ fn foamIsWhereItWasLeft() throws {
         let picture = try scene.read("SceneColour")
         let (white, dark) = (picture[scene.texel(of: Vector3(5, 0, 0))].x, picture[scene.texel(of: Vector3(-5, 0, 0))].x)
         expect(white > dark * 3 && scene.complaints == "", "\(white) \(dark) \(scene.complaints)")
+        device.waitIdle()
+    }
+}
+
+// Dry land with a sheet of water on it, finer than the zone's field, by how high it is
+// from place to place, and how fast it goes along X.
+fn flood(_ surface: (Vector2) -> F32, _ speed: (Vector2) -> F32 = { _ in 0 }) -> WaterZoneState {
+    let state = WaterZoneState(WaterZone(side: 128, samples: 65))
+    state.update(about: .zero, on: FlatGround(0))
+    let layer = WaterLayer(WaterWindow(from: Vector2(-20, -20), side: 40, samples: 81))
+    for index in 0..<layer.texels.count {
+        let place = Vector2((index % 81) as F32, (index / 81) as F32) * 0.5 - Vector2(20, 20)
+        let height = surface(place)
+        layer.texels[index] = Vector4(height, 0, speed(place), 0)
+        layer.coverage[index] = height > 0 ? 1 : 0
+    }
+
+    state.lay(layer)
+    return state
+}
+
+// Waves of 3 m, which samples of 2 m have none of.
+@test(tags: ["nightly"])
+fn whatIsLaidOverAZoneIsDrawnAsFinelyAsItIs() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, side: 128)
+        try scene.keep("SceneDepth", .Depth32Float)
+        let state = flood { 1 + 0.25 * F32.sin($0.x * 2.0944) }
+        try scene.add(state)
+        scene.look(from: Vector3(0, 9, -8), at: .zero)
+        try scene.draw(2)
+        let surface = state.surface(.still)
+        var (count, worst, low, high) = (0, 0 as F32, 9 as F32, 0 as F32)
+        for (index, texel) in try scene.read("SceneDepth").enumerated() where texel.x > 0 {
+            let place = scene.place(index, texel.x)
+            guard place.x.abs() < 6 && place.z.abs() < 6, let height = surface.height(at: Vector2(place.x, place.z)) else {
+                continue
+            }
+
+            count += 1
+            worst = worst.maximum((place.y - height).abs())
+            (low, high) = (low.minimum(place.y), high.maximum(place.y))
+        }
+
+        expect(count > 3000 && low < 0.8 && high > 1.2 && scene.complaints == "", "\(count) \(low) \(high) \(scene.complaints)")
+        // There is a vertex for each metre of a zone this coarse.
+        expect(worst < 0.2, "\(worst)")
+        device.waitIdle()
+    }
+}
+
+// A sheet of 10 cm that is thinner in its last metre, from above.
+@test(tags: ["nightly"])
+fn aThinSheetIsWhiteWhereItIsFastAndEnds() throws {
+    try VulkanTestDevice.run { device in
+        // How bright its middle, its edge and where it comes to rest are, over what it is without foam.
+        fn sheet(_ speed: (Vector2) -> F32) throws -> (F32, F32, F32) {
+            var found = (0 as F32, 0 as F32, 0 as F32)
+            for hasFoam in [false, true] {
+                let scene = try Scene(device, side: 128)
+                try scene.keep("SceneColour")
+                try scene.sky(Vector3(0.05, 0.05, 0.05))
+                let state = flood({ (0.1 * (10 - $0.length)).maximum(0).minimum(0.1) }, speed)
+                var look = clear()
+                (look.absorption, look.foamDepth) = (Vector3(1, 1, 1), hasFoam ? WaterLook().foamDepth : 0)
+                try scene.add(state, look: look)
+                scene.look(from: Vector3(0, 24, 0), at: Vector3(0, 0, 0.01))
+                try scene.draw(3)
+                expect(scene.complaints == "", scene.complaints)
+                let picture = try scene.read("SceneColour")
+                fn mean(_ places: Vector2[]) -> F32 => places.reduce(0 as F32) { $0 + picture[scene.texel(of: Vector3($1.x, 0.1, $1.y))].x } / places.count as F32
+                let ring = (0..<64).map { Vector2(.cos($0 as F32 * 0.0981748), .sin($0 as F32 * 0.0981748)) }.toArray()
+                let now = (mean(ring.map { $0 * 3 }), mean(ring.map { $0 * 9.8 }), mean((-16..<16).map { Vector2(5.25, $0 as F32 * 0.25) }.toArray()))
+                let sign: F32 = hasFoam ? 1 : -1
+                found = (found.0 + now.0 * sign, found.1 + now.1 * sign, found.2 + now.2 * sign)
+            }
+
+            return found
+        }
+
+        let still = try sheet { _ in 0 }
+        let fast = try sheet { _ in 3 }
+        let stopped = try sheet { $0.x < 5.5 ? 3 : 0 }
+        expect(still.0.abs() < 0.002 && fast.0.abs() < 0.002, "\(still) \(fast)")
+        expect(fast.1 > 0.02 && fast.1 > still.1 * 2, "\(still) \(fast)")
+        expect(stopped.2 > 0.02 && stopped.2 > fast.2 + 0.02, "\(fast) \(stopped)")
+        device.waitIdle()
+    }
+}
+
+// Ground that rises steeply beside a river, which is looked at from afar, where there is a vertex
+// every few metres.
+struct Gorge: WaterGround {
+    fn height(at x: F32, _ z: F32) -> F32? => (x.abs() - 6).maximum(0) * 3
+}
+
+@test(tags: ["nightly"])
+fn farWaterDoesNotClimbItsBanks() throws {
+    try VulkanTestDevice.run { device in
+        let scene = try Scene(device, side: 256)
+        try scene.keep("SceneDepth", .Depth32Float)
+        let state = WaterZoneState(WaterZone(side: 256, samples: 257))
+        state.set([WaterBody(.River, Spline(through: [Vector3(0, 1, -120), Vector3(0, 1, 120)]), WaterProfile(halfWidth: 7, depth: 2), shore: 1)])
+        state.update(about: .zero, on: Gorge())
+        let (_, water) = try scene.add(state)
+        // So that they are as far apart as from much further.
+        water.nearRange = 10
+        scene.look(from: Vector3(0, 40, -110), at: Vector3(0, 0, 0))
+        try scene.draw(2)
+        var (count, highest) = (0, 0 as F32)
+        for (index, texel) in try scene.read("SceneDepth").enumerated() where texel.x > 0 {
+            highest = highest.maximum(scene.place(index, texel.x).y)
+            count += 1
+        }
+
+        expect(count > 500 && highest < 1.1 && scene.complaints == "", "\(count) \(highest) \(scene.complaints)")
         device.waitIdle()
     }
 }
