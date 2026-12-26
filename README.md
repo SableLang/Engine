@@ -62,8 +62,9 @@ cuts and falls into them, `water-flow`, water that runs down slopes, over banks 
 `ground`, sand, snow and mud that take footprints, ruts and hollows, get wet and dry, `ground-renderer`, which draws that on terrain,
 `ground-physics`, which has feet, wheels and bodies press into it and be slowed by it, `ground-animation`, which has feet stand in their prints, `ground-audio`, which has steps sound like what they are taken on, and
 `water-ground`, which has waves and rivers wet it and wipe its marks away; and
-three that are not for programs: `engine-pins`, which pins the four repositories above
-and tries each with a test, `test-shaders`, which compiles the shaders for tests, and
+four that are not for programs: `engine-pins`, which pins the four repositories above
+and tries each with a test, `test-shaders`, which compiles the shaders for tests, `test-commands`, which gives them the
+numbers of what a device was told, and
 `sample-beach`, a beach that many of these make together, to walk on:
 `sable run --release -p sample-beach`. None is published (`publish: false` in each
 `package.sb`).
