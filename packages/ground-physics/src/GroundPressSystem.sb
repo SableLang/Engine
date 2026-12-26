@@ -14,7 +14,7 @@ import Sable.Math.Geometry
 struct Treading {
     let entity: Entity
     let body: CharacterBody
-    let state: CharacterState
+    var state: CharacterState
     let local: LocalTransform
     var feet: GroundFeet
 }
@@ -33,6 +33,9 @@ struct Lowered {
 
 /// Has what physics moves press into the ground of a world: characters with `GroundFeet`, and
 /// bodies with a `GroundBody`.
+///
+/// Soft ground slows them: characters by how deep their prints are, and what rolls by the ridge
+/// it pushes ahead of it.
 ///
 /// They sink into what they press: a `DrawOffset` has them be drawn as deep as their marks
 /// are, while physics goes on as if the ground were hard.
@@ -80,6 +83,10 @@ public final class GroundPressSystem {
     /// How many stamps the last step asked for.
     public private(set) var stampCount: Int = 0
 
+    /// The steps that were taken in the last step of physics. Read them in `FixedUpdate` after
+    /// this: a frame may have several of those, or none.
+    public private(set) var steps: GroundStep[] = []
+
     // How far something goes before the next piece of its rut, and how far is too far to have
     // gone there.
     static const piece: F32 = 0.25
@@ -119,6 +126,7 @@ public final class GroundPressSystem {
 
     fn step(_ treading: Query<Treading>, _ pressing: Query<Pressing>, _ lowered: Query<Lowered>, _ commands: inout CommandBuffer, _ seconds: F32) {
         stampCount = 0
+        steps.removeAll(keepingCapacity: true)
         let share = 1 - F32.exp(-seconds / GroundPressSystem.sinking)
         var chunks = treading.chunks()
         while let chunk = chunks.next() {
@@ -130,6 +138,14 @@ public final class GroundPressSystem {
                 var next = feet[index]
                 tread(&next, states[index], locals[index], walkers[index], entity, seconds)
                 next.depth = Self.sunk(next.depth, to: next.rests, share)
+                // One in the air is as fast as it left the ground.
+                let going = states[index].ground == .Solid ? next.going(depth: next.rests) : states[index].going
+                if going != states[index].going, let place = treading.place(of: entity) {
+                    var state = states[index]
+                    state.going = going
+                    treading.write(state, at: place)
+                }
+
                 if next != feet[index], let place = treading.place(of: entity) {
                     treading.write(next, at: place)
                     if next.depth != feet[index].depth {
@@ -144,8 +160,8 @@ public final class GroundPressSystem {
         }
 
         for contact in bodies.world.contacts where contact.phase != .Ended {
-            touch(contact, contact.first, contact.second, pressing)
-            touch(contact, contact.second, contact.first, pressing)
+            touch(contact, contact.first, contact.second, pressing, seconds)
+            touch(contact, contact.second, contact.first, pressing, seconds)
         }
 
         sink(pressing, lowered, &commands, share)
@@ -220,8 +236,10 @@ public final class GroundPressSystem {
         feet.fall = 0
         if fall >= GroundPressSystem.blow || speed < 0.1 {
             if fall >= GroundPressSystem.blow || !feet.isStanding {
-                plant(&feet, state, local, body, entity, isLeft: true, fall)
-                plant(&feet, state, local, body, entity, isLeft: false, fall)
+                // One that was only put there took no step.
+                let isStep = fall >= GroundPressSystem.blow || feet.gone > 0
+                plant(&feet, state, local, body, entity, isLeft: true, fall, isStep: isStep)
+                plant(&feet, state, local, body, entity, isLeft: false, fall, isStep: false)
             }
 
             feet.isStanding = speed < 0.1
@@ -234,23 +252,35 @@ public final class GroundPressSystem {
         let stride = feet.stride(at: speed)
         if feet.gone >= stride {
             feet.gone = (feet.gone - stride).minimum(stride * 0.5)
-            plant(&feet, state, local, body, entity, isLeft: feet.isLeft, 0)
+            plant(&feet, state, local, body, entity, isLeft: feet.isLeft, 0, isStep: true)
             feet.isLeft = !feet.isLeft
         }
     }
 
-    fn plant(_ feet: inout GroundFeet, _ state: CharacterState, _ local: LocalTransform, _ body: CharacterBody, _ entity: Entity, isLeft: Bool, _ fall: F32) {
+    fn plant(_ feet: inout GroundFeet, _ state: CharacterState, _ local: LocalTransform, _ body: CharacterBody, _ entity: Entity, isLeft: Bool, _ fall: F32, isStep: Bool) {
         let ahead = local.rotation.transform(Vector3(0, 0, -1))
         let forward = Vector2(ahead.x, ahead.z).normalized()
         let side = Vector2(-forward.y, forward.x) * (feet.apart * (isLeft ? -0.5 : 0.5))
         let place = Vector2(local.position.x, local.position.z) + side
         let footing = characters.footing(body, of: entity)
-        guard !footing.body.isNothing, let material = material(footing.body, place) else {
+        if footing.body.isNothing {
             feet.rests = 0
             return
         }
 
         let way = Vector2(state.velocity.x, state.velocity.z)
+        if isStep {
+            var step = GroundStep(entity, on: footing.body, at: Vector3(place.x, local.position.y, place.y), speed: way.length, fall: fall >= GroundPressSystem.blow ? fall : 0)
+            step.wetness = ground.wetness.wetness(at: place)
+            step.immersion = state.immersion
+            steps.append(step)
+        }
+
+        guard let material = material(footing.body, place) else {
+            feet.rests = 0
+            return
+        }
+
         var stamp = GroundStamp.foot(at: place, forward: forward, isLeft: isLeft, mass: feet.mass, speed: way.length, length: feet.length, width: feet.width)
         // It may walk backwards or aside, and pushes the ground the other way.
         stamp.push = way * (-stamp.push.length / way.length.maximum(0.001))
@@ -264,13 +294,16 @@ public final class GroundPressSystem {
         }
 
         feet.rests = (give * stamp.pressure / 100).minimum(material.deepest)
+        if isStep {
+            steps[steps.count - 1].depth = feet.rests
+        }
 
         press(stamp, into: material)
     }
 
     // ---- Bodies ----
 
-    fn touch(_ contact: ContactEvent, _ body: BodyHandle, _ other: BodyHandle, _ pressing: Query<Pressing>) {
+    fn touch(_ contact: ContactEvent, _ body: BodyHandle, _ other: BodyHandle, _ pressing: Query<Pressing>, _ seconds: F32) {
         let entity = bodies.entity(of: body)
         guard !entity.isNull, let there = pressing.place(of: entity) else {
             return
@@ -297,10 +330,36 @@ public final class GroundPressSystem {
         }
 
         let before = pressed
-        press(&pressed, contact, state, normal, middle, material, pressed.load ?? bodies.world.mass(of: body), now)
+        let load = pressed.load ?? bodies.world.mass(of: body)
+        press(&pressed, contact, state, normal, middle, material, load, now)
+        if pressed.rests > 0 && bodies.world.motion(of: body) == .Dynamic {
+            resist(pressed, body, state, normal, load, seconds)
+        }
+
         if pressed != before {
             pressing.write(pressed, at: there)
         }
+    }
+
+    // Holds back what rolls. It goes uphill all the time, out of the hollow it lies in.
+    fn resist(_ pressed: GroundBody, _ body: BodyHandle, _ state: BodyState, _ normal: Vector3, _ load: F32, _ seconds: F32) {
+        let radius = match pressed.form {
+            case .Ball(let radius)     => radius
+            case .Wheel(let radius, _) => radius
+            // What slides has friction.
+            case .Block(_) => 0 as F32
+        }
+
+        let along = state.linearVelocity - normal * state.linearVelocity.dot(normal)
+        let speed = along.length
+        if radius <= 0 || speed <= 0.001 {
+            return
+        }
+
+        let share = (pressed.rests / (2 * radius)).minimum(1).squareRoot()
+        // Enough to have it stand still, and never go back.
+        let force = (load * bodies.world.gravity.length * share).minimum(bodies.world.mass(of: body) * speed / seconds)
+        bodies.world.applyForce(along * (-force / speed), to: body, at: state.position, wakes: false)
     }
 
     fn press(_ body: inout GroundBody, _ contact: ContactEvent, _ state: BodyState, _ normal: Vector3, _ middle: Vector2, _ material: GroundMaterial, _ load: F32, _ now: Int) {
