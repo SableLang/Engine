@@ -1,0 +1,98 @@
+module GroundRendering
+
+import Platform.Graphics
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+
+// What the device has of the ground: 12 MB. All of it is without a mark and dry at first.
+final class GroundTargets {
+    let marks: DeviceTexture
+    let wetness: DeviceTexture
+    let bounds: DeviceWords
+
+    // A pattern that wraps round, for the edge of what is wet.
+    let roughness: DeviceTexture
+
+    static const patternSide: Int = 128
+
+    init(_ device: any GraphicsDevice, _ commands: any CommandList) throws(GraphicsError) {
+        marks = try DeviceTexture(device, "Ground.Marks", .R16UNorm, width: MarkSquare.side, height: MarkSquare.side, levels: MarkSquare.levels)
+        wetness = try DeviceTexture(device, "Ground.Wetness", .Rg8UNorm, width: WetSquare.side, height: WetSquare.side, levels: 1)
+        roughness = try DeviceTexture(device, "Ground.Roughness", .Rg8UNorm, width: GroundTargets.patternSide, height: GroundTargets.patternSide, levels: 1)
+        let count = MarkSquare.cells * MarkSquare.cells
+        bounds = try DeviceWords(device, "Ground.Bounds", bytes: count * 4)
+        // The largest level without a mark, of which each smaller one is a part, then zeros, and the
+        // pattern.
+        let texels = MarkSquare.side * MarkSquare.side
+        let zeros = texels * 2 + WetSquare.side * WetSquare.side * 2
+        var numbers = U16[](repeating: MarkSquare.level as U16, count: texels)
+        numbers.append(repeating: 0, count: (zeros - texels * 2) / 2)
+        let pattern = GroundTargets.pattern()
+        let staging = try device.createBuffer(BufferDescription(size: zeros + pattern.count, usage: .CopySource, access: .HostUpload, name: "Ground.Nothing"))
+        // It is kept for as long as the device copies from it.
+        defer {
+            device.destroy(staging)
+        }
+
+        try device.write(staging, offset: 0, numbers[0...].bytes)
+        try device.write(staging, offset: zeros, pattern[0...])
+        move(to: .CopyDestination, commands)
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: roughness.handle, before: .Undefined, after: .CopyDestination)]))
+        for level in 0..<MarkSquare.levels {
+            GroundTargets.copy(staging, 0, to: marks, level: level, MarkSquare.side >> level, commands)
+        }
+
+        GroundTargets.copy(staging, texels * 2, to: wetness, level: 0, WetSquare.side, commands)
+        GroundTargets.copy(staging, zeros, to: roughness, level: 0, GroundTargets.patternSide, commands)
+        commands.copyBuffer(staging, sourceOffset: texels * 2, to: bounds.handle, destinationOffset: 0, size: count * 4)
+        move(to: .ShaderRead, commands)
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: roughness.handle, before: .CopyDestination, after: .ShaderRead)]))
+        roughness.state = .ShaderRead
+    }
+
+    static fn copy(_ staging: BufferHandle, _ offset: Int, to texture: DeviceTexture, level: Int, _ side: Int, _ commands: any CommandList) {
+        commands.copyBufferToTexture(staging, sourceOffset: offset, to: TextureRegion(texture: texture.handle, mipLevel: level), size: Int3(side as I32, side as I32, 1))
+    }
+
+    // Two numbers to a texel: each goes over from corner to corner of a grid, 8 texels apart, with
+    // no edge at them.
+    static fn pattern() -> U8[] {
+        let (step, corners) = (8, patternSide / 8)
+        var found: U8[] = []
+        found.reserveCapacity(patternSide * patternSide * 2)
+        for row in 0..<patternSide {
+            for column in 0..<patternSide {
+                let (right, down) = (soft(column % step, of: step), soft(row % step, of: step))
+                for part in 0..<2 {
+                    let (x, y) = (column / step, row / step)
+                    let top = corner(x, y, part) * (1 - right) + corner((x + 1) % corners, y, part) * right
+                    let bottom = corner(x, (y + 1) % corners, part) * (1 - right) + corner((x + 1) % corners, (y + 1) % corners, part) * right
+                    found.append((top * (1 - down) + bottom * down) as U8)
+                }
+            }
+        }
+
+        return found
+    }
+
+    static fn soft(_ part: Int, of step: Int) -> F32 {
+        let share = part as F32 / step as F32
+        return share * share * (3 - share * 2)
+    }
+
+    // From 0 to 255.
+    static fn corner(_ x: Int, _ y: Int, _ part: Int) -> F32 {
+        var mixed = (x + y * 64 + part * 4096 + 1) as U32 &* 0x9e3779b1
+        mixed = (mixed ^ (mixed >> 15)) &* 0x85ebca77
+        mixed = (mixed ^ (mixed >> 13)) &* 0xc2b2ae3d
+        return (mixed >> 24) as F32
+    }
+
+    fn move(to state: ResourceState, _ commands: any CommandList) {
+        commands.barrier(BarrierGroup(
+            buffers: [BufferBarrier(buffer: bounds.handle, before: bounds.state, after: state)],
+            textures: [marks, wetness].map { TextureBarrier(texture: $0.handle, before: $0.state, after: state) }))
+        (marks.state, wetness.state, bounds.state) = (state, state, state)
+    }
+}

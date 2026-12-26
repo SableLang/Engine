@@ -1,0 +1,176 @@
+module GroundRendering
+
+import Ground
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+
+// What of the marks about the eye the device has, and what it is to be sent.
+package struct MarkSquare {
+    // How many places the square has along a side, and its tiles.
+    static const side: Int = 2048
+    static const across: Int = 64
+    package static const levels: Int = 6
+
+    // How many numbers a tile is as it is copied, with all its levels: each row is 256 bytes.
+    package static const size: Int = (32 + 16 + 8 + 4 + 2 + 1) * 128
+
+    // A height of nothing.
+    package static const level: I32 = 32768
+
+    package var window: TileWindow = TileWindow(across: MarkSquare.across, side: 1)
+
+    // By slot: how deep each quarter of its tile goes, and how high in the upper half of the
+    // number, in units of the marks.
+    var reaches: SIMD<U32, 4>[] = SIMD<U32, 4>[](repeating: .zero, count: MarkSquare.across * MarkSquare.across)
+
+    // How many quarters there are along a side.
+    package static const cells: Int = 128
+
+    // The marks it has, and how they were when all was sent.
+    var owner: GroundMarks? = none
+    var seen: Int = -1
+
+    // Has it be of others: what the device has of the last isn't theirs.
+    package mutating fn turn(to marks: GroundMarks?) {
+        owner = marks
+        seen = -1
+        window.changes = window.changes.map { $0 == 0 ? 0 : -1 }
+        reaches = reaches.map { _ in .zero }
+        if let marks {
+            window.side = marks.settings.step * GroundMarks.side as F32
+        }
+    }
+
+    // The slots to send for an eye, the nearest first, and so many at most; and whether the bounds
+    // are others.
+    package mutating fn update(_ marks: GroundMarks, _ eye: Vector2, most: Int) -> (parts: MarkPart[], isOther: Bool) {
+        let moved = window.go(to: eye)
+        if !moved && seen == marks.version {
+            return (parts: [], isOther: false)
+        }
+
+        var found: MarkPart[] = []
+        var taken = Bool[](repeating: false, count: window.tiles.count)
+        marks.forEachTile { tile, number, change in
+            if window.contains(tile) {
+                let slot = window.slot(of: tile)
+                taken[slot] = true
+                if window.tiles[slot] != tile || window.changes[slot] != change {
+                    found.append(MarkPart(slot: slot, tile: tile, number: number, change: change))
+                }
+            }
+        }
+
+        for slot in 0..<taken.count where window.changes[slot] != 0 && !taken[slot] {
+            found.append(MarkPart(slot: slot, tile: window.tiles[slot], number: none, change: 0))
+        }
+
+        let all = found.count
+        if all > most {
+            found.sort { window.away($0.tile) < window.away($1.tile) }
+            found = found.prefix(most).toArray()
+        }
+
+        seen = all > most ? -1 : marks.version
+        for part in found {
+            window.tiles[part.slot] = part.tile
+            window.changes[part.slot] = part.change
+            reaches[part.slot] = part.number.map { MarkSquare.reach(marks.heights(of: $0)) } ?? .zero
+        }
+
+        return (parts: found, isOther: moved || !found.isEmpty)
+    }
+
+    // How deep and how high each quarter of a tile is.
+    static fn reach(_ heights: I16[:]) -> SIMD<U32, 4> {
+        var found = SIMD<U32, 4>.zero
+        let half = GroundMarks.side / 2
+        for quarter in 0..<4 {
+            var (low, high) = (0 as I32, 0 as I32)
+            for row in 0..<half {
+                let from = heights.startIndex + (quarter / 2 * half + row) * GroundMarks.side + quarter % 2 * half
+                for height in heights[from..<(from + half)] {
+                    (low, high) = (min(low, height as I32), max(high, height as I32))
+                }
+            }
+
+            found[quarter] = ((-low) as U32) | (high as U32) << 16
+        }
+
+        return found
+    }
+
+    // By quarter, row by row: how deep and how high it is in it and all beside it.
+    package fn bounds() -> U32[] {
+        let (across, last) = (MarkSquare.cells, MarkSquare.cells - 1)
+        var found = U32[](repeating: 0, count: across * across)
+        for slot in 0..<reaches.count where window.shows(slot) {
+            for quarter in 0..<4 {
+                let reach = reaches[slot][quarter]
+                if reach == 0 {
+                    continue
+                }
+
+                let (x, y) = (slot % MarkSquare.across * 2 + quarter % 2, slot / MarkSquare.across * 2 + quarter / 2)
+                for row in (y - 1)...(y + 1) {
+                    for column in (x - 1)...(x + 1) {
+                        let index = (row & last) * across + (column & last)
+                        found[index] = max(found[index] & 0xffff, reach & 0xffff) | max(found[index] >> 16, reach >> 16) << 16
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    // Adds a tile's texels and those of its levels, each the mean of four; of no mark for none.
+    package static fn write(_ heights: I16[:]?, to texels: inout U16[]) {
+        var now = I32[](repeating: 0, count: GroundMarks.side * GroundMarks.side)
+        if let heights {
+            for (index, height) in heights.enumerated() {
+                now[index] = height as I32
+            }
+        }
+
+        var side = GroundMarks.side
+        while true {
+            for row in 0..<side {
+                for column in 0..<side {
+                    texels.append((now[row * side + column] + level) as U16)
+                }
+
+                texels.append(repeating: 0, count: 128 - side)
+            }
+
+            if side == 1 {
+                return
+            }
+
+            let half = side / 2
+            for row in 0..<half {
+                for column in 0..<half {
+                    let one = row * 2 * side + column * 2
+                    // Only what was read is written over.
+                    now[row * half + column] = (now[one] + now[one + 1] + now[one + side] + now[one + side + 1]) >> 2
+                }
+            }
+
+            side = half
+        }
+    }
+
+    // Where the levels of a slot go.
+    package static fn squares(_ slot: Int) -> StagedSquare[] {
+        var found: StagedSquare[] = []
+        var (side, offset) = (GroundMarks.side, 0)
+        while side > 0 {
+            found.append(StagedSquare(offset: offset, side: side, x: slot % across * side, y: slot / across * side))
+            offset += side * 256
+            side /= 2
+        }
+
+        return found
+    }
+}

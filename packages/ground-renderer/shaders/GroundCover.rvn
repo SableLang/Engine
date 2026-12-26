@@ -1,0 +1,225 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package GroundRenderer
+
+import Shaders.Core
+import Renderer.Material
+import TerrainRenderer
+
+// Marks in the ground, and how wet it is, over a terrain's layers.
+//
+// Both are squares about the eye that wrap round: a place of the world has the same texel for as long
+// as it is in one, so that nothing crawls as the eye moves and only what changed is sent.
+//
+// A mark is no deeper than a hand, so the mesh knows nothing of it: the way from the eye is followed
+// down to it within the pixel, and a step towards the sun from there says whether its rim is before
+// that. Where there is no mark that costs one read.
+shader GroundCover : ITerrainCover {
+    const val MarkSide = 2048
+    const val TileSide = 32
+    const val CellSide = 16
+    const val CellsAcross = 128
+    const val WetSide = 512
+
+    /// How high a mark is, 0.5 for none, and how wet a place is and how much of a film is on it.
+    [PerFrame] var marks: Texture2D
+    [PerFrame] var wetness: Texture2D
+    [PerFrame] var groundSampler: Sampler
+
+    /// Two rough patterns that have nothing to do with each other.
+    [PerFrame] var roughness: Texture2D
+
+    /// By quarter of a tile: how deep the marks in it and in those beside it go, and how high, in
+    /// tenths of a millimetre.
+    [PerFrame] var bounds: Buffer<uint>
+
+    /// Where the eye is. The middles of both are within half a tile of it.
+    [PerFrame] var middle: float2
+
+    /// How far two places are apart, of marks and of wetness: 0 for wetness that nobody has.
+    [PerFrame] var markStep: float
+    [PerFrame] var wetStep: float
+
+    /// How wet it is everywhere, by the rain.
+    [PerFrame] var sky: float2
+
+    /// In how many steps a mark is looked for, and the sun from there: 0 for not at all.
+    [PerFrame] var steps: int
+    [PerFrame] var sunSteps: int
+
+    /// How dark it is when it is wet, from 0 to 1.
+    [PerFrame] var soaking: float
+
+    /// How far along the ground a mark may seem to be from where it is, seen flat: as far as `bounds`
+    /// know of it, for places 2 cm apart.
+    const val Farthest = 0.3f
+
+    func Cover(inout d: MaterialData, inout place: TerrainPlace) {
+        var rise = float2(0f, 0f)
+        if (HasMarks(place)) {
+            rise = Mark(d, place)
+        }
+
+        Wet(d, place, rise)
+    }
+
+    /// How much there is of a square with half such a side at a place.
+    func Within(at: float2, half: float): float {
+        val away = abs(at - middle)
+        return saturate((half - max(away.x, away.y)) * 0.5f)
+    }
+
+    func Marked(at: float2): float => Within(at, markStep * float(MarkSide / 2 - TileSide))
+
+    func Bounds(at: float2): float2 {
+        val cell = floor(at / (markStep * float(CellSide)))
+        val index = (int(cell.y) & (CellsAcross - 1)) * CellsAcross + (int(cell.x) & (CellsAcross - 1))
+        val packed = bounds[index]
+        return float2(-float(packed & 65535u), float(packed >> 16)) * 0.0001f
+    }
+
+    func HasMarks(place: TerrainPlace): bool {
+        // A pixel that is over all of a print shows none.
+        if (place.pixel.x > markStep * 16f || Marked(place.position.xz) <= 0f) {
+            return false
+        }
+
+        val found = Bounds(place.position.xz)
+        return found.y > found.x
+    }
+
+    func Height(at: float2, level: float): float {
+        val texel = marks.SampleLevel(groundSampler, at / (markStep * float(MarkSide)), level).r
+        return (texel * 65535f - 32768f) * 0.0001f
+    }
+
+    /// Finds what of a mark is seen, and gives how fast the ground rises there.
+    func Mark(inout d: MaterialData, inout place: TerrainPlace): float2 {
+        val start = place.position.xz
+        val level = clamp(log2(max(sqrt(place.pixel.x * place.pixel.y) / markStep, 1f)), 0f, 5f)
+        val share = Marked(start) * saturate(5f - level)
+        val reach = Bounds(start) * share
+
+        // Along the way to the eye, over the ground: how far aside for each metre up.
+        val up = max(dot(place.toEye, place.normal) / max(place.normal.y, 0.1f), 0.02f)
+        var aside = place.toEye.xz / up
+        val tall = reach.y - reach.x
+        aside = aside * min(1f, Farthest / max(tall * length(aside), 1e-5f))
+
+        // From where the highest could be to where the deepest could.
+        var at = start
+        var height = 0f
+        if (steps > 0) {
+            val wide = tall * length(aside)
+            val count = clamp(int(ceil(wide / (markStep * 0.75f * exp2(level)))), 1, steps)
+            val drop = tall / float(count)
+            var above = reach.y
+            var gap = above - Height(start + aside * above, level) * share
+            for (i in 1 .. count) {
+                val next = reach.y - drop * float(i)
+                val under = next - Height(start + aside * next, level) * share
+                if (under <= 0f) {
+                    // Between two steps it is taken as straight.
+                    above = above - drop * saturate(gap / max(gap - under, 1e-6f))
+                    break
+                }
+
+                above = next
+                gap = under
+            }
+
+            at = start + aside * above
+            height = Height(at, level) * share
+        } else {
+            height = Height(start, level) * share
+        }
+
+        // Over two texels, so that it goes over from one texel to the next.
+        val step = markStep * exp2(level)
+        val left = Height(at - float2(step, 0f), level)
+        val right = Height(at + float2(step, 0f), level)
+        val back = Height(at - float2(0f, step), level)
+        val front = Height(at + float2(0f, step), level)
+        val rise = float2(right - left, front - back) * (0.5f * share / step)
+
+        // What stands around it hides the sky from it.
+        val around = Height(at, max(level, 3f)) * share
+        d.occlusion = d.occlusion / (1f + max(around - height, 0f) * 25f)
+
+        // The ground's own, bent by as much.
+        val n = d.normalWS / max(d.normalWS.y, 0.2f)
+        d.normalWS = Math.SafeNormalize(n - float3(rise.x, 0f, rise.y))
+
+        val moved = at - start
+        val fall = dot(place.normal.xz, moved) / max(place.normal.y, 0.1f)
+        place.position = place.position + float3(moved.x, -fall, moved.y)
+        place.sunShare = Sun(at, height, reach.y, level, share, place)
+        return rise
+    }
+
+    /// How much of the sun comes over what stands before it.
+    func Sun(at: float2, height: float, top: float, level: float, share: float, place: TerrainPlace): float {
+        val up = dot(place.toSun, place.normal) / max(place.normal.y, 0.1f)
+        if (sunSteps <= 0 || up <= 0.01f || top <= height) {
+            return 1f
+        }
+
+        // As far as anything could be before it, and no farther than a stride.
+        val slope = up / max(length(place.toSun.xz), 1e-4f)
+        val far = min((top - height) / slope, 0.6f)
+        val way = place.toSun.xz / max(length(place.toSun.xz), 1e-4f)
+        var least = 1f
+        for (i in 1 .. sunSteps) {
+            // Closer together where it begins, for an edge is sharp near what throws it.
+            val part = float(i) / float(sunSteps)
+            val along = far * part * part + markStep * 0.5f
+            val clear = height + along * slope - Height(at + way * along, level) * share
+            least = min(least, 0.5f + clear / (along * 0.12f + 0.002f))
+        }
+
+        return saturate(least)
+    }
+
+    func Wet(inout d: MaterialData, place: TerrainPlace, rise: float2) {
+        val at = place.position.xz
+        var wet = sky
+        val share = Within(at, wetStep * float(WetSide / 2 - 16))
+        if (share > 0f) {
+            val uv = (at / wetStep + float2(0.5f, 0.5f)) / float(WetSide)
+            wet = max(wet, wetness.SampleLevel(groundSampler, uv, 0f).rg * share)
+        }
+
+        if (wet.x <= 0.002f) {
+            return
+        }
+
+        // Its places are a hand apart: what is between two is as ragged as water leaves it.
+        val fine = saturate(1.5f - place.pixel.y * 8f)
+        val rough = (roughness.SampleLevel(groundSampler, at * 0.37f, 0f).r * 0.6f + roughness.SampleLevel(groundSampler, at * 1.13f, 0f).g * 0.4f - 0.5f) * fine
+        val damp = saturate(wet.x * 2f)
+        val over = saturate(wet.x * 2f - 1f)
+        val soaked = saturate(wet.x + rough * (1.6f * damp * (1f - damp) + 1.2f * over * (1f - over)))
+        val film = smoothstep(0.3f, 0.7f, wet.y + rough * 1.6f * wet.y * (1f - wet.y))
+
+        // Light that got into wet ground comes out of it less often, and its strongest colour the most.
+        val dark = smoothstep(0f, 0.45f, soaked) * soaking
+        val strongest = max(Math.MaxComponent(d.diffuseColor), 1e-4f)
+        val left = d.diffuseColor * (float3(0.32f, 0.32f, 0.32f) + d.diffuseColor * (0.28f / strongest))
+        d.diffuseColor = lerp(d.diffuseColor, left, dark)
+
+        // Damp ground is dull still. Above that water stands between the grains, and then over them.
+        val filled = saturate(soaked * 2f - 1f)
+        d.perceptualRoughness = lerp(d.perceptualRoughness, min(d.perceptualRoughness, 0.55f), filled)
+        d.perceptualRoughness = lerp(d.perceptualRoughness, 0.08f, film)
+
+        // Half a film is patches of one and none between, and not ground that is half as smooth: that
+        // would shine wider than either, as a bright rim about all that is wet. It is kept short and dull.
+        val half = 1f - 3.2f * film * (1f - film)
+        d.f0 = lerp(d.f0, float3(0.02f, 0.02f, 0.02f), film) * half
+
+        // It lies smooth over grains, and nearly so over marks.
+        val under = place.normal / max(place.normal.y, 0.2f) - float3(rise.x, 0f, rise.y) * 0.5f
+        d.normalWS = Math.SafeNormalize(lerp(d.normalWS, Math.SafeNormalize(under), film * 0.95f))
+    }
+}

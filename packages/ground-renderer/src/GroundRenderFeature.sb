@@ -1,0 +1,166 @@
+module GroundRendering
+
+import Ground
+import Platform.Graphics
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+
+/// Has terrains drawn with the marks in them and as wet as they are, within 20 m of the camera and
+/// 64 m. It draws nothing itself: a `GroundPackage` has the terrains ask for what this sends.
+///
+/// ```sable
+/// import Ground
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let system = RenderSystem()
+/// let ground = system.add(GroundRenderFeature(RenderResources(device, EffectSystem(EffectLoader(device)))))
+/// ground.marks = GroundMarks(GroundSettings())
+/// assert(ground.uploadedBytes == 0 && ground.quality == .High)
+/// ```
+public final class GroundRenderFeature: RootRenderFeature {
+    // How many tiles of each a frame sends at most.
+    static const mostMarks = 128
+    static const mostWet = 32
+
+    let resources: RenderResources
+    var staging: StagedCopies
+    var device: GroundTargets? = none
+    var square: MarkSquare = MarkSquare()
+    var wet: WetSquare = WetSquare()
+
+    // Kept, so that a frame needn't make them.
+    var heights: U16[] = []
+    var amounts: U8[] = []
+
+    /// The marks that are drawn,
+    public var marks: GroundMarks? = none
+
+    /// and how wet it is.
+    public var wetness: GroundWetness? = none
+
+    /// Whom it is drawn for; without one, the first camera there was in the last frame.
+    public var eye: Vector3? = none
+
+    /// How finely marks are looked for: from `.Medium` on they hide what is behind them, and from
+    /// `.High` on they throw a shadow into themselves. Below that they are light and dark alone.
+    public var quality: QualityTier = .High
+
+    /// How dark ground gets when it is wet, from 0 to 1: sand and earth much, rock less.
+    public var soaking: F32 = 1
+
+    /// How many bytes were sent in the last frame.
+    public private(set) var uploadedBytes: Int = 0
+
+    public init(_ resources: RenderResources) {
+        self.resources = resources
+        staging = StagedCopies(resources.device, "Ground")
+        super.init("Ground")
+    }
+
+    deinit {
+        staging.destroy()
+    }
+
+    /// In how many steps a mark is looked for, and the sun from it.
+    static fn steps(_ quality: QualityTier) -> (relief: I32, sun: I32) => match quality {
+        case .Low    => (relief: 0, sun: 0)
+        case .Medium => (relief: 8, sun: 0)
+        case .High   => (relief: 16, sun: 5)
+        case .Epic   => (relief: 32, sun: 10)
+    }
+
+    public override fn work(_ system: RenderSystem, _ commands: any CommandList) throws {
+        uploadedBytes = 0
+        let targets = try device ?? make(commands)
+        let place = eye ?? system.views.compactMap { $0.camera }.first?.position ?? .zero
+        let eye = Vector2(place.x, place.z)
+        let (parts, bounds) = sendMarks(eye)
+        let wetted = sendWetness(eye)
+        let bytes = parts.count * MarkSquare.size * 2 + wetted.count * WetSquare.size + bounds.count * 4
+        if bytes > 0 {
+            _ = try staging.reserve(bytes)
+            // First, as their rows have to begin at some multiple.
+            for (index, part) in parts.enumerated() {
+                let texels = heights[(index * MarkSquare.size)..<((index + 1) * MarkSquare.size)]
+                _ = try staging.write(texels.bytes, to: targets.marks.handle, MarkSquare.squares(part.slot))
+            }
+
+            for (index, part) in wetted.enumerated() {
+                _ = try staging.write(amounts[(index * WetSquare.size)..<((index + 1) * WetSquare.size)], to: targets.wetness.handle, [WetSquare.square(part.slot)])
+            }
+
+            if !bounds.isEmpty {
+                _ = try staging.write(bounds[0...].bytes, to: targets.bounds.handle, at: 0)
+            }
+
+            targets.move(to: .CopyDestination, commands)
+            _ = staging.record(commands)
+            targets.move(to: .ShaderRead, commands)
+            uploadedBytes += bytes
+        }
+
+        describe(eye)
+    }
+
+    fn sendMarks(_ eye: Vector2) -> (parts: MarkPart[], bounds: U32[]) {
+        heights.removeAll(keepingCapacity: true)
+        let isAnother = square.owner !== marks
+        if isAnother {
+            square.turn(to: marks)
+        }
+
+        guard let marks else {
+            return (parts: [], bounds: isAnother ? square.bounds() : [])
+        }
+
+        let (parts, isOther) = square.update(marks, eye, most: GroundRenderFeature.mostMarks)
+        for part in parts {
+            MarkSquare.write(part.number.map { marks.heights(of: $0) }, to: &heights)
+        }
+
+        return (parts: parts, bounds: isOther || isAnother ? square.bounds() : [])
+    }
+
+    fn sendWetness(_ eye: Vector2) -> (slot: Int, number: Int?)[] {
+        amounts.removeAll(keepingCapacity: true)
+        guard let wetness else {
+            return []
+        }
+
+        let found = wet.update(wetness, eye, most: GroundRenderFeature.mostWet)
+        for part in found {
+            WetSquare.write(wetness, part.number, to: &amounts)
+        }
+
+        return found
+    }
+
+    fn describe(_ eye: Vector2) {
+        let given = resources.scene.parameters
+        let (relief, sun) = GroundRenderFeature.steps(quality)
+        given.set(GroundCoverKeys.middle, eye)
+        given.set(GroundCoverKeys.markStep, marks?.settings.step ?? 0.02)
+        given.set(GroundCoverKeys.wetStep, wetness == none ? 0 : GroundWetness.step)
+        given.set(GroundCoverKeys.sky, wetness?.rain ?? .zero)
+        given.set(GroundCoverKeys.steps, relief)
+        given.set(GroundCoverKeys.sunSteps, sun)
+        given.set(GroundCoverKeys.soaking, soaking)
+    }
+
+    fn make(_ commands: any CommandList) throws(GraphicsError) -> GroundTargets {
+        let made = try GroundTargets(resources.device, commands)
+        let given = resources.scene.resources
+        given.set(GroundCoverKeys.marks, made.marks.view)
+        given.set(GroundCoverKeys.wetness, made.wetness.view)
+        given.set(GroundCoverKeys.roughness, made.roughness.view)
+        given.set(GroundCoverKeys.bounds, made.bounds.handle)
+        given.set(GroundCoverKeys.sampler, try resources.samplers.getOrCreate(.linearRepeat))
+        device = made
+        return made
+    }
+}
