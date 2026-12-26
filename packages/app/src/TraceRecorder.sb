@@ -1,0 +1,107 @@
+module App
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Serialize.Json
+
+/// Keeps every span that ends, for a file that Chrome's trace viewer and
+/// Perfetto show: what a game did in each of its frames.
+///
+/// ```sable
+/// import Engine
+/// import Sable.Diagnostics
+/// import Sable.Time
+///
+/// let recorder = TraceRecorder()
+/// let listening = Tracing.addListener(recorder)
+/// var loop = EngineLoop()
+/// loop.isTraced = true
+/// loop.frame(.milliseconds(16))
+/// listening.cancel()
+/// assert(recorder.count > 1 && recorder.json().contains("\"name\":\"Frame\""))
+/// ```
+@immutable
+public final class TraceRecorder: SpanListener {
+    /// The most spans it keeps; those after are only counted.
+    public let capacity: Int
+
+    let kept: Mutex<RecordedSpans> = Mutex(RecordedSpans())
+
+    public init(capacity: Int = 4_000_000) {
+        precondition(capacity > 0, "a recorder keeps some spans, not \(capacity)")
+        self.capacity = capacity
+    }
+
+    /// How many spans it has.
+    public var count: Int => kept.withLock { $0.spans.count }
+
+    /// How many came once it was full.
+    public var droppedCount: Int => kept.withLock { $0.dropped }
+
+    public fn ended(_ span: SpanRecord) {
+        let one = RecordedSpan(name: span.name, tracer: span.tracer, start: span.startTime, end: span.endTime)
+        kept.withLock { kept in
+            if kept.spans.count < capacity {
+                kept.spans.append(one)
+            } else {
+                kept.dropped += 1
+            }
+        }
+    }
+
+    /// The spans in the format of Chrome's trace viewer, by when they began. A
+    /// span is in the row of the one it is within; those that overlap, as
+    /// systems do that run at once, are in rows of their own.
+    public fn json() -> String {
+        let spans = kept.withLock { $0.spans }.sorted { $0.start < $1.start || ($0.start == $1.start && $0.end > $1.end) }
+        let origin = spans.first?.start ?? 0
+        // The ends of the spans that are open, for each row, the innermost last.
+        var rows: Int[][] = []
+        var events: TraceEvent[] = []
+        events.reserveCapacity(spans.count)
+        for span in spans {
+            let row = TraceRecorder.row(of: span, in: &rows)
+            events.append(TraceEvent {
+                name: span.name,
+                cat: span.tracer,
+                ph: "X",
+                ts: ((span.start - origin) as F64) / 1000,
+                dur: ((span.end - span.start) as F64) / 1000,
+                pid: 1,
+                tid: row + 1,
+            })
+        }
+
+        // Names and numbers, which there is always JSON for.
+        return try! Json.encode(events)
+    }
+
+    static fn row(of span: RecordedSpan, in rows: inout Int[][]) -> Int {
+        for row in 0..<rows.count {
+            while let end = rows[row].last, end <= span.start {
+                rows[row].popLast()
+            }
+
+            if rows[row].last.map({ $0 >= span.end }) ?? true {
+                rows[row].append(span.end)
+                return row
+            }
+        }
+
+        rows.append([span.end])
+        return rows.count - 1
+    }
+}
+
+struct RecordedSpans {
+    var spans: RecordedSpan[] = []
+    var dropped: Int = 0
+}
+
+// What is kept of a span: a trace of minutes has millions.
+struct RecordedSpan {
+    let name: String
+    let tracer: String
+    let start: Int
+    let end: Int
+}

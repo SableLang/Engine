@@ -1,0 +1,562 @@
+module ApplicationTests
+
+import App
+import Content
+import Ecs
+import Engine
+import Input
+import Platform
+import Platform.Headless
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import TestGame
+
+@suite
+struct ApplicationTests {
+    let machine: TestMachine = TestMachine()
+    let game: TestGame = TestGame()
+
+    fn run(_ app: Application, frames: Int) {
+        for _ in 0..<frames {
+            try! app.frame()
+        }
+    }
+
+    // How it goes.
+    @test
+    fn callsTheGameInOrder() {
+        let app = machine.build(game)
+        try! app.frame()
+        app.shutdown()
+        expect(game.calls == ["configure", "start", "update", "draw", "stop"])
+    }
+
+    @test
+    fn startsAndEndsOnce() {
+        let app = machine.build(game)
+        try! app.start()
+        try! app.start()
+        app.shutdown()
+        app.shutdown()
+        expect(game.calls == ["configure", "start", "stop"])
+    }
+
+    @test
+    fn aGameThatWasNotStartedIsNotStopped() {
+        machine.build(game).shutdown()
+        expect(game.calls == ["configure"])
+        expect(machine.platform.simulation.state == .Stopping)
+    }
+
+    @test
+    fn runsSoManyFramesAndStops() {
+        let app = machine.build(game, ["--engine-frames", "5"])
+        expect(try! app.run() == 0)
+        expect(game.count(of: "update") == 5 && game.count(of: "draw") == 5)
+        expect(machine.platform.simulation.state == .Stopping)
+    }
+
+    @test
+    fn runsForSoLongAndNoFrameLonger() {
+        let app = machine.build(game, ["--engine-run-for", "0.05"])
+        expect(try! app.run() == 0)
+        // Frames of 20 ms.
+        expect(app.time.frameCount == 3)
+    }
+
+    @test
+    fn nothingElseStopsIt() {
+        let app = machine.build(game)
+        run(app, frames: 8)
+        expect(!app.isStopping && app.time.frameCount == 8)
+    }
+
+    // What ends it.
+    @test
+    fn aQuitOfThePlatformEndsIt() {
+        let app = machine.build(game)
+        try! app.start()
+        machine.platform.simulation.requestQuit()
+        try! app.frame()
+        expect(app.isStopping && game.count(of: "update") == 0)
+    }
+
+    @test
+    fn theGameEndsIt() {
+        let app = machine.build(game)
+        try! app.start()
+        app.stop()
+        expect(app.isStopping)
+    }
+
+    @test
+    fn aGameThatEndsItInAFrameHasThatFrameDrawn() {
+        game.onUpdate = { app, time in
+            if time.frameCount == 5 {
+                app.stop()
+            }
+        }
+
+        expect(try! machine.build(game).run() == 0)
+        expect(game.count(of: "update") == 5 && game.count(of: "draw") == 5)
+    }
+
+    @test
+    fn closingItsLastWindowEndsItAndDrawsNothingMore() {
+        let app = machine.build(game)
+        try! app.start()
+        machine.window.requestClose()
+        try! app.frame()
+        expect(app.isStopping && app.window!.isClosed)
+        expect(game.calls == ["configure", "start"])
+    }
+
+    @test
+    fn aToolMayOutliveItsWindow() {
+        game.onConfigure = { $0.endsWithLastWindow = false }
+        let app = machine.build(game)
+        try! app.start()
+        machine.window.requestClose()
+        run(app, frames: 2)
+        expect(!app.isStopping && app.window!.isClosed && game.count(of: "update") == 2)
+    }
+
+    @test
+    fn aGameMayKeepItsWindowOpen() {
+        game.onEvent = { event, _ in event.kind == .WindowCloseRequested }
+        let app = machine.build(game)
+        try! app.start()
+        machine.window.requestClose()
+        try! app.frame()
+        expect(!app.isStopping && !app.window!.isClosed)
+    }
+
+    // What goes wrong.
+    @test
+    fn anErrorIsPassedOnWhereSomebodyLooksForIt() {
+        game.onUpdate = { _, _ in
+            throw TestFailure()
+        }
+
+        let app = machine.build(game, ["--engine-variant", "development"])
+        expectThrows(TestFailure.self) { _ = try app.run() }
+        expect(game.calls.last == "stop")
+        expect(machine.hasLogged("on purpose", at: .Critical))
+    }
+
+    @test
+    fn anErrorOfAReleaseIsWhatItExitsWith() {
+        game.onUpdate = { _, _ in
+            throw TestFailure()
+        }
+
+        expect(try! machine.build(game, ["--engine-variant", "release"]).run() == 1)
+        expect(game.calls.last == "stop" && machine.hasLogged("on purpose", at: .Critical))
+    }
+
+    @test
+    fn aGameThatDoesNotStartIsStoppedAllTheSame() {
+        game.onStart = { _ in
+            throw TestFailure()
+        }
+
+        expect(try! machine.build(game, ["--engine-variant", "release"]).run() == 1)
+        expect(game.calls == ["configure", "start", "stop"])
+    }
+
+    // Its window.
+    @test
+    fn showsAWindowOfItsName() {
+        let app = machine.build(game)
+        expect(!app.window!.isVisible)
+        try! app.start()
+        expect(app.window!.isVisible && app.window!.title == "Test")
+    }
+
+    @test
+    fn aWindowKeepsATitleOfItsOwn() {
+        game.onConfigure = { $0.window = WindowOptions(title: "Level 3") }
+        expect(machine.build(game).window!.title == "Level 3")
+    }
+
+    @test
+    fn mayHaveNoWindow() {
+        game.onConfigure = { $0.window = none }
+        let app = machine.build(game, ["--engine-frames", "2"])
+        expect(app.window == none && machine.platform.windows.isEmpty)
+        expect(try! app.run() == 0 && game.count(of: "update") == 2)
+    }
+
+    @test
+    fn aWindowThatNothingIsDrawnToIsNotShown() {
+        let app = machine.build(game, ["--engine-offscreen"])
+        try! app.start()
+        expect(!app.window!.isVisible)
+    }
+
+    // Work of its own.
+    @test
+    fn tasksOfAnEventRunInItsFrame() {
+        var ranIn = -1
+        game.onEvent = { event, app in
+            if event.kind == .KeyDown {
+                _ = app.tasks.start {
+                    await Task.yield()
+                    ranIn = app.time.frameCount
+                }
+            }
+
+            return false
+        }
+
+        let app = machine.build(game)
+        run(app, frames: 3)
+        machine.platform.post(.keyboard(.KeyDown, windowId: 0, at: .origin, key: .Space, modifiers: .None))
+        try! app.frame()
+        expect(ranIn == 3)
+    }
+
+    @test
+    fn tasksRunInTheLastFrameToo() {
+        var ran = false
+        let app = machine.build(game)
+        try! app.start()
+        _ = app.tasks.start {
+            await Task.yield()
+            ran = true
+        }
+
+        machine.window.requestClose()
+        try! app.frame()
+        expect(app.isStopping && ran)
+    }
+
+    @test
+    fn hasTheInputOfTheFrame() {
+        var isDown: Bool[] = []
+        game.onUpdate = { app, _ in isDown.append(app.input.devices.keyboard.isDown(.W)) }
+        let app = machine.build(game)
+        try! app.frame()
+        machine.platform.post(.keyboard(.KeyDown, windowId: 0, at: .origin, key: .W, modifiers: .None))
+        run(app, frames: 2)
+        machine.platform.post(.keyboard(.KeyUp, windowId: 0, at: .origin, key: .W, modifiers: .None))
+        try! app.frame()
+        expect(isDown == [false, true, true, false])
+    }
+
+    // Its time.
+    @test
+    fn aFrameTimeThatIsGivenIsTheSameOnEveryRun() {
+        game.onUpdate = { _, _ in machine.clock.now = machine.clock.now + .milliseconds(3) }
+        let app = machine.build(game, ["--engine-frames", "12"])
+        expect(try! app.run() == 0)
+        expect(app.time.total == Duration.milliseconds(20) * 12)
+    }
+
+    @test
+    fn withNoneTheClockIsTheTime() {
+        game.onUpdate = { _, _ in machine.clock.now = machine.clock.now + .milliseconds(3) }
+        let app = machine.build(game, ["--engine-frame-time", "0", "--engine-frame-limit", "0"])
+        run(app, frames: 5)
+        // The first came as soon as it was started.
+        expect(app.time.total == .milliseconds(12) && app.time.unscaledElapsed == .milliseconds(3))
+    }
+
+    @test
+    fn aLongFrameIsCutShort() {
+        let app = machine.build(game, ["--engine-frame-time", "0"])
+        try! app.frame()
+        machine.clock.now = machine.clock.now + .seconds(40)
+        try! app.frame()
+        expect(app.time.unscaledElapsed == .milliseconds(250))
+    }
+
+    @test
+    fn keepsToItsFrameRate() {
+        let app = machine.build(game, ["--engine-frame-limit", "50"])
+        try! app.start()
+        machine.window.setFocused(true)
+        let start = machine.clock.now
+        run(app, frames: 5)
+        // The first wait only begins the interval.
+        expect(machine.clock.now - start == .milliseconds(80))
+    }
+
+    @test
+    fn isSlowerWhileNobodyLooks() {
+        let app = machine.build(game, ["--engine-frame-limit", "50"])
+        try! app.start()
+        machine.window.setFocused(false)
+        let start = machine.clock.now
+        run(app, frames: 5)
+        expect(machine.clock.now - start == .milliseconds(400))
+    }
+
+    @test(arguments: [["--engine-frame-limit", "0"], ["--engine-headless", "--engine-frame-limit", "50"]])
+    fn isNoSlowerWhereItsSpeedIsAskedForOrNobodyCouldLook(arguments: String[]) {
+        let app = machine.build(game, arguments)
+        try! app.start()
+        machine.window.setFocused(false)
+        let start = machine.clock.now
+        run(app, frames: 5)
+        expect(machine.clock.now - start <= .milliseconds(80))
+    }
+
+    @test
+    fn aPauseIsNoTimeToCatchUpOn() {
+        let app = machine.build(game)
+        app.timeScale = 0
+        run(app, frames: 10)
+        expect(app.time.total == .zero && app.loop.fixedStep.totalSteps == 0)
+        expect(game.count(of: "update") == 10)
+    }
+
+    @test
+    fn aTimeScaleIsAppliedOnce() {
+        let app = machine.build(game)
+        app.timeScale = 0.5
+        try! app.frame()
+        expect(app.time.elapsed == .milliseconds(10) && app.time.unscaledElapsed == .milliseconds(20))
+    }
+
+    @test
+    fn theFixedStepIsTheGamesToSay() {
+        game.onConfigure = { $0.fixedStep = .milliseconds(5) }
+        let app = machine.build(game)
+        try! app.frame()
+        expect(app.loop.fixedStep.step == .milliseconds(5) && app.loop.lastFixedSteps == 4)
+    }
+
+    // Its world.
+    @test
+    fn theWorldHasItsTurnBeforeTheGame() {
+        game.onStart = [game] { app in
+            let entity = app.loop.world.create()
+            app.loop.behaviors.add(Noting(game), to: entity, in: &app.loop.world)
+        }
+
+        run(machine.build(game), frames: 3)
+        // One that is new has its first update in the next frame.
+        expect(game.calls == ["configure", "start", "update", "draw", "behavior", "update", "draw", "behavior", "update", "draw"])
+    }
+
+    @test
+    fn startsWithTheFirstSceneThatShipped() {
+        machine.ship(["scenes/level": TestMachine.scene("Level"), "scenes/menu": TestMachine.scene("Menu")], order: ["scenes/level", "scenes/menu"])
+        game.onStart = { app in expect(app.startupScene.isValid) }
+        let app = machine.build(game)
+        try! app.start()
+        expect(app.config.startupScene == "scenes/level")
+        expect(app.scenes.name(of: app.startupScene) == "Level")
+        expect(app.scenes.count(of: app.startupScene, in: &app.loop.world) == 2)
+    }
+
+    @test
+    fn aGameMayNameItsScene() {
+        machine.ship(["scenes/level": TestMachine.scene("Level"), "scenes/menu": TestMachine.scene("Menu")], order: ["scenes/level", "scenes/menu"])
+        game.onConfigure = { $0.startupScene = "scenes/menu" }
+        let app = machine.build(game)
+        try! app.start()
+        expect(app.scenes.name(of: app.startupScene) == "Menu")
+    }
+
+    @test
+    fn soMayTheCommandLine() {
+        machine.ship(["scenes/level": TestMachine.scene("Level"), "scenes/menu": TestMachine.scene("Menu")], order: ["scenes/level"])
+        let app = machine.build(game, ["--engine-scene", "scenes/menu"])
+        try! app.start()
+        expect(app.scenes.name(of: app.startupScene) == "Menu")
+    }
+
+    @test
+    fn aSceneThatIsNotThereIsToldAndNoMore() {
+        machine.ship(["scenes/level": TestMachine.scene("Level")], order: none)
+        let app = machine.build(game, ["--engine-scene", "scenes/nowhere", "--engine-frames", "1"])
+        expect(try! app.run() == 0)
+        expect(!app.startupScene.isValid && machine.hasLogged("scenes/nowhere", at: .Warning))
+    }
+
+    @test
+    fn aSceneWithoutContentIsToldToo() {
+        try! machine.build(game, ["--engine-scene", "scenes/level"]).start()
+        expect(machine.hasLogged("scenes/level is not loaded, and the world is empty: there is no /app/Content", at: .Warning))
+    }
+
+    @test
+    fn withNeitherNothingIsSaidOfScenes() {
+        let app = machine.build(game)
+        try! app.start()
+        expect(app.config.startupScene == none && !machine.hasLogged("scene"))
+    }
+
+    // Its log.
+    @test
+    fn logsToWhatItIsGivenFromFirstToLast() {
+        game.onStop = { app in app.loggers.logger("Test").info("going down") }
+        let app = machine.build(game, ["--engine-frames", "1", "--engine-nonsense"])
+        expect(try! app.run() == 0)
+        expect(machine.log.records.first!.message.contains("Test, "))
+        expect(machine.hasLogged("--engine-nonsense", at: .Warning) && machine.hasLogged("going down"))
+        expect(app.logs.records.map { $0.message } == machine.log.records.map { $0.message })
+    }
+
+    @test
+    fn aFileSaysWhatIsLogged() {
+        try! machine.files.write(MountPoints.app / LogLevels.fileName, "minimumLevel: Error\ncategories: {Test: Debug}")
+        game.onStart = { app in app.loggers.logger("Test").debug("here") }
+        expect(try! machine.build(game, ["--engine-frames", "1"]).run() == 0)
+        expect(machine.log.records.map { $0.message } == ["here"])
+    }
+
+    @test
+    fn aBrokenFileIsPassedOver() {
+        try! machine.files.write(MountPoints.data / LogLevels.fileName, "minimumLevel: Loud")
+        _ = machine.build(game)
+        expect(machine.hasLogged("'Loud' is not a level", at: .Warning))
+    }
+
+    @test
+    fn looseContentIsToldAgainAndAgain() {
+        let folder = try! Temp.directory()
+        let app = machine.build(game, ["--engine-content", "\(folder.path)", "--engine-frame-limit", "0"])
+        try! app.start()
+        expect(machine.hasLogged("Content is read from", at: .Warning))
+        for _ in 0..<130 {
+            machine.clock.now = machine.clock.now + .seconds(1)
+            try! app.frame()
+        }
+
+        expect(machine.log.records.count { $0.message.contains("still read from") } == 2)
+    }
+
+    @test(arguments: [("Sea: 2", "Sea--2.log"), ("??", "game.log")])
+    fn logsToAFileOfItsName(name: String, file: String) {
+        let folder = try! Temp.directory()
+        game.onConfigure = { $0.name = name }
+        expect(try! machine.build(game, ["--engine-frames", "1", "--engine-log-directory", "\(folder.path)"]).run() == 0)
+        expect(try! File.read("\(folder.path.appending(file))").contains("Stopping after 1 frames"))
+    }
+
+    // Its panels.
+    @test
+    fn hasNoPanelsUnlessAsked() {
+        let app = machine.build(game)
+        expect(app.overlays == none)
+        try! app.frame()
+        expect(app.loop.debugDraw.screenLines.isEmpty)
+    }
+
+    @test
+    fn drawsThePanelsAskedFor() {
+        let app = machine.build(game, ["--engine-overlay", "log, framegraph"])
+        run(app, frames: 2)
+        expect(!app.loop.debugDraw.screenLines.isEmpty)
+        expect(app.overlays!.registered.filter { $0.isEnabled }.map { $0.name } == ["stats", "framegraph", "log"])
+    }
+
+    @test
+    fn theConsoleKeepsItsKeysFromTheGame() {
+        let app = machine.build(game, ["--engine-overlays"])
+        var said = 0
+        let keys: Platform.Key[] = [.Grave, .W]
+        app.commands.register("hello", "Says so.") { _ in said += 1 }
+        try! app.start()
+        for key in keys {
+            machine.platform.post(.keyboard(.KeyDown, windowId: app.window!.id, at: .origin, key: key, modifiers: .None))
+        }
+
+        try! app.frame()
+        machine.platform.post(.textInput(windowId: app.window!.id, at: .origin, text: "hello"))
+        machine.platform.post(.keyboard(.KeyDown, windowId: app.window!.id, at: .origin, key: .Enter, modifiers: .None))
+        try! app.frame()
+        expect(said == 1 && !app.input.devices.keyboard.isDown(.W))
+    }
+
+    // What it has for who draws.
+    @test
+    fn writesAPictureWhereItIsAskedFor() {
+        let folder = try! Temp.directory()
+        let app = machine.build(game, ["--engine-capture", "\(folder.path.appending("shots"))"])
+        app.writeCapture("frame", [1, 2, 3])
+        expect(try! File.readBytes("\(folder.path.appending("shots/frame.png"))") == [1, 2, 3])
+    }
+
+    @test
+    fn aPictureThatIsNotWrittenIsTold() {
+        let folder = try! Temp.directory()
+        let taken = "\(folder.path.appending("shots"))"
+        try! File.write(taken, "a file")
+        let app = machine.build(game, ["--engine-capture", taken])
+        app.writeCapture("frame", [1])
+        expect(machine.hasLogged("The frame is not written", at: .Warning))
+    }
+
+    @test
+    fn placesThingsWhereTheirParentsAre() {
+        var child: Entity = .null
+        game.onStart = { app in
+            let parent = Hierarchy.createTransform(LocalTransform(position: Vector3(1, 0, 0)), in: &app.loop.world)
+            child = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 2, 0)), in: &app.loop.world)
+            Hierarchy.setParent(of: child, to: parent, in: &app.loop.world)
+        }
+
+        let app = machine.build(game)
+        try! app.frame()
+        expect(app.loop.world.read(WorldTransform.self, of: child).position == Vector3(1, 2, 0))
+    }
+
+    @test
+    fn itsPanelsOutliveItsWindow() {
+        game.onConfigure = { $0.endsWithLastWindow = false }
+        let app = machine.build(game, ["--engine-overlays"])
+        try! app.start()
+        machine.window.requestClose()
+        try! app.frame()
+        try! app.frame()
+        expect(app.window!.isClosed && game.count(of: "update") == 2)
+    }
+
+    @test
+    fn aDriversPipelinesAreKeptWhereCachesAre() {
+        let app = machine.build(game)
+        let folder = machine.platform.fileSystem.cacheDirectory
+        expect(app.config.drawing.pipelineCachePath == (folder.isEmpty ? none : folder.appending("pipelines.bin")))
+        game.onConfigure = { $0.drawing.pipelineCachePath = FilePath("mine.bin") }
+        expect(machine.build(game).config.drawing.pipelineCachePath == FilePath("mine.bin"))
+    }
+
+    // Its trace.
+    @test
+    fn writesATraceOfItsFrames() {
+        let folder = try! Temp.directory()
+        let path = "\(folder.path.appending("trace.json"))"
+        expect(try! machine.build(game, ["--engine-frames", "3", "--engine-trace", path]).run() == 0)
+        let text = try! File.read(path)
+        expect(text.split("\"name\":\"Frame\"").toArray().count == 4)
+        expect(machine.hasLogged("Wrote a trace of 3 frames"))
+    }
+
+    @test
+    fn aTraceThatIsNotWrittenIsTold() {
+        let folder = try! Temp.directory()
+        let path = "\(folder.path.appending("nowhere/trace.json"))"
+        expect(try! machine.build(game, ["--engine-frames", "1", "--engine-trace", path]).run() == 0)
+        expect(machine.hasLogged("The trace is not written", at: .Warning))
+    }
+}
+
+final class Noting: Behavior {
+    let game: TestGame
+
+    init(_ game: TestGame) {
+        self.game = game
+        super.init()
+    }
+
+    override fn update() {
+        game.note("behavior")
+    }
+}

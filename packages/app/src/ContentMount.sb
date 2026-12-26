@@ -1,0 +1,148 @@
+module App
+
+import Assets
+import Content
+import Engine
+import Sable.IO
+import Sable.Serialize.Cbor
+
+/// The content an application was shipped with, or is pointed at: the folder
+/// `Content` beside the program, as a build of content leaves it. There may be
+/// none, and what is broken is not there: the reason is kept for the log, as
+/// a program that did not start could not show it.
+///
+/// ```sable
+/// import Content
+/// import Sable.IO
+///
+/// let files = VirtualFileSystem()
+/// files.mount(InMemoryFileSystem(), at: MountPoints.app)
+/// let content = ContentMount.open(files)
+/// assert(content.assets == none)
+/// assert(content.reason! == "there is no /app/Content/catalog.bin")
+/// ```
+public struct ContentMount {
+    /// The folder beside the program.
+    public static const folderName = "Content"
+
+    /// The file of the scenes, a `SceneManifest`.
+    public static const scenesName = "scenes.bin"
+
+    /// Where content that was not shipped is put.
+    public static var loosePlace: VirtualPath => VirtualPath("/content")
+
+    /// Where what is downloaded is kept.
+    public static var cachePlace: VirtualPath => MountPoints.cache / folderName
+
+    /// Where the content is, or would be.
+    public let root: VirtualPath
+
+    /// Whether it is other than what was shipped.
+    public let isLoose: Bool
+
+    public private(set) var assets: AssetManager? = none
+
+    /// Why there are no assets.
+    public private(set) var reason: String? = none
+
+    /// Whether some of it is as an import leaves it, and in no bundle.
+    public private(set) var isUnpacked: Bool = false
+
+    /// The scenes that ship, the one to start with first.
+    public private(set) var scenes: String[] = []
+
+    /// Why there are no scenes; none where the list is there, but empty.
+    public private(set) var scenesReason: String? = none
+
+    /// Where downloaded bundles are; none where all of them were shipped.
+    public private(set) var cache: BundleCache? = none
+
+    init(_ root: VirtualPath, isLoose: Bool) {
+        self.root = root
+        self.isLoose = isLoose
+    }
+
+    /// Finds the content: in the folder named, on this machine, or else in the
+    /// one beside the program. Bundles that the catalog has a URL for come
+    /// through the transport, over HTTP unless another is given; where there
+    /// are none, nothing is made to download with.
+    public static fn open(_ files: VirtualFileSystem, loose path: String? = none, _ transport: (any ContentTransport)? = none) -> ContentMount {
+        guard let path else {
+            return ContentMount(MountPoints.app / folderName, isLoose: false).reading(files, transport)
+        }
+
+        var mount = ContentMount(loosePlace, isLoose: true)
+        if !Directory.exists(path) {
+            mount.reason = "'\(path)' is not a folder"
+            mount.scenesReason = mount.reason
+            return mount
+        }
+
+        files.mount(FolderFileSystem(FilePath(path)), at: loosePlace, isReadOnly: true)
+        return mount.reading(files, transport)
+    }
+
+    fn reading(_ files: VirtualFileSystem, _ transport: (any ContentTransport)?) -> ContentMount {
+        var mount = self
+        mount.readScenes(files)
+        mount.readCatalog(files, transport)
+        return mount
+    }
+
+    mutating fn readScenes(_ files: VirtualFileSystem) {
+        let path = root / ContentMount.scenesName
+        if !files.exists(path) {
+            scenesReason = "there is no \(path)"
+            return
+        }
+
+        do {
+            let manifest = try ContentMount.manifest(files, path)
+            // What a later version means by it is not for this one to guess.
+            if manifest.version > SceneManifest.currentVersion {
+                scenesReason = "\(path) is of version \(manifest.version), and this program reads up to \(SceneManifest.currentVersion)"
+                return
+            }
+
+            scenes = manifest.scenes
+        } catch {
+            scenesReason = "\(path) cannot be read: \(error.description())"
+        }
+    }
+
+    mutating fn readCatalog(_ files: VirtualFileSystem, _ transport: (any ContentTransport)?) {
+        let path = root / LooseContent.catalogName
+        if !files.exists(path) {
+            reason = "there is no \(path)"
+            return
+        }
+
+        do {
+            let catalog = try ContentMount.catalog(files, path)
+            let chunks = root / LooseContent.chunksName
+            isUnpacked = files.directoryExists(chunks)
+            let database = isUnpacked ? ObjectDatabase([FileOdbBackend(files, at: chunks, isReadOnly: true)]) : ObjectDatabase()
+            let local = LocalBundleSource(files, at: root)
+            if !catalog.bundles.contains(where: { $0.url != none }) {
+                assets = AssetManager(catalog, local, database)
+                return
+            }
+
+            let kept = BundleCache(files, at: ContentMount.cachePlace, transport ?? HttpContentTransport())
+            cache = kept
+            assets = AssetManager(catalog, RoutedBundleSource(local: local, remote: RemoteBundleSource(files, kept)), database)
+        } catch {
+            reason = "\(path) cannot be read: \(error.description())"
+        }
+    }
+
+    // Functions of their own, as only then is what is caught of them an
+    // 'any Error' (Rikarin/Sable#6299).
+    static fn manifest(_ files: VirtualFileSystem, _ path: VirtualPath) throws -> SceneManifest {
+        return try Cbor.decode(SceneManifest.self, from: try files.readBytes(path))
+    }
+
+    static fn catalog(_ files: VirtualFileSystem, _ path: VirtualPath) throws -> ContentCatalog {
+        return try CatalogFormat.read((try files.readBytes(path))[0...])
+    }
+}

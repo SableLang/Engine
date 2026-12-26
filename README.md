@@ -42,6 +42,7 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `ray-tracing`, which has rays traced by the hardware in place of the distance field, where the device can;
 `global-illumination`, which keeps on surfaces how they light each other, gathers light at probes on the screen and has what is mirrored, on this side and on the device;
 `animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting, inverse kinematics, move sets and constraints, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer;
+`app`, which starts a game and runs its frames, with or without anything that draws them, so a server is this and a platform without windows;
 `audio`, which so far has voices, buses, effects, spatial sound, streaming, events, music, their records, an ECS system and a mix that a tool can turn;
 `physics`, bodies, shapes, constraints, queries and characters, simulated by
 Jolt Physics, whose source is in the package, with the systems that have
@@ -71,7 +72,7 @@ numbers of what a device was told, and
 
 - **The core never needs a feature.** A feature built on another one says so.
 - **Simulation and drawing are separate,** so a server builds no GPU code:
-  only the rendering core, `app`, XR and what draws may name a GPU type.
+  only the rendering core, `app-renderer`, `app-desktop`, XR and what draws may name a GPU type.
 - **A bridge is a package of its own,** and neither side knows of it.
 
 A package's shaders are in its `shaders/`, and keep to the same list. The whole
@@ -159,7 +160,9 @@ which CI fails on a package or a dependency that is not allowed.
 | `water-physics` | what floats | `ecs`, `engine`, `water`, `physics` | [#39](https://github.com/SableLang/Engine/issues/39) |
 | `water-vfx` | spray | `ecs`, `engine`, `water`, `vfx` | [#103](https://github.com/SableLang/Engine/issues/103) |
 | `ai-nodes` | perception, and nodes that move, animate and sound | `ecs`, `engine`, `ai`, `animation`, `audio`, `navigation`, `physics` | [#43](https://github.com/SableLang/Engine/issues/43) |
-| `app` | from `main` to a running game | `ecs`, `engine`, `content`, `assets`, `input`, `renderer`, `world-renderer`; Platform | [#44](https://github.com/SableLang/Engine/issues/44) |
+| `app` | runs a game: the command line, the window, content, input, logs and the frames | `ecs`, `engine`, `content`, `assets`, `input`; Platform | [#44](https://github.com/SableLang/Engine/issues/44) |
+| `app-renderer` | draws one that `app` runs | `app`, `ecs`, `engine`, `content`, `assets`, `shaders`, `renderer`, `world-renderer`; Platform | [#44](https://github.com/SableLang/Engine/issues/44) |
+| `app-desktop` | both, on a desktop | `app`, `app-renderer`; Platform | [#44](https://github.com/SableLang/Engine/issues/44) |
 
 Not here: networking and gameplay
 ([Rikarin/Sable#362](https://github.com/Rikarin/Sable/issues/362)), and the

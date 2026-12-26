@@ -1,0 +1,364 @@
+module AppRendering
+
+import App
+import Content
+import Engine
+import Engine.Overlays
+import Platform
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Sable.Diagnostics
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Serialize.Cbor
+import Shaders
+import WorldRendering
+import WorldRendering.Debug
+
+/// Draws an application's world in its window, or in a picture that nobody sees
+/// where there is no window or none is to be drawn to.
+///
+/// It opens all it has as the application starts, before the game does. The
+/// game then adds the systems of its features to the application's loop, with
+/// `renderer` (`Application.graphics`).
+///
+/// ```sable
+/// import App
+/// import Platform.Graphics.Null
+/// import Platform.Headless
+///
+/// final class Empty: Game { }
+///
+/// var builder = AppBuilder(["--engine-frames", "2", "--engine-frame-limit", "0"]) { _ in try HeadlessPlatform() }
+/// builder.renderer = { _ in AppGraphics(GraphicsOptions { _, _, _ in NullDevice() }) }
+/// let app = try! builder.build(Empty())
+/// assert(try! app.run() == 0 && app.graphics!.frameCount == 2)
+/// ```
+public final class AppGraphics: AppRenderer {
+    /// The file of a content's compiled shaders, an `EffectBundle`.
+    public static const shadersName = "shaders.effects"
+
+    // What a frame's document calls the picture it ends in.
+    static const output = "SceneColor"
+
+    public let options: GraphicsOptions
+
+    /// What it draws with, from the application's start on.
+    public var device: any GraphicsDevice => opened!.device
+
+    /// What draws the world, from the application's start on.
+    public var renderer: WorldRenderer => opened!.renderer
+
+    /// The commands of the frame, from when the world is in them until the frame
+    /// is shown: `Game.draw` may add its own.
+    public private(set) var commands: (any CommandList)? = none
+
+    /// How many frames were shown, or were drawn for nobody.
+    public private(set) var frameCount: Int = 0
+
+    /// Whether the device is gone. Nothing is drawn from then on.
+    public private(set) var isLost: Bool = false
+
+    /// The last picture that was taken.
+    public private(set) var lastCapture: Image<Rgba8>? = none
+
+    var opened: OpenGraphics? = none
+    var chain: (any Swapchain)? = none
+    var asked: String? = none
+    var stats: FrameStatsOverlay? = none
+    var gpu: GpuOverlay? = none
+
+    // The window it shows its pictures in, until that is closed.
+    var window: (any Window)? = none
+    var isGone: Bool = false
+
+    // Whether the system has the application in the background.
+    var isAway: Bool = false
+
+    public init(_ options: GraphicsOptions) {
+        self.options = options
+    }
+
+    public fn start(_ app: Application) throws {
+        window = app.config.drawing.isOffscreen ? none : app.window
+        let logger = app.loggers.logger("App.Graphics")
+        let device = try options.device(surface, app.config, logger)
+        var packages = options.packages
+        if app.overlays != none {
+            packages.append(DebugOverlayPackage(app.loop.debugDraw))
+        }
+
+        let effects = EffectSystem(EffectLoader(device), sources: shaders(app, logger))
+        let renderer: WorldRenderer
+        do {
+            renderer = try WorldRenderer(device, effects, packages, vertexCapacity: options.vertexCapacity, indexCapacity: options.indexCapacity, threads: app.config.workers.map { $0 + 1 } ?? 0)
+        } catch {
+            device.dispose()
+            throw error
+        }
+
+        opened = OpenGraphics(device, renderer)
+        renderer.register(in: &app.loop)
+        if let assets = app.content.assets {
+            renderer.mount(assets)
+        }
+
+        if app.config.drawing.measuresPasses {
+            if device.features.hasTimestampQueries {
+                renderer.profiler = try GpuProfiler(device)
+            } else {
+                logger.warning("\(device.adapter.name) does not tell how long passes take")
+            }
+        }
+
+        if let overlays = app.overlays {
+            stats = overlays.registered.compactMap { $0 as? FrameStatsOverlay }.first
+            let gpu = GpuOverlay()
+            self.gpu = gpu
+            overlays.add(gpu)
+            overlays.add(StreamingOverlay(renderer))
+            overlays.request(app.config.shownOverlays)
+        }
+
+        renderer.frameSize = size
+        try renderer.load(try document(app, logger))
+        logger.info("Draws with \(device.adapter.name), \(size.x)×\(size.y)")
+    }
+
+    public fn handle(_ event: PlatformEvent, _ _app: Application) {
+        match event.kind {
+            // Its surface goes with it, or as the system takes it back.
+            case .WindowCloseRequested where event.windowId == window?.id => {
+                isGone = true
+                letGoOfChain()
+                window = none
+            }
+            case .Suspending => {
+                isAway = true
+                letGoOfChain()
+            }
+            case .Resumed => isAway = false
+            default       => { }
+        }
+    }
+
+    public fn begin(_ app: Application) throws -> Bool {
+        if isLost || isGone || isAway {
+            return false
+        }
+
+        let size = size
+        if size.x <= 0 || size.y <= 0 {
+            return false
+        }
+
+        guard let view = try acquire(size, app) else {
+            return false
+        }
+
+        let chain = chain!
+        if renderer.frameSize != chain.size {
+            renderer.frameSize = chain.size
+        }
+
+        let description = TextureDescription(format: chain.format, width: Int(chain.size.x), height: Int(chain.size.y), usage: chain.usage, name: "Window")
+        renderer.imports[AppGraphics.output] = ImportedTexture(texture: chain.currentTexture, view: view, description: description, exit: surface.canPresent ? .Present : .CopySource)
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "Frame")
+        commands = list
+        try renderer.draw(list)
+        return true
+    }
+
+    public fn end(_ app: Application) throws {
+        guard let list = commands, let chain else {
+            return
+        }
+
+        let copy = copyOfFrame(list, chain, app)
+        commands = none
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        frameCount += 1
+        stats?.statistics = renderer.statistics
+        gpu?.read(renderer.profiler, at: renderer.frameCount)
+        match chain.present() {
+            case .DeviceLost => lose(app)
+            case .Ready      => { }
+            default          => chain.resize(size)
+        }
+
+        if let copy, !isLost {
+            write(copy.capture, copy.name, app)
+        }
+    }
+
+    /// Asks for a picture of the next frame, for `lastCapture` and a file of that
+    /// name in `DrawingOptions.capturePath`, if there is one. Only a frame that
+    /// is in no window can be had: of another the system has the picture.
+    public fn capture(_ name: String) {
+        if !surface.canPresent {
+            asked = name
+        }
+    }
+
+    public fn stop(_ _app: Application) {
+        guard let had = opened else {
+            return
+        }
+
+        if let list = commands {
+            // Of a frame that threw before its end.
+            commands = none
+            list.finish()
+            device.endFrame()
+        }
+
+        letGoOfChain()
+        renderer.profiler?.dispose()
+        renderer.profiler = none
+        renderer.resources.effects.loader.release()
+        opened = none
+        had.device.dispose()
+    }
+
+    // How large the next frame is to be.
+    var size: Int2 => window?.pixelSize ?? options.offscreenSize
+
+    var surface: SurfaceHandle => window?.surface.handle ?? .nothing
+
+    // The picture to draw to; none where there is none just now.
+    fn acquire(_ size: Int2, _ app: Application) throws -> TextureViewHandle? {
+        let chain: any Swapchain
+        if let there = self.chain {
+            chain = there
+            if there.size != size {
+                there.resize(size)
+            }
+        } else {
+            chain = try device.createSwapchain(SwapchainDescription(surface: surface, size: size, format: options.format, presentMode: options.presentMode, gamut: options.gamut))
+            self.chain = chain
+        }
+
+        var (status, view) = chain.acquireNextImage()
+        if status == .OutOfDate {
+            // Once more, as it has the size the window has now.
+            chain.resize(self.size)
+            (status, view) = chain.acquireNextImage()
+        }
+
+        if status == .DeviceLost {
+            lose(app)
+            return none
+        }
+
+        return status == .OutOfDate ? none : view
+    }
+
+    fn lose(_ app: Application) {
+        isLost = true
+        app.loggers.logger("App.Graphics").critical("The device is lost, and nothing more is drawn: \(device.lossReason ?? "it does not say why")")
+    }
+
+    // Has the frame's commands copy it, where a picture of it was asked for. What
+    // is in the way of one is told, and no reason to end the game.
+    fn copyOfFrame(_ list: any CommandList, _ chain: any Swapchain, _ app: Application) -> (name: String, capture: FrameCapture)? {
+        guard let name = asked else {
+            return none
+        }
+
+        asked = none
+        do {
+            return (name: name, capture: try FrameCapture(device, list, of: chain))
+        } catch {
+            warn(name, error, app)
+            return none
+        }
+    }
+
+    fn write(_ capture: FrameCapture, _ name: String, _ app: Application) {
+        do {
+            let image = try capture.image()
+            lastCapture = image
+            app.writeCapture(name, Png.encode(image))
+        } catch {
+            warn(name, error, app)
+        }
+    }
+
+    fn warn(_ name: String, _ error: any Error, _ app: Application) {
+        app.loggers.logger("App.Graphics").warning("There is no picture '\(name)' of the frame: \(error.description())")
+    }
+
+    fn letGoOfChain() {
+        if let chain {
+            device.waitIdle()
+            chain.dispose()
+        }
+
+        chain = none
+    }
+
+    fn shaders(_ app: Application, _ logger: Logger) -> (any EffectSource)[] {
+        var all = options.shaders
+        let path = app.content.root / AppGraphics.shadersName
+        if !app.files.exists(path) {
+            return all
+        }
+
+        do {
+            let store = try AppGraphics.store(app.files, path)
+            logger.info("\(store.count) shaders at \(path)")
+            all.insert(store, at: 0)
+        } catch {
+            logger.warning("\(path) cannot be read: \(error.description())")
+        }
+
+        return all
+    }
+
+    // Functions of their own, as only then is what is caught of them an
+    // 'any Error' (Rikarin/Sable#6299).
+    static fn store(_ files: VirtualFileSystem, _ path: VirtualPath) throws -> EffectStore {
+        return try EffectStore(try Cbor.decode(EffectBundle.self, from: try files.readBytes(path)))
+    }
+
+    // The frame's document. One that is not there is told of, and the standard
+    // frame drawn: a player sees more in that than in a black window.
+    fn document(_ app: Application, _ logger: Logger) throws -> GraphicsCompositorAsset {
+        let standard = try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: \(options.quality) }")
+        guard let address = options.compositor else {
+            return standard
+        }
+
+        guard let assets = app.content.assets else {
+            logger.warning("The frame \(address) is not loaded, and the standard one is drawn: \(app.content.reason ?? "there is no content")")
+            return standard
+        }
+
+        do {
+            let asset = try assets.loadNow(GraphicsCompositorAsset.self, address)
+            defer {
+                asset.release()
+            }
+
+            return asset.current!
+        } catch {
+            logger.warning("The frame \(address) is not loaded, and the standard one is drawn: \(error.description())")
+            return standard
+        }
+    }
+}
+
+// What there is of it while the application runs.
+final class OpenGraphics {
+    let device: any GraphicsDevice
+    let renderer: WorldRenderer
+
+    init(_ device: any GraphicsDevice, _ renderer: WorldRenderer) {
+        self.device = device
+        self.renderer = renderer
+    }
+}

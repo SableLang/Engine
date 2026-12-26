@@ -1,0 +1,476 @@
+module App
+
+import Assets
+import Content
+import Ecs
+import Engine
+import Engine.Diagnostics
+import Engine.Overlays
+import Input
+import Platform
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Time
+
+/// A game being run, and all there is for it: its platform and window, files
+/// and content, world and input. `AppBuilder.build` makes one.
+///
+/// `run` does all of it. Whoever has a loop of their own, as a test does, calls
+/// `start`, then `frame` for as long as `isStopping` is false, and `shutdown`.
+///
+/// A frame is, in order: what happened since the last, `tasks`, the input's
+/// actions, the world, the game's `update`, and what draws. All of it is on the
+/// thread that made the application, which has to be the program's first where
+/// there is a screen.
+///
+/// ```sable
+/// import Engine
+/// import Platform.Headless
+///
+/// final class Drifting: Game {
+///     var rock: Entity = .null
+///
+///     fn configure(_ config: inout AppConfig) {
+///         config.name = "Drifting"
+///     }
+///
+///     fn start(_ app: Application) {
+///         rock = Hierarchy.createTransform(in: &app.loop.world)
+///     }
+///
+///     fn update(_ app: Application, _ time: GameTime) {
+///         app.loop.world.modify(LocalTransform.self, of: rock) { $0.position.x += time.deltaSeconds }
+///     }
+/// }
+///
+/// let builder = AppBuilder(["--engine-frame-time", "0.5", "--engine-frame-limit", "0"]) { _ in try HeadlessPlatform() }
+/// let app = try! builder.build(Drifting())
+/// try! app.start()
+/// try! app.frame()
+/// try! app.frame()
+/// assert(app.time.total == .seconds(1))
+/// app.shutdown()
+/// ```
+public final class Application {
+    public let game: any Game
+
+    /// How it is run, as the game left it.
+    public let config: AppConfig
+
+    public let platform: any Platform
+
+    /// The window it opened; none where it asked for none. Closed, it is still
+    /// here.
+    public let window: (any Window)?
+
+    public let files: VirtualFileSystem
+    public let content: ContentMount
+
+    /// The last records of the log, whatever else the log is written to.
+    public let logs: RecentLogSink
+
+    /// What makes a logger for each part of the game.
+    public let loggers: LoggerFactory
+
+    public let input: InputService = InputService()
+
+    /// The world, its behaviors and its systems, of which it has the
+    /// `TransformSystem` from the start.
+    public var loop: EngineLoop
+
+    public let scenes: SceneManager
+
+    /// What draws, if anything does.
+    public let renderer: (any AppRenderer)?
+
+    /// The diagnostic panels, where `AppConfig.hasOverlays` asks for them.
+    public let overlays: DiagnosticOverlays?
+
+    /// What the console runs.
+    public let commands: ConsoleCommands = ConsoleCommands()
+
+    /// Runs async functions on this thread, a turn each frame before the world
+    /// has its: for what waits for a file or a download and then changes the
+    /// world.
+    public let tasks: LocalExecutor = LocalExecutor()
+
+    /// How fast the game's time goes: 0 for a pause.
+    public var timeScale: F32 = 1 {
+        didSet { precondition(timeScale >= 0 && timeScale.isFinite, "time does not go at \(timeScale)") }
+    }
+
+    /// The scene it started with; `SceneHandle.null` where there is none.
+    public private(set) var startupScene: SceneHandle = .null
+
+    // A frame that took longer took this long: a breakpoint, or a lid that was
+    // closed, is not for the world to catch up on.
+    static let longestFrame: Duration = .milliseconds(250)
+
+    static let looseWarningInterval: Duration = .seconds(60)
+
+    let logger: Logger
+    let clock: () -> Instant
+    var limiter: FrameLimiter
+    var last: Instant = .origin
+    var realTime: Duration = .zero
+    var warned: Duration = .zero
+    var state: ApplicationStage = .Made
+    var isEnding: Bool = false
+
+    // What a frame threw that was drawn from within the system.
+    var heldError: (any Error)? = none
+    let keys: ConsoleKeys?
+    let panels: DiagnosticOverlaySystem?
+    let recorder: TraceRecorder?
+    var listening: ListenerRegistration[] = []
+
+    init(_ game: any Game, _ config: AppConfig, _ host: any Platform, _ builder: AppBuilder) throws {
+        self.game = game
+        self.platform = host
+        clock = builder.clock
+        limiter = builder.limiter
+        let seen = builder.files ?? VirtualFileSystem()
+        if builder.files == none {
+            let places = host.fileSystem
+            seen.mountStandardPlaces(application: places.applicationDirectory, data: places.dataDirectory, cache: places.cacheDirectory, temporary: places.temporaryDirectory)
+        }
+
+        files = seen
+        logs = RecentLogSink()
+        let (made, told) = builder.log(config, seen, logs)
+        loggers = made
+        logger = made.logger("App")
+        for (level, text) in told {
+            logger.log(level, text, [])
+        }
+
+        content = .open(seen, loose: config.looseContentPath, builder.transport)
+        var settled = config
+        settled.startupScene = config.startupScene ?? content.scenes.first
+        if config.drawing.pipelineCachePath == none && !host.fileSystem.cacheDirectory.isEmpty {
+            settled.drawing.pipelineCachePath = host.fileSystem.cacheDirectory.appending("pipelines.bin")
+        }
+
+        self.config = settled
+        window = config.window.map { asked in
+            var options = asked
+            options.title = asked.title == WindowOptions().title ? config.name : asked.title
+            return host.createWindow(options)
+        }
+
+        if config.pinsWorkers {
+            _ = WorkerPool.configure(reserving: 1, processors: ProcessorTopology.current.onePerCore(of: .Performance))
+        }
+
+        // The main thread helps with a frame, and is one more.
+        loop = EngineLoop(fixedStep: config.fixedStep.map { FixedStepAccumulator(step: $0) } ?? FixedStepAccumulator(), threads: config.workers.map { $0 + 1 } ?? 0)
+        // Of every world that has places in it, as every scene's does.
+        loop.add(TransformSystem())
+        scenes = SceneManager(for: loop.world)
+        input.devices.connectGamepads(of: host.input)
+        recorder = config.tracePath != none ? TraceRecorder() : none
+        loop.isTraced = config.isTraced || config.tracePath != none || config.hasOverlays
+        if config.hasOverlays {
+            let (all, console, timeline) = (DiagnosticOverlays(), ConsoleOverlay(commands), FrameTimeline())
+            all.add(FrameStatsOverlay())
+            all.add(FrameGraphOverlay(timeline))
+            all.add(LogOverlay(logs))
+            all.add(console)
+            all.request(config.shownOverlays)
+            all.register(in: commands)
+            let system = DiagnosticOverlaySystem(all, loop.debugDraw)
+            loop.add(system)
+            (overlays, keys, panels) = (all, ConsoleKeys(console), system)
+            listening.append(Tracing.addListener(timeline))
+        } else {
+            (overlays, keys, panels) = (none, none, none)
+        }
+
+        if let recorder {
+            listening.append(Tracing.addListener(recorder))
+        }
+
+        if let make = builder.renderer {
+            renderer = try make(settled)
+        } else {
+            renderer = none
+        }
+    }
+
+    /// The game's time, as of this frame.
+    public var time: GameTime => loop.time
+
+    /// Whether the last frame has been: something asked for the end, or it has
+    /// run for as long as it was to.
+    public var isStopping: Bool {
+        get {
+            if isEnding || platform.lifecycle.isQuitRequested {
+                return true
+            }
+
+            return (config.maxFrames > 0 && time.frameCount >= config.maxFrames) || (config.runFor.map { time.total >= $0 } ?? false)
+        }
+    }
+
+    /// Runs the game until it is over, and gives what the program is to exit
+    /// with. Where the game throws it is shut down first; then the error is
+    /// passed on, but for a release's, which is logged and gives 1.
+    public fn run() throws -> Int {
+        do {
+            try start()
+            while !isStopping {
+                try frame()
+            }
+        } catch {
+            logger.critical("The game stops, as it threw: \(error.description())")
+            shutdown()
+            if config.variant.hasDiagnostics {
+                throw error
+            }
+
+            return 1
+        }
+
+        shutdown()
+        return 0
+    }
+
+    /// Opens what draws, loads the startup scene and starts the game. Nothing the
+    /// second time.
+    public fn start() throws {
+        if state != .Made {
+            return
+        }
+
+        state = .Running
+        sayWhatThereIs()
+        if let window, !config.drawing.isOffscreen {
+            window.show()
+        }
+
+        try renderer?.start(self)
+        loadStartupScene()
+        try game.start(self)
+        platform.drawWhileHeld([weak self] { self?.frameWhileHeld() })
+        last = clock()
+    }
+
+    /// Runs a frame. The one in which it is asked to end has what happened, and
+    /// `tasks`, but neither moves nor draws anything: its window may be gone.
+    public fn frame() throws {
+        precondition(state != .Ended, "the application is over")
+        try start()
+        try takeEvents()
+        if let error = heldError {
+            throw error
+        }
+
+        tasks.runReady()
+        if isStopping {
+            return
+        }
+
+        try advance()
+        limiter.wait(config.interval(isFocused: window == none || config.isHeadless || platform.windows.contains { !$0.isClosed && $0.isFocused }))
+    }
+
+    /// Has it end with this frame, as the game's own menu does.
+    public fn stop() {
+        isEnding = true
+    }
+
+    /// Ends the game and lets go of all there is, the platform last. Nothing the
+    /// second time.
+    public fn shutdown() {
+        if state == .Ended {
+            return
+        }
+
+        if state == .Running {
+            logger.info("Stopping after \(time.frameCount) frames")
+            platform.drawWhileHeld(none)
+            game.stop(self)
+        }
+
+        state = .Ended
+        renderer?.stop(self)
+        for one in listening {
+            one.cancel()
+        }
+
+        writeTrace()
+        platform.dispose()
+        loggers.flush()
+    }
+
+    // Everything of a frame that does not ask the system what happened.
+    fn advance() throws {
+        let now = clock()
+        let taken = now - last
+        last = now
+        realTime += taken
+        warnOfLooseContent()
+        // Of the machine's time, so that a button can be held in a paused game.
+        input.update(at: realTime)
+        if let panels, let window, !window.isClosed {
+            panels.viewport = Vector2(window.pixelSize.x as F32, window.pixelSize.y as F32)
+        }
+
+        loop.frame(config.frameTime ?? (taken < Application.longestFrame ? taken : Application.longestFrame), timeScale: timeScale)
+        try game.update(self, time)
+        if config.drawing.capturePath != none && config.maxFrames > 0 && time.frameCount >= config.maxFrames {
+            renderer?.capture("frame")
+        }
+
+        let isBegun = try renderer?.begin(self) ?? false
+        try game.draw(self, time)
+        if isBegun {
+            try renderer?.end(self)
+        }
+    }
+
+    // The system has the thread while a window's edge is held, and this is
+    // called from within it. An error is kept until it is back.
+    fn frameWhileHeld() {
+        if isStopping || heldError != none {
+            return
+        }
+
+        do {
+            try advance()
+        } catch {
+            heldError = error
+        }
+    }
+
+    fn takeEvents() throws {
+        input.beginFrame()
+        for event in platform.pumpEvents() {
+            if try game.handle(event, self) || (keys?.handle(event, platform, window) ?? false) {
+                continue
+            }
+
+            input.devices.submit(event, from: platform.input)
+            // First, as it is to let go of a window before that is closed.
+            try renderer?.handle(event, self)
+            match event.kind {
+                case .WindowCloseRequested => platform.window(id: event.windowId)?.dispose()
+                case .Quit                 => isEnding = true
+                default                    => { }
+            }
+        }
+
+        if config.endsWithLastWindow && window != none && platform.windows.allSatisfy({ $0.isClosed }) {
+            isEnding = true
+        }
+    }
+
+    fn loadStartupScene() {
+        guard let address = config.startupScene else {
+            return
+        }
+
+        guard let assets = content.assets else {
+            logger.warning("The scene \(address) is not loaded, and the world is empty: \(content.reason ?? "there is no content")")
+            return
+        }
+
+        do {
+            let count = try load(address, from: assets)
+            logger.info("The scene \(address) is loaded, with \(count) entities")
+        } catch {
+            logger.warning("The scene \(address) is not loaded, and the world is empty: \(error.description())")
+        }
+    }
+
+    // How many entities it has. A function of its own, as only then is what is
+    // caught of it an 'any Error' (Rikarin/Sable#6299).
+    fn load(_ address: String, from assets: AssetManager) throws -> Int {
+        let asset = try assets.loadNow(SceneAsset.self, address)
+        defer {
+            asset.release()
+        }
+
+        let scene = asset.current!
+        startupScene = try scene.load(scenes, in: &loop.world, game.components, behaviors: loop.behaviors)
+        return scene.content.count
+    }
+
+    fn sayWhatThereIs() {
+        logger.info("\(config.name), \(config.variant), on \(platform.name) with \(config.workers.map { "\($0)" } ?? "all") workers")
+        if let reason = config.headlessReason {
+            logger.warning("There is no screen: \(reason)")
+        }
+
+        if let time = config.frameTime {
+            logger.info("Each frame is said to take \(time.inMilliseconds:.3) ms")
+        }
+
+        if config.drawing.capturePath != none && config.maxFrames <= 0 {
+            logger.warning("A picture is asked for, but no number of frames, so there is no last frame to take it of")
+        }
+
+        if let assets = content.assets {
+            logger.info("Content at \(content.root): \(assets.catalog.entries.count) addresses\(content.isUnpacked ? ", unpacked" : "")\(content.cache != none ? ", some to be downloaded" : "")")
+        } else {
+            logger.info("No content: \(content.reason ?? "")")
+        }
+
+        if content.isLoose {
+            logger.warning("Content is read from \(config.looseContentPath ?? "") and not as it was shipped")
+            overlays?.notice("content", "LOOSE CONTENT")
+        }
+
+        for argument in config.unrecognizedArguments {
+            logger.warning("\(argument) means nothing, and is passed over")
+        }
+    }
+
+    // Again and again, as what is seen then is not what players have.
+    fn warnOfLooseContent() {
+        if content.isLoose && realTime - warned >= Application.looseWarningInterval {
+            warned = realTime
+            logger.warning("Content is still read from \(config.looseContentPath ?? "") and not as it was shipped")
+        }
+    }
+
+    /// Writes a picture of a frame, as a PNG's bytes, to the folder that
+    /// `DrawingOptions.capturePath` names, and says so in the log; nothing where
+    /// it names none. What draws calls it, as it has no files of its own.
+    public fn writeCapture(_ name: String, _ png: U8[]) {
+        guard let folder = config.drawing.capturePath else {
+            return
+        }
+
+        let path = FilePath(folder).appending("\(name).png")
+        do {
+            try Directory.create(folder, recursive: true)
+            try File.writeBytes(path, png)
+            logger.info("Wrote the frame to \(path)")
+        } catch {
+            logger.warning("The frame is not written to \(path): \(error.description())")
+        }
+    }
+
+    fn writeTrace() {
+        guard let path = config.tracePath, let recorder else {
+            return
+        }
+
+        do {
+            try File.write(path, recorder.json())
+            logger.info("Wrote a trace of \(time.frameCount) frames to \(path): \(recorder.count) spans, and \(recorder.droppedCount) left out")
+        } catch {
+            logger.warning("The trace is not written to \(path): \(error.description())")
+        }
+    }
+}
+
+// How far it is.
+enum ApplicationStage {
+    Made
+    Running
+    Ended
+}

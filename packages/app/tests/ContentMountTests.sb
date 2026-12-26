@@ -1,0 +1,145 @@
+module ContentMountTests
+
+import App
+import Assets
+import Content
+import Engine
+import Sable.IO
+import Sable.IO.Hashing
+import Sable.Serialize.Cbor
+import Sable.Testing
+import TestGame
+
+@suite
+struct ContentMountTests {
+    let machine: TestMachine = TestMachine()
+    let root: VirtualPath = MountPoints.app / ContentMount.folderName
+
+    @test
+    fn findsWhatWasShipped() {
+        machine.ship(["scenes/level": TestMachine.scene("Level")], order: ["scenes/level"])
+        let content = ContentMount.open(machine.files)
+        expect(content.reason == none && content.scenesReason == none && !content.isLoose && !content.isUnpacked)
+        expect(content.scenes == ["scenes/level"] && content.cache == none)
+        expect(try! content.assets!.loadNow(SceneAsset.self, "scenes/level").current!.name == "Level")
+    }
+
+    @test
+    fn aFolderNamedIsInPlaceOfIt() {
+        machine.ship(["scenes/level": TestMachine.scene("Level")], order: none)
+        let folder = try! Temp.directory()
+        let outside = TestMachine()
+        outside.files.mount(FolderFileSystem(folder.path), at: VirtualPath("/out"))
+        outside.ship(["scenes/loose": TestMachine.scene("Loose")], order: none, in: VirtualPath("/out"))
+        let content = ContentMount.open(machine.files, loose: "\(folder.path)")
+        expect(content.isLoose && content.root == ContentMount.loosePlace)
+        expect(content.assets!.catalog.entries.map { $0.address } == ["scenes/loose"])
+    }
+
+    @test
+    fn aFolderThatIsNotThereIsNotMounted() {
+        let content = ContentMount.open(machine.files, loose: "nowhere/at/all")
+        expect(content.assets == none && content.isLoose && content.reason!.contains("nowhere"))
+        expect(!machine.files.mounts.contains(ContentMount.loosePlace))
+    }
+
+    @test
+    fn withNoneItSaysSo() {
+        let content = ContentMount.open(machine.files)
+        expect(content.assets == none && content.reason!.contains("catalog.bin") && content.scenesReason!.contains("scenes.bin"))
+    }
+
+    @test
+    fn aBrokenCatalogIsToldAndNotThrown() {
+        try! machine.files.createDirectory(root, recursive: true)
+        try! machine.files.writeBytes(root / LooseContent.catalogName, [1, 2, 3, 4])
+        let content = ContentMount.open(machine.files)
+        expect(content.assets == none && content.reason!.contains("cannot be read"))
+    }
+
+    @test
+    fn brokenScenesLeaveTheAssets() {
+        machine.ship(["scenes/level": TestMachine.scene("Level")], order: none)
+        try! machine.files.writeBytes(root / ContentMount.scenesName, [255, 0])
+        let content = ContentMount.open(machine.files)
+        expect(content.assets != none && content.scenes.isEmpty && content.scenesReason!.contains("cannot be read"))
+    }
+
+    @test
+    fn scenesOfALaterVersionAreNotGuessedAt() {
+        machine.ship([:], order: none)
+        try! machine.files.writeBytes(root / ContentMount.scenesName, try! Cbor.encode(SceneManifest(scenes: ["a"], version: SceneManifest.currentVersion + 1)))
+        let content = ContentMount.open(machine.files)
+        expect(content.scenes.isEmpty && content.scenesReason!.contains("version \(SceneManifest.currentVersion + 1)"))
+    }
+
+    // What an import leaves: chunks in no bundle.
+    @test
+    fn readsWhatIsInNoBundle() {
+        let chunks = ObjectDatabase([FileOdbBackend(machine.files, at: root / LooseContent.chunksName)])
+        let id = try! chunks.write(TestMachine.scene("Level"))
+        let catalog = try! ContentCatalog(target: "Test", entries: [CatalogEntry("scenes/level", id)], bundles: [])
+        try! machine.files.writeBytes(root / LooseContent.catalogName, CatalogFormat.write(catalog))
+        let content = ContentMount.open(machine.files)
+        expect(content.isUnpacked)
+        expect(try! content.assets!.loadNow(SceneAsset.self, "scenes/level").current!.name == "Level")
+    }
+
+    @test
+    async fn downloadsWhatWasNotShipped() {
+        let url = "https://content.example/Extra"
+        let store = VirtualFileSystem()
+        store.mount(InMemoryFileSystem(), at: MountPoints.database)
+        let chunks = FileOdbBackend(store, at: MountPoints.database)
+        let id = try! ObjectDatabase([chunks]).write(TestMachine.scene("Extra"))
+        var writer = BundleWriter()
+        try! writer.addAll(of: chunks)
+        let bytes = writer.build()
+        let bundle = CatalogBundle("Extra", url: url, hash: ContentHash.compute(bytes[0...]), size: bytes.count, crc: Crc32.hash(bytes[0...]))
+        let catalog = try! ContentCatalog(target: "Test", entries: [CatalogEntry("extra", id, bundle: "Extra")], bundles: [bundle])
+        try! machine.files.createDirectory(root, recursive: true)
+        try! machine.files.writeBytes(root / LooseContent.catalogName, CatalogFormat.write(catalog))
+
+        let content = ContentMount.open(machine.files, OneFile(url, bytes))
+        let assets = content.assets!
+        // Known before anything is loaded, for who asks a player.
+        expect(assets.downloadSize(of: ["extra"]) == bytes.count)
+        expect(try! await assets.load(SceneAsset.self, "extra").value().name == "Extra")
+        expect(assets.downloadSize(of: ["extra"]) == 0 && content.cache!.totalLength() == bytes.count)
+        expect(content.cache!.directory == ContentMount.cachePlace)
+    }
+}
+
+// A server with one file.
+@immutable
+final class OneFile: ContentTransport {
+    let url: String
+    let bytes: U8[]
+
+    init(_ url: String, _ bytes: U8[]) {
+        self.url = url
+        self.bytes = bytes
+    }
+
+    fn get(_ asked: String, from offset: Int) async throws(ContentTransportError) -> ContentDownload {
+        if asked != url {
+            throw ContentTransportError(url: asked, reason: "not here")
+        }
+
+        return ContentDownload(BytesOfFile(bytes[offset...].toArray()), offset: offset, totalLength: bytes.count)
+    }
+}
+
+final class BytesOfFile: AsyncReader {
+    var left: U8[]
+
+    init(_ bytes: U8[]) {
+        left = bytes
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let taken = left[0..<count.min(other: left.count)].toArray()
+        left = left[taken.count...].toArray()
+        return taken
+    }
+}

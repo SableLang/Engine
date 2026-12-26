@@ -1,0 +1,247 @@
+module AppGraphicsTests
+
+import App
+import AppRendering
+import Assets
+import Content
+import Engine
+import Platform
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math.Geometry
+import Sable.Serialize.Cbor
+import Sable.Testing
+import Shaders
+import TestDrawnGame
+import WorldRendering
+
+@suite
+struct AppGraphicsTests {
+    let game: TestDrawnGame = TestDrawnGame()
+
+    @test
+    fn drawsSoManyFramesAndStops() {
+        let app = game.build(["--engine-frames", "5"])
+        expect(app.graphics!.frameCount == 0)
+        expect(try! app.run() == 0)
+        expect(app.graphics!.frameCount == 5 && game.device.frameCount == 5)
+        expect(game.device.liveResourceCount == 0)
+    }
+
+    // The world's own systems are in the loop before the game starts.
+    @test
+    fn theGameHasTheRendererFromItsStart() {
+        var seen = false
+        game.onStart = { app in seen = app.graphics!.renderer.compositor != none && app.graphics!.device.features.maxTextureSize > 0 }
+        _ = game.started()
+        expect(seen)
+    }
+
+    @test
+    fn drawsAsLargeAsTheWindow() {
+        let app = game.started()
+        try! app.frame()
+        expect(app.graphics!.renderer.frameSize == Int2(80, 40))
+        game.window.size = Int2(100, 60)
+        try! app.frame()
+        expect(app.graphics!.renderer.frameSize == game.window.pixelSize)
+    }
+
+    @test
+    fn drawsNothingInAWindowOfNoSize() {
+        let app = game.started()
+        game.window.size = Int2(0, 0)
+        game.window.minimize()
+        if game.window.pixelSize.x == 0 {
+            try! app.frame()
+            expect(app.graphics!.frameCount == 0)
+        }
+    }
+
+    @test
+    fn theGameAddsItsOwnCommands() {
+        var had = 0
+        game.onDraw = { app in had += app.graphics!.commands != none ? 1 : 0 }
+        let app = game.started()
+        try! app.frame()
+        expect(had == 1 && app.graphics!.commands == none)
+    }
+
+    @test
+    fn withoutAWindowItHasASizeOfItsOwn() {
+        game.onConfigure = { $0.window = none }
+        let app = game.started()
+        try! app.frame()
+        expect(app.graphics!.renderer.frameSize == Int2(64, 32) && app.graphics!.frameCount == 1)
+        expect(game.surface == .nothing)
+    }
+
+    @test(arguments: [SwapchainStatus.OutOfDate, .Suboptimal])
+    fn aChainThatDoesNotFitIsMadeAgain(status: SwapchainStatus) {
+        let app = game.started()
+        game.device.nextSwapchainStatus = status
+        try! app.frame()
+        game.device.nextPresentStatus = status
+        try! app.frame()
+        game.device.nextPresentStatus = .Ready
+        try! app.frame()
+        expect(app.graphics!.frameCount == 3 && !app.graphics!.isLost)
+    }
+
+    @test
+    fn aLostDeviceEndsTheDrawingButNotTheGame() {
+        let app = game.started()
+        try! app.frame()
+        game.device.loseDevice("unplugged")
+        try! app.frame()
+        try! app.frame()
+        expect(app.graphics!.isLost && app.graphics!.frameCount == 1)
+        expect(game.log.records.count { $0.message.contains("unplugged") } == 1)
+        app.shutdown()
+    }
+
+    @test
+    fn aDeviceLostWithinAFrameIsFoundAsItIsShown() {
+        let app = game.started()
+        let device = game.device
+        game.onDraw = { _ in device.loseDevice() }
+        try! app.frame()
+        expect(app.graphics!.isLost && !device.isFrameOpen)
+        app.shutdown()
+    }
+
+    @test
+    fn aClosedWindowIsDrawnToNoMore() {
+        game.onConfigure = { $0.endsWithLastWindow = false }
+        let app = game.started()
+        try! app.frame()
+        game.window.requestClose()
+        try! app.frame()
+        expect(app.window!.isClosed && app.graphics!.frameCount == 1)
+    }
+
+    @test
+    fn nothingIsDrawnWhileTheSystemHasIt() {
+        let app = game.started()
+        try! app.frame()
+        game.platform.simulation.suspend()
+        try! app.frame()
+        let away = app.graphics!.frameCount
+        game.platform.simulation.resume()
+        try! app.frame()
+        expect(away == 1 && app.graphics!.frameCount == 2)
+    }
+
+    // What it holds is given back however the game ends.
+    @test
+    fn aFrameThatThrowsIsClosed() {
+        game.onDraw = { _ in
+            throw DrawingFailure()
+        }
+
+        let app = game.build()
+        expectThrows(DrawingFailure.self) { _ = try app.run() }
+        expect(!game.device.isFrameOpen && game.device.liveResourceCount == 0)
+    }
+
+    @test
+    fn aDeviceThatDoesNotOpenEndsTheStart() {
+        game.options.device = { _, _, _ in
+            throw GraphicsError.Refused("no card")
+        }
+
+        let app = game.build()
+        expectThrows(GraphicsError.self) { _ = try app.run() }
+        expect(app.graphics!.frameCount == 0)
+    }
+
+    @test
+    fn aFrameThatDoesNotBuildLetsGoOfTheDevice() {
+        game.options.packages = [Broken()]
+        let app = game.build()
+        expectThrows(FrameError.self) { _ = try app.run() }
+        expect(game.device.liveResourceCount == 0)
+    }
+
+    // Pictures of it.
+    @test
+    fn aPictureThatCannotBeTakenIsWarnedOf() {
+        game.onConfigure = { $0.window = none }
+        let app = game.started()
+        app.graphics!.capture("now")
+        try! app.frame()
+        try! app.frame()
+        // The null device has none to copy: https://github.com/SableLang/Platform/issues/1116.
+        expect(game.log.records.count { $0.message.contains("There is no picture 'now'") } == 1)
+        expect(app.graphics!.lastCapture == none && app.graphics!.frameCount == 2)
+    }
+
+    // What it is made of.
+    @test
+    fn shadersOfTheContentGoFirst() {
+        let bundle = EffectBundle(effects: [EffectData(shaderName: "Copy", target: "null")])
+        let root = MountPoints.app / ContentMount.folderName
+        try! game.files.createDirectory(root, recursive: true)
+        try! game.files.writeBytes(root / AppGraphics.shadersName, try! Cbor.encode(bundle))
+        _ = game.started()
+        expect(game.hasLogged("1 shaders at"))
+    }
+
+    @test
+    fn shadersThatCannotBeReadAreWarnedOf() {
+        let root = MountPoints.app / ContentMount.folderName
+        try! game.files.createDirectory(root, recursive: true)
+        try! game.files.writeBytes(root / AppGraphics.shadersName, [1, 2, 3])
+        let app = game.started()
+        try! app.frame()
+        expect(game.hasLogged("shaders.effects cannot be read", at: .Warning) && app.graphics!.frameCount == 1)
+    }
+
+    @test
+    fn aFrameThatIsNotThereIsTheStandardOne() {
+        game.options.compositor = "frames/night"
+        let app = game.started()
+        try! app.frame()
+        expect(game.hasLogged("The frame frames/night is not loaded", at: .Warning) && app.graphics!.frameCount == 1)
+    }
+
+    @test
+    fn timesPassesWhereTheDeviceCan() {
+        let app = game.started(["--engine-measure-passes"])
+        for _ in 0..<4 {
+            try! app.frame()
+        }
+
+        expect(app.graphics!.renderer.profiler != none)
+        app.shutdown()
+        expect(game.device.liveResourceCount == 0)
+    }
+
+    @test
+    fn saysWhereTheDeviceCannot() {
+        var features = NullDevice.everything
+        features.hasTimestampQueries = false
+        let plain = TestDrawnGame(features)
+        let app = plain.started(["--engine-measure-passes"])
+        expect(app.graphics!.renderer.profiler == none && plain.hasLogged("does not tell how long", at: .Warning))
+    }
+
+    @test
+    fn hasOverlaysOfTheDevice() {
+        let app = game.started(["--engine-overlays", "--engine-overlay", "gpu"])
+        try! app.frame()
+        let names = app.overlays!.registered.map { $0.name }
+        expect(names.contains("gpu") && names.contains("streaming"))
+        expect(app.overlays!.registered.first(where: { $0.name == "gpu" })!.isEnabled)
+    }
+}
+
+// A package that has nothing to give.
+struct Broken: RenderPackage {
+    var name: String => "broken"
+
+    fn register(in _setup: RenderSetup) throws(FrameError) {
+        throw .Failed(package: name, reason: "nothing to give")
+    }
+}
