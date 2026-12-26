@@ -6,14 +6,18 @@ import Sable.Time
 /// Where coroutines wait, and what lets them go on, at known points of a
 /// frame, in the order they began to wait.
 ///
-/// A coroutine is a function that gives `some Sequence<Wait>` and says with
-/// `yield` what it waits for. It is run by whoever drains the point, on that
-/// thread alone, so the same frames give the same turns. One waits for another
-/// with `for wait in other() { yield wait }`, or starts it and waits with
-/// `.finished`. Where it is canceled it ends at the `yield` it waits at, and
-/// its `defer`s run.
+/// A coroutine is an `async` function that says with `wait` what it waits for.
+/// It is run by whoever drains the point, on that thread alone, so the same
+/// frames give the same turns, and it may use what is not Sendable. One calls
+/// another as any `async` function, and has its value, or starts it and waits
+/// with `.finished`. Where it is canceled its wait throws a CancellationError,
+/// which ends it, and its `defer`s run.
 ///
-/// Going on allocates nothing; starting one does.
+/// It may wait for anything else too, as a file or a task on a worker: it goes
+/// on at the point it waited at, in the first turn there that finds it done.
+///
+/// Going on allocates nothing; starting one does. A coroutine that waits holds
+/// the scheduler, so whoever makes one ends its coroutines with `cancelAll`.
 ///
 /// ```sable
 /// import Ecs
@@ -22,9 +26,9 @@ import Sable.Time
 /// final class Counter {
 ///     var value: Int = 0
 ///
-///     fn count() -> some Sequence<Wait> {
+///     async fn count(on coroutines: CoroutineScheduler) throws {
 ///         while true {
-///             yield .nextFrame
+///             try await coroutines.wait(.nextFrame)
 ///             value += 1
 ///         }
 ///     }
@@ -32,7 +36,7 @@ import Sable.Time
 ///
 /// let counter = Counter()
 /// let coroutines = CoroutineScheduler()
-/// coroutines.run(counter.count())
+/// coroutines.run { try await counter.count(on: coroutines) }
 /// var time = GameTime.zero
 /// for _ in 0..<3 {
 ///     time = time.advanced(by: .milliseconds(16))
@@ -42,6 +46,7 @@ import Sable.Time
 ///
 /// assert(counter.value == 3 && coroutines.runningCount == 1)
 /// coroutines.cancelAll()
+/// assert(coroutines.runningCount == 0)
 /// ```
 public final class CoroutineScheduler {
     // By the point they wait for.
@@ -56,6 +61,12 @@ public final class CoroutineScheduler {
     var time: GameTime = .zero
     var unscaledTotal: Duration = .zero
     var isDraining: Bool = false
+
+    // Executors of coroutines that are over, for the next.
+    var spare: LocalExecutor[] = []
+
+    // The one that is running just now, if any.
+    var current: RunningCoroutine? = none
 
     // The first error no one took, until the drain is over.
     var failure: String? = none
@@ -89,17 +100,57 @@ public final class CoroutineScheduler {
     /// Starts a coroutine, which runs to its first wait at once. One given a
     /// behavior goes with it.
     @discardable
-    public fn run<S: Sequence>(_ coroutine: S, for owner: Behavior? = none) -> CoroutineHandle where S.Element == Wait {
-        var steps = coroutine.makeIterator()
-        let running = RunningCoroutine({ try steps.next() }, owner)
+    public fn run(_ coroutine: @escaping async () throws -> Void, for owner: Behavior? = none) -> CoroutineHandle {
+        let running = RunningCoroutine(spare.popLast() ?? LocalExecutor(), owner)
         runningCount += 1
-        resume(running)
+        step(running) {
+            running.task = running.executor!.start {
+                do {
+                    try await coroutine()
+                } catch {
+                    running.error = error
+                }
+
+                running.hasReturned = true
+            }
+        }
+
         // In a drain, once that is over: the others are to have their turn.
         if !isDraining {
             stopForFailure()
         }
 
         return CoroutineHandle(coroutine: running)
+    }
+
+    /// Waits, in a coroutine of this scheduler's: it goes on in the drain that
+    /// finds there what it waits for. Throws once the coroutine is canceled, or
+    /// the behavior it goes with is no more.
+    public async fn wait(_ wait: Wait) throws(CancellationError) {
+        guard let coroutine = current else {
+            fatalError("only a coroutine that this scheduler runs can wait on it")
+        }
+
+        if coroutine.isCanceled || coroutine.isOrphan {
+            throw CancellationError()
+        }
+
+        let point = wait.point ?? currentPoint
+        coroutine.kind = wait.kind
+        coroutine.point = point
+        coroutine.turn = turn(point) + 1
+        match wait.kind {
+            case .Time(let length)         => coroutine.due = time.total + length
+            case .UnscaledTime(let length) => coroutine.due = unscaledTotal + length
+            default                        => { }
+        }
+
+        // It can go on at once, and does when its own executor is next run.
+        await Task.yield()
+        coroutine.kind = .Elsewhere
+        if coroutine.isCanceled || coroutine.isOrphan {
+            throw CancellationError()
+        }
     }
 
     /// Lets those go on that wait for the point and have what they wait for.
@@ -155,6 +206,7 @@ public final class CoroutineScheduler {
         for place in 0..<waiting[index].count {
             let coroutine = waiting[index][place]
             if isTaken(coroutine) {
+                coroutine.isReady = true
                 ready.append(coroutine)
             } else {
                 waiting[index][kept] = coroutine
@@ -171,14 +223,9 @@ public final class CoroutineScheduler {
         while index < ready.count {
             let coroutine = ready[index]
             index += 1
+            coroutine.isReady = false
             // One before it may have ended it.
-            if coroutine.isDone {
-                continue
-            }
-
-            if coroutine.isOrphan {
-                finish(coroutine)
-            } else {
+            if !coroutine.isDone {
                 resume(coroutine)
             }
         }
@@ -189,6 +236,10 @@ public final class CoroutineScheduler {
     fn turn(_ point: ResumePoint) -> Int => point == .FixedStep ? fixedStep : frame
 
     fn isReady(_ coroutine: RunningCoroutine) -> Bool {
+        if coroutine.isCanceled {
+            return coroutine.hasReady
+        }
+
         // Whatever it waits for: its 'defer's are not to wait ten seconds.
         if coroutine.isOrphan {
             return true
@@ -204,6 +255,7 @@ public final class CoroutineScheduler {
             case .UnscaledTime(_)          => unscaledTotal >= coroutine.due
             case .Until(let condition)     => condition()
             case .Finished(let coroutines) => coroutines.allSatisfy { !$0.isRunning }
+            case .Elsewhere                => coroutine.hasReady
         }
     }
 
@@ -217,37 +269,35 @@ public final class CoroutineScheduler {
 
     // ---- Running ----------------------------------------------------------
 
+    // Lets it go on, or end where what it goes with is no more.
     fn resume(_ coroutine: RunningCoroutine) {
-        guard let step = coroutine.step else {
-            return
+        if coroutine.isOrphan {
+            tellToEnd(coroutine)
         }
 
-        coroutine.isStepping = true
-        var next: Wait? = none
-        do {
-            next = try step()
-        } catch {
-            fail(error)
-        }
+        step(coroutine) { coroutine.executor?.runReady() }
+    }
 
-        coroutine.isStepping = false
-        // One that ended what it goes with goes no further.
-        guard let wait = next, !coroutine.isOrphan else {
+    // Its task is told as well, for what it waits for elsewhere.
+    fn tellToEnd(_ coroutine: RunningCoroutine) {
+        coroutine.isCanceled = true
+        coroutine.task?.cancel()
+    }
+
+    // Runs it to its next wait, and has it wait. One may start or end another,
+    // so it can be in the middle of one.
+    fn step(_ coroutine: RunningCoroutine, _ run: () -> Void) {
+        let outer = current
+        current = coroutine
+        // If it is not at a wait of this scheduler's after.
+        coroutine.point = currentPoint
+        run()
+        current = outer
+        if coroutine.hasReturned && coroutine.task!.isFinished {
             finish(coroutine)
-            return
+        } else if !coroutine.isReady {
+            waiting[coroutine.point as Int].append(coroutine)
         }
-
-        let point = wait.point ?? currentPoint
-        coroutine.kind = wait.kind
-        coroutine.point = point
-        coroutine.turn = turn(point) + 1
-        match wait.kind {
-            case .Time(let length)         => coroutine.due = time.total + length
-            case .UnscaledTime(let length) => coroutine.due = unscaledTotal + length
-            default                        => { }
-        }
-
-        waiting[point as Int].append(coroutine)
     }
 
     fn fail(_ error: any Error) {
@@ -264,13 +314,22 @@ public final class CoroutineScheduler {
         }
     }
 
-    // Out of the lists already, as its 'defer's may do anything.
+    // Out of the lists already.
     fn finish(_ coroutine: RunningCoroutine) {
         coroutine.isDone = true
         runningCount -= 1
-        coroutine.kind = .Turn
-        coroutine.step = none
+        coroutine.kind = .Elsewhere
+        if let executor = coroutine.executor {
+            spare.append(executor)
+        }
+
+        coroutine.executor = none
         coroutine.owner = none
+        if let error = coroutine.error, !(error is CancellationError) {
+            fail(error)
+        }
+
+        coroutine.error = none
     }
 
     @discardable
@@ -278,23 +337,31 @@ public final class CoroutineScheduler {
         var ended: RunningCoroutine[] = []
         for index in 0..<waiting.count {
             for coroutine in waiting[index] {
-                if isEnded(coroutine) {
+                if !coroutine.isCanceled && isEnded(coroutine) {
                     ended.append(coroutine)
                 }
             }
 
-            waiting[index].removeAll(where: isEnded)
+            waiting[index].removeAll { !$0.isCanceled && isEnded($0) }
         }
 
         // And those that were to go on in this drain. They stay in its list.
         for coroutine in ready {
-            if !coroutine.isDone && !coroutine.isStepping && isEnded(coroutine) && !ended.contains(where: { $0 === coroutine }) {
+            if coroutine.isReady && !coroutine.isDone && !coroutine.isCanceled && isEnded(coroutine) {
                 ended.append(coroutine)
             }
         }
 
         for coroutine in ended {
-            finish(coroutine)
+            tellToEnd(coroutine)
+        }
+
+        for coroutine in ended {
+            step(coroutine) { coroutine.executor?.runReady() }
+        }
+
+        if !isDraining {
+            stopForFailure()
         }
 
         return ended.count
