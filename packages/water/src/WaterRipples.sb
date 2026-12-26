@@ -10,6 +10,11 @@ import Sable.Math.Geometry
 /// the longer the faster it goes. All of them are taken apart by how long they are,
 /// by a Fourier transform, and each goes on as such a wave does.
 ///
+/// On the water of a zone they go with its current, so that a boat that is moored in a
+/// river has a wake as well, and where it gets shallow they die. Behind land 4 m wide some
+/// 3 % of their height come out, and a tenth behind a wall of 2 m: a step is worked out for
+/// the whole square at once, as if all of it were water, and long waves reach over what is thin.
+///
 /// What lies on the water (`WaterLoad`) holds it down. That is left out: the surface
 /// is as it would be without it, so that it doesn't sink into its own hollow.
 ///
@@ -41,6 +46,11 @@ public final class WaterRipples {
     // Another after each time they changed.
     package private(set) var revision: Int = 0
 
+    // How water goes here, and how fast ripples die, each second, as it is too shallow.
+    // None on water that is known to be nothing but deep and still.
+    var currents: WaterCurrents? = none
+    var shallows: F32[] = []
+
     // Whether there are any.
     package var isStill: Bool = true
 
@@ -56,6 +66,10 @@ public final class WaterRipples {
     let transform: WaveTransform
     var pulls: (seconds: F32, all: SIMD<F32, 8>[])[] = []
     var room: SIMD<F32, 8>[][]
+
+    // In water less deep than this in metres they die, on land as fast as this each second.
+    static const shallow: F32 = 0.3
+    static const dying: F32 = 14
 
     // How fast the longest go that the edge has to stop, in m/s.
     static const fastest: F32 = 5
@@ -206,12 +220,19 @@ public final class WaterRipples {
     }
 
     /// Goes on by so many seconds. A long step is as right as some short ones, but the
-    /// first of a length takes longer.
-    public fn advance(by seconds: F32) {
+    /// first of a length takes longer. On the water of a zone they go with that.
+    public fn advance(by seconds: F32, on state: WaterZoneState? = none) {
         precondition(seconds > 0 && seconds.isFinite, "ripples can't go on by \(seconds) s")
         (disturbanceCount, refusedCount) = (0, 0)
         if isStill {
             return
+        }
+
+        if let state {
+            learn(state)
+            carry(seconds)
+        } else {
+            currents = none
         }
 
         if pulls.allSatisfy({ $0.seconds != seconds }) {
@@ -242,6 +263,81 @@ public final class WaterRipples {
             clear()
             loads = still
         }
+    }
+
+    fn learn(_ state: WaterZoneState) {
+        if currents == none {
+            currents = WaterCurrents(step: settings.step, samples: settings.samples)
+            shallows = F32[](repeating: 0, count: heights.count)
+        }
+
+        let samples = settings.samples
+        for z in currents!.update(state, from: origin) {
+            for at in z * samples..<(z + 1) * samples {
+                shallows[at] = WaterRipples.dying * (1 - WaterMath.smooth(0, WaterRipples.shallow, currents!.depths[at] * currents!.coverage[at]))
+            }
+        }
+    }
+
+    // Takes them along with the water, and lets them die where there is little. What holds
+    // the water down stays where it is.
+    fn carry(_ seconds: F32) {
+        for load in loads {
+            press(load, -load.head)
+        }
+
+        let (samples, scale) = (settings.samples, SIMD<F32, 8>(repeating: seconds / settings.step))
+        if !currents!.isStill {
+            for (flows, along) in [(currents!.flowX, 1), (currents!.flowZ, samples)] as (F32[], Int)[] {
+                heights = carried(heights, flows, along, scale)
+                speeds = carried(speeds, flows, along, scale)
+            }
+        }
+
+        let (one, all) = (SIMD<F32, 8>(repeating: 1), SIMD<F32, 8>(repeating: seconds))
+        var at = 0
+        while at < heights.count {
+            let dying = SIMD<F32, 8>.load(from: shallows, at: at)
+            if dying.reduceMax() > 0 {
+                let left = one / (one + dying * all)
+                heights.store(.load(from: heights, at: at) * left, at: at)
+                speeds.store(.load(from: speeds, at: at) * left, at: at)
+            }
+
+            at += 8
+        }
+
+        for load in loads {
+            press(load, load.head)
+        }
+    }
+
+    // What was where the water comes from, along one axis. By a cubic through four samples:
+    // what lies between two of them would be flat after some steps.
+    fn carried(_ values: F32[], _ flows: F32[], _ along: Int, _ scale: SIMD<F32, 8>) -> F32[] {
+        let samples = settings.samples
+        let (zero, one, two) = (SIMD<F32, 8>.zero, SIMD<F32, 8>(repeating: 1), SIMD<F32, 8>(repeating: 2))
+        let (half, sixth) = (SIMD<F32, 8>(repeating: 0.5), SIMD<F32, 8>(repeating: 1.0 / 6))
+        var result = values
+        var at = samples * 2
+        while at < samples * (samples - 2) {
+            let by = (SIMD<F32, 8>.load(from: flows, at: at) * scale).maximum(zero - one).minimum(one)
+            let far = by.abs()
+            if far.reduceMax() > 0 {
+                let isAhead = by.lanesGreater(than: zero)
+                let (before, after) = (SIMD<F32, 8>.load(from: values, at: at - along), SIMD<F32, 8>.load(from: values, at: at + along))
+                let farthest = SIMD.select(isAhead, SIMD<F32, 8>.load(from: values, at: at - along * 2), SIMD<F32, 8>.load(from: values, at: at + along * 2))
+                let (more, less, lesser) = (far + one, far - one, far - two)
+                let own = SIMD<F32, 8>.load(from: values, at: at) * more * less * lesser * half
+                let nearest = SIMD.select(isAhead, before, after) * more * far * lesser * half
+                let behind = SIMD.select(isAhead, after, before) * far * less * lesser * sixth
+                result.store(own - nearest - behind + farthest * more * far * less * sixth, at: at)
+            }
+
+            at += 8
+        }
+
+        return result
     }
 
     // How much the waves of a step pull themselves back. There and back is the same

@@ -34,10 +34,12 @@ public final class WaterFoam {
     // Whether there is any.
     var isAny: Bool = false
 
-    // By sample how many samples a second water goes, and how much foam there always
-    // is, as it is rough there. None where no water flows.
-    var currents: SIMD<F32, 4>[] = []
-    var known: (field: WaterField, revision: Int, origin: Vector2)? = none
+    // How water goes here, and how much foam there always is by sample, as it is rough there.
+    var currents: WaterCurrents
+    var rough: F32[]
+
+    // Where water falls in.
+    var falls: WaterFalls = WaterFalls()
 
     // Water breaks where it goes nearly as fast as waves do in water so deep, and faster:
     // from which part of that on, and where there is nothing but foam.
@@ -67,6 +69,8 @@ public final class WaterFoam {
         precondition(settings.problem == none, settings.problem ?? "")
         self.settings = settings
         amounts = F32[](repeating: 0, count: settings.samples * settings.samples)
+        rough = amounts
+        currents = WaterCurrents(step: settings.step, samples: settings.samples)
         origin = WaterFoam.corner(settings, centre)
     }
 
@@ -199,11 +203,11 @@ public final class WaterFoam {
     /// Goes on by so many seconds, on the water of a zone if there is one.
     public fn advance(by seconds: F32, on state: WaterZoneState? = none) {
         if let state {
-            learn(state.field, state.revision)
+            learn(state)
         }
 
         let kept = WaterMath.exp((-seconds / settings.life) as F64) as F32
-        if !currents.isEmpty {
+        if !currents.isStill || !falls.isEmpty {
             flow(seconds, kept)
         } else if isAny {
             var most = SIMD<F32, 8>.zero
@@ -240,11 +244,13 @@ public final class WaterFoam {
         let last = (samples - 1) as F32
         var next = F32[](repeating: 0, count: amounts.count)
         var most: F32 = 0
+        // In samples.
+        let by = seconds / settings.step
+        let (flowX, flowZ) = (currents.flowX, currents.flowZ)
         for z in 0..<samples {
             for x in 0..<samples {
                 let at = z * samples + x
-                let current = currents[at]
-                let (fromX, fromZ) = (x as F32 - current[0] * seconds, z as F32 - current[1] * seconds)
+                let (fromX, fromZ) = (x as F32 - flowX[at] * by, z as F32 - flowZ[at] * by)
                 var amount: F32 = 0
                 if fromX >= 0 && fromZ >= 0 && fromX <= last && fromZ <= last {
                     let (column, row) = ((fromX as Int).min(other: samples - 2), (fromZ as Int).min(other: samples - 2))
@@ -255,10 +261,14 @@ public final class WaterFoam {
                     amount = (near + (far - near) * alongZ) * kept
                 }
 
-                amount = amount.maximum(current[2])
+                amount = amount.maximum(rough[at])
                 most = most.maximum(amount)
                 next[at] = amount
             }
+        }
+
+        for strand in falls.strands where strand.hasLanded {
+            most = most.maximum(plunge(strand, &next))
         }
 
         if isAny || most > 0 {
@@ -269,74 +279,81 @@ public final class WaterFoam {
         }
     }
 
-    // How water flows here, if it isn't known.
-    fn learn(_ field: WaterField, _ revision: Int) {
-        if let known, known.field === field && known.revision == revision && known.origin == origin {
+    // How water flows here, where it isn't known.
+    fn learn(_ state: WaterZoneState) {
+        falls = state.field.layer?.falls ?? WaterFalls()
+        let samples = settings.samples
+        let changed = currents.update(state, from: origin)
+        if currents.isStill {
+            if !changed.isEmpty {
+                rough.fill(0)
+            }
+
             return
         }
 
-        known = (field, revision, origin)
-        currents.removeAll(keepingCapacity: true)
-        let falls = field.layer?.falls ?? WaterFalls()
-        if falls.isEmpty && field.texels.allSatisfy({ $0.z == 0 && $0.w == 0 }) {
-            return
-        }
-
-        let (samples, step) = (settings.samples, settings.step)
-        currents.reserveCapacity(samples * samples)
-        for z in 0..<samples {
+        // What it is like goes by what is beside it.
+        let (flowX, flowZ, depths, surfaces, coverage) = (currents.flowX, currents.flowZ, currents.depths, currents.surfaces, currents.coverage)
+        for z in changed {
             for x in 0..<samples {
-                let place = origin + Vector2(x as F32, z as F32) * step
-                if !field.window.contains(place) {
-                    currents.append(.zero)
+                let at = z * samples + x
+                let speed = (flowX[at] * flowX[at] + flowZ[at] * flowZ[at]).squareRoot()
+                if !(coverage[at] > 0) || speed == 0 {
+                    rough[at] = 0
                     continue
                 }
 
-                let there = field.sample(at: place)
-                if !(there.coverage > 0) {
-                    currents.append(.zero)
-                    continue
-                }
+                let wave = (WaterSpectrum.gravity as F32 * depths[at]).squareRoot().maximum(0.1)
+                var much = WaterMath.smooth(WaterFoam.rapid.0, WaterFoam.rapid.1, speed / wave) * WaterFoam.streaks
+                // A sample on.
+                let (toX, toZ) = (x as F32 + flowX[at] / speed, z as F32 + flowZ[at] / speed)
+                if speed > WaterFoam.fast.0 && toX >= 0 && toZ >= 0 && toX < (samples - 1) as F32 && toZ < (samples - 1) as F32 {
+                    let (column, row) = (toX as Int, toZ as Int)
+                    let (alongX, alongZ) = (toX - column as F32, toZ - row as F32)
+                    let first = row * samples + column
+                    var (sum, slower, lower) = (0 as F32, 0 as F32, 0 as F32)
+                    for corner in 0..<4 {
+                        let beside = first + (corner & 1) + (corner >> 1) * samples
+                        // Only what is wet has a surface.
+                        let share = coverage[beside] > 0 ? ((corner & 1) == 1 ? alongX : 1 - alongX) * ((corner >> 1) == 1 ? alongZ : 1 - alongZ) : 0
+                        sum += share
+                        slower += share * (flowX[beside] * flowX[beside] + flowZ[beside] * flowZ[beside]).squareRoot()
+                        lower += share * surfaces[beside]
+                    }
 
-                let wave = (WaterSpectrum.gravity as F32 * there.depth).squareRoot().maximum(0.1)
-                let speed = there.flow.length
-                var rough = WaterMath.smooth(WaterFoam.rapid.0, WaterFoam.rapid.1, speed / wave) * WaterFoam.streaks
-                if speed > WaterFoam.fast.0 {
-                    let next = field.sample(at: place + there.flow * (step / speed))
-                    if next.coverage > 0 {
-                        let slower = WaterMath.smooth(WaterFoam.slowing.0, WaterFoam.slowing.1, (speed - next.flow.length) / step)
-                        let steep = WaterMath.smooth(WaterFoam.falling.0, WaterFoam.falling.1, (there.surface - next.surface) / step)
-                        rough = rough.maximum(slower.maximum(steep) * WaterMath.smooth(WaterFoam.fast.0, WaterFoam.fast.1, speed))
+                    if sum > 0.01 {
+                        let slows = WaterMath.smooth(WaterFoam.slowing.0, WaterFoam.slowing.1, (speed - slower / sum) / settings.step)
+                        let steep = WaterMath.smooth(WaterFoam.falling.0, WaterFoam.falling.1, (surfaces[at] - lower / sum) / settings.step)
+                        much = much.maximum(slows.maximum(steep) * WaterMath.smooth(WaterFoam.fast.0, WaterFoam.fast.1, speed))
                     }
                 }
 
-                currents.append(Vector4(there.flow.x / step, there.flow.y / step, rough, 0).simd)
+                rough[at] = much
             }
-        }
-
-        for strand in falls.strands where strand.hasLanded {
-            plunge(strand)
         }
     }
 
     // What falls in is white where it does, and about that the more, the more of it there is.
-    fn plunge(_ strand: WaterStrand) {
+    // Says how white.
+    fn plunge(_ strand: WaterStrand, _ amounts: inout F32[]) -> F32 {
         let (samples, step) = (settings.samples, settings.step)
         let much = WaterMath.smooth(0, WaterFoam.plunging, strand.rate * strand.impact)
         let reach = (0.6 + 1.2 * much) / step
         let foot = (Vector2(strand.foot.x, strand.foot.z) - origin) / step
         let last = (samples - 1) as F32
         if !(foot.x + reach >= 0) || !(foot.y + reach >= 0) || !(foot.x - reach <= last) || !(foot.y - reach <= last) {
-            return
+            return 0
         }
 
         for z in ((foot.y - reach).ceiling().maximum(0) as Int)..<((foot.y + reach).minimum(last) as Int) + 1 {
             for x in ((foot.x - reach).ceiling().maximum(0) as Int)..<((foot.x + reach).minimum(last) as Int) + 1 {
                 let away = (Vector2(x as F32, z as F32) - foot).length / reach
                 let at = z * samples + x
-                currents[at][2] = currents[at][2].maximum((0.5 + 0.5 * much) * (1 - WaterMath.smooth(0.4, 1, away)))
+                amounts[at] = amounts[at].maximum((0.5 + 0.5 * much) * (1 - WaterMath.smooth(0.4, 1, away)))
             }
         }
+
+        return 0.5 + 0.5 * much
     }
 
     /// How much there is at a place, from 0 to 1; 0 where it doesn't reach.

@@ -1,0 +1,158 @@
+module Water
+
+import Sable.Math
+import Sable.Math.Geometry
+
+// How the water of a zone goes in a square, sample by sample, for what goes with it: foam and
+// ripples. What a layer changes in each step is asked for a part at a time.
+struct WaterCurrents {
+    let step: F32
+    let samples: Int
+
+    // The corner of the least X and Z.
+    private(set) var origin: Vector2 = .zero
+
+    // How fast it goes along X and Z, how deep and how high it is, and how much of a place is
+    // water: 0 also where the zone doesn't reach.
+    private(set) var flowX: F32[]
+    private(set) var flowZ: F32[]
+    private(set) var depths: F32[]
+    private(set) var surfaces: F32[]
+    private(set) var coverage: F32[]
+
+    // Whether it goes anywhere, by the parts that are asked for one by one.
+    var going: Bool[] = Bool[](repeating: false, count: 4)
+    var known: (field: WaterField, changes: Int, revision: Int)? = none
+
+    // How many parts are older than the field, and which is next.
+    var owed: Int = 0
+    var next: Int = 0
+
+    static const parts: Int = 4
+
+    init(step: F32, samples: Int) {
+        (self.step, self.samples) = (step, samples)
+        let empty = F32[](repeating: 0, count: samples * samples)
+        (flowX, flowZ, depths, surfaces, coverage) = (empty, empty, empty, empty, empty)
+    }
+
+    var isStill: Bool => !going.contains(true)
+
+    // Has it be that of a zone about a corner. Says which rows are others than before.
+    mutating fn update(_ state: WaterZoneState, from corner: Vector2) -> Range<Int> {
+        let by = (corner - origin) / step
+        origin = corner
+        let isNew = known == none || known!.field !== state.field || known!.changes != state.changes
+        if isNew || !(by.x.abs() < samples as F32) || !(by.y.abs() < samples as F32) {
+            known = (state.field, state.changes, state.revision)
+            (owed, next) = (0, 0)
+            for part in 0..<WaterCurrents.parts {
+                going[part] = read(state.field, 0..<samples, rows(part))
+            }
+
+            return 0..<samples
+        }
+
+        if known!.revision != state.revision {
+            known!.revision = state.revision
+            owed = WaterCurrents.parts
+        }
+
+        let (x, z) = (by.x.rounded() as Int, by.y.rounded() as Int)
+        if x != 0 || z != 0 {
+            move(x, z)
+            // Only what is new. It counts as going until its part is read again.
+            let before = z > 0 ? 0..<samples - z : -z..<samples
+            let isGoing = read(state.field, 0..<samples, z > 0 ? samples - z..<samples : 0..<-z)
+            let isGoingBeside = read(state.field, x > 0 ? samples - x..<samples : 0..<-x, before)
+            if isGoing || isGoingBeside {
+                going.fill(true)
+                owed = WaterCurrents.parts
+            }
+        }
+
+        var changed = 0..<0
+        if owed > 0 {
+            changed = rows(next)
+            going[next] = read(state.field, 0..<samples, changed)
+            next = (next + 1) % WaterCurrents.parts
+            owed -= 1
+        }
+
+        return x != 0 || z != 0 ? 0..<samples : changed
+    }
+
+    fn rows(_ part: Int) -> Range<Int> => part * samples / WaterCurrents.parts..<(part + 1) * samples / WaterCurrents.parts
+
+    mutating fn move(_ x: Int, _ z: Int) {
+        flowX = moved(flowX, x, z)
+        flowZ = moved(flowZ, x, z)
+        depths = moved(depths, x, z)
+        surfaces = moved(surfaces, x, z)
+        coverage = moved(coverage, x, z)
+    }
+
+    fn moved(_ values: F32[], _ x: Int, _ z: Int) -> F32[] {
+        var result = F32[](repeating: 0, count: values.count)
+        for to in (-z).max(other: 0)..<(samples - z).min(other: samples) {
+            for at in (-x).max(other: 0)..<(samples - x).min(other: samples) {
+                result[to * samples + at] = values[(to + z) * samples + at + x]
+            }
+        }
+
+        return result
+    }
+
+    // Asks a field, as `WaterField.sample(at:)` does, and says whether anything goes there.
+    mutating fn read(_ field: WaterField, _ columns: Range<Int>, _ rows: Range<Int>) -> Bool {
+        // Of the layer where that is all there is; and else of whatever the field says.
+        let layer = field.layer
+        let window = layer?.window ?? field.window
+        let (texels, wet) = (layer?.texels ?? field.texels, layer?.coverage ?? field.coverage)
+        let rim = layer == none ? 0 : field.window.step
+        let falls = layer?.falls ?? WaterFalls()
+        let last = window.samples - 2
+        let high = window.side - rim
+        var isGoing = false
+        for z in rows {
+            let placeZ = origin.y + z as F32 * step
+            let fromZ = placeZ - window.origin.y
+            let row = ((fromZ / window.step).maximum(0) as Int).min(other: last)
+            let alongZ = fromZ / window.step - row as F32
+            let isRowIn = fromZ >= rim && fromZ <= high && (layer == none || field.window.contains(Vector2(field.window.origin.x, placeZ)))
+            for x in columns {
+                let at = z * samples + x
+                let placeX = origin.x + x as F32 * step
+                let fromX = placeX - window.origin.x
+                let isIn = isRowIn && fromX >= rim && fromX <= high && (layer == none || (placeX >= field.window.origin.x && placeX <= field.window.origin.x + field.window.side))
+                let column = isIn ? ((fromX / window.step) as Int).min(other: last) : 0
+                let first = row * window.samples + column
+                if !isIn || falls.isCut(first) {
+                    let there = field.sample(at: Vector2(placeX, placeZ))
+                    (flowX[at], flowZ[at]) = (there.flow.x, there.flow.y)
+                    (depths[at], surfaces[at], coverage[at]) = (there.depth, there.surface, there.coverage)
+                    isGoing = isGoing || there.coverage > 0 && there.flow != .zero
+                    continue
+                }
+
+                let alongX = fromX / window.step - column as F32
+                let second = first + window.samples
+                let near = wet[first] + (wet[first + 1] - wet[first]) * alongX
+                let much = near + (wet[second] + (wet[second + 1] - wet[second]) * alongX - near) * alongZ
+                coverage[at] = much
+                if !(much > 0) {
+                    (flowX[at], flowZ[at], depths[at]) = (0, 0, 0)
+                    continue
+                }
+
+                let nearer = texels[first] + (texels[first + 1] - texels[first]) * alongX
+                let farther = texels[second] + (texels[second + 1] - texels[second]) * alongX
+                let there = nearer + (farther - nearer) * alongZ
+                (flowX[at], flowZ[at], depths[at], surfaces[at]) = (there.z, there.w, (there.x - there.y).maximum(0), there.x)
+                isGoing = isGoing || there.z != 0 || there.w != 0
+            }
+        }
+
+        return isGoing
+    }
+}

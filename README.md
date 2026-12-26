@@ -58,7 +58,7 @@ for the same seed on every system, and `foliage-renderer`, which draws both in t
 those that the GPU finds are seen, and as pictures where they are far;
 `water`, oceans, lakes and rivers with a sea by the wind, and one answer for how high
 they are, `water-physics`, which has bodies float on them, boats leave wakes and currents take swimmers along, `water-vfx`, the spray of what breaks,
-cuts and falls into them, `water-flow`, water that runs down slopes, over banks and into hollows and falls over cliffs by itself, fed by those bodies and held by walls, rocks and dams, or once and for all for a river that never changes (`FlowBake`), and `water-renderer`, which draws them from above and from below; and
+cuts and falls into them, `water-flow`, water that runs down slopes, over banks and into hollows and falls over cliffs by itself, fed by those bodies and held by walls, rocks and dams, once and for all for a river that never changes (`FlowBake`), or in a place of its own that is the same for every player, and `water-renderer`, which draws them from above and from below; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
 `package.sb`).
