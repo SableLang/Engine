@@ -22,6 +22,7 @@
 | `tools/check-alone.py` | builds and tests the core without any feature, a server without a GPU type, and each optional package with only what it declares |
 | `tools/members.py` | the packages a change reaches, as options for `sable test` |
 | `tools/check-type-files.py` | fails on a type used outside the file of another type it is declared in |
+| `tools/check-spelling.py` | fails on a spelling that is not the US one, in names, comments and text; `--fix` writes it. Its words are in `tools/spelling.txt`, what is left alone in `tools/spelling-exceptions.txt` |
 | `tools/check-coverage.py` | fails when a package's tests cover too little of it |
 
 **One public type per file, named after it** — see [AGENTS.md](AGENTS.md).
@@ -38,6 +39,10 @@ python3 -I tools/check.py
 
 ```bash
 python3 -I tools/check-layout.py
+```
+
+```bash
+python3 -I tools/check-spelling.py
 ```
 
 ```bash
@@ -79,7 +84,7 @@ nothing to run.
   runs every package's.
 - **Every night** (`nightly.yml`): the tests tagged `nightly`, the property
   tests (tagged `property`) with ten times the cases, and the whole suite
-  optimised. A job of its own runs what needs a Vulkan device, on lavapipe
+  optimized. A job of its own runs what needs a Vulkan device, on lavapipe
   (Mesa's, on the CPU). Golden images and tests on a GPU will run there and
   nowhere else ([#45](https://github.com/SableLang/Engine/issues/45)).
 
@@ -138,7 +143,8 @@ ported, and put the license's text in the package, as
 
 ## Before opening a pull request
 
-- `sable fmt --check`, `python3 -I tools/check.py` and
-  `python3 -I tools/check-layout.py` pass, and so do the tests and doc
+- `sable fmt --check`, `python3 -I tools/check.py`,
+  `python3 -I tools/check-layout.py` and
+  `python3 -I tools/check-spelling.py` pass, and so do the tests and doc
   examples the change reaches.
 - Anything not run or not verified is said plainly in the description.

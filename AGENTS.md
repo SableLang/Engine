@@ -52,6 +52,10 @@ is what to hold to while changing things. The plan is
 - **One spelling for each thing.** Before adding API, look for what exists
   (here, in the four repositories, and in Sable's library); extend it rather
   than add a rival.
+- **US spelling, in code and in text:** names, messages, comments, shaders,
+  files. `python3 -I tools/check-spelling.py`, run by CI, fails on another,
+  and `--fix` writes it. What keeps its own, as vendored code does, is listed
+  in `tools/spelling-exceptions.txt`, and nowhere else.
 - **One public type per file, named after it.** A private type that exists
   only to serve the public one in the same file may stay with it; the moment
   it is used elsewhere it gets its own file.
@@ -71,6 +75,7 @@ is what to hold to while changing things. The plan is
 sable fmt --check
 python3 -I tools/check.py
 python3 -I tools/check-layout.py
+python3 -I tools/check-spelling.py
 sable test --affected origin/master
 sable test --doc --affected origin/master
 ```
@@ -115,7 +120,7 @@ sable test --doc --affected origin/master
 ## Porting from Vixen
 
 - Read the C# before writing the Sable, and its tests: they say what the
-  behaviour is meant to be. Issues count lines and tests at Vixen's 47a508b.
+  behavior is meant to be. Issues count lines and tests at Vixen's 47a508b.
 - Keep the names where they still fit, so a file can be read beside its
   original. Drop the `Vixen.` prefix: `Vixen.Ecs` is `Ecs`. An interface
   loses its `I`.

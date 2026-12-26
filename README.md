@@ -33,7 +33,7 @@ A package is what a game or a server can leave out. This is the whole list,
 as decided in [#2](https://github.com/SableLang/Engine/issues/2); a package is
 made when its issue starts. So far there are `ecs`; `content`; `assets`; `input`;
 `models`; `textures`; `shaders`; `renderer`, which has its core, the compositor, the standard frame,
-meshes and materials, and lights with their shadows; `engine`, which has the frame loop, behaviours and coroutines,
+meshes and materials, and lights with their shadows; `engine`, which has the frame loop, behaviors and coroutines,
 transforms, scenes, cameras with their blends and shakes, players and splines, debug drawing, overlays and a console; `world-renderer`, which draws a world: its components, its assets, the frame made of them, and what is drawn over it for whoever makes it;
 `gpu-culling`, which finds what is seen on the device and draws it with commands written there;
 `virtual-shadows`, which gives the sun a shadow map of pages, drawn where the camera sees them and kept until something in them changes;
@@ -92,7 +92,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `models` | the records of meshes, skeletons, clips and morph targets | `content` | [#9](https://github.com/SableLang/Engine/issues/9) |
 | `assets` | the catalog, bundles and handles | `content` | [#16](https://github.com/SableLang/Engine/issues/16) |
 | `input` | action maps, bindings and rebinding | Platform | [#14](https://github.com/SableLang/Engine/issues/14) |
-| `engine` | the frame loop, transforms, scenes, behaviours, cameras, diagnostics | `ecs`, `content`, `input` | [#11](https://github.com/SableLang/Engine/issues/11), [#12](https://github.com/SableLang/Engine/issues/12), [#13](https://github.com/SableLang/Engine/issues/13), [#15](https://github.com/SableLang/Engine/issues/15), [#17](https://github.com/SableLang/Engine/issues/17) |
+| `engine` | the frame loop, transforms, scenes, behaviors, cameras, diagnostics | `ecs`, `content`, `input` | [#11](https://github.com/SableLang/Engine/issues/11), [#12](https://github.com/SableLang/Engine/issues/12), [#13](https://github.com/SableLang/Engine/issues/13), [#15](https://github.com/SableLang/Engine/issues/15), [#17](https://github.com/SableLang/Engine/issues/17) |
 
 **Rendering core**
 
@@ -111,7 +111,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `physics` | rigid bodies and characters, on Jolt | `ecs`, `engine`, `content` | [#33](https://github.com/SableLang/Engine/issues/33) |
 | `audio` | the mixer, effects, spatial sound, music | `ecs`, `engine`, `content`; Platform | [#34](https://github.com/SableLang/Engine/issues/34) |
 | `navigation` | paths, crowds and tile caches | `ecs`, `engine`, `content`; Geometry | [#36](https://github.com/SableLang/Engine/issues/36) |
-| `ai` | behaviour trees, utility and GOAP | `ecs`, `engine`, `content` | [#43](https://github.com/SableLang/Engine/issues/43) |
+| `ai` | behavior trees, utility and GOAP | `ecs`, `engine`, `content` | [#43](https://github.com/SableLang/Engine/issues/43) |
 | `terrain` | heights and layers | `ecs`, `engine`, `content` | [#37](https://github.com/SableLang/Engine/issues/37) |
 | `foliage` | scattering plants | `ecs`, `engine`, `content` | [#38](https://github.com/SableLang/Engine/issues/38) |
 | `water` | bodies of water and their waves | `ecs`, `engine`, `content`, `terrain` | [#39](https://github.com/SableLang/Engine/issues/39) |

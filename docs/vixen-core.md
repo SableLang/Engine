@@ -63,7 +63,7 @@ not listed. Look here before writing a helper: most of them are in Sable.
 
 These have no counterpart yet. Whoever needs one first decides.
 
-- **`Color4`, `Color3`:** a linear colour with no upper bound, for lights and
+- **`Color4`, `Color3`:** a linear color with no upper bound, for lights and
   emissive materials. Sable's `Color` holds sRGB-encoded components, so it is
   not a replacement ([#22](https://github.com/SableLang/Engine/issues/22)).
 - **`ColorSpace`, `ColorGamut`, `GamutMap`, `Oklab`, `Srgb`:** Sable has the

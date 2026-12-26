@@ -186,7 +186,7 @@ const uint32 nobody = 0xffffffff;
 
 Vec3 in(Triple v) { return Vec3(v.x, v.y, v.z); }
 
-// Normalised: a rotation that is a little off, after many products, is not
+// Normalized: a rotation that is a little off, after many products, is not
 // what Jolt takes.
 Quat in(Turn q) {
     Quat given(q.x, q.y, q.z, q.w);
@@ -916,7 +916,7 @@ void engine_physics_body_slow_turning(World *world, uint32 id, float against, fl
     body.SetAngularVelocity(axes * (left * axes.InverseRotate(body.GetAngularVelocity())));
 }
 
-Triple engine_physics_body_centre(World *world, uint32 id) { return out(Vec3(world->body(id)->GetCenterOfMassPosition())); }
+Triple engine_physics_body_center(World *world, uint32 id) { return out(Vec3(world->body(id)->GetCenterOfMassPosition())); }
 
 void engine_physics_wake_around(World *world, Triple lower, Triple upper) { world->bodies().ActivateBodiesInAABox(AABox(in(lower), in(upper)), {}, {}); }
 
