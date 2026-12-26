@@ -10,7 +10,7 @@ that they need, and nothing else. So what reaches for a package that is not
 declared, or for a file of one, fails there, which 'sable tree' does not see.
 
 core      every package of the kinds "core" and "testing": the renderer with
-          no optional package.
+          no optional package. A sample is in no run: it is there to join them.
 server    every package that may not name a GPU type, together.
 <name>    a feature or a bridge, with what it needs. There is one for each in
           layout.toml that has a package, so a new one is run without being
@@ -72,8 +72,8 @@ class Packages:
 
 def runs_of(layout, names):
     """What there is to run: by name, the packages it is about."""
-    runs = {"core": [name for name in names if layout[name]["kind"] not in OPTIONAL]}
-    runs["server"] = [name for name in names if layout[name]["kind"] != "testing" and not layout[name].get("gpu")]
+    runs = {"core": [name for name in names if layout[name]["kind"] not in {*OPTIONAL, "sample"}]}
+    runs["server"] = [name for name in names if layout[name]["kind"] not in ("testing", "sample") and not layout[name].get("gpu")]
     runs.update({name: [name] for name in names if layout[name]["kind"] in OPTIONAL})
     return runs
 

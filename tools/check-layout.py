@@ -15,8 +15,8 @@ layout, and depends on nothing the layout does not allow it. A package that
 may not name a GPU type does not import Platform.Graphics or a module of it
 under src/, and one that may not name a native file names none of the types of
 Sable.IO that are one. Sable.IO itself may be imported: a VirtualFileSystem is
-its FileSystem, and fails with its IoError. Dev-dependencies are left out, and so are packages of the kind
-"testing".
+its FileSystem, and fails with its IoError. Dev-dependencies are left out, and so are packages of the kinds
+"testing" and "sample".
 
 The shaders, packages/<name>/shaders/**/*.rvn, also of a package that has no
 package.sb yet: each is in the Raven package named after its own (PostEffects
@@ -33,7 +33,7 @@ import subprocess
 import sys
 import tomllib
 
-KINDS = {"core", "feature", "bridge", "host", "testing"}
+KINDS = {"core", "feature", "bridge", "host", "testing", "sample"}
 KEYS = {"kind", "issues", "needs", "features", "joins", "uses", "gpu", "files"}
 GPU_IMPORT = re.compile(r"^\s*(?:[a-z]+\s+)*import\s+Platform\.Graphics\b")
 # What takes or gives a path of the disk. File, Directory and the like are
@@ -110,7 +110,7 @@ def check_packages(layout, members):
         if entry is None:
             problems.append(f"{name}: is not in layout.toml: #2 decides what is a package")
             continue
-        if entry["kind"] == "testing":
+        if entry["kind"] in ("testing", "sample"):
             continue
 
         may = {*allowed(entry), *entry.get("uses", [])}
