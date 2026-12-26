@@ -4,6 +4,7 @@
 package GroundRenderer
 
 import Shaders.Core
+import Shaders.Shading
 import Renderer.Material
 import TerrainRenderer
 
@@ -15,6 +16,10 @@ import TerrainRenderer
 // A mark is no deeper than a hand, so the mesh knows nothing of it: the way from the eye is followed
 // down to it within the pixel, and a step towards the sun from there says whether its rim is before
 // that. Where there is no mark that costs one read.
+//
+// Where a layer is of grains, those are drawn as well: how each faces while a pixel is no larger than a
+// few, and only how evenly they send light back beyond that. So are the ripples that wind makes of dry
+// ones, and the few grains that mirror a light to the eye.
 shader GroundCover : ITerrainCover {
     const val MarkSide = 2048
     const val TileSide = 32
@@ -51,17 +56,200 @@ shader GroundCover : ITerrainCover {
     /// How dark it is when it is wet, from 0 to 1.
     [PerFrame] var soaking: float
 
+    /// How grains face, how much of that a level has lost, and how bright each is.
+    [PerFrame] var grains: Texture2D
+
+    /// Which way the wind blows that made ripples, and how high they are, from 0 to 1 as its length.
+    [PerFrame] var wind: float2
+
+    /// How many grains flash, from 0 for none.
+    [PerFrame] var glints: float
+
+    /// How wide a texel of `grains` is.
+    const val GrainStep = 0.00022f
+    const val GrainSide = 256
+
+    /// From one ripple to the next.
+    const val RippleLength = 0.09f
+
     /// How far along the ground a mark may seem to be from where it is, seen flat: as far as `bounds`
     /// know of it, for places 2 cm apart.
     const val Farthest = 0.3f
 
     func Cover(inout d: MaterialData, inout place: TerrainPlace) {
         var rise = float2(0f, 0f)
+        var height = 0f
         if (HasMarks(place)) {
-            rise = Mark(d, place)
+            val mark = Mark(d, place)
+            rise = mark.xy
+            height = mark.z
         }
 
-        Wet(d, place, rise)
+        val wet = WetAt(place.position.xz)
+        if (d.grain > 0.002f) {
+            Grain(d, place, height, wet.x)
+        }
+
+        Wet(d, place, rise, wet)
+    }
+
+    /// Bends the ground by its ripples and its grains.
+    func Grain(inout d: MaterialData, place: TerrainPlace, height: float, wet: float) {
+        val at = place.position.xz
+        var rise = float2(0f, 0f)
+
+        // Of what is too fine for a pixel: how much the ground faces every way within it.
+        var lost = 0f
+        val blows = length(wind)
+        if (blows > 0.01f) {
+            // Dry ground that isn't steep has them, and nothing that was trodden on.
+            val dry = 1f - smoothstep(0.03f, 0.25f, wet)
+            val flat = smoothstep(0.8f, 0.94f, place.normal.y)
+            val whole = 1f - saturate(abs(height) * 400f)
+            val much = saturate(blows) * dry * flat * whole * d.grain
+            if (much > 0.01f) {
+                val ripple = Ripples(at, wind / blows, max(place.pixel.y, place.pixel.x))
+                rise = rise + ripple.xy * much
+                lost += ripple.z * much * much
+            }
+        }
+
+        // Twice, turned and by another measure, so that neither is seen to begin again.
+        val level = max(log2(max(place.pixel.y * 0.7f, 1e-6f) / GrainStep), 0f)
+        if (level < 9f) {
+            val side = GrainStep * float(GrainSide)
+            val fine = GrainAt(at / side, level)
+            val turned = float2(at.x * 0.8f - at.y * 0.6f, at.x * 0.6f + at.y * 0.8f)
+            val coarse = GrainAt(turned / (side * 3.7f), level - 1.8875f)
+            val back = float2(coarse.x * 0.8f + coarse.y * 0.6f, coarse.y * 0.8f - coarse.x * 0.6f)
+            // Wet ones hold together.
+            val loose = 0.4f * d.grain * (1f - 0.6f * saturate(wet * 2f))
+            rise = rise + (fine.xy + back * 0.4f) * loose
+            lost += (fine.z + coarse.z * 0.16f) * loose * loose
+            // Beyond a grain each the bright and the dark ones are one colour.
+            d.diffuseColor = d.diffuseColor * (1f + (fine.w * 0.8f + coarse.w * 0.3f) * d.grain)
+        } else {
+            lost += 0.2f * d.grain
+        }
+
+        val n = d.normalWS / max(d.normalWS.y, 0.2f)
+        d.normalWS = Math.SafeNormalize(n - float3(rise.x, 0f, rise.y))
+
+        // Slopes that a pixel is over make a lobe wider by twice how far they are apart.
+        val alpha = Brdf.Alpha(d.perceptualRoughness)
+        d.perceptualRoughness = sqrt(sqrt(saturate(alpha * alpha + lost * 2f)))
+    }
+
+    /// The slope of the grains, how much of it a level has lost, and how bright they are, about 0.
+    func GrainAt(uv: float2, level: float): float4 {
+        val texel = grains.SampleLevel(groundSampler, uv, max(level, 0f))
+        // Gone before it is so small that one sees it begin again.
+        val seen = saturate(3.5f - level)
+        val slope = (texel.rg - float2(0.50196f, 0.50196f)) * (4f * seen)
+        return float4(slope, max(texel.b * 8f - dot(slope, slope), 0f) * 0.5f, (texel.a - 0.50196f) * seen)
+    }
+
+    /// How fast ripples rise, and how much of that is too fine for a pixel.
+    func Ripples(at: float2, way: float2, pixel: float): float3 {
+        // Two trains that cross at a small angle: where they are at odds a crest ends, or forks.
+        val first = float2(way.x * 0.9945f - way.y * 0.1045f, way.x * 0.1045f + way.y * 0.9945f)
+        val second = float2(way.x * 0.9903f + way.y * 0.1392f, way.y * 0.9903f - way.x * 0.1392f)
+        val bend = roughness.SampleLevel(groundSampler, at * 0.21f, 0f).rg * 5f + roughness.SampleLevel(groundSampler, at * 0.047f, 0f).gr * 14f
+        val wave = 6.2831853f / RippleLength
+        val one = dot(at, first) * wave + bend.x
+        val other = dot(at, second) * wave * 1.07f + bend.y
+
+        // Steep on the lee side, and long before the wind.
+        val slope = first * (cos(one) + 0.35f * cos(one * 2f + 1.1f)) + second * (cos(other) + 0.35f * cos(other * 2f + 1.1f)) * 0.8f
+        val seen = saturate(1.6f - pixel * 5f / RippleLength)
+        val strength = 0.13f
+        return float3(slope * (strength * seen), 0.9f * strength * strength * (1f - seen * seen))
+    }
+
+    /// How the light on grains differs from that on `d`: even, and with a flash here and there.
+    func Shine(d: MaterialData, at: float3, pixel: float2, a: ShadingAngles, s: ShadingVectors): float3 {
+        if (d.grain <= 0.002f || a.NdotL <= 0f) {
+            return float3(0f, 0f, 0f)
+        }
+
+        // Each grain hides some of the next from the light, and least where it comes from the eye.
+        val rough = DiffuseModels.OrenNayar(d.diffuseColor, a.NdotL, a.NdotV, dot(s.l, s.v), 0.6f)
+        var more = (rough - DiffuseModels.Lambert(d.diffuseColor)) * DiffuseModels.EnergyRemaining(d.f0, a.NdotV)
+        if (glints > 0f && pixel.x < 0.05f) {
+            more = more + Glints(at.xz, pixel, a, s) * glints
+        }
+
+        return more * (a.NdotL * d.grain)
+    }
+
+    /// Grains with a flat side turned so that it mirrors the light to the eye.
+    ///
+    /// Each cell of a grid has one, somewhere in it and turned some way, with cells as large as a few
+    /// pixels whatever the distance: farther off one stands for the brightest of more. How bright it is
+    /// goes by how rarely one is seen, so that all of them together are as bright at any distance.
+    func Glints(at: float2, pixel: float2, a: ShadingAngles, s: ShadingVectors): float3 {
+        // Into the mean of them all where a pixel is over so many that none stands out.
+        val single = saturate(1.6f - pixel.x * 40f)
+        val h = Math.SafeNormalize(s.v + s.l)
+        if (h.y < 0.2f) {
+            return float3(0f, 0f, 0f)
+        }
+
+        val turned = h.xz / h.y
+        val lies = length(s.v.xz)
+        val along = lies > 1e-3f ? s.v.xz / lies : float2(1f, 0f)
+        val fit = log2(max(max(pixel.y * 1.5f, pixel.x * 3f), 0.0015f))
+        val finer = floor(fit)
+        val part = fit - finer
+        var lit = 1f
+        if (single > 0f) {
+            // Dim where cells go over to the next size, so that none goes out all at once.
+            val whole = saturate(min(part, 1f - part) * 8f)
+            lit = lerp(1f, Flash(at, turned, along, pixel, finer + 1.5f) * whole * 1.1429f, single)
+        }
+
+        // How many are turned so far aside: few grains lie flat sides up any more than another way.
+        val slope = dot(turned, turned)
+        val facing = exp(-slope * 1.2f)
+        val fresnel = 0.04f + 0.96f * Math.Pow5(saturate(1f - a.VdotH))
+        return float3(1f, 0.97f, 0.9f) * (lit * facing * fresnel * 0.1f)
+    }
+
+    /// 1 in the mean over places and over ways to be turned.
+    func Flash(at: float2, turned: float2, along: float2, pixel: float2, level: float): float {
+        val side = exp2(level)
+        val cell = floor(at / side)
+        val seed = Random.Hash(uint(int(cell.x)) * 0x8da6b343u ^ uint(int(cell.y)) * 0xd8163841u ^ uint(int(floor(level)) + 64) * 0xcb1ab31fu)
+        val inside = float2(float(seed & 65535u), float(seed >> 16)) * (0.5f / 65536f) + float2(0.25f, 0.25f)
+        val away = at - (cell + inside) * side
+
+        // Round in the picture, and about a pixel wide.
+        val wide = float2(max(pixel.x, 0.0004f), max(pixel.y, 0.0004f)) * 0.95f
+        val aside = float2(dot(away, along) / wide.y, (away.x * along.y - away.y * along.x) / wide.x)
+        val beside = dot(aside, aside)
+        if (beside >= 1f) {
+            return 0f
+        }
+
+        // Its side is turned some way, and again every so far from that, or few would ever flash.
+        val every = 0.8f
+        val flat = 0.09f
+        val more = Random.Hash(seed)
+        val turn = turned / every + float2(float(more & 2047u), float((more >> 11) & 2047u)) * (1f / 2048f)
+        val off = (turn - floor(turn) - float2(0.5f, 0.5f)) * (every / flat)
+        val apart = dot(off, off)
+        if (apart >= 1f) {
+            return 0f
+        }
+
+        // As one is seen for this part of all places, and of all ways: a third of the circle each.
+        val share = 1.0966f * wide.x * wide.y * flat * flat / (side * side * every * every)
+        val spot = (1f - beside) * (1f - beside)
+        val mirrored = (1f - apart) * (1f - apart)
+
+        // Few are large and clear, and those are what is seen.
+        val clear = float(more >> 22) * (1f / 1024f)
+        return min(spot * mirrored * 5f * clear * clear * clear * clear / share, 500f)
     }
 
     /// How much there is of a square with half such a side at a place.
@@ -94,8 +282,8 @@ shader GroundCover : ITerrainCover {
         return (texel * 65535f - 32768f) * 0.0001f
     }
 
-    /// Finds what of a mark is seen, and gives how fast the ground rises there.
-    func Mark(inout d: MaterialData, inout place: TerrainPlace): float2 {
+    /// Finds what of a mark is seen, and gives how fast the ground rises there, and how high it is.
+    func Mark(inout d: MaterialData, inout place: TerrainPlace): float3 {
         val start = place.position.xz
         val level = clamp(log2(max(sqrt(place.pixel.x * place.pixel.y) / markStep, 1f)), 0f, 5f)
         val share = Marked(start) * saturate(5f - level)
@@ -155,7 +343,7 @@ shader GroundCover : ITerrainCover {
         val fall = dot(place.normal.xz, moved) / max(place.normal.y, 0.1f)
         place.position = place.position + float3(moved.x, -fall, moved.y)
         place.sunShare = Sun(at, height, reach.y, level, share, place)
-        return rise
+        return float3(rise, height)
     }
 
     /// How much of the sun comes over what stands before it.
@@ -181,18 +369,23 @@ shader GroundCover : ITerrainCover {
         return saturate(least)
     }
 
-    func Wet(inout d: MaterialData, place: TerrainPlace, rise: float2) {
-        val at = place.position.xz
-        var wet = sky
+    /// How wet it is somewhere, and how much of a film there is.
+    func WetAt(at: float2): float2 {
         val share = Within(at, wetStep * float(WetSide / 2 - 16))
-        if (share > 0f) {
-            val uv = (at / wetStep + float2(0.5f, 0.5f)) / float(WetSide)
-            wet = max(wet, wetness.SampleLevel(groundSampler, uv, 0f).rg * share)
+        if (share <= 0f) {
+            return sky
         }
 
+        val uv = (at / wetStep + float2(0.5f, 0.5f)) / float(WetSide)
+        return max(sky, wetness.SampleLevel(groundSampler, uv, 0f).rg * share)
+    }
+
+    func Wet(inout d: MaterialData, place: TerrainPlace, rise: float2, wet: float2) {
         if (wet.x <= 0.002f) {
             return
         }
+
+        val at = place.position.xz
 
         // Its places are a hand apart: what is between two is as ragged as water leaves it.
         val fine = saturate(1.5f - place.pixel.y * 8f)
@@ -212,6 +405,9 @@ shader GroundCover : ITerrainCover {
         val filled = saturate(soaked * 2f - 1f)
         d.perceptualRoughness = lerp(d.perceptualRoughness, min(d.perceptualRoughness, 0.55f), filled)
         d.perceptualRoughness = lerp(d.perceptualRoughness, 0.08f, film)
+
+        // Under a film they send nothing back that it doesn't.
+        d.grain = d.grain * (1f - film)
 
         // Half a film is patches of one and none between, and not ground that is half as smooth: that
         // would shine wider than either, as a bright rim about all that is wet. It is kept short and dull.
