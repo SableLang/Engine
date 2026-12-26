@@ -19,6 +19,7 @@
 | `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
 | `tools/check.py` | `sable check`, failing on any warning in this repository's files |
 | `tools/check-layout.py` | fails on a package, a dependency or a shader's import `layout.toml` does not allow, and on a native file name outside the packages with `files = true` |
+| `tools/check-alone.py` | builds and tests the core without any feature, a server without a GPU type, and each optional package with only what it declares |
 | `tools/members.py` | the packages a change reaches, as options for `sable test` |
 | `tools/check-type-files.py` | fails on a type used outside the file of another type it is declared in |
 | `tools/check-coverage.py` | fails when a package's tests cover too little of it |

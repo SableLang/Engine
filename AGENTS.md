@@ -15,6 +15,8 @@ is what to hold to while changing things. The plan is
   direction of every dependency are in [layout.toml](layout.toml), as
   [#2](https://github.com/SableLang/Engine/issues/2) decided them, and
   `python3 -I tools/check-layout.py`, run by CI, holds the packages to it.
+  `python3 -I tools/check-alone.py <name>` builds and tests one with only what
+  it declares, and `core` without any: no core test may need a feature.
   Changing the layout is a decision: say why in the commit, and do not widen
   it only to make the check pass.
 - **Simulation and drawing are separate packages.** `terrain` names no GPU
