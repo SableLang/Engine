@@ -1,0 +1,200 @@
+module SampleBeach
+
+import Animation.InverseKinematics
+import Animation.Playback
+import Content
+import Ecs
+import Engine
+import Engine.Players
+import Ground
+import Ground.Systems
+import GroundAnimation
+import GroundPhysics
+import Physics
+import Physics.Characters
+import Physics.Systems
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Time
+import Terrain
+import Terrain.Systems
+import TerrainPhysics
+import Water
+import Water.Systems
+import WaterPhysics
+import WaterWashing
+
+/// The beach: 256 m of sand along the shore, 64 m wide, that rises to the east, one in ten, out
+/// of an ocean whose waves run up it, and somebody who walks where they are told.
+///
+/// ```sable
+/// let beach = Beach()
+/// beach.go(1)
+/// assert(beach.place.x > 40)
+/// ```
+public final class Beach {
+    /// How steep it is.
+    public static const rise: F32 = 0.1
+
+    /// Where along X the water rests.
+    public static const shore: F32 = 32
+
+    /// Where along Z they start.
+    public static const middle: F32 = 128
+
+    /// How long a frame is, in milliseconds.
+    public static const frame: Int = 16
+
+    /// The world and its systems.
+    public var loop: EngineLoop = EngineLoop(threads: 1)
+
+    /// The sand,
+    public let map: TerrainMap
+
+    /// the marks in it and how wet it is,
+    public let ground: GroundSystem = GroundSystem()
+
+    /// the ocean,
+    public let water: WaterSystem = WaterSystem()
+
+    /// what presses,
+    public let press: GroundPressSystem
+
+    /// who walks,
+    public let mannequin: Mannequin = Mannequin()
+
+    /// and what they are in the world.
+    public let person: Entity
+
+    /// All steps so far.
+    public private(set) var steps: GroundStep[] = []
+
+    // Kept, as the water has it unowned.
+    let edge: Coast = Coast()
+
+    /// With somebody on the dry sand who stands.
+    public init() {
+        map = TerrainMap(TerrainDescription(tileSamples: 32, tilesX: 2, tilesZ: 8, metresPerQuad: 1))
+        var sand = TerrainLayer("sand")
+        (sand.grain, sand.physicsMaterial, sand.albedo) = (1, "sand", AssetReference(AssetId(UUID(high: 106, low: 1))))
+        map.weights.add(sand)
+        for z in 0..<map.description.samplesZ {
+            for x in 0..<map.description.samplesX {
+                map.base[x, z] = map.description.stored(x as F32 * Beach.rise)
+            }
+        }
+
+        map.invalidateAll()
+        map.resolve()
+
+        let physics = PhysicsWorld()
+        let (bodies, characters, terrain) = (PhysicsSystem(physics), CharacterSystem(physics), TerrainColliderSystem(physics))
+        press = GroundPressSystem(ground, bodies, characters) { body, place in terrain.layer(of: body, at: place)?.physicsMaterial == "sand" ? .sand : none }
+        press.surface = { body, place in terrain.layer(of: body, at: place)?.physicsMaterial ?? "" }
+        water.splines = edge
+
+        loop.add(TransformSystem())
+        loop.add(TerrainSystem())
+        loop.add(ground)
+        loop.add(water)
+        loop.add(WaterWashSystem(water, ground))
+        loop.add(InterpolationRestoreSystem())
+        loop.add(FacingSystem())
+        loop.add(terrain)
+        loop.add(bodies)
+        loop.add(WaterImmersionSystem(water))
+        loop.add(characters)
+        loop.add(press)
+        loop.add(InterpolationStepSystem())
+        loop.add(InterpolationSystem())
+        loop.add(GroundFootSystem())
+        loop.add(AnimationSystem(threads: 1))
+        loop.add(MannequinSystem())
+
+        let low = -Beach.shore * Beach.rise
+        let land = Hierarchy.createTransform(LocalTransform(position: Vector3(0, low, 0)), in: &loop.world)
+        loop.world.add(TerrainGround(), to: land)
+        loop.world.add(TerrainInstance(map), to: land)
+
+        let sea = Hierarchy.createTransform(in: &loop.world)
+        loop.world.add(WaterArea(WaterZone(side: 128, samples: 257)), to: sea)
+        var shape = WaterShape(.Ocean, "coast")
+        shape.profile = WaterProfile(depth: 0)
+        loop.world.add(shape, to: sea)
+
+        let map = map
+        let feet = GroundFootPlacement(FootPlacement(pelvis: 1, mannequin.legs), ground.marks) { place in
+            map.hasGround(at: place.x, place.z) ? GroundContact(Vector3(place.x, map.height(at: place.x, place.z) + low, place.z), normal: map.normal(at: place.x, place.z)) : none
+        }
+
+        mannequin.animator.processors.append(feet)
+
+        var movement = CharacterMovement()
+        movement.walkSpeed = Mannequin.speed
+        let start = Vector3(42, Beach.height(at: 42), Beach.middle)
+        person = Hierarchy.createTransform(LocalTransform(position: start, rotation: Quaternion(axis: .up, angle: F32.pi / 2)), in: &loop.world)
+        loop.world.add(movement, to: person)
+        loop.world.add(MoveIntent(direction: .zero, yaw: F32.pi / 2), to: person)
+        loop.world.add(GroundFeet(), to: person)
+        loop.world.add(AnimatorComponent(mannequin.animator), to: person)
+        loop.world.add(PhysicsInterpolation(), to: person)
+        water.eye = Vector3(36, 2, Beach.middle)
+    }
+
+    /// How high the sand is without marks, by where along X.
+    public static fn height(at x: F32) -> F32 => (x - shore) * rise
+
+    /// Where the person is.
+    public var place: Vector3 => loop.world.read(LocalTransform.self, of: person).position
+
+    /// Where a joint of theirs is, as it is drawn.
+    public fn joint(_ index: Int) -> Vector3 {
+        var local = loop.world.read(LocalTransform.self, of: person).transform
+        local.translation += loop.world.find(DrawOffset.self, of: person)?.offset ?? .zero
+        return local.transformPosition(mannequin.animator.pose.modelSpace()[index].translation)
+    }
+
+    /// Has the person walk that way, by a turn from the north, or stand.
+    public fn walk(_ yaw: F32?) {
+        loop.world.modify(MoveIntent.self, of: person) { intent in
+            intent.direction = yaw == none ? .zero : Vector2(0, 1)
+            intent.yaw = yaw ?? intent.yaw
+        }
+    }
+
+    /// Lets it all go on for so many seconds, and does something after each frame.
+    public fn go(_ seconds: F64, _ each: () throws -> Void = { }) rethrows {
+        for _ in 0..<((seconds * 1000 / Beach.frame as F64) as Int) {
+            loop.frame(.milliseconds(Beach.frame))
+            steps.append(contentsOf: ground.steps)
+            try each()
+        }
+    }
+
+    /// Has them walk to a place, for no longer than a minute. They turn on the way as somebody
+    /// does, and stand there after.
+    public fn walk(to goal: Vector2, _ each: () throws -> Void = { }) rethrows {
+        for _ in 0..<(60_000 / Beach.frame) {
+            let way = goal - Vector2(place.x, place.z)
+            if way.length < 0.3 {
+                break
+            }
+
+            let now = loop.world.read(MoveIntent.self, of: person).yaw
+            var turn = F32.atan2(-way.x, -way.y) - now
+            turn -= (turn / (2 * F32.pi)).rounded() * 2 * F32.pi
+            walk(now + turn.clamped(to: -0.05...0.05))
+            try go(Beach.frame as F64 / 1000, each)
+        }
+
+        walk(none)
+    }
+}
+
+// The curve the ocean ends at. It is one: water is made again for another.
+final class Coast: SplineSource {
+    let curve: Spline = Spline(
+        through: [Vector3(-1000, 0, -900), Vector3(Beach.shore, 0, -900), Vector3(Beach.shore, 0, 1100), Vector3(-1000, 0, 1100)], isClosed: true, tension: 1)
+
+    fn spline(named name: String) -> Spline? => curve
+}
