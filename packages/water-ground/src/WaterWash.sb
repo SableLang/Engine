@@ -1,0 +1,189 @@
+module WaterWashing
+
+import Ground
+import Sable.Math
+import Sable.Math.Geometry
+import Water
+
+/// Wets the ground that is under water, and wipes its marks away.
+///
+/// It goes from tile to tile about whoever looks, the nearest first and then on, a few each
+/// time. A tile is looked at every metre, and closely only where a shore goes through it.
+/// On a beach of one in ten all have had their turn after 18 frames or so.
+///
+/// ```sable
+/// import Ground
+/// import Sable.Math.Geometry
+/// import Water
+///
+/// let sea = WaterSurface(WaterWaves(WaterSea(WaterSpectrum()), at: 0))
+/// let ground = GroundWetness()
+/// let wash = WaterWash(WaterWashSettings())
+/// wash.update(ground, GroundMarks(GroundSettings()), about: .zero, 1.0 / 60) { _ in sea }
+/// assert(ground.wetness(at: Vector2(1, 1)) == 1)
+/// ```
+public final class WaterWash {
+    /// How much it does.
+    public let settings: WaterWashSettings
+
+    /// How often the water was asked how high it is in the last update: what that costs.
+    public private(set) var askedCount: Int = 0
+
+    // The tiles about the one that is looked from, by how far they are, when each had its
+    // turn, and whose turn is next.
+    let around: Int2[]
+    var times: F64[]
+    var next: Int = 0
+    var time: F64 = 0
+
+    // What there is in a tile, by place: how much of its marks goes.
+    var shares: F32[] = []
+
+    // How long a side of a tile is, and how many parts it has, looked at closely or not.
+    static const tile: F32 = GroundWetness.step * GroundWetness.side as F32
+    static const fine: Int = GroundWetness.side
+    static const coarse: Int = 4
+
+    // Water that is a film is none, how deep it is that no shore can be near, how deep that no
+    // wave lays the ground bare, and how long
+    // it was away at most, in seconds: what it did where no one was isn't made up for.
+    static const least: F32 = 0.002
+    static const deep: F32 = 0.5
+    static const sheet: F32 = 0.1
+    static const longest: F64 = 4
+
+    /// By such settings.
+    public init(_ settings: WaterWashSettings) {
+        self.settings = settings
+        let half = (settings.reach / WaterWash.tile).ceiling().maximum(0).minimum(16) as I32
+        var all: Int2[] = []
+        for z in -half...half {
+            for x in -half...half {
+                if (Vector2(x as F32, z as F32) * WaterWash.tile).length <= settings.reach + WaterWash.tile {
+                    all.append(Int2(x, z))
+                }
+            }
+        }
+
+        all.sort { one, other in
+            let (near, far) = (one.x * one.x + one.y * one.y, other.x * other.x + other.y * other.y)
+            return near != far ? near < far : one.y != other.y ? one.y < other.y : one.x < other.x
+        }
+
+        around = all
+        times = F64[](repeating: 0, count: all.count)
+    }
+
+    /// How many tiles are in reach.
+    public var tileCount: Int => around.count
+
+    /// Does some of it, so many seconds after the last time. `surface` has the water at a place.
+    public fn update(_ wetness: GroundWetness, _ marks: GroundMarks, about eye: Vector2, _ seconds: F64, _ surface: (Vector2) -> WaterSurface?) {
+        askedCount = 0
+        time += seconds
+        if !(eye.length < 1e7) || !(seconds > 0) {
+            return
+        }
+
+        let from = Int2((eye.x / WaterWash.tile).floor() as I32, (eye.y / WaterWash.tile).floor() as I32)
+        for _ in 0..<around.count {
+            let gone = (time - times[next]).minimum(WaterWash.longest) as F32
+            times[next] = time
+            let tile = from + around[next]
+            next = (next + 1) % around.count
+            let low = Vector2(tile.x as F32, tile.y as F32) * WaterWash.tile
+            if let water = surface(low + Vector2(WaterWash.tile, WaterWash.tile) * 0.5) {
+                wash(tile, low, water, gone, wetness, marks)
+            }
+
+            if askedCount >= settings.places {
+                break
+            }
+        }
+    }
+
+    fn wash(_ tile: Int2, _ low: Vector2, _ water: WaterSurface, _ gone: F32, _ wetness: GroundWetness, _ marks: GroundMarks) {
+        var parts = WaterWash.coarse
+        let first = look(low, water, parts, gone)
+        if first.wet == 0 {
+            return
+        }
+
+        let isDeep = first.wet == (parts + 1) * (parts + 1) && first.shallowest > WaterWash.deep
+        if !isDeep {
+            parts = WaterWash.fine
+            _ = look(low, water, parts, gone)
+        }
+
+        // Less than 0 is dry.
+        for row in 0..<GroundWetness.side {
+            for column in 0..<GroundWetness.side {
+                if isDeep || shares[row * (parts + 1) + column] >= 0 {
+                    wetness.wet((tile.x as Int) * GroundWetness.side + column, (tile.y as Int) * GroundWetness.side + row, 1)
+                }
+            }
+        }
+
+        if !shares.contains(where: { $0 > 0 }) {
+            return
+        }
+
+        let step = WaterWash.tile / parts as F32
+        marks.smooth(from: low, to: low + Vector2(WaterWash.tile, WaterWash.tile)) { place in
+            let (x, z) = ((place.x - low.x) / step, (place.y - low.y) / step)
+            let (left, top) = (min(x as Int, parts - 1), min(z as Int, parts - 1))
+            let (right, down) = (x - left as F32, z - top as F32)
+            let index = top * (parts + 1) + left
+            let one = shares[index].maximum(0) * (1 - right) + shares[index + 1].maximum(0) * right
+            let other = shares[index + parts + 1].maximum(0) * (1 - right) + shares[index + parts + 2].maximum(0) * right
+            return one * (1 - down) + other * down
+        }
+    }
+
+    // How much of its marks goes at each place of a tile, and -1 where it is dry; how many are
+    // wet, and how deep the shallowest of them rests.
+    fn look(_ low: Vector2, _ water: WaterSurface, _ parts: Int, _ gone: F32) -> (wet: Int, shallowest: F32) {
+        let step = WaterWash.tile / parts as F32
+        shares.removeAll(keepingCapacity: true)
+        var (wet, shallowest) = (0, F32.infinity)
+        for row in 0...parts {
+            for column in 0...parts {
+                let place = low + Vector2(column as F32, row as F32) * step
+                let share = share(at: place, water, gone)
+                shares.append(share.goes)
+                if share.goes >= 0 {
+                    wet += 1
+                    shallowest = shallowest.minimum(share.depth)
+                }
+            }
+        }
+
+        return (wet: wet, shallowest: shallowest)
+    }
+
+    // Where water rests it is wet, and it is enough to know how high waves are there: under
+    // long ones it goes as fast as they are high by how fast they go. Only where they run up and
+    // lay the ground bare again does it have to be known where they are just now, which takes
+    // much longer; such a sheet goes as fast as waves do in water so deep.
+    fn share(at place: Vector2, _ water: WaterSurface, _ gone: F32) -> (goes: F32, depth: F32) {
+        let gravity: F32 = 9.81
+        let rest = water.rest(at: place)
+        var (depth, fast) = (rest.depth, 0 as F32)
+        if depth > WaterWash.sheet {
+            fast = water.waveHeight(at: place).minimum(depth) * 0.5 * (gravity / depth).squareRoot()
+        } else {
+            askedCount += 1
+            guard let height = water.height(at: place), height - rest.ground > WaterWash.least else {
+                return (goes: -1, depth: 0)
+            }
+
+            depth = (height - rest.ground).maximum(0.02)
+            fast = water.waves.sea.isStill ? 0 : (gravity * depth).squareRoot()
+        }
+
+        fast = (fast * fast + rest.flow.lengthSquared).squareRoot()
+        let scour = WaterFieldSample(coverage: 1, surface: depth, flow: Vector2(fast, 0), ground: 0).scour(grain: settings.grain)
+        let loose = ((scour - 1) * 0.5).maximum(0).minimum(1)
+        return (goes: loose > 0 ? 1 - F32.exp(-gone * loose / settings.seconds) : 0, depth: rest.depth)
+    }
+}

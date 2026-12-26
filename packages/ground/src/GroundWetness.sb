@@ -1,0 +1,176 @@
+module Ground
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// How wet the ground is, wherever it is: 0 where it is dry, 0.5 where it is damp, and 1 under
+/// water. What dries costs nothing: each place has how wet it was and when, and says what is
+/// left of that once it is asked.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let ground = GroundWetness()
+/// ground.wet(.zero, radius: 1, 1)
+/// assert(ground.wetness(at: .zero) == 1 && ground.film(at: .zero) == 1)
+/// ground.advance(by: 60)
+/// assert(ground.wetness(at: .zero) < 0.55 && ground.wetness(at: .zero) > 0.4 && ground.film(at: .zero) < 0.001)
+/// ```
+public final class GroundWetness {
+    /// How far two places are apart that have one, in metres. Between them it goes over.
+    public static const step: F32 = 0.25
+
+    /// How many of those a tile has along a side: those of one lie together, and are best
+    /// wetted together.
+    public static const side: Int = 16
+
+    /// How fast it dries.
+    public let drying: GroundDrying
+
+    /// Those who look or walk: where there is no room left, what is farthest from all of them
+    /// goes; without any, what was wetted the longest ago.
+    public var eyes: Vector2[] = []
+
+    var tiles: GroundTiles
+
+    // By place: how wet it was, when that was, and how much had dried by then.
+    var amounts: F32[] = []
+    var times: F64[] = []
+    var dried: F64[] = []
+
+    // The same for all of the world, by the rain.
+    var rained: (amount: F32, time: F64, dried: F64) = (0, 0, 0)
+
+    // How long it has gone on, and how much of that was drying.
+    var time: F64 = 0
+    var drought: F64 = 0
+
+    static const all: Int = 16 * 16
+
+    /// Dry ground, with room for so many tiles of 4 by 4 m that are wet, of 5 KB each: 128 at least.
+    public init(_ drying: GroundDrying = GroundDrying(), tiles: Int = 1024) {
+        self.drying = drying
+        self.tiles = GroundTiles(side: GroundWetness.step * GroundWetness.side as F32, room: max(tiles, 128))
+    }
+
+    /// How many tiles have wet ground.
+    public var tileCount: Int => tiles.count
+
+    /// Goes on by some time. A sun and a wind that dry better than usual have a `rate` above 1;
+    /// at 0, as in the rain, nothing dries, though water still runs off.
+    public fn advance(by seconds: F64, rate: F64 = 1) {
+        time += seconds.maximum(0)
+        drought += seconds.maximum(0) * rate.maximum(0)
+    }
+
+    /// How wet it is at a place, from 0 to 1.
+    public fn wetness(at place: Vector2) -> F32 => between(place, sky) { left($0) }
+
+    /// How much of a film of water is on it, from 0 to 1: all of it under water, and little a
+    /// few seconds after.
+    public fn film(at place: Vector2) -> F32 => between(place, film(rained.amount, rained.time)) { film(amounts[$0], times[$0]) }
+
+    /// Has it be as wet as that at least, all round a place.
+    public fn wet(_ place: Vector2, radius: F32, _ amount: F32) {
+        let step = GroundWetness.step
+        if !(radius >= 0) || !(radius <= 64) || !(place.length < 1e7) {
+            return
+        }
+
+        let (left, right) = (((place.x - radius) / step).ceiling() as Int, ((place.x + radius) / step).floor() as Int)
+        let (top, bottom) = (((place.y - radius) / step).ceiling() as Int, ((place.y + radius) / step).floor() as Int)
+        if left > right || top > bottom {
+            return
+        }
+
+        for row in top...bottom {
+            for column in left...right {
+                if (Vector2(column as F32, row as F32) * step - place).lengthSquared <= radius * radius {
+                    wet(column, row, amount)
+                }
+            }
+        }
+    }
+
+    /// The same for one of the places that have one, by its number along X and Z: that is where
+    /// `step` has it.
+    public fn wet(_ column: Int, _ row: Int, _ amount: F32) {
+        if !(amount > 0) {
+            return
+        }
+
+        let tile = Int2((column >> 4) as I32, (row >> 4) as I32)
+        let index = (tiles.numbers[tile] ?? make(tile)) * GroundWetness.all + (row & 15) * GroundWetness.side + (column & 15)
+        if amount >= left(index) {
+            (amounts[index], times[index], dried[index]) = (amount.minimum(1), time, drought)
+        }
+    }
+
+    /// Has it rain: all ground that isn't wetter is wetter by so much. 0.5 is a shower that
+    /// leaves it damp.
+    public fn rain(_ amount: F32) {
+        if amount > 0 {
+            rained = (amount: (sky + amount).minimum(1), time: time, dried: drought)
+        }
+    }
+
+    /// Lets go of the tiles that are dry. Now and then is enough.
+    public fn tidy() {
+        for number in 0..<tiles.places.count {
+            let from = number * GroundWetness.all
+            if tiles.places[number] != none && !(from..<(from + GroundWetness.all)).contains(where: { left($0) > 0 }) {
+                drop(number)
+            }
+        }
+    }
+
+    // What is left of the rain.
+    var sky: F32 => drying.left(of: rained.amount, after: (time - rained.time) as F32, dried: (drought - rained.dried) as F32)
+
+    fn left(_ index: Int) -> F32 =>
+        amounts[index] > 0 ? drying.left(of: amounts[index], after: (time - times[index]) as F32, dried: (drought - dried[index]) as F32) : 0
+
+    fn film(_ amount: F32, _ when: F64) -> F32 => drying.film(on: amount, after: (time - when) as F32)
+
+    // What there is between four places, or by the rain where that is more.
+    fn between(_ place: Vector2, _ sky: F32, _ body: (Int) -> F32) -> F32 {
+        let (x, z) = (place.x / GroundWetness.step, place.y / GroundWetness.step)
+        if !(x.abs() < 1e8) || !(z.abs() < 1e8) {
+            return 0
+        }
+
+        let (column, row) = (x.floor(), z.floor())
+        let (right, down) = (x - column, z - row)
+        let (left, top) = (column as Int, row as Int)
+        let one = at(left, top, sky, body) * (1 - right) + at(left + 1, top, sky, body) * right
+        let other = at(left, top + 1, sky, body) * (1 - right) + at(left + 1, top + 1, sky, body) * right
+        return one * (1 - down) + other * down
+    }
+
+    fn at(_ x: Int, _ z: Int, _ sky: F32, _ body: (Int) -> F32) -> F32 {
+        guard let number = tiles.numbers[Int2((x >> 4) as I32, (z >> 4) as I32)] else { return sky }
+        return body(number * GroundWetness.all + (z & 15) * GroundWetness.side + (x & 15)).maximum(sky)
+    }
+
+    fn make(_ tile: Int2) -> Int {
+        for number in tiles.spare(for: 1, eyes, but: tile, tile) {
+            drop(number)
+        }
+
+        let (number, isNew) = tiles.take(tile, time as Int)
+        if isNew {
+            amounts.append(repeating: 0, count: GroundWetness.all)
+            times.append(repeating: 0, count: GroundWetness.all)
+            dried.append(repeating: 0, count: GroundWetness.all)
+        }
+
+        return number
+    }
+
+    fn drop(_ number: Int) {
+        tiles.drop(number)
+        for index in (number * GroundWetness.all)..<((number + 1) * GroundWetness.all) {
+            amounts[index] = 0
+        }
+    }
+}
