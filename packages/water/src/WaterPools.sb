@@ -1,0 +1,159 @@
+module Water
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// Water that lies where no body has any, as after a flood: how high, by cells of 2 m. What
+/// flows by itself leaves it behind where it is no longer looked at. A `WaterZoneState` has
+/// it in its field, as far as the ground is lower.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// var pools = WaterPools()
+/// pools.set(1.5, at: Vector2(3, 3))
+/// assert(pools.level(at: Vector2(3.4, 2.1)) == 1.5 && pools.level(at: Vector2(5, 3)) == none)
+/// ```
+@derive(Equatable, Serializable)
+public struct WaterPools: Sendable {
+    /// How wide a cell is, in metres.
+    public static const step: F32 = 2
+
+    // Cells are kept by tiles of so many a side.
+    static const side = 16
+    static const size = 256
+
+    // How high no water is.
+    static const dry: F32 = -1e30
+
+    // Which tiles there are, in order, and the cells of one after the other.
+    var tiles: I64[] = []
+    var levels: F32[] = []
+
+    /// How many cells have water.
+    public private(set) var count: Int = 0
+
+    /// None yet.
+    public init() { }
+
+    /// Whether there are none.
+    public var isEmpty: Bool => count == 0
+
+    // Which tile a place is in, and which cell of that.
+    @inline(always)
+    static fn cell(_ place: Vector2) -> (tile: I64, at: Int) => cell((place.x / step).floor() as Int, (place.y / step).floor() as Int)
+
+    @inline(always)
+    static fn cell(_ x: Int, _ z: Int) -> (tile: I64, at: Int) => (((z >> 4) as I64) << 32 | (((x >> 4) as I64) & 0xffff_ffff), (z & 15) * side + (x & 15))
+
+    // Where a tile is in the list, or would be.
+    @inline(always)
+    fn find(_ tile: I64) -> (at: Int, isThere: Bool) {
+        var (low, high) = (0, tiles.count)
+        while low < high {
+            let middle = (low + high) / 2
+            if tiles[middle] < tile {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return (low, low < tiles.count && tiles[low] == tile)
+    }
+
+    @inline(always)
+    fn read(_ cell: (tile: I64, at: Int)) -> F32 {
+        let (first, isThere) = find(cell.tile)
+        return isThere ? levels[first * WaterPools.size + cell.at] : WaterPools.dry
+    }
+
+    /// How high water is in the cell of a place; none where there is none.
+    public fn level(at place: Vector2) -> F32? {
+        let level = read(WaterPools.cell(place))
+        return level > WaterPools.dry ? level : none
+    }
+
+    /// Has water be so high in the cell of a place, or none be there. Says whether that is
+    /// other than it was.
+    @discardable
+    public mutating fn set(_ level: F32?, at place: Vector2) -> Bool {
+        let cell = WaterPools.cell(place)
+        let next = level.map { $0.isFinite ? $0 : WaterPools.dry } ?? WaterPools.dry
+        let was = read(cell)
+        if next == was {
+            return false
+        }
+
+        let (first, isThere) = find(cell.tile)
+        if !isThere {
+            tiles.insert(cell.tile, at: first)
+            levels.insert(contentsOf: F32[](repeating: WaterPools.dry, count: WaterPools.size), at: first * WaterPools.size)
+        }
+
+        levels[first * WaterPools.size + cell.at] = next
+        count += (next > WaterPools.dry ? 1 : 0) - (was > WaterPools.dry ? 1 : 0)
+        let range = first * WaterPools.size..<(first + 1) * WaterPools.size
+        if next == WaterPools.dry && levels[range].allSatisfy({ $0 <= WaterPools.dry }) {
+            tiles.remove(at: first)
+            var rest = levels[0..<range.lowerBound].toArray()
+            rest.append(contentsOf: levels[range.upperBound..<levels.count])
+            levels = rest
+        }
+
+        return true
+    }
+
+    /// Why they can't be these, as after they were read; none if they can.
+    public var problem: String? {
+        get {
+            if levels.count != tiles.count * WaterPools.size {
+                return "\(tiles.count) tiles of pools have \(levels.count) cells"
+            }
+
+            return (1..<tiles.count.max(other: 1)).allSatisfy { tiles[$0 - 1] < tiles[$0] } ? none : "tiles of pools are out of order"
+        }
+    }
+
+    // Between the cells beside a place that have water, so that a surface that leans has no
+    // steps; none where the cell of the place has none.
+    fn surface(at place: Vector2) -> F32? {
+        guard let own = level(at: place) else {
+            return none
+        }
+
+        let from = place / WaterPools.step - Vector2(0.5, 0.5)
+        let (column, row) = (from.x.floor(), from.y.floor())
+        let (alongX, alongZ) = (from.x - column, from.y - row)
+        var sum: F32 = 0
+        for corner in 0..<4 {
+            let (right, far) = (corner & 1, corner >> 1)
+            let much = (right == 1 ? alongX : 1 - alongX) * (far == 1 ? alongZ : 1 - alongZ)
+            let beside = read(WaterPools.cell(column as Int + right, row as Int + far))
+            sum += (beside > WaterPools.dry ? beside : own) * much
+        }
+
+        return sum
+    }
+
+    // What there is at a place, with what the bodies have there.
+    fn over(_ sample: WaterFieldSample, at place: Vector2) -> WaterFieldSample {
+        guard let level = surface(at: place), level > sample.ground && (sample.coverage < 1 || level > sample.surface + WaterPools.apart) else {
+            return sample
+        }
+
+        let own = ((level - sample.ground) / WaterPools.full).minimum(1)
+        if sample.coverage >= own && sample.surface >= level {
+            return sample
+        }
+
+        return WaterFieldSample(coverage: own.maximum(sample.coverage), surface: sample.coverage > 0 ? level.maximum(sample.surface) : level, flow: sample.flow, ground: sample.ground)
+    }
+
+    /// How much higher than a body water has to be to be something else, in metres.
+    public static const apart: F32 = 0.2
+
+    // How deep water is that covers all of a place, in metres.
+    static const full: F32 = 0.03
+}

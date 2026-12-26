@@ -10,7 +10,7 @@ import Water
 /// the square, or where it begins, and goes where it ends; and an ocean or a lake that goes on past the edge stays
 /// as high there. What comes of that is laid over the zone's field, so that whoever asks
 /// for its water, to draw it or to float on it, gets this one. Where the square moves on,
-/// water goes back to what its bodies say.
+/// a flood stays as `WaterPools` until it comes back, and the rest is as its bodies say.
 ///
 /// ```sable
 /// import Engine
@@ -69,6 +69,12 @@ public final class FlowLayer {
     static const slack: F32 = 0.0625
     static const rim: F32 = 0.0625
 
+    // How deep water is that is remembered, in metres.
+    static const film: F32 = 0.02
+
+    // How much higher or lower it has to be than what is remembered to be other water.
+    static const other: F32 = 0.01
+
     // How deep water is that covers all of a place, in metres.
     static const full: F32 = 0.03
 
@@ -117,12 +123,24 @@ public final class FlowLayer {
         }
 
         let window = FlowSimulation.window(settings, about: eye)
+        var renewed: (low: Vector2, high: Vector2)[] = []
+        if let simulation, laid != none && laid!.state === state {
+            // With other bodies it begins again, with what flowed beside them. What is near the
+            // edge is mixed with what lies past it, and has to be that already.
+            let next = simulation.square(about: eye)
+            let rim = Vector2(settings.side, settings.side) * FlowLayer.rim
+            renewed = isFar || isOther ? remember(simulation, in: state, outside: isOther ? none : (low: next.low + rim, high: next.high - rim)) : []
+        }
+
         let isNew = isOther || isRemade || self.field == none
         let field = isNew ? WaterField(window) : self.field!
         if isNew {
-            field.fill(with: state.bodies, on: state.ground)
+            field.fill(with: state.bodies, on: state.ground, state.pools)
         } else {
-            field.move(to: window, with: state.bodies, on: state.ground)
+            field.move(to: window, with: state.bodies, on: state.ground, state.pools)
+            if !renewed.isEmpty {
+                field.renew(renewed, with: state.bodies, on: state.ground, state.pools)
+            }
         }
 
         let one = simulation ?? FlowSimulation(settings, about: eye, on: FlatGround(), edge: .Wall)
@@ -131,10 +149,104 @@ public final class FlowLayer {
         }
 
         // Ground that was dug keeps the water it has.
-        one.take(field, on: state.ground, all: simulation == none || isOther)
+        let pools = state.pools
+        one.take(field, on: state.ground, all: simulation == none || isOther) { !pools.isEmpty && pools.level(at: $0) != none }
         (simulation, self.field, bodies, remakes, centre) = (one, field, state.bodies, state.remakes, eye)
         springs = bodies.flatMap { FlowLayer.ends(of: $0, among: bodies, in: window) }.toArray()
         return one
+    }
+
+    /// Leaves a zone. What a flood left there stays as it is, and is no more work.
+    public fn leave(_ state: WaterZoneState) {
+        if let simulation, laid != none && laid!.state === state {
+            remember(simulation, in: state, outside: none)
+        }
+
+        state.uncover()
+        (simulation, field, laid, bodies, owed) = (none, none, none, [], 0)
+    }
+
+    // Keeps the water of what is in the square now, and won't be in the next. Says where
+    // there is other water than was kept.
+    @discardable
+    fn remember(_ simulation: FlowSimulation, in state: WaterZoneState, outside next: (low: Vector2, high: Vector2)?) -> (low: Vector2, high: Vector2)[] {
+        let step = WaterPools.step
+        let (low, high) = (simulation.origin, simulation.origin + Vector2(settings.side, settings.side))
+        var found: (place: Vector2, level: F32?)[] = []
+        // On each side of the next square, so that what is within it isn't made again.
+        var areas = (0..<4).map { _ in (low: Vector2(.infinity, .infinity), high: Vector2(-F32.infinity, -F32.infinity)) }.toArray()
+        // Whole cells of 2 m, which begin where all of them do.
+        var z = (low.y / step).ceiling() * step
+        while z + step <= high.y {
+            var x = (low.x / step).ceiling() * step
+            while x + step <= high.x {
+                let middle = Vector2(x, z) + Vector2(step, step) * 0.5
+                let side = next.map { middle.y <= $0.low.y ? 0 : middle.y >= $0.high.y ? 1 : middle.x <= $0.low.x ? 2 : middle.x >= $0.high.x ? 3 : -1 } ?? 0
+                if side < 0 {
+                    // All up to the other side stays.
+                    x = (x + step).maximum(((next!.high.x - step * 0.5) / step).ceiling() * step)
+                    continue
+                }
+
+                let (level, was) = (pool(simulation, Vector2(x, z)), state.pools.level(at: middle))
+                if (level == none) != (was == none) || (level != none && (level! - was!).abs() > FlowLayer.other) {
+                    found.append((middle, level))
+                    areas[side] = (low: areas[side].low.min(middle), high: areas[side].high.max(middle))
+                }
+
+                x += step
+            }
+
+            z += step
+        }
+
+        if found.isEmpty {
+            return []
+        }
+
+        let cell = Vector2(step, step) * 0.5
+        areas = areas.filter { $0.low.x <= $0.high.x }.toArray()
+        state.pool(in: areas.map { (low: $0.low - cell, high: $0.high + cell) }.toArray()) { pools in
+            for (place, level) in found {
+                pools.set(level, at: place)
+            }
+        }
+
+        return areas.map { (low: $0.low - cell * 3, high: $0.high + cell * 3) }.toArray()
+    }
+
+    // How high water is in a cell of 2 m, if that isn't what the bodies have there.
+    fn pool(_ simulation: FlowSimulation, _ corner: Vector2) -> F32? {
+        let cells = ((WaterPools.step / settings.step).rounded() as Int).max(other: 1)
+        let first = (corner - simulation.origin) / settings.step
+        let (column, row) = ((first.x as Int).min(other: settings.samples - 1), (first.y as Int).min(other: settings.samples - 1))
+        var (sum, deep) = (0 as F32, 0 as F32)
+        for z in row..<(row + cells).min(other: settings.samples) {
+            for x in column..<(column + cells).min(other: settings.samples) {
+                let index = simulation.index(x, z)
+                let depth = simulation.depths[index]
+                if depth > FlowLayer.film && !simulation.isCovered(index) {
+                    // The deeper, the more it says about how high all is.
+                    sum += (simulation.ground[index] + depth) * depth
+                    deep += depth
+                }
+            }
+        }
+
+        if deep <= FlowLayer.film * (cells * cells) as F32 * 0.25 {
+            return none
+        }
+
+        let level = sum / deep
+        let middle = corner + Vector2(WaterPools.step, WaterPools.step) * 0.5
+        for body in bodies where body.kind != .Island {
+            let share = body.share(at: middle)
+            if share.coverage > 0.5 && level <= share.surface + WaterPools.apart {
+                return none
+            }
+        }
+
+        return level
     }
 
     // What feeds a river that begins in the square, and what takes it where it ends there,
