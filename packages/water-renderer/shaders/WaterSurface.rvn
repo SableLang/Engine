@@ -122,6 +122,12 @@ shader WaterSurface {
     var layer: Buffer<float4>
     var layered: Buffer<float>
 
+    /// What falls, as `WaterStrand`: where it leaves the ground and how deep it is there, how fast and for
+    /// how long, and how long it has and whether the sheet goes on to both sides. And a bit for each sample
+    /// of the layer, as `WaterFalls.cuts`.
+    var falls: Buffer<float4>
+    var cuts: Buffer<uint>
+
     /// By sample, what the bed does to waves (`WaterShoal`).
     var shoal: Buffer<float4>
 
@@ -158,22 +164,28 @@ shader WaterSurface {
     /// How what is thrown ahead changes: ahead and up for a metre ahead, and for one along the crest.
     stream var thrown: float4
 
+    /// How fast what falls went over the edge.
+    stream var leaving: float2
+
+    /// What it is square to, as the strands beside it say.
+    stream var facing: float3
+
     /// How much of that is white, and how much of the wave says so by itself.
     stream var white: float
     stream var known: float
 
-    /// 1 for the sea beyond the window.
+    /// 1 for the sea beyond the window, and 2 for what falls.
     stream var far: float
     stream var currentClip: float4
     stream var previousClip: float4
 
     /// Of a square its scale, where the window's corner is in it and how wide a texel is, and then by
     /// level what slopes it has lost, with the next level's.
-    const val FirstSquare = 8
+    const val FirstSquare = 9
     const val SquareWords = 9
 
     /// After both squares, the points of a breaker's shape: two words for each.
-    const val Curls = 26
+    const val Curls = 27
     const val CurlPoints = 15
 
     /// How much smaller waves are that only the shader has, as `WaterSea.ratio`, and how they are turned.
@@ -230,7 +242,47 @@ shader WaterSurface {
         val z = min(int(spot.y), samples - 2)
         val along = spot - float2(float(x), float(z))
         val first = z * samples + x
-        return lerp(lerp(layer[first], layer[first + 1], along.x), lerp(layer[first + samples], layer[first + samples + 1], along.x), along.y)
+        val shares = Beside(first, along)
+        return layer[first] * shares.x + layer[first + 1] * shares.y + layer[first + samples] * shares.z + layer[first + samples + 1] * shares.w
+    }
+
+    func IsCut(index: int): bool => ((cuts[index >> 5] >> uint(index & 31)) & 1u) == 1u
+
+    /// How much each of the four samples about a place counts, as `WaterLayer.sample(at:)`: where a fall
+    /// goes by, only those that are on the same side of it as the nearest.
+    func Beside(first: int, along: float2): float4 {
+        val shares = float4((1f - along.x) * (1f - along.y), along.x * (1f - along.y), (1f - along.x) * along.y, along.x * along.y)
+        if (numbers[8].x == 0f) {
+            return shares
+        }
+
+        if (!IsCut(first)) {
+            return shares
+        }
+
+        val samples = int(numbers[7].w)
+        val high = float4(layer[first].x, layer[first + 1].x, layer[first + samples].x, layer[first + samples + 1].x)
+        val middle = (min(min(high.x, high.y), min(high.z, high.w)) + max(max(high.x, high.y), max(high.z, high.w))) * 0.5f
+        val most = max(max(shares.x, shares.y), max(shares.z, shares.w)) - 0.01f
+        val above = step(float4(middle), high)
+        val near = step(float4(most), shares)
+        val isAbove = dot(above, near) > 0f
+        val kept = isAbove ? shares * above : shares * (float4(1f) - above)
+        return kept / max(dot(kept, float4(1f)), 0.0001f)
+    }
+
+    /// Whether a fall goes by within a sample of a place in the layer.
+    func IsByFall(place: float2): bool {
+        if (numbers[8].x == 0f || Covered(place) <= 0f) {
+            return false
+        }
+
+        val samples = int(numbers[7].w)
+        val spot = (place - numbers[7].xy) / numbers[7].z
+        val x = clamp(int(spot.x), 1, samples - 3)
+        val z = clamp(int(spot.y), 1, samples - 3)
+        val at = z * samples + x
+        return IsCut(at) || IsCut(at + 1) || IsCut(at - 1) || IsCut(at + samples) || IsCut(at - samples)
     }
 
     func Wetness(place: float2): float {
@@ -243,7 +295,7 @@ shader WaterSurface {
             val z = min(int(spot.y), samples - 2)
             val along = spot - float2(float(x), float(z))
             val first = z * samples + x
-            there = lerp(lerp(layered[first], layered[first + 1], along.x), lerp(layered[first + samples], layered[first + samples + 1], along.x), along.y)
+            there = dot(Beside(first, along), float4(layered[first], layered[first + 1], layered[first + samples], layered[first + samples + 1]))
             if (much >= 1f) {
                 return there
             }
@@ -678,6 +730,10 @@ shader WaterSurface {
     [VertexShader]
     [Semantic("SV_Position")]
     func Vertex([Semantic("SV_VertexID")] grid: int, patch: float4, eye: float3, morph: float2): float4 {
+        if (patch.w < -1f) {
+            return Fallen(grid, patch)
+        }
+
         if (patch.w < 0f) {
             return Beyond(grid, patch)
         }
@@ -690,6 +746,8 @@ shader WaterSurface {
         val side = numbers[0].z * (numbers[0].w - 1f)
         at = min(flat - odd * (morphed * patch.z), float2(side))
         far = 0f
+        leaving = float2(0f)
+        facing = float3(0f)
 
         val apart = patch.z * (1f + morphed)
         var rest = Rest(at)
@@ -763,6 +821,8 @@ shader WaterSurface {
 
         at = ring + float2(half)
         far = 1f
+        leaving = float2(0f)
+        facing = float3(0f)
         thrown = float4(0f)
         white = 0f
         known = 0f
@@ -770,6 +830,44 @@ shader WaterSurface {
         val position = float4(numbers[0].x + at.x, patch.z - under * 0.02f, numbers[0].y + at.y, 1f)
         currentClip = viewProjection * position
         previousClip = previousViewProjection * position
+        return currentClip
+    }
+
+    /// Where water of a strand is so many seconds after it left the ground.
+    func OfStrand(first: int, seconds: float): float3 {
+        return falls[first].xyz + falls[first + 1].xyz * seconds - float3(0f, 4.905f * seconds * seconds, 0f)
+    }
+
+    /// A vertex of water that falls: a column is a strand, and a row a time since it left the ground.
+    func Fallen(grid: int, patch: float4): float4 {
+        val row = float(grid >> 8) / 16f
+        val first = int(patch.x + min(float(grid & 255), patch.y)) * 3
+        val lip = falls[first]
+        val going = falls[first + 1]
+        val more = falls[first + 2]
+        // A little further than to the foot, so that it ends in water.
+        val fallen = (going.w + 0.03f) * row
+        var place = OfStrand(first, fallen)
+        if (row == 0f) {
+            // It begins under the water that it comes from.
+            place -= normalize(float3(going.x, 0f, going.z)) * 0.25f + float3(0f, 0.02f, 0f)
+        }
+
+        at = lip.xz - numbers[0].xy
+        far = 2f
+        moved = place - float3(numbers[0].x, 0f, numbers[0].y)
+        // How long ago, for how long at all, how thick it is now, and how far from the end of the sheet.
+        thrown = float4(fallen, more.x, lip.w * length(going.xz) / max(length(going.xyz - float3(0f, 9.81f * fallen, 0f)), 0.1f), more.y)
+        leaving = going.xz
+        // At the end of a sheet there is one beside it only to one side.
+        val isFirst = more.y == 0f && (grid & 255) == 0
+        val isLast = more.y == 0f && !isFirst
+        val across = OfStrand(isLast ? first : first + 3, fallen) - OfStrand(isFirst ? first : first - 3, fallen)
+        facing = cross(across, going.xyz - float3(0f, 9.81f * fallen, 0f))
+        white = 0f
+        known = 0f
+        currentClip = viewProjection * float4(place, 1f)
+        previousClip = previousViewProjection * float4(place, 1f)
         return currentClip
     }
 
@@ -805,6 +903,10 @@ shader WaterSurface {
 
     [FragmentShader]
     func Fragment(): WaterTargets {
+        if (far > 1.5f) {
+            return Sheet()
+        }
+
         val dx = ddx(at)
         val dy = ddy(at)
         val isFar = far > 0.5f
@@ -813,6 +915,11 @@ shader WaterSurface {
         if (!isFar) {
             rest = Rest(at)
             lift = Lift(at)
+        }
+
+        // Between the edge of a fall and its foot there is no surface.
+        if (!isFar && abs(moved.y - lift.x - rest.x) > 0.4f && IsByFall(at)) {
+            discard
         }
 
         val depth = max(rest.x - rest.y, 0f)
@@ -909,6 +1016,55 @@ shader WaterSurface {
             val there = previousClip.xy / max(previousClip.w, Const.Epsilon)
             val motion = (there - here) * float2(0.5f, -0.5f)
             targets.motion = float4(motion.x, motion.y, 0f, 1f)
+        }
+
+        return targets
+    }
+
+    /// Water that falls. It is a sheet at the edge, and air gets into it: it is white, then torn, and at last
+    /// drops. What is seen in it falls as it does, as each part has what it had when it left.
+    func Sheet(): WaterTargets {
+        val fallen = thrown.x
+        val thick = thrown.z
+        if (fallen > thrown.y) {
+            discard
+        }
+
+        val place = numbers[0].xy + at
+        val left = numbers[4].w - fallen
+        // Slower than it is, so that the pattern is of long streaks: it falls as fast all the same.
+        val away = WaterNoise.Drift(place, leaving * 0.3f, left)
+        val shares = WaterNoise.Shares(place, left)
+        // How much of a pixel's width there is on the water as it was at the edge.
+        val wide = max(length(ddx(at)), length(ddy(at)))
+        val large = WaterNoise.Carried(place, away, shares, 1f, 0.9f)
+        val middle = WaterNoise.Carried(place, away, shares, 1f, 3.1f)
+        val small = lerp(0.5f, WaterNoise.Carried(place, away, shares, 1f, 9.7f), saturate(1.5f - wide * 12f))
+        val strands = large * 0.35f + middle * 0.4f + small * 0.25f
+
+        // The thinner and the longer it falls, the more of it is torn; and so is its end.
+        val torn = Smooth(0.25f, 1.6f, fallen) * lerp(0.62f, 0.4f, Smooth(0.01f, 0.08f, thick)) + (1f - Smooth(0f, 0.9f, thrown.w)) * 0.45f
+        if (strands < max(torn, (1f - Smooth(0.002f, 0.02f, thick)) * 0.5f)) {
+            discard
+        }
+
+        var normal = Math.SafeNormalize(facing)
+        val back = viewPosition - (moved + float3(numbers[0].x, 0f, numbers[0].y))
+        if (dot(normal, back) < 0f) {
+            normal = -normal
+        }
+
+        val along = Math.SafeNormalize(float3(-leaving.y, 0f, leaving.x))
+        normal = Math.SafeNormalize(normal + along * ((middle - 0.5f) * 1.2f + (small - 0.5f) * 0.8f))
+        val froth = saturate(lerp(0.15f, 1f, Smooth(0.05f, 0.6f, fallen)) * (0.3f + 1.4f * (strands - torn * 0.5f)))
+
+        var targets: WaterTargets
+        targets.surface = float4(Math.EncodeOctahedral(normal.xzy), froth, numbers[1].w + 0.35f)
+        targets.under = float2(froth, 0f)
+        if (WritesMotion) {
+            val here = currentClip.xy / max(currentClip.w, Const.Epsilon)
+            val there = previousClip.xy / max(previousClip.w, Const.Epsilon)
+            targets.motion = float4((there - here) * float2(0.5f, -0.5f), 0f, 1f)
         }
 
         return targets

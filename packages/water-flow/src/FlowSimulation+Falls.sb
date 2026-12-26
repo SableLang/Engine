@@ -1,0 +1,375 @@
+module WaterFlow
+
+import Sable.Math
+import Sable.Math.Geometry
+import Water
+
+// Water that leaves the ground. Where it goes over an edge faster than the ground goes down, it
+// falls as anything does, is in the air for as long as that takes, and comes down where it
+// comes down.
+extension FlowSimulation {
+    // Where the ground drops so much that there may be an edge. Those there were have been
+    // moved by so many cells, and keep what is in the air.
+    fn findLedges(_ x: Int, _ z: Int) {
+        let was = ledges.filter { $0.aloft > 0 }.toArray()
+        ledges.removeAll(keepingCapacity: true)
+        let (samples, step) = (settings.samples, settings.step)
+        var isAny = false
+        for row in 0..<samples {
+            for column in 0..<samples {
+                let index = index(column, row)
+                if (column & 7) == 0 {
+                    // Most ground has none, and that is seen for eight at once.
+                    let all = read(ground, index)
+                    let apart = (all - read(ground, index + 1)).abs().maximum((all - read(ground, index + stride)).abs())
+                    isAny = apart.reduceMax() >= step * FlowLedge.steeper
+                }
+
+                if !isAny {
+                    continue
+                }
+
+                let here = ground[index]
+                for (along, isInside) in [(1, column + 1 < samples), (stride, row + 1 < samples)] as (Int, Bool)[] where isInside {
+                    let there = ground[index + along]
+                    if (here - there).abs() >= step * FlowLedge.steeper && here < FlowSimulation.wall && there < FlowSimulation.wall {
+                        ledges.append(here > there ? FlowLedge(from: index, along: along) : FlowLedge(from: index + along, along: -along))
+                    }
+                }
+            }
+        }
+
+        for one in was {
+            let (column, row) = (one.from % stride - 8 - x, one.from / stride - 2 - z)
+            let from = index(column, row)
+            if column >= 0 && column < samples && row >= 0 && row < samples, let at = ledges.firstIndex(where: { $0.from == from && $0.along == one.along }) {
+                var same = FlowLedge(from: from, along: one.along)
+                (same.isFalling, same.aloft, same.age, same.velocity, same.depth) = (one.isFalling, one.aloft, one.age, one.velocity, one.depth)
+                (same.surface, same.foot, same.seconds) = (one.surface, one.foot, one.seconds)
+                ledges[at] = same
+            } else {
+                land(one.aloft, at: one.foot)
+            }
+        }
+    }
+
+    // Over an edge it is as fast as it came, or as waves are in water so deep: what is below
+    // doesn't pull at it.
+    fn rein(_ speeds: inout (x: F32[], z: F32[]), _ alongX: inout F32[], _ alongZ: inout F32[]) {
+        for ledge in ledges where ledge.isFalling {
+            if ledge.isAlongX {
+                FlowSimulation.rein(ledge, depths[ledge.from].minimum(settings.deepest), &speeds.x, &alongX)
+            } else {
+                FlowSimulation.rein(ledge, depths[ledge.from].minimum(settings.deepest), &speeds.z, &alongZ)
+            }
+        }
+    }
+
+    static fn rein(_ ledge: FlowLedge, _ depth: F32, _ speeds: inout F32[], _ flows: inout F32[]) {
+        let speed = speeds[ledge.face] * ledge.way
+        if speed <= 0 {
+            return
+        }
+
+        // The side before it: the other one of the upper cell.
+        let before = speeds[ledge.face - ledge.along] * ledge.way
+        let most = before.maximum((FlowSettings.gravity * depth).squareRoot())
+        if speed > most {
+            speeds[ledge.face] = most * ledge.way
+            flows[ledge.face] = most * depth * ledge.way
+        }
+    }
+
+    // Takes what went over an edge in this step into the air, and lets down what has fallen.
+    fn fall(_ alongX: inout F32[], _ alongZ: inout F32[]) {
+        let (seconds, step) = (settings.seconds, settings.step)
+        for at in 0..<ledges.count {
+            var ledge = ledges[at]
+            let flow = (ledge.isAlongX ? alongX[ledge.face] : alongZ[ledge.face]) * ledge.way
+            if flow <= 0 && ledge.aloft <= 0 {
+                if ledge.isFalling {
+                    ledges[at].isFalling = false
+                }
+
+                continue
+            }
+
+            if flow > 0 {
+                ledge.isFalling = arc(&ledge, flow)
+                if ledge.isFalling {
+                    ledge.aloft += flow * seconds * step
+                    let to = ledge.from + ledge.along
+                    depths[to] = (depths[to] - flow * seconds / step).maximum(0)
+                    if ledge.isAlongX {
+                        alongX[ledge.face] = 0
+                    } else {
+                        alongZ[ledge.face] = 0
+                    }
+                }
+            }
+
+            if ledge.isFalling {
+                ledge.age += seconds
+                // The last of it.
+                let isOver = flow <= 0 && ledge.aloft < FlowSimulation.thin * step * step
+                if isOver || ledge.age >= ledge.seconds {
+                    let down = isOver ? ledge.aloft : ledge.aloft * (seconds / ledge.seconds).minimum(1)
+                    ledge.aloft -= down
+                    land(down, at: ledge.foot)
+                }
+
+                ledge.isFalling = !isOver
+                // As much is in the air as goes over the edge while one falls.
+                if flow <= 0 {
+                    ledge.depth = ledge.depth.minimum(ledge.aloft / (ledge.seconds * step * Vector2(ledge.velocity.x, ledge.velocity.z).length.maximum(0.1)))
+                }
+            } else if ledge.aloft > 0 {
+                land(ledge.aloft, at: ledge.foot)
+                ledge.aloft = 0
+            }
+
+            if !ledge.isFalling {
+                ledge.age = 0
+            }
+
+            ledges[at] = ledge
+        }
+    }
+
+    // Where water comes down that goes over an edge now, and whether that is a fall.
+    fn arc(_ ledge: inout FlowLedge, _ flow: F32) -> Bool {
+        let (samples, step) = (settings.samples, settings.step)
+        let (from, along) = (ledge.from, ledge.along)
+        let depth = depths[from].maximum(FlowSimulation.thin)
+        let surface = ground[from] + depth
+        let ahead = (flow / depth.minimum(settings.deepest)).minimum(settings.fastest).maximum(0.2) * ledge.way
+        let across = ledge.isAlongX ? stride : 1
+        let aside = ledge.isAlongX ? (speeds.z[from] + speeds.z[from - across]) * 0.5 : (speeds.x[from] + speeds.x[from - across]) * 0.5
+        let going = ledge.isAlongX ? Vector2(ahead, aside) : Vector2(aside, ahead)
+        // It goes down already where the ground before the edge does. Only where that gets
+        // steeper is there an edge: down an even slope, however steep, water stays on it.
+        let before = from - along
+        let slope = ground[before] < FlowSimulation.wall ? ((ground[before] - ground[from]) / step).maximum(0) : 0
+        if (ground[from] - ground[from + along]) / step < slope + FlowLedge.steeper {
+            return false
+        }
+
+        let down = slope * ahead.abs()
+        let (column, row) = (from % stride - 8, from / stride - 2)
+        let edge = place(column, row) + (ledge.isAlongX ? Vector2(step * 0.5 * ledge.way, 0) : Vector2(0, step * 0.5 * ledge.way))
+        let start = surface - depth * 0.5
+        let turn = step * 0.5 / going.length
+        var (time, top, last, isOut) = (0 as F32, start, edge, false)
+        for _ in 0..<samples * 2 {
+            time += turn
+            let spot = edge + going * time
+            let cell = (spot - origin) / step
+            if !(cell.x >= 0) || !(cell.y >= 0) || !(cell.x < samples as F32) || !(cell.y < samples as F32) {
+                // It comes down at the edge of the square.
+                isOut = true
+                break
+            }
+
+            last = spot
+            let index = index(cell.x as Int, cell.y as Int)
+            top = ground[index] + depths[index]
+            if start - down * time - FlowSettings.gravity * 0.5 * time * time <= top {
+                break
+            }
+        }
+
+        let drop = start - top
+        if !(drop >= (ledge.isFalling ? FlowLedge.least.1 : FlowLedge.least.0)) || top <= -FlowSimulation.wall {
+            return false
+        }
+
+        ledge.seconds = ((down * down + 2 * FlowSettings.gravity * drop).squareRoot() - down) / FlowSettings.gravity
+        ledge.foot = !isOut && time > ledge.seconds ? edge + going * ledge.seconds : last
+        ledge.velocity = Vector3(going.x, -down, going.y)
+        (ledge.surface, ledge.depth) = (surface, depth)
+        return true
+    }
+
+    // Gives water to the cells about a place, but none that are higher.
+    fn land(_ volume: F32, at place: Vector2) {
+        let samples = settings.samples
+        let at = (place - origin) / settings.step
+        if !(volume > 0) || !(at.x >= 0) || !(at.y >= 0) || !(at.x < samples as F32) || !(at.y < samples as F32) {
+            return
+        }
+
+        let own = index(at.x as Int, at.y as Int)
+        let top = ground[own] + depths[own] + settings.step * 0.5
+        let (left, near) = ((at.x - 0.5).floor(), (at.y - 0.5).floor())
+        let (alongX, alongZ) = (at.x - 0.5 - left, at.y - 0.5 - near)
+        var parts: (index: Int, much: F32)[] = []
+        var sum: F32 = 0
+        for corner in 0..<4 {
+            let (x, z) = (left as Int + (corner & 1), near as Int + (corner >> 1))
+            if x < 0 || z < 0 || x >= samples || z >= samples {
+                continue
+            }
+
+            let index = index(x, z)
+            let much = ((corner & 1) == 1 ? alongX : 1 - alongX) * ((corner >> 1) == 1 ? alongZ : 1 - alongZ)
+            if ground[index] + depths[index] <= top && much > 0 {
+                parts.append((index, much))
+                sum += much
+            }
+        }
+
+        let deep = volume / (settings.step * settings.step)
+        if !(sum > 0) {
+            depths[own] += deep
+            return
+        }
+
+        for (index, much) in parts {
+            depths[index] += deep * much / sum
+        }
+    }
+
+    /// The water that falls now, for a layer whose samples are the middles of the cells.
+    public var falls: WaterFalls {
+        get {
+            var found = WaterFalls()
+            let samples = settings.samples
+            let falling = ledges.filter { $0.isFalling && $0.depth > FlowLedge.drops }.toArray()
+            if falling.isEmpty {
+                return found
+            }
+
+            // By the corner of cells where two of them meet.
+            var meeting: [Int: Int[]] = [:]
+            for (index, ledge) in falling.enumerated() {
+                let (column, row) = (ledge.face % stride - 8, ledge.face / stride - 2)
+                for corner in FlowSimulation.corners(column, row, ledge) {
+                    meeting[corner, default: []].append(index)
+                }
+
+                let beside = ledge.isAlongX ? [(column, row - 1), (column, row)] : [(column - 1, row), (column, row)]
+                for (x, z) in beside where x >= 0 && z >= 0 && x < samples - 1 && z < samples - 1 {
+                    found.cut(z * samples + x, of: samples * samples)
+                }
+            }
+
+            var isUsed = Bool[](repeating: false, count: falling.count)
+            var chains: (ledges: Int[], from: Int, to: Int)[] = []
+            // Those that go on to one side only first, and then what goes round.
+            for goesRound in [false, true] {
+                for first in 0..<falling.count where !isUsed[first] {
+                    let ends = FlowSimulation.corners(falling[first].face % stride - 8, falling[first].face / stride - 2, falling[first])
+                    let next = ends.map { next(first, over: $0, meeting, falling, isUsed) }.toArray()
+                    if !goesRound && next[0] != none && next[1] != none {
+                        continue
+                    }
+
+                    var (chain, corner) = ([first], next[0] == none ? ends[1] : ends[0])
+                    let begin = next[0] == none ? ends[0] : ends[1]
+                    isUsed[first] = true
+                    while let one = self.next(chain.last!, over: corner, meeting, falling, isUsed) {
+                        isUsed[one] = true
+                        chain.append(one)
+                        let both = FlowSimulation.corners(falling[one].face % stride - 8, falling[one].face / stride - 2, falling[one])
+                        corner = both[0] == corner ? both[1] : both[0]
+                    }
+
+                    chains.append((chain, begin, corner))
+                }
+            }
+
+            for (chain, from, to) in FlowSimulation.joined(chains, falling) {
+                found.add(sheet(chain.map { falling[$0] }.toArray(), from: from, to: to))
+            }
+
+            return found
+        }
+    }
+
+    // Has those be one that go on a few cells further: where an edge goes back, nothing falls
+    // to the side.
+    static fn joined(_ chains: (ledges: Int[], from: Int, to: Int)[], _ falling: FlowLedge[]) -> (ledges: Int[], from: Int, to: Int)[] {
+        var left = chains
+        var done: (ledges: Int[], from: Int, to: Int)[] = []
+        while let first = left.popLast() {
+            var one = first
+            var isLonger = true
+            while isLonger {
+                isLonger = false
+                for (index, other) in left.enumerated() {
+                    let turned = (ledges: other.ledges.reversed().toArray(), from: other.to, to: other.from)
+                    let isNext = { (before: (ledges: Int[], from: Int, to: Int), after: (ledges: Int[], from: Int, to: Int)) in
+                        FlowSimulation.isNear(before.to, after.from) && FlowSimulation.isAlike(falling[before.ledges.last!], falling[after.ledges.first!])
+                    }
+
+                    for after in [(ledges: other.ledges, from: other.from, to: other.to), turned] where !isLonger {
+                        if isNext(one, after) {
+                            one.ledges.append(contentsOf: after.ledges)
+                            one.to = after.to
+                            isLonger = true
+                        } else if isNext(after, one) {
+                            var all = after.ledges
+                            all.append(contentsOf: one.ledges)
+                            one = (all, after.from, one.to)
+                            isLonger = true
+                        }
+                    }
+
+                    if isLonger {
+                        left.remove(at: index)
+                        break
+                    }
+                }
+            }
+
+            done.append(one)
+        }
+
+        return done
+    }
+
+    static fn isNear(_ one: Int, _ other: Int) -> Bool {
+        let (x, z) = (one % FlowLedge.row - other % FlowLedge.row, one / FlowLedge.row - other / FlowLedge.row)
+        return x * x + z * z <= FlowLedge.gap * FlowLedge.gap
+    }
+
+    static fn isAlike(_ one: FlowLedge, _ other: FlowLedge) -> Bool =>
+        one.velocity.normalized().dot(other.velocity.normalized()) > 0.5 && (one.surface - other.surface).abs() < 1
+
+    // The corners of cells that the side between two is between.
+    static fn corners(_ column: Int, _ row: Int, _ ledge: FlowLedge) -> Int[] {
+        let far = (row + 1) * FlowLedge.row + column + 1
+        return ledge.isAlongX ? [far - FlowLedge.row, far] : [far - 1, far]
+    }
+
+    // Which edge goes on over a corner, and falls the same way.
+    fn next(_ one: Int, over corner: Int, _ meeting: [Int: Int[]], _ falling: FlowLedge[], _ isUsed: Bool[]) -> Int? =>
+        meeting[corner]?.first { $0 != one && !isUsed[$0] && falling[$0].velocity.dot(falling[one].velocity) > 0 }
+
+    fn sheet(_ chain: FlowLedge[], from first: Int, to last: Int) -> WaterStrand[] {
+        let step = settings.step
+        var strands: WaterStrand[] = []
+        for (index, ledge) in chain.enumerated() {
+            // An edge aslant is stairs of cells, and those beside each other go other ways.
+            let (before, after) = (chain[(index - 1).max(other: 0)], chain[(index + 1).min(other: chain.count - 1)])
+            let middle = place(ledge.face % stride - 8, ledge.face / stride - 2) + (ledge.isAlongX ? Vector2(step * 0.5, 0) : Vector2(0, step * 0.5))
+            let mean = { (value: (FlowLedge) -> F32) in (value(before) + value(ledge) * 2 + value(after)) * 0.25 }
+            let velocity = (before.velocity + ledge.velocity * 2 + after.velocity) * 0.25
+            var strand = WaterStrand(Vector3(middle.x, mean { $0.surface }, middle.y), velocity: velocity, seconds: mean { $0.seconds }, depth: mean { $0.depth })
+            strand.age = mean { $0.age }
+            strands.append(strand)
+        }
+
+        let end = { (strand: WaterStrand, corner: Int) in
+            var end = strand
+            let at = self.origin + Vector2((corner % FlowLedge.row) as F32, (corner / FlowLedge.row) as F32) * step
+            (end.place.x, end.place.z, end.isEnd) = (at.x, at.y, true)
+            return end
+        }
+
+        var all = [end(strands.first!, first)]
+        all.append(contentsOf: strands)
+        all.append(end(strands.last!, last))
+        return all
+    }
+}
