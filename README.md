@@ -60,7 +60,7 @@ those that the GPU finds are seen, and as pictures where they are far;
 they are, `water-physics`, which has bodies float on them, boats leave wakes and currents take swimmers along, `water-vfx`, the spray of what breaks,
 cuts and falls into them, `water-flow`, water that runs down slopes, over banks and into hollows and falls over cliffs by itself, fed by those bodies and held by walls, rocks and dams, once and for all for a river that never changes (`FlowBake`), or in a place of its own that is the same for every player, and `water-renderer`, which draws them from above and from below;
 `ground`, sand, snow and mud that take footprints, ruts and hollows, get wet and dry, `ground-renderer`, which draws that on terrain,
-`ground-physics`, which has feet, wheels and bodies press into it and be slowed by it, `ground-audio`, which has steps sound like what they are taken on, and
+`ground-physics`, which has feet, wheels and bodies press into it and be slowed by it, `ground-animation`, which has feet stand in their prints, `ground-audio`, which has steps sound like what they are taken on, and
 `water-ground`, which has waves and rivers wet it and wipe its marks away; and
 two that are not for programs: `engine-pins`, which pins the four repositories above
 and tries each with a test, and `test-shaders`, which compiles the shaders for tests. None is published (`publish: false` in each
@@ -149,6 +149,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `animation-renderer` | bones and blend shapes from poses | `ecs`, `engine`, `models`, `animation`, `renderer`, `world-renderer`; Platform | [#21](https://github.com/SableLang/Engine/issues/21), [#31](https://github.com/SableLang/Engine/issues/31) |
 | `audio-physics` | sound blocked by bodies | `ecs`, `engine`, `audio`, `physics` | [#34](https://github.com/SableLang/Engine/issues/34) |
 | `terrain-physics` | terrain to stand on | `ecs`, `engine`, `terrain`, `physics` | [#37](https://github.com/SableLang/Engine/issues/37) |
+| `ground-animation` | feet that stand in their prints | `ecs`, `engine`, `ground`, `animation` | [#106](https://github.com/SableLang/Engine/issues/106) |
 | `ground-audio` | how steps sound | `ecs`, `engine`, `ground`, `audio` | [#106](https://github.com/SableLang/Engine/issues/106) |
 | `ground-physics` | what presses into the ground | `ecs`, `engine`, `ground`, `physics` | [#106](https://github.com/SableLang/Engine/issues/106) |
 | `water-ground` | waves that wet and wipe the ground | `ecs`, `engine`, `water`, `ground` | [#106](https://github.com/SableLang/Engine/issues/106) |
