@@ -1,0 +1,194 @@
+module VirtualGeometry.Streaming
+
+import Platform.Graphics
+import Rendering
+import Sable.Collections
+import VirtualGeometry.Pages
+
+/// The pages in the device's memory: one buffer of slots, and the table that says
+/// which page is in which.
+///
+/// Each frame `update` takes what the device did with the pages some frames ago,
+/// has more of them read and puts what was read in its slot; `record` then
+/// copies that, before anything reads the pages.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import VirtualGeometry.Pages
+///
+/// // `file` may be mapped: a page of it is read when it is wanted.
+/// fn stream(_ mesh: MeshletPageSet, _ file: U8[], _ pool: MeshletPagePool, _ commands: any CommandList) throws(GraphicsError) -> Int? {
+///     let first = pool.add(mesh, data: file[0...])
+///     try pool.update(none)
+///     pool.record(commands)
+///     return first
+/// }
+/// ```
+public final class MeshletPagePool {
+    /// How many bytes a slot has.
+    public let pageSize: Int
+
+    /// Which pages are there.
+    public let residency: PageResidency
+
+    /// How many pages a frame begins to read, and how many bytes it copies to
+    /// the device, at most; but always one page.
+    public var readsPerFrame: Int = 64
+    public var bytesPerFrame: Int = 16 << 20
+
+    /// How many bytes the last `update` had copied.
+    public private(set) var lastUploadBytes: Int = 0
+
+    var pages: DeviceBuffer
+    let table: PersistentUploadBuffer<U32>
+    var staged: StagedCopies
+    let reader: PageReader
+    var meshes: [Int: (set: MeshletPageSet, data: U8[:])] = [:]
+
+    // The first page of the mesh that each page is of.
+    var owners: Int[] = []
+
+    // Read, but not yet copied.
+    var waiting: ReadPage[] = []
+
+    // Those that `record` is to fill.
+    var stagedSlots: Set<Int> = Set()
+
+    /// `readsAtOnce` has `update` read what it wants itself: for a test, or for a
+    /// picture that is to be whole.
+    public init(_ device: any GraphicsDevice, slotCount: Int, pageSize: Int = MeshletPageSettings().pageSize, readsAtOnce: Bool = false) throws(GraphicsError) {
+        self.pageSize = pageSize
+        residency = PageResidency(slotCount: slotCount)
+        reader = PageReader(isImmediate: readsAtOnce)
+        table = PersistentUploadBuffer(device, "VirtualGeometry.Table")
+        staged = StagedCopies(device, "VirtualGeometry.Pages")
+        pages = DeviceBuffer(device, "VirtualGeometry.Pages", BufferUsage.Storage | .CopyDestination)
+        try pages.reserve(slotCount * pageSize)
+    }
+
+    deinit {
+        pages.destroy()
+        staged.destroy()
+    }
+
+    /// The slots: page `p` is at `residency.table[p] * pageSize`.
+    public var buffer: BufferHandle => pages.handle
+
+    /// `residency.table` as this frame has it, and where in it that starts, in
+    /// bytes. Null until there is a mesh.
+    public var tableBuffer: BufferHandle => table.buffer
+    public var tableOffset: Int => table.offset
+
+    /// Whether anything is being read or waits to be copied.
+    public var isBusy: Bool => residency.loadingCount > 0
+
+    /// Adds a mesh, and gives the number of its first page; or none, where even
+    /// its coarsest pages have no room. `data` has the bytes of its pages, where
+    /// the set itself does not.
+    @discardable
+    public fn add(_ mesh: MeshletPageSet, data: U8[:]? = none) -> Int? {
+        precondition(mesh.pageSize == pageSize, "pages of \(mesh.pageSize) bytes in slots of \(pageSize)")
+        let bytes = data ?? mesh.data[0...]
+        precondition(bytes.count >= mesh.totalBytes, "\(bytes.count) bytes for \(mesh.pages.count) pages of \(pageSize)")
+        guard let first = residency.add(mesh) else {
+            return none
+        }
+
+        if owners.count < residency.pageCount {
+            owners.append(contentsOf: Int[](repeating: 0, count: residency.pageCount - owners.count))
+        }
+
+        for page in first..<first + mesh.pages.count {
+            owners[page] = first
+        }
+
+        meshes[first] = (set: mesh.withoutData(), data: bytes)
+        return first
+    }
+
+    /// Takes a mesh out, by the number of its first page. Nothing may draw it
+    /// from this frame on.
+    public fn remove(_ first: Int) {
+        residency.remove(first)
+        meshes.remove(first)
+    }
+
+    /// Goes on by a frame. `demand` is what the device did with the pages, if it
+    /// has said so since the last one.
+    public fn update(_ demand: PageDemand?) throws(GraphicsError) {
+        if let demand {
+            residency.report(demand)
+        }
+
+        reader.read(residency.begin(readsPerFrame).map { (page: $0, bytes: self.bytes(of: $0)) })
+        waiting.append(contentsOf: reader.take())
+        try place()
+        table.begin(residency.pageCount)
+        table.set(0, residency.table[0...])
+        try table.upload()
+    }
+
+    // As much of what was read as may be copied now.
+    private fn place() throws(GraphicsError) {
+        lastUploadBytes = 0
+        var placed = 0
+        while placed < waiting.count {
+            let read = waiting[placed]
+            let size = read.bytes.count
+            if lastUploadBytes > 0 && lastUploadBytes + size > bytesPerFrame {
+                break
+            }
+
+            // Room is made for all of them at once, as it cannot be once there is
+            // something in it.
+            if !(try staged.reserve(staged.used + size.max(other: (waiting.count * pageSize).min(other: bytesPerFrame)))) && !staged.canStage(size) {
+                break
+            }
+
+            placed += 1
+            guard let slot = residency.place(read.page) else {
+                continue
+            }
+
+            // Of a page that has gone again before it was ever copied.
+            if !stagedSlots.insert(slot) {
+                staged.forget(pages.handle, at: slot * pageSize)
+            }
+
+            let isStaged = try staged.write(read.bytes[0...], to: pages.handle, at: slot * pageSize)
+            precondition(isStaged, "there is room for the page")
+            lastUploadBytes += size
+        }
+
+        waiting = waiting[placed...].toArray()
+    }
+
+    // Of whole words, as that is what is copied.
+    private fn bytes(of page: Int) -> U8[:] {
+        let first = owners[page]
+        let mesh = meshes[first]!
+        let record = mesh.set.pages[page - first]
+        let start = mesh.data.startIndex + record.offset
+        return mesh.data[start..<start + ((record.size + 3) & ~3).min(other: pageSize)]
+    }
+
+    /// Records the copies, and gives how many pages they are.
+    @discardable
+    public fn record(_ commands: any CommandList) -> Int {
+        if staged.used == 0 {
+            return 0
+        }
+
+        commands.barrier(BarrierGroup(buffers: [pages.barrier(.CopyDestination)]))
+        let count = staged.record(commands)
+        stagedSlots.removeAll()
+        commands.barrier(BarrierGroup(buffers: [pages.barrier(.ShaderRead)]))
+        return count
+    }
+
+    /// Waits until all that is being read is there, for the next `update` to
+    /// copy.
+    public fn finishReading() async {
+        await reader.finish()
+    }
+}

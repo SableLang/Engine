@@ -1,0 +1,140 @@
+module MeshletPagePoolTests
+
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Testing
+import TestCommands
+import VirtualGeometry.Pages
+import VirtualGeometry.Streaming
+
+let size = 256
+
+// Pages that need the first, each full of its own number.
+fn pages(_ count: Int, from number: Int = 1) -> MeshletPageSet {
+    let all = (0..<count).map { MeshletPage(offset: $0 * size, size: 101, needs: $0 == 0 ? [] : [0]) }
+    let data = (0..<count * size).map { U8(number + $0 / size) }
+    return MeshletPageSet(pages: all, rootPageCount: 1, data: data, pageSize: size)
+}
+
+final class Rig {
+    let device: NullDevice = NullDevice(NullDeviceOptions(record: true))
+    let pool: MeshletPagePool
+
+    init(slots: Int = 4, readsAtOnce: Bool = true) throws {
+        pool = try MeshletPagePool(device, slotCount: slots, pageSize: size, readsAtOnce: readsAtOnce)
+    }
+
+    // A frame, and what it copied: where to, and how much.
+    @discardable
+    fn frame(use used: Int[] = [], miss missed: Int[] = []) throws -> (slot: Int, bytes: Int)[] {
+        var demand = PageDemand(pageCount: pool.residency.pageCount)
+        for page in used {
+            demand.use(page)
+        }
+
+        for page in missed {
+            demand.miss(page)
+        }
+
+        try pool.update(demand)
+        let before = device.recorder!.ofKind(.CopyBuffer).count
+        let commands = device.beginCommandList()
+        let count = pool.record(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        let copies = device.recorder!.ofKind(.CopyBuffer)[before...]
+        expect(copies.count == count && copies.allSatisfy { $0.c == self.pool.buffer.packed && $0.d % size == 0 })
+        return copies.map { (slot: $0.d / size, bytes: $0.e) }
+    }
+}
+
+@test
+fn theRootsAreCopiedInTheFirstFrame() throws {
+    let rig = try Rig()
+    let first = require(rig.pool.add(pages(3)))
+    let copies = try rig.frame()
+    // Of whole words, and not the rest of the slot.
+    expect(copies.count == 1 && copies[0].slot == 0 && copies[0].bytes == 104)
+    expect(rig.pool.residency.hasRoots(first) && rig.pool.lastUploadBytes == 104)
+    expect(try rig.frame().isEmpty && rig.pool.lastUploadBytes == 0)
+}
+
+@test
+fn whatWasMissedIsCopiedToItsSlot() throws {
+    let rig = try Rig()
+    rig.pool.add(pages(3))
+    try rig.frame()
+    let copies = try rig.frame(miss: [2])
+    expect(copies.count == 1 && copies[0].slot == rig.pool.residency.slot(of: 2))
+}
+
+// One page always, or it would never be there.
+@test
+fn aFrameCopiesNoMoreThanItMay() throws {
+    let rig = try Rig()
+    rig.pool.bytesPerFrame = 1
+    rig.pool.add(pages(4))
+    try rig.frame()
+    expect(try rig.frame(miss: [1, 2, 3]).count == 1 && rig.pool.isBusy == true)
+    expect(try rig.frame().count == 1 && rig.frame().count == 1 && rig.pool.isBusy == false)
+}
+
+@test
+fn whatIsNotRecordedWaits() throws {
+    let rig = try Rig()
+    rig.pool.add(pages(2))
+    try rig.pool.update(none)
+    rig.pool.add(pages(2))
+    try rig.pool.update(none)
+    expect(try rig.frame().count == 2)
+}
+
+// Two copies to one slot have no order.
+@test
+fn aSlotIsFilledOnce() throws {
+    let rig = try Rig(slots: 1)
+    let first = require(rig.pool.add(pages(1)))
+    try rig.pool.update(none)
+    rig.pool.remove(first)
+    rig.pool.add(pages(1))
+    try rig.pool.update(none)
+    expect(try rig.frame().count == 1)
+}
+
+@test
+fn thePagesMayBeInAFile() throws {
+    let rig = try Rig()
+    let set = pages(2)
+    var file: U8[] = [0, 0, 0]
+    file.append(contentsOf: set.data)
+    expect(rig.pool.add(set.withoutData(), data: file[3...]) == 0)
+    expect(try rig.frame().count == 1)
+}
+
+@test
+fn aMeshWithNoRoomIsRefused() throws {
+    let rig = try Rig(slots: 1)
+    expect(rig.pool.add(pages(2)) == 0 && rig.pool.add(pages(2)) == none)
+}
+
+@test
+fn itIsReadOnAnotherThread() async throws {
+    let rig = try Rig(readsAtOnce: false)
+    rig.pool.add(pages(2))
+    try rig.pool.update(none)
+    await rig.pool.finishReading()
+    try rig.pool.update(none)
+    expect(rig.pool.residency.hasAllRoots && !rig.pool.isBusy)
+}
+
+// Whose mesh is gone while its pages are read: nothing is to have them.
+@test
+fn whatNobodyWantsAnyLongerIsNotCopied() async throws {
+    let rig = try Rig(readsAtOnce: false)
+    let first = require(rig.pool.add(pages(2)))
+    try rig.pool.update(none)
+    rig.pool.remove(first)
+    await rig.pool.finishReading()
+    expect(try rig.frame().isEmpty && !rig.pool.isBusy)
+}

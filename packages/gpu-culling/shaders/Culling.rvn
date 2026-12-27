@@ -565,12 +565,16 @@ shader Culling {
     /// is traversed: a second needs a dispatch with its own `views` and a list of its own.
     var visible: RWBuffer<uint>
 
-    /// The pages the traversal wanted and did not have, appended the same way. Element zero counts.
+    /// What the traversal did with the pages: for each 32 of them a word of those it drew from, and then a
+    /// word of those it wanted and did not have. The host zeroes it before the dispatch and reads it some
+    /// frames later.
     ///
     /// **This is what makes streaming demand-driven rather than predictive.** A page is asked for
     /// because a cut actually wanted a cluster in it this frame, from this view — not because a
-    /// heuristic about distance guessed it might. See `docs/plan/22-virtualized-geometry.md` phase 2.
-    var requests: RWBuffer<uint>
+    /// heuristic about distance guessed it might. And one is kept because it was drawn from, which only the
+    /// device knows. A bit rather than an entry of a list, so that nothing is left out however much is asked
+    /// for, and a page a thousand clusters ask for is one page.
+    var demand: RWBuffer<uint>
 
     /// Where each page is in the pool: one word per page, `Cull.PageAbsent` when it is not there.
     ///
@@ -1007,7 +1011,7 @@ shader Culling {
     /// **And once per group, not once per parent** — see `CullCluster.groupLead`. Every parent of a
     /// group answers the residency question identically, because it is a question about the same
     /// children; only the first to claim the group acts on the answer, by pushing when the group refines
-    /// and by requesting when it cannot. The others still answer false when the children are absent,
+    /// and by asking for them when it cannot. The others still answer false when the children are absent,
     /// because what a parent does with that answer — accept itself — is about its own surface.
     func Refine(record: CullCluster, instance: CullInstance): bool {
         var ready = true
@@ -1027,7 +1031,7 @@ shader Culling {
 
         if (!ready) {
             if (Claim(record.groupLead)) {
-                RequestChildren(record, instance)
+                DemandChildren(record, instance)
             }
 
             return false
@@ -1073,8 +1077,9 @@ shader Culling {
 
     func ClaimBit(group: uint): uint => 1u << int(group & 31u)
 
-    /// Asks for the pages of a group's children that are not there.
-    func RequestChildren(record: CullCluster, instance: CullInstance) {
+    /// Asks for the pages of a group's children that are not there, and for those that are to stay: else one
+    /// would go to make room for the other, and neither be drawn.
+    func DemandChildren(record: CullCluster, instance: CullInstance) {
         for (i in 0 .. Cull.QueueCapacity - 1) {
             if (uint(i) >= record.childCount) {
                 break
@@ -1083,9 +1088,7 @@ shader Culling {
             val child = children[int(record.firstChild + uint(i))]
             val page = clusterRecords[int(instance.firstCluster + child)].page
 
-            if (!Resident(page)) {
-                Request(page)
-            }
+            Demand(page, Resident(page))
         }
     }
 
@@ -1100,8 +1103,10 @@ shader Culling {
     /// past it is at most the number of entries there are — which means the prefix the hardware raster
     /// draws and the suffix the software raster reads cannot reach each other. See `Cull.VisibleBase`.
     func Accept(cluster: uint, owner: uint, record: CullCluster, center: float3, radius: float, view: CullView) {
-        if (!Resident(record.page)) {
-            Request(record.page)
+        val resident = Resident(record.page)
+        Demand(record.page, resident)
+
+        if (!resident) {
             return
         }
 
@@ -1165,16 +1170,12 @@ shader Culling {
         return 2f * radius * view.errorScale / distance <= view.softwareThreshold
     }
 
-    /// Records that a page was wanted and was not there.
-    func Request(page: uint) {
-        if (int(page) >= residency.Length) {
-            return
-        }
+    /// Records that a page is drawn from, or that it was wanted and was not there.
+    func Demand(page: uint, resident: bool) {
+        val at = int(page >> 5) * 2 + (resident ? 0 : 1)
 
-        val at = atomicAdd(requests[0], 1u)
-
-        if (at + 1u < uint(requests.Length)) {
-            requests[int(at + 1u)] = page
+        if (at < demand.Length) {
+            atomicOr(demand[at], 1u << int(page & 31u))
         }
     }
 
