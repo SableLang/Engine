@@ -379,6 +379,13 @@ struct Cull {
     /// Marks an entry of the queue whose group is to be refined, until the round is over.
     const val Waiting = 0x80000000u
 
+    /// Marks one that the first traversal of a frame did not get to, as something hid what it is a part
+    /// of. Of the second alone.
+    const val Revealed = 0x40000000u
+
+    /// What of an entry is the cluster.
+    const val EntryCluster = 0x3FFFFFFFu
+
     /// How many words hold a bit for each of an instance's 65536 clusters — see `Culling.claimed`.
     const val ClaimWords = 2048
 
@@ -431,7 +438,7 @@ struct Cull {
 
     /// How many words of header the visible list carries before its first entry.
     ///
-    /// **Three, because the list is written from both ends.** Phase 6 routes a cluster to the software
+    /// **Counters, and two of them because the list is written from both ends.** Phase 6 routes a cluster to the software
     /// raster or the hardware one during the traversal, and the hardware raster is a *single instanced
     /// draw over a prefix* — so the clusters it draws have to be contiguous from the front and the ones
     /// it does not must be somewhere else. They go at the back of the same buffer, which costs no second
@@ -443,13 +450,15 @@ struct Cull {
     /// | 0 | how many clusters went to the hardware raster — the draw's own instance count |
     /// | 1 | how many went to the software raster — its dispatch's workgroup count |
     /// | 2 | how many were accepted at all, which is what bounds the two ends apart |
+    /// | 3 | how many of the first were drawn already, when a second traversal adds to the list |
+    /// | 4 | how many of the second were |
     ///
     /// **The third counter is not a duplicate of the other two.** A hardware append knows its own index
     /// and can only *read* the software count, which is stale-low — so a bound computed from the pair
     /// is optimistic exactly at the point where the two regions are about to meet, and two clusters
     /// written to one word is a cluster drawn out of another's page. A single exact reservation before
     /// either append makes the sum provably at most the capacity, and the ends provably cannot touch.
-    const val VisibleBase = 3
+    const val VisibleBase = 5
 
     /// Where the hardware count sits.
     const val VisibleHardware = 0
@@ -463,6 +472,10 @@ struct Cull {
 
     /// Where the shared reservation sits.
     const val VisibleReserved = 2
+
+    /// Where it says how many are drawn already, of the hardware's and of the software's.
+    const val DrawnHardware = 3
+    const val DrawnSoftware = 4
 
     /// An instance index and a cluster index, as one word.
     ///
@@ -514,7 +527,6 @@ shader Culling {
     /// normal cone, a screen-space error, and a walk — and what it shares is everything else,
     /// including `Occluded`, which now takes a sphere precisely so both callers can hand it one.
     ///
-    /// Without `Late`, which has no effect here: this path keeps no record of what it accepted.
     [Permutation] val Clusters: bool = false
 
     /// Whether this is the *second* pass of a two-phase cull, which answers a different question.
@@ -534,8 +546,12 @@ shader Culling {
     /// Meaningful only with `Occlusion`. Without a pyramid there is nothing a second test could
     /// learn that the first did not, and the host asks for the two keys together.
     ///
-    /// Of objects only. With `Clusters` it changes nothing: a second traversal would accept again what
-    /// the first one did, so a host must not ask for one.
+    /// With `Clusters` it keeps no record, and works out again what the first traversal made of each
+    /// cluster it comes to: `views` has this frame's view and then the one the first was given, and
+    /// `earlier` the pyramid it was given. What it finds is added to the same list.
+    ///
+    /// ⚠ Where the first traversal found its queue too full for a group and this one does not, or the
+    /// other way around, the two do not agree about what was drawn.
     [Permutation] val Late: bool = false
 
     /// One record per object slot, indexed by `RenderObjectId`.
@@ -565,7 +581,7 @@ shader Culling {
     var roots: Buffer<uint>
 
     /// The clusters the traversal accepted, appended: instance in the high sixteen bits, cluster in
-    /// the low. The first three words are counters — see `Cull.VisibleBase`.
+    /// the low. The first five words are counters — see `Cull.VisibleBase`.
     ///
     /// **Written from both ends.** The clusters the hardware raster draws are a prefix, because that
     /// raster is one instanced draw over one; the ones the software raster draws are a suffix. Word
@@ -603,6 +619,9 @@ shader Culling {
     /// texels is what picks the level. Sampled with `Load` rather than through a sampler: the test
     /// wants the texel, and a bilinear tap between two of them is a depth no surface has.
     var occluders: Texture2D
+
+    /// What the first traversal of the frame was given as `occluders`. `Clusters` with `Late` only.
+    var earlier: Texture2D
 
     /// One invocation per word of one view's answer.
     ///
@@ -741,10 +760,6 @@ shader Culling {
     func Occluded(center: float3, radius: float, view: CullView): bool {
 
         // The late pass looks at this frame's picture, where outside is unseen.
-        if (Clusters) {
-            return DepthPyramid.Hides(occluders, view.occluderProjection, int(view.occluderLevels), center, radius, false)
-        }
-
         return DepthPyramid.Hides(occluders, view.occluderProjection, int(view.occluderLevels), center, radius, Late)
     }
 
@@ -909,7 +924,9 @@ shader Culling {
     ///
     /// `at` is its place in the queue, where it is marked if it is to be refined: see `Await`.
     func Visit(at: int, owner: uint, instance: CullInstance, view: CullView) {
-        val cluster = queue[at]
+        val entry = queue[at]
+        val cluster = entry & Cull.EntryCluster
+        var revealed = entry & Cull.Revealed
         val record = clusterRecords[int(instance.firstCluster + cluster)]
 
         // The error is projected at the *group's* bound and not at this cluster's, so every parent of
@@ -936,13 +953,18 @@ shader Culling {
                 return
             }
 
-            if (Refine(record, instance)) {
-                queue[at] = cluster | Cull.Waiting
+            // Then the first traversal stopped here, and drew nothing of the group.
+            if (Late && revealed == 0u && HiddenBefore(errorCenter, errorRadius + deviation)) {
+                revealed = Cull.Revealed
+            }
+
+            if (Refine(record, instance, revealed)) {
+                queue[at] = cluster | revealed | Cull.Waiting
                 return
             }
         }
 
-        Settle(cluster, owner, instance, view)
+        Settle(cluster | revealed, owner, instance, view)
     }
 
     /// Draws a cluster that waited for its group to be refined, if it was not.
@@ -954,16 +976,17 @@ shader Culling {
             return
         }
 
-        val cluster = entry ^ Cull.Waiting
+        val cluster = entry & Cull.EntryCluster
         val group = clusterRecords[int(instance.firstCluster + cluster)].groupLead
 
         if ((claimed[ClaimWord(group)] & ClaimBit(group)) == 0u) {
-            Settle(cluster, owner, instance, view)
+            Settle(entry ^ Cull.Waiting, owner, instance, view)
         }
     }
 
     /// Draws a cluster as it is, unless it cannot be seen.
-    func Settle(cluster: uint, owner: uint, instance: CullInstance, view: CullView) {
+    func Settle(entry: uint, owner: uint, instance: CullInstance, view: CullView) {
+        val cluster = entry & Cull.EntryCluster
         val record = clusterRecords[int(instance.firstCluster + cluster)]
 
         // The bind-pose bound, placed.
@@ -977,6 +1000,11 @@ shader Culling {
         val radius = (record.radius + instance.motionRadius) * instance.scale
 
         if (Hidden(center, radius, view)) {
+            return
+        }
+
+        // Drawn by the first traversal.
+        if (Late && (entry & Cull.Revealed) == 0u && !HiddenBefore(center, radius)) {
             return
         }
 
@@ -1024,6 +1052,15 @@ shader Culling {
         return Occlusion && (view.flags & Cull.Occluders) != 0u && Occluded(center, radius, view)
     }
 
+    /// Whether the first traversal of this frame found a sphere to be behind something.
+    ///
+    /// ⚠ Of a sphere a little smaller, which is hidden wherever the whole is. The two are other variants
+    /// and may round otherwise: a cluster that both draw is drawn twice, and one that neither does is a hole.
+    func HiddenBefore(center: float3, radius: float): bool {
+        val before = views[1]
+        return DepthPyramid.Hides(earlier, before.occluderProjection, int(before.occluderLevels), center, radius * 0.999f, false)
+    }
+
     /// Pushes a cluster's children, or answers false when any of them is not there to be drawn. True
     /// says that the group is to be refined, and `Await` whether it was.
     ///
@@ -1036,7 +1073,7 @@ shader Culling {
     /// children; only the first to claim the group acts on the answer, by pushing when the group refines
     /// and by asking for them when it cannot. The others still answer false when the children are absent,
     /// because what a parent does with that answer — accept itself — is about its own surface.
-    func Refine(record: CullCluster, instance: CullInstance): bool {
+    func Refine(record: CullCluster, instance: CullInstance, revealed: uint): bool {
         var ready = true
 
         for (i in 0 .. Cull.QueueCapacity - 1) {
@@ -1083,7 +1120,7 @@ shader Culling {
                 break
             }
 
-            queue[int((at + uint(i)) % uint(Cull.QueueCapacity))] = children[int(record.firstChild + uint(i))]
+            queue[int((at + uint(i)) % uint(Cull.QueueCapacity))] = children[int(record.firstChild + uint(i))] | revealed
         }
 
         return true

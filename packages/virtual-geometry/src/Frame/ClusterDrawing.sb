@@ -1,5 +1,6 @@
 module VirtualGeometry.Frame
 
+import GpuCulling
 import Platform.Graphics
 import Rendering
 import Sable.Math.Geometry
@@ -17,8 +18,20 @@ final class ClusterDrawing {
     // Whether this frame has any of them in its visibility buffer.
     var isDrawn: Bool = false
 
+    // The pyramid of the last frame, and the one before it, whose memory is this
+    // frame's.
+    var pyramids: DrawnPyramid?[] = [none, none]
+
+    // What the first look was at, whether there is to be a second, and whether that
+    // found where to draw from.
+    var before: CullView? = none
+    var looksAgain: Bool = false
+    var isRevealing: Bool = false
+    let resources: RenderResources
+
     init(_ feature: VirtualGeometryRenderFeature, _ view: RenderView) {
         self.view = view
+        resources = feature.resources
         let name = "Clusters.\(view.name)"
         traversal = ClusterTraversal(feature.scene, feature.resources, name: name)
         raster = ClusterRaster(traversal, name: name)
@@ -28,15 +41,49 @@ final class ClusterDrawing {
     // What the device said of an earlier frame. Once for each.
     fn collect() throws(GraphicsError) {
         isDrawn = false
+        isRevealing = false
         try traversal.collect()
         try resolve.tiles.collect()
         // So that who draws later in the frame can name them now.
         try traversal.reserve()
     }
 
-    // Finds the clusters, and has those in software drawn.
-    fn find(_ commands: any CommandList, _ detail: ClusterDetail, _ size: Int2) throws -> Bool {
-        isDrawn = try traversal.record(commands, detail.cullView(view, height: Int(size.y))) && raster.prepare(commands, view.viewProjection, size)
+    // Finds the clusters, and has those in software drawn: without `occlusion` all
+    // that are in the picture, and with it those that the last frame's depth does
+    // not hide.
+    fn find(_ commands: any CommandList, _ detail: ClusterDetail, _ size: Int2, occlusion: Bool) throws -> Bool {
+        let height = Int(size.y)
+        looksAgain = false
+        if occlusion, let earlier = pyramids[0], earlier.pyramid.isBuilt, try traversal.canLookAgain() {
+            before = detail.cullView(view, height: height, occluders: (projection: earlier.projection, levels: earlier.pyramid.levels))
+            looksAgain = true
+            isDrawn = try traversal.record(commands, before!, occluders: earlier.pyramid, looksAgain: true)
+        } else {
+            isDrawn = try traversal.record(commands, detail.cullView(view, height: height))
+        }
+
+        isDrawn = try isDrawn && raster.prepare(commands, view.viewProjection, size)
         return isDrawn
     }
+
+    // Finds those that were hidden in the last frame and are not in this one, by
+    // the depth there is now. It also is what the next frame looks at first.
+    fn findRevealed(_ commands: any CommandList, _ detail: ClusterDetail, _ size: Int2, _ depth: TextureViewHandle) throws {
+        let made = pyramids[1]?.pyramid ?? HiZPyramid(resources.device, .Furthest)
+        let isBuilt = try made.build(commands, depth, size, resources)
+        let current = DrawnPyramid(pyramid: made, projection: view.viewProjection)
+        if isBuilt && isDrawn && looksAgain, let earlier = pyramids[0], let before {
+            let seen = detail.cullView(view, height: Int(size.y), occluders: (projection: view.viewProjection, levels: made.levels))
+            isRevealing = try traversal.recordRevealed(commands, seen, occluders: made, before: before, earlier: earlier.pyramid) && raster.prepare(commands, view.viewProjection, size, again: true)
+        }
+
+        // The older of the two is written over by the next frame.
+        pyramids = isBuilt ? [current, pyramids[0]] : pyramids
+    }
+}
+
+// The depth a view had, and what it was drawn with.
+struct DrawnPyramid {
+    let pyramid: HiZPyramid
+    let projection: Matrix4x4
 }
