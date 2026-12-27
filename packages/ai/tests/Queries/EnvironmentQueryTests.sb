@@ -1,0 +1,182 @@
+module EnvironmentQueryTests
+
+import Ai
+import Ai.Queries
+import Ecs
+import Engine
+import Sable.Concurrency
+import Sable.Math.Geometry
+import Sable.Testing
+
+var nobody: Agent => Agent(.null, Blackboard(.empty))
+
+// What it is reads by the point's x, and counts how often it is asked.
+@immutable
+final class Counted: Sendable {
+    let count: Mutex<Int> = Mutex(0)
+    let values: F32[]
+
+    init(_ values: F32[] = []) {
+        self.values = values
+    }
+
+    var reading: QueryReading => QueryReading { _, _, _, point in
+        self.count.withLock { $0 += 1 }
+        return self.values.isEmpty ? 1 : self.values[Int(point.position.x)]
+    }
+
+    var times: Int => count.withLock { $0 }
+}
+
+fn row(_ count: Int) -> QuerySource => QuerySource { _, _, _, points in
+    for x in 0..<count {
+        points.append(QueryPoint(Vector3(F32(x), 0, 0)))
+    }
+}
+
+fn best(_ query: EnvironmentQuery, _ origin: QueryOrigin = QueryOrigin(.zero)) -> QueryAnswer? {
+    var world = World()
+    return query.best(nobody, &world, origin)
+}
+
+@test
+fn coverFromWhichTheEnemyIsSeen() {
+    // Behind a wall at x = 4 nothing is seen.
+    let query = EnvironmentQuery("cover", [.grid(8, spacing: 2)], [
+        .filter("sight", QueryReading { _, _, _, point in point.position.x > 4 ? 0 : 1 }, within: 0.5...1),
+        .score("near", .distance(), from: 8, to: 0, within: 0...8),
+        .score("far from it", .distance(from: .Subject), to: 30),
+    ])
+    let origin = QueryOrigin(.zero, about: Vector3(0, 0, 20))
+    let answer = best(query, origin)!
+    expect(answer.point.position == Vector3.zero)
+    var world = World()
+    let all = query.all(nobody, &world, origin)
+    expect(all.count == 81 && all.allSatisfy { $0.isRejected || $0.point.position.x <= 4 })
+    expect(all.filter { !$0.isRejected }.count < 81)
+    let most = all.reduce(0 as F32) { $0.max(other: $1.score) }
+    expect(most == answer.score && all.first { $0.score == most }!.point == answer.point)
+    expect(all[0].factors.count == 3 && all[0].factors[1] == none && all[0].score == 0)
+}
+
+@test
+fn theFirstOfThoseThatAreLevel() {
+    let query = EnvironmentQuery("level", [row(4)], [.score("a", Counted([0.5, 1, 1, 0]).reading)])
+    expect(best(query) == QueryAnswer(point: QueryPoint(Vector3(1, 0, 0)), score: 1))
+    // Without tests all are as good.
+    expect(best(EnvironmentQuery("any", [row(4)], []))!.point.position == Vector3.zero)
+}
+
+@test
+fn itIsTheMeanOfItsScores() {
+    let query = EnvironmentQuery("mean", [row(1)], [.score("a", Counted([0.25]).reading), .filter("b", Counted().reading, within: 0...1), .score("c", Counted([1]).reading)])
+    expect(best(query)!.score == 0.5)
+}
+
+@test
+fn aVetoIsNoAnswer() {
+    expect(best(EnvironmentQuery("veto", [row(3)], [.score("a", Counted([0, 0, 0]).reading), .score("b", Counted().reading)])) == none)
+    expect(best(EnvironmentQuery("nowhere", [], [])) == none)
+}
+
+@test
+fn whatCannotBeTheBestIsNotLookedAtFurther() {
+    let dear = Counted()
+    let query = EnvironmentQuery("quick", [row(6)], [
+        .filter("some", QueryReading { _, _, _, point in point.position.x }, within: 1...9),
+        .score("cheap", Counted([1, 0.5, 0.25, 0.75, 0.75, 0.5]).reading),
+        .score("dear", dear.reading),
+    ])
+    expect(best(query)!.point.position.x == 3 && dear.times == 2)
+}
+
+@test
+fn itTakesItsTime() {
+    let query = EnvironmentQuery("slow", [row(5)], [.score("a", Counted([0.1, 0.2, 0.3, 0.4, 0.5]).reading)])
+    var world = World()
+    let run = QueryRun(query, nobody, &world, QueryOrigin(.zero))
+    expect(run.count == 5 && run.best == none && !run.isDone)
+    expect(!run.advance(nobody, world, by: 2) && run.tested == 2 && run.best!.point.position.x == 1)
+    expect(!run.advance(nobody, world, by: 2) && run.advance(nobody, world, by: 2) && run.tested == 5)
+    expect(run.advance(nobody, world) && run.best!.point.position.x == 4)
+}
+
+@test
+fn thereAreOnlySoManyPoints() {
+    var world = World()
+    expect(EnvironmentQuery("many", [row(4000), row(4000)], []).all(nobody, &world, QueryOrigin(.zero)).count == EnvironmentQuery.mostPoints)
+}
+
+// ---- An agent asks --------------------------------------------------------
+
+let enemy = BlackboardKey(0)
+let cover = BlackboardKey(1)
+let who = BlackboardKey(2)
+
+fn asker(_ world: inout World) -> Agent {
+    let turned = Matrix4x4(rotationY: F32.pi / 2) * Matrix4x4(translation: Vector3(1, 0, 0))
+    let layout = try! BlackboardLayout([("enemy", .Entity), ("cover", .Vector3), ("who", .Entity)])
+    return Agent(world.create(WorldTransform(turned)), Blackboard(layout))
+}
+
+@test
+fn whereItIsAskedFrom() {
+    var world = World()
+    let agent = asker(&world)
+    let origin = QueryOrigin.of(agent, world, about: enemy)!
+    expect(origin.place == Vector3(1, 0, 0) && (origin.facing - Vector3(-1, 0, 0)).length < 1e-5 && origin.subject == none)
+    let other = world.create(WorldTransform(Matrix4x4(translation: Vector3(9, 0, 0))))
+    agent.blackboard.write(enemy, other)
+    let about = QueryOrigin.of(agent, world, about: enemy)!
+    expect(about.subject == Vector3(9, 0, 0) && about.subjectEntity == other)
+    agent.blackboard.write(cover, Vector3(0, 0, 7))
+    let place = QueryOrigin.of(agent, world, about: cover)!
+    expect(place.subject == Vector3(0, 0, 7) && place.subjectEntity == .null)
+    expect(QueryOrigin.of(agent, world)!.subject == none && QueryOrigin.of(nobody, world) == none)
+}
+
+@test
+fn aSensorKeepsTheAnswer() {
+    var world = World()
+    let agent = asker(&world)
+    let query = EnvironmentQuery("ring", [.ring(2, points: 4)], [.score("near", .distance(), from: 20, to: 0)])
+    let sensor = QuerySensor(query, about: enemy)
+    let other = world.create(WorldTransform(Matrix4x4(translation: Vector3(9, 0, 0))))
+    agent.blackboard.write(enemy, other)
+    sensor.sense(agent, cover, in: &world)
+    expect((agent.blackboard.read(Vector3.self, cover) - Vector3(7, 0, 0)).length < 1e-4)
+    world.destroy(other)
+    sensor.sense(agent, cover, in: &world)
+    expect(!agent.blackboard.isSet(cover))
+}
+
+@test
+fn itFindsWhoIsThere() {
+    var world = World()
+    let agent = asker(&world)
+    let near = EnvironmentQuery("nearest", [.entities(with: WorldTransform.self)], [.score("near", .distance(), from: 50, to: 0)])
+    _ = world.create(WorldTransform(Matrix4x4(translation: Vector3(9, 0, 0))))
+    let other = world.create(WorldTransform(Matrix4x4(translation: Vector3(4, 0, 0))))
+    QuerySensor(near).sense(agent, who, in: &world)
+    expect(agent.blackboard.read(Entity.self, who) == other)
+    // A place has nobody.
+    QuerySensor(EnvironmentQuery("place", [.grid(0, spacing: 1)], [])).sense(agent, who, in: &world)
+    expect(!agent.blackboard.isSet(who))
+}
+
+@test
+fn anActionAsksOverSomeTurns() {
+    var world = World()
+    let agent = asker(&world)
+    let query = EnvironmentQuery("row", [row(5)], [.score("x", Counted([0.1, 0.2, 0.3, 0.4, 0.5]).reading)])
+    let action = RunQueryAction(query, into: cover, pointsPerTurn: 2)
+    let state = AgentMemory(action.stateSize).state(at: 0, size: action.stateSize)
+    action.start(agent, state, in: &world)
+    expect(action.tick(agent, state, in: &world, for: 0) == .Running && !agent.blackboard.isSet(cover))
+    action.abort(agent, state, in: &world)
+    expect(state.object == none)
+    let turns = (0..<3).map { _ in action.tick(agent, state, in: &world, for: 0) }
+    expect(turns == [.Running, .Running, .Succeeded] && agent.blackboard.read(Vector3.self, cover).x == 4 && state.object == none)
+    let nowhere = RunQueryAction(EnvironmentQuery("nowhere", [], []), into: cover)
+    expect(nowhere.tick(agent, state, in: &world, for: 0) == .Failed && !agent.blackboard.isSet(cover))
+}

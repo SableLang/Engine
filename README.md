@@ -112,7 +112,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `physics` | rigid bodies and characters, on Jolt | `ecs`, `engine`, `content` | [#33](https://github.com/SableLang/Engine/issues/33) |
 | `audio` | the mixer, effects, spatial sound, music | `ecs`, `engine`, `content`; Platform | [#34](https://github.com/SableLang/Engine/issues/34) |
 | `navigation` | paths, crowds and tile caches | `ecs`, `engine`, `content`; Geometry | [#36](https://github.com/SableLang/Engine/issues/36) |
-| `ai` | behavior trees, utility and GOAP | `ecs`, `engine`, `content` | [#43](https://github.com/SableLang/Engine/issues/43) |
+| `ai` | behavior trees, utility, GOAP and queries | `ecs`, `engine`, `content` | [#43](https://github.com/SableLang/Engine/issues/43) |
 | `terrain` | heights and layers | `ecs`, `engine`, `content` | [#37](https://github.com/SableLang/Engine/issues/37) |
 | `foliage` | scattering plants | `ecs`, `engine`, `content` | [#38](https://github.com/SableLang/Engine/issues/38) |
 | `water` | bodies of water and their waves | `ecs`, `engine`, `content`, `terrain` | [#39](https://github.com/SableLang/Engine/issues/39) |
