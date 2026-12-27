@@ -1,0 +1,261 @@
+module AgentRunnerTests
+
+import Ai
+import Ai.Running
+import Ai.Trees
+import Ai.Utility
+import Ecs
+import Engine
+import Sable.Testing
+import Sable.Time
+import TreeRuns
+
+// Counts its ticks, and the seconds it is given.
+struct Count: AgentAction {
+    struct Sum: PlainData {
+        var ticks: I32
+        var seconds: F32
+    }
+
+    var stateSize: Int => MemoryLayout<Sum>.size
+
+    fn tick(_ agent: Agent, _ state: AgentState, in world: inout World, for seconds: F32) -> ActionStatus {
+        var sum = state.read(Sum.self)
+        sum.ticks += 1
+        sum.seconds += seconds
+        state.write(sum)
+        return .Running
+    }
+}
+
+// Destroys whom its key names.
+struct Destroy: AgentAction {
+    fn tick(_ agent: Agent, _ state: AgentState, in world: inout World, for seconds: F32) -> ActionStatus {
+        let other = agent.blackboard.read(Entity.self, BlackboardKey(0))
+        if world.isAlive(other) {
+            world.destroy(other)
+        }
+
+        return .Succeeded
+    }
+}
+
+final class Run {
+    var world: World = World()
+    let runner: AgentRunner
+    let log: Log = Log()
+    var time: GameTime = .zero
+
+    init(governor: any AgentGovernor = UnboundedGovernor()) {
+        let layout = try! BlackboardLayout([("other", .Entity)])
+        runner = AgentRunner([
+            Mind("count", .empty, Count()),
+            Mind("probe", .empty, Probe("probe", log)),
+            Mind("ends", .empty, Probe("ends", log, .Succeeded, after: 2)),
+            Mind("destroy", layout, Destroy()),
+        ], governor: governor)
+    }
+
+    fn step(_ times: Int = 1) {
+        for _ in 0..<times {
+            time = time.advanced(by: .milliseconds(250))
+            runner.step(in: &world, at: time)
+        }
+    }
+
+    fn make(_ mind: String, _ count: Int) -> Entity[] => (0..<count).map { _ in world.create(AiAgent(mind)) }
+
+    fn ticks(_ entity: Entity) -> Int => Int(runner[entity]!.state.read(Count.Sum.self).ticks)
+}
+
+@test
+fn eachHasAMemoryAndABlackboardOfItsOwn() {
+    let run = Run()
+    let agents = run.make("count", 100)
+    for index in 0..<100 {
+        run.step()
+        run.world.modify(AiAgent.self, of: agents[index]) { $0.isEnabled = false }
+    }
+
+    run.step(3)
+    expect(run.runner.count == 100)
+    for index in 0..<100 {
+        expect(run.ticks(agents[index]) == index + 1)
+    }
+
+    expect(run.runner[agents[0]]!.agent.blackboard !== run.runner[agents[1]]!.agent.blackboard)
+    expect(run.runner[run.world.create()] == none)
+}
+
+@test
+fn anAgentIsGivenTheTimeSinceItsLastTurn() {
+    let run = Run(governor: RoundRobinGovernor(budget: 1, longestInterval: 1000))
+    let agents = run.make("count", 4)
+    run.step(40)
+    for (index, agent) in agents.enumerated() {
+        let sum = run.runner[agent]!.state.read(Count.Sum.self)
+        // The first is for the time since it came, and what follows the last is
+        // yet to be given.
+        expect(sum.ticks == 10 && sum.seconds == F32(36 + index) * 0.25)
+    }
+}
+
+@test
+fn onlyThoseWhoseTurnItIsThink() {
+    let run = Run(governor: RoundRobinGovernor(budget: 2, longestInterval: 1000))
+    let agents = run.make("count", 8)
+    run.step()
+    expect(agents.filter { run.ticks($0) > 0 }.count == 2 && run.runner.schedule.count == 2)
+    run.step(3)
+    expect(agents.allSatisfy { run.ticks($0) == 1 })
+}
+
+@test
+fn whoIsDisabledStandsStill() {
+    let run = Run()
+    let agent = run.world.create(AiAgent("count", isEnabled: false))
+    run.step(4)
+    expect(run.ticks(agent) == 0 && run.runner[agent]!.turns == 0)
+    run.world.set(AiAgent("count"), on: agent)
+    run.step(3)
+    run.world.modify(AiAgent.self, of: agent) { $0.isEnabled = false }
+    run.step(5)
+    run.world.modify(AiAgent.self, of: agent) { $0.isEnabled = true }
+    run.step(2)
+    // It goes on where it was, without the time in between.
+    let sum = run.runner[agent]!.state.read(Count.Sum.self)
+    expect(sum.ticks == 5 && sum.seconds == 0.75)
+}
+
+@test
+fn allThatAreLeftHaveTheirTurn() {
+    let run = Run()
+    let agents = run.make("count", 6)
+    run.step()
+    run.world.destroy(agents[0])
+    run.world.destroy(agents[2])
+    run.world.remove(AiAgent.self, from: agents[3])
+    run.step(4)
+    expect(run.runner.count == 3 && run.runner[agents[0]] == none && run.runner[agents[3]] == none)
+    expect(run.ticks(agents[1]) == 5 && run.ticks(agents[4]) == 5 && run.ticks(agents[5]) == 5)
+    // As many go as come.
+    run.world.destroy(agents[5])
+    let new = run.make("count", 1)[0]
+    run.step()
+    expect(run.runner.count == 3 && run.ticks(new) == 1 && run.ticks(agents[4]) == 6 && run.runner[agents[5]] == none)
+}
+
+@test
+fn whatItDoesIsAbortedWhenItIsGone() {
+    let run = Run()
+    let agent = run.make("probe", 1)[0]
+    run.step(2)
+    expect(run.log.take() == ["+probe", "probe 0", "probe 0.25"])
+    run.world.destroy(agent)
+    run.step()
+    expect(run.log.take() == ["-probe"] && run.runner.count == 0)
+    _ = run.make("probe", 1)
+    run.step()
+    run.log.take()
+    run.runner.stop(in: &run.world, at: run.time)
+    expect(run.log.take() == ["-probe"] && run.runner.count == 0)
+    // Those that are there still begin anew.
+    run.step()
+    expect(run.log.take() == ["+probe", "probe 0"])
+}
+
+@test
+fn whatIsOverBeginsAgain() {
+    let run = Run()
+    let agent = run.make("ends", 1)[0]
+    run.step(2)
+    expect(run.runner[agent]!.status == .Succeeded)
+    run.step()
+    expect(run.runner[agent]!.status == .Running && run.runner[agent]!.turns == 3)
+    expect(run.log.take() == ["+ends", "ends 0", "ends 0.25", "+ends", "ends 0.25"])
+}
+
+@test
+fn anotherMindBeginsAnew() {
+    let run = Run()
+    let agent = run.make("probe", 1)[0]
+    run.step()
+    run.log.take()
+    run.world.modify(AiAgent.self, of: agent) { $0.mind = "ends" }
+    run.step()
+    expect(run.log.take() == ["-probe", "+ends", "ends 0"] && run.runner.count == 1 && run.runner[agent]!.mind.name == "ends")
+}
+
+@test
+fn aMindThatIsMissingIsNamed() {
+    let run = Run()
+    let agent = run.make("prob", 2)[0]
+    let other = run.make("count", 1)[0]
+    run.step(2)
+    expect(run.runner.missing == ["prob"] && run.runner[agent] == none && run.ticks(other) == 2)
+    run.world.set(AiAgent("probe"), on: agent)
+    run.step()
+    expect(run.runner[agent]!.turns == 1)
+}
+
+@test
+fn oneMayDestroyAnother() {
+    let run = Run()
+    let first = run.make("destroy", 1)[0]
+    let second = run.make("probe", 1)[0]
+    run.step()
+    run.log.take()
+    run.runner[first]!.agent.blackboard.write(BlackboardKey(0), second)
+    run.step()
+    // It has no turn any more, though it was still to have one.
+    expect(run.log.take().isEmpty)
+    run.step()
+    expect(run.log.take() == ["-probe"] && run.runner.count == 1)
+    run.runner[first]!.agent.blackboard.write(BlackboardKey(0), first)
+    run.step(2)
+    expect(run.runner.count == 0)
+}
+
+@test
+fn aTreeOrASetIsAllThatOneDoes() {
+    let layout = try! BlackboardLayout([("isAlarmed", .Bool)])
+    let tree = try! BehaviorTree(.selector("guard", [
+        BehaviorNode.task("fight", WaitAction(5)).when(.equals(BlackboardKey(0), true), aborts: .Both),
+        .task("stand", WaitAction(60)),
+    ]), layout)
+    let set = UtilitySet("villager", [UtilityOption("work", WaitAction(60))])
+    let runner = AgentRunner([Mind("guard", layout, tree), Mind("villager", .empty, set)])
+    var world = World()
+    let (guard1, guard2, villager) = (world.create(AiAgent("guard")), world.create(AiAgent("guard")), world.create(AiAgent("villager")))
+    let time = GameTime.zero.advanced(by: .milliseconds(250))
+    runner.step(in: &world, at: time)
+    runner[guard1]!.agent.blackboard.write(BlackboardKey(0), true)
+    runner.step(in: &world, at: time)
+    expect(tree.instance(runner[guard1]!.state)!.activeName.toString() == "fight")
+    expect(tree.instance(runner[guard2]!.state)!.activeName.toString() == "stand")
+    expect(set.choice(runner[villager]!.state) == 0)
+    runner.stop(in: &world, at: time)
+}
+
+@test
+fn aLoopRunsIt() {
+    let log = Log()
+    var loop = EngineLoop()
+    let runner = AgentRunner([Mind("probe", .empty, Probe("probe", log))])
+    let place = loop.world.create()
+    loop.behaviors.add(runner, to: place, in: &loop.world)
+    _ = loop.world.create(AiAgent("probe"))
+    for _ in 0..<3 {
+        loop.frame(.milliseconds(250))
+    }
+
+    expect(log.take() == ["+probe", "probe 0", "probe 0.25"])
+    loop.world.destroy(place)
+    loop.frame(.milliseconds(250))
+    expect(log.take() == ["-probe"])
+}
+
+@test
+fn mindsHaveNamesOfTheirOwn() {
+    expectPanic("two minds are called 'a'") { _ = AgentRunner([Mind("a", .empty, Count()), Mind("a", .empty, Count())]) }
+}

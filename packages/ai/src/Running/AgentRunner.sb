@@ -1,0 +1,166 @@
+module Ai.Running
+
+import Ai
+import Ecs
+import Engine
+
+/// Has the agents of a world run, as many in a tick as its governor says. It is
+/// added to any entity that stays.
+///
+/// ```sable
+/// import Ai
+/// import Ecs
+/// import Engine
+/// import Sable.Time
+///
+/// let guards = Mind("guard", .empty, WaitAction(2))
+/// var loop = EngineLoop()
+/// let runner = AgentRunner([guards])
+/// loop.behaviors.add(runner, to: loop.world.create(), in: &loop.world)
+/// let guard1 = loop.world.create(AiAgent("guard"))
+/// for _ in 0..<10 {
+///     loop.frame(.milliseconds(16))
+/// }
+///
+/// assert(runner.count == 1 && runner[guard1]!.turns == 9)
+/// ```
+public final class AgentRunner: Behavior {
+    static let agents: QueryDescription = QueryDescription().withAll(AiAgent.self)
+    static let changes: QueryDescription = QueryDescription().withAll(AiAgent.self).withChanged(AiAgent.self)
+
+    /// By name.
+    public let minds: [String: Mind]
+
+    /// Who has a turn when. It is asked anew in each tick, so another may be set.
+    public var governor: any AgentGovernor
+
+    /// How many ticks there were. A replay that begins later sets it to what it was.
+    public var ticks: Int = 0
+
+    /// Who had a turn in the last tick.
+    public private(set) var schedule: AgentSchedule = AgentSchedule(tick: 0, population: 0, start: 0, count: 0)
+
+    /// The minds that agents asked for and that it has not. Those do nothing.
+    public private(set) var missing: String[] = []
+
+    // In the order in which they came, which is that of their turns.
+    var slots: AgentSlot[] = []
+    var places: [Entity: Int] = [:]
+
+    // How long it ran, in seconds: not at all while it is disabled.
+    var clock: F64 = 0
+
+    // The world as it was last looked over.
+    var seen: U64 = 0
+
+    /// Panics where two minds have the same name.
+    public init(_ minds: Mind[], governor: any AgentGovernor = RoundRobinGovernor()) {
+        var byName: [String: Mind] = [:]
+        for mind in minds {
+            precondition(byName[mind.name] == none, "two minds are called '\(mind.name)'")
+            byName[mind.name] = mind
+        }
+
+        self.minds = byName
+        self.governor = governor
+        super.init()
+    }
+
+    /// How many agents there are.
+    public var count: Int => slots.count
+
+    /// An agent, from the first tick it was there for.
+    public subscript(entity: Entity) -> RunningAgent? {
+        get {
+            return places[entity].flatMap { slots[$0].agent }
+        }
+    }
+
+    public override fn update() {
+        step(in: &stage.world, at: stage.time)
+    }
+
+    public override fn onDestroy() {
+        stop(in: &stage.world, at: stage.time)
+    }
+
+    /// A tick, `time.deltaSeconds` after the last. A game loop does it by `update`.
+    public fn step(in world: inout World, at time: GameTime) {
+        clock += F64(time.deltaSeconds)
+        join(&world, time)
+        if world.entityCount(matching: AgentRunner.agents) != count {
+            leave(&world, time)
+        }
+
+        schedule = governor.schedule(tick: ticks, population: count)
+        ticks += 1
+        for offset in 0..<schedule.count {
+            let slot = slots[(schedule.start + offset) % count]
+            // One before it may have destroyed it.
+            if let agent = slot.agent, agent.isEnabled && world.isAlive(slot.entity) {
+                agent.turn(&world, time, at: clock)
+            }
+        }
+    }
+
+    /// Aborts what they do, and forgets them all.
+    public fn stop(in world: inout World, at time: GameTime) {
+        let last = slots
+        (slots, places, seen) = ([], [:], 0)
+        for slot in last {
+            slot.agent?.abort(&world, time)
+        }
+    }
+
+    // Looks at those that are new or were changed, and at who shares a chunk with
+    // them.
+    fn join(_ world: inout World, _ time: GameTime) {
+        var others: (Entity, AiAgent)[] = []
+        world.forEachChunk(AgentRunner.changes, since: seen) { chunk in
+            let values = chunk.values(AiAgent.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                let value = values[index]
+                guard let place = places[entity], slots[place].mind == value.mind else {
+                    others.append((entity, value))
+                    continue
+                }
+
+                slots[place].agent?.enable(value.isEnabled, at: clock)
+            }
+        }
+
+        seen = world.version
+        _ = world.advanceVersion()
+        for (entity, value) in others {
+            let agent = minds[value.mind].map { RunningAgent(entity, $0, at: clock) }
+            agent?.enable(value.isEnabled, at: clock)
+            if agent == none && !missing.contains(value.mind) {
+                missing.append(value.mind)
+            }
+
+            let slot = AgentSlot(entity: entity, mind: value.mind, agent: agent)
+            if let place = places[entity] {
+                slots[place].agent?.abort(&world, time)
+                slots[place] = slot
+            } else {
+                places[entity] = slots.count
+                slots.append(slot)
+            }
+        }
+    }
+
+    // Forgets those that are gone. The others keep their order.
+    fn leave(_ world: inout World, _ time: GameTime) {
+        let last = slots
+        slots.removeAll(keepingCapacity: true)
+        places.removeAll(keepingCapacity: true)
+        for slot in last {
+            if world.isAlive(slot.entity) && world.has(AiAgent.self, on: slot.entity) {
+                places[slot.entity] = slots.count
+                slots.append(slot)
+            } else {
+                slot.agent?.abort(&world, time)
+            }
+        }
+    }
+}
