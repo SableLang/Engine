@@ -13,7 +13,9 @@
 # The first run makes an image with the toolchain that sable-toolchain names, for
 # which it needs the GitHub CLI; the packages it builds stay in a volume. Always
 # x64, as in CI: on ARM, lavapipe crashes while it traces rays. Where a Mac
-# emulates that, two of ScreenProbeRendererTests fail that pass in CI.
+# emulates that it is without AVX, with which Rosetta gets some shaders wrong: their
+# pictures would be too. Rays crash without it there, so ray-tracing alone is run
+# with LAVAPIPE_AVX=1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -41,10 +43,15 @@ DOCKERFILE
     rm -r "$context"
 fi
 
+settings=(-e "SABLE_UPDATE_SNAPSHOTS=$update")
+if [[ "$(uname -m)" == arm64 && -z "${LAVAPIPE_AVX:-}" ]]; then
+    settings+=(-e LP_NATIVE_VECTOR_WIDTH=128 -e GALLIUM_OVERRIDE_CPU_CAPS=sse4.1)
+fi
+
 volumes=(-v engine-lavapipe:/engine -v engine-lavapipe-home:/root/.sable)
 # What was deleted here is to be gone there.
 docker run --rm --platform linux/amd64 "${volumes[@]}" "$image" rm -rf packages target/test-attachments target/pictures
-container=$(docker create --platform linux/amd64 -e "SABLE_UPDATE_SNAPSHOTS=$update" "${volumes[@]}" "$image" bash -c '
+container=$(docker create --platform linux/amd64 "${settings[@]}" "${volumes[@]}" "$image" bash -c '
     status=0
     sable test "$@" || status=$?
     mkdir -p target/pictures
