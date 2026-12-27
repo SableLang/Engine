@@ -1,0 +1,224 @@
+module NavigationObstacleSystemTests
+
+import Ecs
+import Engine
+import Geometry.Navigation
+import Levels
+import Navigation
+import Navigation.Agents
+import Navigation.Systems
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize.Json
+import Sable.Testing
+
+// Two rooms of 30 by 13 meters, and a corridor 6 m wide between them.
+struct Rooms {
+    var world: World = World()
+    let mesh: NavMesh
+    let system: NavigationObstacleSystem
+
+    init(tilesPerFrame: Int = 100) {
+        var vertices: Vector3[] = []
+        for (x0, z0, x1, z1) in [(0 as F32, 0 as F32, 30 as F32, 13 as F32), (12, 13, 18, 17), (0, 17, 30, 30)] {
+            for (x, z) in [(x0, z0), (x0, z1), (x1, z1), (x1, z0)] {
+                vertices.append(Vector3(x, 0, z))
+            }
+        }
+
+        let indices = (0..<3).flatMap { [0, 1, 2, 0, 2, 3].map { corner in $0 * 4 + corner } }
+        let cache = try! NavTileCache(vertices: vertices[0...], indices: indices[0...], settings: NavMeshBuildSettings(), tileSize: 32)
+        mesh = try! NavMesh(cache.bakeAll())
+        system = NavigationObstacleSystem(cache, mesh)
+        system.tilesPerFrame = tilesPerFrame
+    }
+
+    mutating fn put(_ obstacle: NavigationObstacle, _ x: F32, _ z: F32, _ y: F32 = 0) -> Entity => world.create(obstacle, at(x, z, y))
+
+    mutating fn step(_ frames: Int = 1) {
+        for _ in 0..<frames {
+            system.apply(in: &world, 0.1)
+        }
+    }
+
+    var isOpen: Bool => find(mesh, (15, 4), (15, 26)).status == .Complete
+
+    fn hasGround(_ x: F32, _ z: F32) -> Bool => mesh.nearest(to: Vector3(x, 0, z), within: Vector3(0.05, 1, 0.05)) != none
+}
+
+fn at(_ x: F32, _ z: F32, _ y: F32 = 0) -> WorldTransform => WorldTransform(Matrix4x4(translation: Vector3(x, y, z)))
+
+let crate: NavigationObstacle = NavigationObstacle(.Cylinder(radius: 2.5, height: 2))
+
+@test
+fn aCrateInTheCorridorClosesItUntilItIsGone() {
+    var rooms = Rooms()
+    rooms.step()
+    expect(rooms.isOpen)
+    let entity = rooms.put(crate, 15, 15)
+    rooms.step()
+    expect(!rooms.isOpen && rooms.world.read(NavigationObstacleState.self, of: entity).isPlaced)
+    rooms.world.destroy(entity)
+    rooms.step()
+    expect(rooms.isOpen && rooms.hasGround(15, 15))
+    // Or is in nobody's way any more.
+    let other = rooms.put(crate, 15, 15)
+    rooms.step()
+    rooms.world.remove(NavigationObstacle.self, from: other)
+    rooms.step()
+    expect(rooms.isOpen && !rooms.world.has(NavigationObstacleState.self, on: other))
+}
+
+@test
+fn oneKeepsItsDistance() {
+    var rooms = Rooms()
+    _ = rooms.put(NavigationObstacle(.Cylinder(radius: 2, height: 2)), 8, 6)
+    rooms.step()
+    // As far as an agent is wide, but for how much a wall is straightened.
+    for index in 0..<16 {
+        let angle = F32(index) / 16 * 2 * F32.pi
+        expect(!rooms.hasGround(8 + 2.2 * F32.cos(angle), 6 + 2.2 * F32.sin(angle)))
+    }
+
+    expect(rooms.hasGround(8 + 3.5, 6))
+}
+
+@test
+fn oneThatMovesIsPutDownWhereItStands() {
+    var rooms = Rooms()
+    let entity = rooms.put(crate, 15, 15)
+    rooms.step()
+    // A little is nothing.
+    rooms.world.set(at(15.05, 15), on: entity)
+    rooms.step(5)
+    expect(rooms.system.pendingTiles == 0 && !rooms.isOpen)
+    for index in 1...5 {
+        rooms.world.set(at(15 - F32(index), 15 - F32(index) * 2), on: entity)
+        rooms.step()
+        expect(rooms.isOpen && !rooms.world.read(NavigationObstacleState.self, of: entity).isPlaced)
+        expect(rooms.hasGround(15, 15))
+    }
+
+    // It rests for a quarter of a second first.
+    rooms.step(2)
+    expect(rooms.hasGround(10, 5))
+    rooms.step()
+    expect(!rooms.hasGround(10, 5) && rooms.isOpen)
+    // Little by little it gets away as well.
+    for index in 1...30 {
+        rooms.world.set(at(10 + F32(index) * 0.05, 5), on: entity)
+        rooms.step()
+    }
+
+    expect(rooms.hasGround(10, 5))
+}
+
+@test
+fn oneThatTurnsOrChangesIsAnother() {
+    var rooms = Rooms()
+    var beam = NavigationObstacle(.Box(Vector3(0.3, 1, 5)))
+    beam.rest = 0
+    let entity = rooms.put(beam, 10, 6)
+    rooms.step()
+    expect(!rooms.hasGround(10, 9) && rooms.hasGround(13, 6))
+    rooms.world.set(WorldTransform(Matrix4x4(rotationY: F32.pi / 2) * Matrix4x4(translation: Vector3(10, 0, 6))), on: entity)
+    rooms.step()
+    expect(rooms.hasGround(10, 9) && !rooms.hasGround(13, 6))
+    beam.shape = .Box(Vector3(0.3, 1, 1))
+    rooms.world.set(beam, on: entity)
+    // Though nothing moved.
+    rooms.step()
+    expect(rooms.hasGround(13, 6) && !rooms.hasGround(10, 6))
+}
+
+@test
+fn whatHangsLowIsInTheWayAndWhatHangsHighIsNot() {
+    var rooms = Rooms()
+    _ = rooms.put(NavigationObstacle(.Box(Vector3(1, 0.1, 1))), 6, 6, 1.5)
+    _ = rooms.put(NavigationObstacle(.Box(Vector3(1, 0.1, 1))), 20, 6, 2.5)
+    // Nor is what is below the floor.
+    _ = rooms.put(NavigationObstacle(.Box(Vector3(1, 0.1, 1))), 13, 6, -1)
+    rooms.step()
+    expect(!rooms.hasGround(6, 6) && rooms.hasGround(20, 6) && rooms.hasGround(13, 6))
+}
+
+@test
+fn aPuddleOnlyCosts() {
+    var rooms = Rooms()
+    _ = rooms.put(NavigationObstacle(.Box(Vector3(4, 0.5, 4)), area: 8), 6, 6)
+    rooms.step()
+    let ground = rooms.mesh.nearest(to: Vector3(6, 0, 6), within: reach)!
+    expect(rooms.mesh.area(of: ground.poly) == 8)
+}
+
+@test
+fn tilesAreBuiltAFewAtATime() {
+    var rooms = Rooms(tilesPerFrame: 1)
+    _ = rooms.put(NavigationObstacle(.Box(Vector3(13, 1, 8))), 15, 15)
+    rooms.step()
+    let left = rooms.system.pendingTiles
+    expect(left > 2)
+    rooms.step()
+    expect(rooms.system.pendingTiles == left - 1)
+    rooms.step(left)
+    expect(rooms.system.pendingTiles == 0 && !rooms.isOpen)
+}
+
+@test
+fn aCopyIsInTheWayOnItsOwn() {
+    var rooms = Rooms()
+    let first = rooms.put(crate, 8, 6)
+    rooms.step()
+    let second = rooms.world.create(crate, at(20, 6), rooms.world.read(NavigationObstacleState.self, of: first))
+    rooms.step(2)
+    expect(!rooms.hasGround(8, 6) && !rooms.hasGround(20, 6))
+    rooms.world.destroy(first)
+    rooms.step()
+    expect(rooms.hasGround(8, 6) && !rooms.hasGround(20, 6))
+    rooms.world.destroy(second)
+    rooms.step()
+    expect(rooms.hasGround(20, 6))
+}
+
+@test
+fn whatIsNoShapeOrNowhereIsInNobodysWay() {
+    var rooms = Rooms()
+    let nowhere = rooms.put(crate, 500, 500)
+    _ = rooms.put(NavigationObstacle(.Box(.zero)), 6, 6)
+    _ = rooms.put(NavigationObstacle(.Box(.one), area: 200), 6, 6)
+    _ = rooms.put(crate, .nan, 6)
+    rooms.step()
+    expect(rooms.system.refused == 3 && rooms.system.pendingTiles == 0 && rooms.hasGround(6, 6))
+    // It comes in.
+    rooms.world.set(at(8, 6), on: nowhere)
+    rooms.step(4)
+    expect(!rooms.hasGround(8, 6))
+}
+
+@test
+fn whoWalksGoesRoundIt() {
+    var rooms = Rooms()
+    let walking = NavigationSystem(Crowd(rooms.mesh))
+    let walker = rooms.world.create(LocalTransform(position: Vector3(3, 0, 6)), NavigationAgent(), NavigationDestination(Vector3(27, 0, 6)))
+    var (furthest, closest) = (0 as F32, F32.infinity)
+    for frame in 0..<900 {
+        if frame == 60 {
+            _ = rooms.put(NavigationObstacle(.Box(Vector3(1, 1, 3))), 15, 6)
+        }
+
+        rooms.system.apply(in: &rooms.world, 1.0 / 60)
+        walking.apply(in: &rooms.world, 1.0 / 60)
+        let place = rooms.world.read(LocalTransform.self, of: walker).position
+        furthest = furthest.max(other: (place.z - 6).abs())
+        closest = closest.min(other: Vector2((place.x - 15).abs() - 1, (place.z - 6).abs() - 3).max(.zero).length)
+    }
+
+    expect(rooms.world.read(NavigationState.self, of: walker).state == .Arrived && furthest > 3 && closest > 0.3)
+}
+
+@test
+fn oneIsWrittenAndRead() {
+    var obstacle = NavigationObstacle(.Cylinder(radius: 1, height: 3), area: 4)
+    obstacle.rest = 2
+    expect(try! Json.decode(NavigationObstacle.self, from: try! Json.encode(obstacle)) == obstacle)
+}

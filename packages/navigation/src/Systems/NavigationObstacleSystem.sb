@@ -1,0 +1,203 @@
+module Navigation.Systems
+
+import Ecs
+import Engine
+import Geometry.Navigation
+import Navigation
+import Sable.Math.Geometry
+
+@query(none: [NavigationObstacleState.self])
+struct Appearing {
+    let entity: Entity
+    let obstacle: NavigationObstacle
+    let transform: WorldTransform
+}
+
+@query
+struct Standing {
+    let entity: Entity
+    let obstacle: NavigationObstacle
+    let transform: WorldTransform
+    var state: NavigationObstacleState
+}
+
+@query(none: [NavigationObstacle.self])
+struct Vanishing {
+    let entity: Entity
+    let state: NavigationObstacleState
+}
+
+/// Has the entities with a `NavigationObstacle` be in the way on a mesh: it builds
+/// the tiles under them again, a few in each frame. The mesh is one that the cache
+/// baked, which keeps the voxels of the level for this. Obstacles are where their
+/// `WorldTransform` says.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Geometry.Navigation
+/// import Navigation
+/// import Sable.Math.Geometry
+///
+/// let floor = [Vector3(0, 0, 0), Vector3(0, 0, 20), Vector3(20, 0, 20), Vector3(20, 0, 0)]
+/// let cache = try! NavTileCache(vertices: floor, indices: [0, 1, 2, 0, 2, 3], settings: NavMeshBuildSettings())
+/// let mesh = try! NavMesh(cache.bakeAll())
+/// let system = NavigationObstacleSystem(cache, mesh)
+/// var world = World()
+/// let place = Vector3(7, 0, 7)
+/// let crate = world.create(NavigationObstacle(.Box(Vector3(1, 1, 1))), WorldTransform(Matrix4x4(translation: place)))
+/// system.apply(in: &world, 1.0 / 60)
+/// assert(mesh.nearest(to: place, within: Vector3(0.5, 1, 0.5)) == none)
+/// world.destroy(crate)
+/// system.apply(in: &world, 1.0 / 60)
+/// assert(mesh.nearest(to: place, within: Vector3(0.5, 1, 0.5)) != none)
+/// ```
+@system(.Update, before: [NavigationSystem.self])
+public final class NavigationObstacleSystem {
+    public let cache: NavTileCache
+    public let mesh: NavMesh
+
+    /// How many tiles are built in a frame, at most: the fewer, the later the last
+    /// of many obstacles is in the way.
+    public var tilesPerFrame: Int = 1
+
+    /// What is no higher than this over the ground is in the way there as well: as
+    /// much as those who walk are tall.
+    public var clearance: F32
+
+    /// How many obstacles had a shape that is none, or an area that is none.
+    public private(set) var refused: Int = 0
+
+    var entries: NavigationObstacleEntry[] = []
+    var free: I32[] = []
+    var frame: U32 = 0
+
+    public init(_ cache: NavTileCache, _ mesh: NavMesh, clearance: F32 = NavMeshBuildSettings().agentHeight) {
+        precondition(cache.params == mesh.params, "the mesh is not of this cache")
+        self.cache = cache
+        self.mesh = mesh
+        self.clearance = clearance
+    }
+
+    /// How many tiles are still to be built.
+    public var pendingTiles: Int => cache.pendingTiles
+
+    /// Does what it does in a frame, outside of a loop.
+    public fn apply(in world: inout World, _ seconds: F32) {
+        var commands = CommandBuffer()
+        step(world.query(Appearing.self), world.query(Standing.self), world.query(Vanishing.self), &commands, seconds)
+        commands.playback(into: &world)
+        _ = world.advanceVersion()
+    }
+
+    fn update(_ appearing: Query<Appearing>, _ standing: Query<Standing>, _ vanishing: Query<Vanishing>, _ commands: inout CommandBuffer, _ time: GameTime) {
+        step(appearing, standing, vanishing, &commands, time.deltaSeconds)
+    }
+
+    fn step(_ appearing: Query<Appearing>, _ standing: Query<Standing>, _ vanishing: Query<Vanishing>, _ commands: inout CommandBuffer, _ seconds: F32) {
+        frame = frame &+ 1
+        var copies = 0
+        standing.forEach { entity, obstacle, transform, state in
+            // A copy of another is in the way from the next frame on.
+            if state.owner != entity {
+                copies += 1
+                return
+            }
+
+            let entry = Int(state.entry)
+            entries[entry].seen = frame
+            let matrix = transform.matrix
+            let isSame = obstacle == state.obstacle
+            // As it is with nearly all, in nearly every frame.
+            if state.isPlaced && isSame && matrix == state.last {
+                return
+            }
+
+            state.still = matrix == state.last ? state.still + seconds : 0
+            state.last = matrix
+            if state.isPlaced && (!isSame || state.hasMoved(to: matrix)) {
+                take(entry)
+                state.isPlaced = false
+            }
+
+            if !state.isPlaced && state.still >= obstacle.rest {
+                put(entry, obstacle, matrix)
+                state.isPlaced = true
+                state.obstacle = obstacle
+                state.placed = matrix
+            }
+        }
+
+        if copies > 0 {
+            var chunks = standing.chunks()
+            while let chunk = chunks.next() {
+                let states = chunk.values(NavigationObstacleState.self)
+                for (index, entity) in chunk.entities.enumerated() where states[index].owner != entity {
+                    commands.remove(NavigationObstacleState.self, from: entity)
+                }
+            }
+        }
+
+        reap()
+        var others = appearing.chunks()
+        while let chunk = others.next() {
+            let obstacles = chunk.values(NavigationObstacle.self)
+            let transforms = chunk.values(WorldTransform.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                let place = enter()
+                put(place, obstacles[index], transforms[index].matrix)
+                commands.add(NavigationObstacleState(entity, place, obstacles[index], transforms[index].matrix), to: entity)
+            }
+        }
+
+        var gone = vanishing.chunks()
+        while let chunk = gone.next() {
+            for entity in chunk.entities {
+                commands.remove(NavigationObstacleState.self, from: entity)
+            }
+        }
+
+        if cache.pendingTiles > 0 {
+            for tile in cache.update(maxTiles: tilesPerFrame) {
+                // The cache makes none that do not fit together.
+                try! mesh.apply(tile)
+            }
+        }
+    }
+
+    fn put(_ entry: Int, _ obstacle: NavigationObstacle, _ matrix: Matrix4x4) {
+        let (corners, bottom, top) = obstacle.shape.footprint(under: matrix)
+        do {
+            let volume = try NavAreaVolume.convex(footprint: corners[0...], minimumY: bottom - clearance, maximumY: top, area: obstacle.area)
+            entries[entry].handle = try cache.addObstacle(volume)
+        } catch {
+            refused += 1
+        }
+    }
+
+    fn take(_ entry: Int) {
+        if let handle = entries[entry].handle {
+            _ = cache.removeObstacle(handle)
+            entries[entry].handle = none
+        }
+    }
+
+    fn enter() -> Int {
+        if let entry = free.popLast() {
+            entries[Int(entry)] = NavigationObstacleEntry(seen: frame)
+            return Int(entry)
+        }
+
+        entries.append(NavigationObstacleEntry(seen: frame))
+        return entries.count - 1
+    }
+
+    // Takes out those whose entity is gone, or in nobody's way any more.
+    fn reap() {
+        for index in 0..<entries.count where entries[index].isUsed && entries[index].seen != frame {
+            take(index)
+            entries[index].isUsed = false
+            free.append(index as I32)
+        }
+    }
+}
