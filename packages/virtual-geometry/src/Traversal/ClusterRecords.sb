@@ -1,0 +1,187 @@
+module VirtualGeometry.Traversal
+
+import Geometry.Clusters
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import VirtualGeometry.Pages
+
+/// What the shaders read of every mesh but its vertices and triangles, which
+/// are in pages: the clusters, what each is simplified from, and where the
+/// traversal begins.
+///
+/// ```sable
+/// import Models
+/// import Platform.Graphics
+/// import Platform.Graphics.Null
+/// import VirtualGeometry.Pages
+///
+/// let records = ClusterRecords(NullDevice())
+/// let ball = records.add(try! ClusteredMesh.build(MeshPrimitives.sphere()), firstPage: 0)
+/// assert(records.clusters.count == ball.clusters.count && ball.bounds.radius > 0)
+/// records.remove(ball)
+/// ```
+public final class ClusterRecords {
+    /// The most clusters a mesh may have, as a list has sixteen bits for them.
+    public static const maxClusters = 1 << 16
+
+    let cullClusters: RecordBuffer<CullCluster>
+    let rasterClusters: RecordBuffer<RasterCluster>
+    let childNumbers: RecordBuffer<U32>
+    let rootNumbers: RecordBuffer<U32>
+    let materialNumbers: RecordBuffer<U32>
+    let rasterMeshes: RecordBuffer<RasterMesh>
+    var staged: StagedCopies
+
+    public init(_ device: any GraphicsDevice) {
+        cullClusters = RecordBuffer(device, "VirtualGeometry.CullClusters")
+        rasterClusters = RecordBuffer(device, "VirtualGeometry.RasterClusters")
+        childNumbers = RecordBuffer(device, "VirtualGeometry.Children")
+        rootNumbers = RecordBuffer(device, "VirtualGeometry.Roots")
+        materialNumbers = RecordBuffer(device, "VirtualGeometry.Materials")
+        rasterMeshes = RecordBuffer(device, "VirtualGeometry.Meshes")
+        staged = StagedCopies(device, "VirtualGeometry.Records")
+    }
+
+    deinit {
+        staged.destroy()
+    }
+
+    /// The clusters, and those of meshes that are gone.
+    public var clusters: CullCluster[:] => cullClusters.records[0...]
+
+    /// The clusters that others stand for, each numbered within its mesh.
+    public var children: U32[:] => childNumbers.records[0...]
+
+    /// Those that nothing stands for, numbered so too.
+    public var roots: U32[:] => rootNumbers.records[0...]
+
+    /// Adds a mesh whose first page has this number in the pool.
+    @discardable
+    public fn add(_ mesh: ClusteredMesh, firstPage: Int) -> ClusterMesh {
+        let clusters = mesh.clusters
+        let count = clusters.meshlets.count
+        precondition(count <= ClusterRecords.maxClusters, "a mesh of \(count) clusters, of \(ClusterRecords.maxClusters) at most")
+        precondition(mesh.isWhole, "the clusters and the pages are not of one mesh")
+        // What each stands for, where it does.
+        var groups = Int[](repeating: -1, count: count)
+        var starts: Int[] = []
+        var numbers: U32[] = []
+        for (index, group) in clusters.groups.enumerated() {
+            starts.append(numbers.count)
+            numbers.append(contentsOf: group.children.map { U32($0) })
+            for parent in group.parents {
+                groups[parent] = index
+            }
+        }
+
+        let bounds = ClusterRecords.spheres(of: clusters, groups)
+
+        let childRange = childNumbers.add(numbers.count) { _ in numbers }
+        let clusterRange = cullClusters.add(count) { _ in
+            (0..<count).map { index in
+                let meshlet = clusters.meshlets[index]
+                let page = firstPage + mesh.pages.clusters[index].page
+                let group = groups[index]
+                if group < 0 {
+                    return CullCluster(meshlet, group: CullCluster.sphere(around: meshlet.bounds), children: 0..<0, page: page, lead: index)
+                }
+
+                let first = childRange.lowerBound + starts[group]
+                return CullCluster(
+                    meshlet, group: bounds[group], children: first..<first + clusters.groups[group].children.count, page: page, lead: clusters.groups[group].parents.min() ?? index)
+            }
+        }
+
+        let rasterRange = rasterClusters.add(count) { _ in
+            (0..<count).map { RasterCluster(mesh.pages.clusters[$0], triangleCount: clusters.meshlets[$0].triangleCount, vertexStride: mesh.pages.vertexStride, firstPage: firstPage) }
+        }
+
+        let materialRange = materialNumbers.add(count) { _ in
+            clusters.meshlets.map { U32($0.materialIndex.max(other: 0)) }
+        }
+
+        // They are given room and it is taken from them alike.
+        precondition(rasterRange == clusterRange && materialRange == clusterRange, "the records of a cluster have one number")
+        let rootRange = rootNumbers.add(clusters.roots.count) { _ in
+            clusters.roots.map { U32($0) }
+        }
+
+        let meshRange = rasterMeshes.add(1) { _ in [RasterMesh(mesh.pages)] }
+        return ClusterMesh(
+            index: meshRange.lowerBound, clusters: clusterRange, children: childRange, roots: rootRange, firstPage: firstPage,
+            bounds: ClusterRecords.sphere(around: clusters.roots.map { clusters.meshlets[$0].bounds }))
+    }
+
+    /// Takes a mesh out. Nothing may draw it from this frame on.
+    public fn remove(_ mesh: ClusterMesh) {
+        cullClusters.remove(mesh.clusters)
+        rasterClusters.remove(mesh.clusters)
+        materialNumbers.remove(mesh.clusters)
+        childNumbers.remove(mesh.children)
+        rootNumbers.remove(mesh.roots)
+        rasterMeshes.remove(mesh.index..<mesh.index + 1)
+    }
+
+    /// Records copies of what is new, and gives how many bytes they are.
+    @discardable
+    public fn record(_ commands: any CommandList) throws(GraphicsError) -> Int {
+        let bytes = try cullClusters.reserve() + rasterClusters.reserve() + childNumbers.reserve() + rootNumbers.reserve() + materialNumbers.reserve() + rasterMeshes.reserve()
+        if bytes == 0 {
+            return 0
+        }
+
+        let hasRoom = try staged.reserve(bytes)
+        precondition(hasRoom, "nothing is staged between two frames")
+        try cullClusters.stage(&staged)
+        try rasterClusters.stage(&staged)
+        try childNumbers.stage(&staged)
+        try rootNumbers.stage(&staged)
+        try materialNumbers.stage(&staged)
+        try rasterMeshes.stage(&staged)
+        commands.barrier(barriers(.CopyDestination))
+        _ = staged.record(commands)
+        commands.barrier(barriers(.ShaderRead))
+        return bytes
+    }
+
+    private fn barriers(_ state: ResourceState) -> BarrierGroup => BarrierGroup(buffers: [
+        cullClusters.buffer.barrier(state), rasterClusters.buffer.barrier(state), childNumbers.buffer.barrier(state), rootNumbers.buffer.barrier(state),
+        materialNumbers.buffer.barrier(state), rasterMeshes.buffer.barrier(state),
+    ])
+
+    // Where the error of each group is measured from. Each is around those of the
+    // groups below it, so that what is nearer to the eye never has the smaller
+    // error: a walk that stops at a coarse cluster would miss a fine one.
+    static fn spheres(of mesh: MeshletMesh, _ madeBy: Int[]) -> BoundingSphere[] {
+        var spheres = mesh.groups.map { group in
+            ClusterRecords.sphere(around: group.parents.map { mesh.meshlets[$0].bounds })
+        }
+
+        let upward = (0..<mesh.groups.count).toArray().sorted { mesh.groups[$0].level < mesh.groups[$1].level }
+        for index in upward {
+            let center = spheres[index].center
+            for child in mesh.groups[index].children {
+                let below = madeBy[child] < 0 ? CullCluster.sphere(around: mesh.meshlets[child].bounds) : spheres[madeBy[child]]
+                // And a little more, for what rounding takes away.
+                spheres[index].radius = spheres[index].radius.maximum(((below.center - center).length + below.radius) * 1.000001)
+            }
+        }
+
+        return spheres
+    }
+
+    static fn sphere(around boxes: BoundingBox[]) -> BoundingSphere {
+        guard let first = boxes.first else {
+            return BoundingSphere(.zero, 0)
+        }
+
+        var (minimum, maximum) = (first.minimum, first.maximum)
+        for box in boxes {
+            minimum = minimum.min(box.minimum)
+            maximum = maximum.max(box.maximum)
+        }
+
+        return CullCluster.sphere(around: BoundingBox(minimum, maximum))
+    }
+}

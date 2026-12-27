@@ -1,0 +1,109 @@
+module TraversalDeviceTests
+
+// The traversal on a Vulkan device, held to what the host finds. Lavapipe is
+// one. Without any they are skipped, or fail where PLATFORM_REQUIRE_VULKAN is
+// set.
+
+import GpuCulling
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Rocks
+import Sable.Testing
+import Shaders
+import TestShaders
+import VirtualGeometry.Traversal
+
+final class Rig {
+    let device: any GraphicsDevice
+    let resources: RenderResources
+    let scene: ClusterScene
+    let traversal: ClusterTraversal
+
+    init(_ device: any GraphicsDevice, slots: Int, capacity: Int) throws {
+        self.device = device
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        resources.effects.add(ShaderSources())
+        scene = try ClusterScene(device, slotCount: slots, pageSize: 16 << 10, readsAtOnce: true)
+        traversal = ClusterTraversal(scene, resources, capacity: capacity)
+    }
+
+    // A frame, and what the list has after it: for the hardware, and for
+    // software.
+    fn frame(_ view: CullView) throws -> (U32[], U32[]) {
+        device.beginFrame()
+        try resources.beginFrame()
+        let commands = device.beginCommandList()
+        try traversal.collect()
+        let size = traversal.size
+        let target = try device.createBuffer(BufferDescription(size: size, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        try scene.update()
+        try scene.record(commands)
+        require(try traversal.record(commands, view))
+        commands.barrier(BarrierGroup(buffers: [traversal.barrier(.CopySource)]))
+        commands.copyBuffer(traversal.buffer, sourceOffset: 0, to: target, destinationOffset: 0, size: size)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+        let bytes = U8[](repeating: 0, count: size)
+        var all = bytes[0...]
+        try device.read(target, offset: 0, into: &all)
+        device.destroy(target)
+        let words = (0..<size / 4).map { U32.read(from: all, at: $0 * 4) }
+        let (hardware, software) = (words[0] as Int, words[1] as Int)
+        expect(hardware + software == (words[2] as Int).min(other: traversal.capacity))
+        return (words[3..<3 + hardware].toArray(), words[(words.count - software)...].toArray())
+    }
+}
+
+@test(tags: ["nightly"], arguments: [0, 12] as F32[])
+fn theDeviceFindsWhatTheHostDoes(_ software: F32) throws {
+    try VulkanTestDevice.run { device in
+        let rig = try Rig(device, slots: 40, capacity: 1 << 16)
+        let mesh = require(rig.scene.add(try rock()))
+        let other = require(rig.scene.add(try rock(20)))
+        let view = ClusterDetail(threshold: 0.4, softwareThreshold: device.features.hasInt64Atomics ? software : 0).cullView(camera(), height: 720)
+        // First with the roots alone, and then with ever more pages.
+        var totals: Int[] = []
+        for frame in 0..<12 {
+            let instances = scatter(frame % 4 == 3 ? other : mesh, 40, in: rig.scene)
+            let (hardware, inSoftware) = try rig.frame(view)
+            var expected: U32[] = []
+            var small: U32[] = []
+            for (index, instance) in instances.enumerated() {
+                let cut = ClusterCut(rig.scene.records, instance, view, table: rig.scene.pool.residency.table)
+                let place = U32(index) << 16
+                small.append(contentsOf: cut.software.map { place | U32($0) })
+                expected.append(contentsOf: cut.visible.map { place | U32($0) })
+            }
+
+            var found = hardware
+            found.append(contentsOf: inSoftware)
+            // A cluster right at a threshold may go either way.
+            let wrong = found.filter { !expected.contains($0) }.count + expected.filter { !found.contains($0) }.count
+            expect(wrong <= expected.count / 200, "frame \(frame): \(wrong) of \(expected.count)")
+            expect((inSoftware.count - small.count).abs() <= expected.count / 200)
+            totals.append(expected.count)
+        }
+
+        expect(require(totals.first) > 0 && totals[10] > totals[0] * 2)
+        expect(rig.scene.pool.residency.placedCount > 10 && rig.traversal.clusterCount > 0)
+    }
+}
+
+@test(tags: ["nightly"])
+fn aListThatWasTooShortGrows() throws {
+    try VulkanTestDevice.run { device in
+        let rig = try Rig(device, slots: 40, capacity: 20)
+        let mesh = require(rig.scene.add(try rock()))
+        let view = ClusterDetail(threshold: 0.4).cullView(camera(), height: 720)
+        for _ in 0..<8 {
+            _ = scatter(mesh, 40, in: rig.scene)
+            let (hardware, _) = try rig.frame(view)
+            expect(hardware.count <= rig.traversal.capacity)
+        }
+
+        expect(rig.traversal.capacity > 20 && rig.traversal.clusterCount < rig.traversal.capacity)
+    }
+}

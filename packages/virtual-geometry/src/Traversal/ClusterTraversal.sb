@@ -1,0 +1,195 @@
+module VirtualGeometry.Traversal
+
+import GpuCulling
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+import VirtualGeometry.Streaming
+
+/// The clusters that a view draws, found on the device: a list of them, which
+/// the rasters read.
+///
+/// The host knows what a frame came to some frames later, as it waits for none:
+/// how many clusters there were, and what was done with the pages, which goes
+/// to the scene.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Rendering
+///
+/// fn cull(_ camera: RenderView, _ traversal: ClusterTraversal, _ commands: any CommandList) throws -> Bool {
+///     // Before the scene's `update`, which has the pages read that were missed.
+///     try traversal.collect()
+///     try traversal.scene.update()
+///     try traversal.scene.record(commands)
+///     return try traversal.record(commands, ClusterDetail().cullView(camera, height: 1080))
+/// }
+/// ```
+public final class ClusterTraversal {
+    /// How many words of the list are before its first cluster: how many there
+    /// are for the hardware, how many for software, and how many both were to
+    /// have.
+    public static const header = 3
+
+    static const shaderName = "Culling"
+
+    public let scene: ClusterScene
+    let resources: RenderResources
+    let views: UploadBuffer<CullView>
+    var list: DeviceBuffer
+    var demand: DeviceBuffer
+
+    // A buffer for each frame that may be running, and how many pages it has
+    // bits for; 0 for one that nothing was copied to.
+    var answers: (buffer: DeviceBuffer, pages: Int)[] = []
+    var answer: Int = 0
+
+    // A pyramid of one texel, for a view that has none.
+    var blank: TextureHandle = .null
+    var blankView: TextureViewHandle = .null
+
+    /// How many clusters the list has room for. It grows when a frame had more,
+    /// of which the rest was not drawn.
+    public private(set) var capacity: Int
+
+    /// How many clusters the last frame that is known of drew, those drawn in
+    /// software with them, and how many those were.
+    public private(set) var clusterCount: Int = 0
+    public private(set) var softwareCount: Int = 0
+
+    public init(_ scene: ClusterScene, _ resources: RenderResources, capacity: Int = 1 << 16, name: String = "Clusters") {
+        self.scene = scene
+        self.resources = resources
+        self.capacity = capacity
+        let device = resources.device
+        views = UploadBuffer(device, "\(name).View")
+        list = DeviceBuffer(device, "\(name).List", BufferUsage.Storage | .CopySource | .CopyDestination | .Indirect)
+        demand = DeviceBuffer(device, "\(name).Demand", BufferUsage.Storage | .CopySource | .CopyDestination)
+        for _ in 0..<device.framesInFlight.max(other: 1) {
+            answers.append((buffer: DeviceBuffer(device, "\(name).Answer", .CopyDestination, .HostReadback), pages: 0))
+        }
+    }
+
+    deinit {
+        list.destroy()
+        demand.destroy()
+        for index in 0..<answers.count {
+            answers[index].buffer.destroy()
+        }
+
+        if blankView.isValid {
+            resources.device.destroy(blankView)
+            resources.device.destroy(blank)
+        }
+    }
+
+    /// The list: `header` words, and one for each cluster, the instance in its
+    /// high half and the cluster in the low. Those for the hardware are from the
+    /// front on, and those for software from the back.
+    public var buffer: BufferHandle => list.handle
+
+    /// How many bytes it has.
+    public var size: Int => (capacity + ClusterTraversal.header) * 4
+
+    /// What has to be waited for before the list is used so.
+    public fn barrier(_ state: ResourceState) -> BufferBarrier => list.barrier(state)
+
+    /// Takes what the frame before all that may still run came to. Called once a
+    /// frame, before the scene's `update`.
+    public fn collect() throws(GraphicsError) {
+        answer = (answer + 1) % answers.count
+        let (buffer, pages) = answers[answer]
+        if pages == 0 {
+            return
+        }
+
+        answers[answer].pages = 0
+        let bytes = U8[](repeating: 0, count: ClusterTraversal.header * 4 + PageDemand.wordCount(for: pages) * 4)
+        var all = bytes[0...]
+        try resources.device.read(buffer.handle, offset: 0, into: &all)
+        softwareCount = U32.read(from: all, at: 4) as Int
+        let wanted = U32.read(from: all, at: 8) as Int
+        clusterCount = wanted.min(other: capacity)
+        if wanted > capacity {
+            capacity = wanted + wanted / 2
+        }
+
+        scene.report(PageDemand(bytes: all[ClusterTraversal.header * 4...]))
+    }
+
+    /// Records the traversal, after the scene's own `record`. False where there
+    /// is nothing to draw, or the shader is not there yet, and the list is not
+    /// to be read.
+    ///
+    /// `view` with occluders is tested against `resources.pyramid(.Furthest)`.
+    public fn record(_ commands: any CommandList, _ view: CullView) throws -> Bool {
+        let instances = scene.instances
+        let pages = scene.pool.residency.pageCount
+        let occlusion = view.occluderLevels > 0
+        if instances.count == 0 || pages == 0 || !resources.device.features.hasCompute {
+            return false
+        }
+
+        let key = EffectKey(
+            ClusterTraversal.shaderName,
+            [NamedValue("Clusters", "true"), NamedValue("Late", "false"), NamedValue("Occlusion", occlusion ? "true" : "false")])
+        guard let variant = resources.effects.resolve(key), !variant.isPlaceholder, let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+            return false
+        }
+
+        var told = view
+        if !resources.device.features.hasInt64Atomics {
+            // Which the software raster is made of. Without it all is drawn by the
+            // hardware.
+            told.softwareThreshold = 0
+        }
+
+        let demandBytes = PageDemand.wordCount(for: pages) * 4
+        try list.reserve(size)
+        try demand.reserve(demandBytes)
+        views.begin()
+        _ = views.add(told)
+        try views.upload()
+        let picture = occlusion ? resources.pyramid(.Furthest).view : try nothingHidden(commands)
+        let records = scene.records
+        let bindings = try DispatchBindings(variant, resources, [
+            "views": .storage(0, views.buffer, offset: views.offset, size: MemoryLayout<CullView>.stride),
+            "clusterRecords": .storage(0, records.cullClusters.buffer.handle),
+            "instances": .storage(0, instances.buffer, offset: instances.offset, size: instances.count * MemoryLayout<CullInstance>.stride),
+            "children": .storage(0, records.childNumbers.buffer.handle),
+            "roots": .storage(0, records.rootNumbers.buffer.handle),
+            "visible": .storage(0, list.handle, offset: 0, size: size),
+            "demand": .storage(0, demand.handle, offset: 0, size: demandBytes),
+            "residency": .storage(0, scene.pool.tableBuffer, offset: scene.pool.tableOffset, size: pages * 4),
+            "occluders": .texture(0, picture),
+        ], constants: none, spare: records.rootNumbers.buffer.handle)
+
+        commands.barrier(BarrierGroup(buffers: [list.barrier(.CopyDestination), demand.barrier(.CopyDestination)]))
+        commands.clearBuffer(list.handle, offset: 0, size: ClusterTraversal.header * 4)
+        commands.clearBuffer(demand.handle, offset: 0, size: demandBytes)
+        commands.barrier(BarrierGroup(buffers: [list.barrier(.ShaderWrite), demand.barrier(.ShaderWrite)]))
+        commands.bindPipeline(pipeline)
+        bindings.bind(commands)
+        // A group for each instance, whose lanes share what is left to look at.
+        commands.dispatch(instances.count)
+        commands.barrier(BarrierGroup(buffers: [list.barrier(.CopySource), demand.barrier(.CopySource)]))
+        try answers[answer].buffer.reserve(ClusterTraversal.header * 4 + demandBytes)
+        answers[answer].pages = pages
+        let target = answers[answer].buffer.handle
+        commands.copyBuffer(list.handle, sourceOffset: 0, to: target, destinationOffset: 0, size: ClusterTraversal.header * 4)
+        commands.copyBuffer(demand.handle, sourceOffset: 0, to: target, destinationOffset: ClusterTraversal.header * 4, size: demandBytes)
+        commands.barrier(BarrierGroup(buffers: [list.barrier(.ShaderRead)]))
+        return true
+    }
+
+    private fn nothingHidden(_ commands: any CommandList) throws(GraphicsError) -> TextureViewHandle {
+        if !blankView.isValid {
+            blank = try resources.device.createTexture(TextureDescription(format: .R32Float, width: 1, height: 1, usage: .Sampled, name: "Clusters.Blank"))
+            blankView = try resources.device.createTextureView(blank)
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: blank, before: .Undefined, after: .ShaderRead)]))
+        }
+
+        return blankView
+    }
+}

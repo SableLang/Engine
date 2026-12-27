@@ -1,0 +1,165 @@
+module VirtualGeometry.Traversal
+
+import GpuCulling
+import Sable.Collections
+import Sable.Math.Geometry
+import VirtualGeometry.Streaming
+
+/// Which clusters of an instance a view draws: what the traversal of
+/// `Culling.rvn` finds on the device, found here for tests to hold it to.
+///
+/// It leaves out two things. Nothing is hidden behind anything, and there is
+/// room for any number of clusters, where the shader draws coarser ones once
+/// more than `queueCapacity` wait for one instance.
+///
+/// ```sable
+/// import GpuCulling
+/// import VirtualGeometry.Streaming
+///
+/// fn triangles(_ records: ClusterRecords, _ instance: CullInstance, _ view: CullView, _ pages: PageResidency) -> Int {
+///     return ClusterCut(records, instance, view, table: pages.table).visible.count
+/// }
+/// ```
+public struct ClusterCut {
+    /// How many clusters of one instance may wait to be looked at.
+    public static const queueCapacity = 1024
+
+    // The shader's `Const.Epsilon`.
+    static const nearest: F32 = 0.0001
+
+    /// Those that are drawn, numbered within their mesh, in order.
+    public private(set) var visible: Int[] = []
+
+    /// Those of them that are drawn in software.
+    public private(set) var software: Int[] = []
+
+    /// The pages they are in, and those that were not there.
+    public private(set) var demand: PageDemand
+
+    let records: ClusterRecords
+    let instance: CullInstance
+    let view: CullView
+    let table: U32[]
+
+    /// `table` is `PageResidency.table`.
+    public init(_ records: ClusterRecords, _ instance: CullInstance, _ view: CullView, table: U32[]) {
+        self.records = records
+        self.instance = instance
+        self.view = view
+        self.table = table
+        demand = PageDemand(pageCount: table.count)
+        if !instance.isAlive || !view.shares(instance.stagesLow, instance.stagesHigh) {
+            return
+        }
+
+        var claimed: Set<U32> = Set()
+        var front = (0..<instance.rootCount as Int).map { records.roots[instance.firstRoot as Int + $0] }
+        while !front.isEmpty {
+            var next: U32[] = []
+            for cluster in front {
+                visit(cluster, &claimed, &next)
+            }
+
+            front = next
+        }
+
+        visible.sort()
+        software.sort()
+    }
+
+    /// How many pixels the error of a cluster has in a view.
+    public static fn pixels(_ cluster: CullCluster, _ instance: CullInstance, _ view: CullView) -> F32 {
+        let distance = (instance.place(cluster.errorCenter) - view.position).length - cluster.errorRadius * instance.scale
+        return cluster.error * instance.scale * view.errorScale / distance.maximum(nearest)
+    }
+
+    /// Whether every triangle in a sphere, whose normals are all in a cone, has
+    /// its back to an eye.
+    public static fn isBackfacing(_ center: Vector3, _ radius: F32, axis: Vector3, cosine: F32, eye: Vector3) -> Bool {
+        let offset = eye - center
+        let distance = offset.length
+        if cosine < 0 || distance <= radius {
+            return false
+        }
+
+        let sine = (1 - cosine * cosine).maximum(0).squareRoot()
+        return axis.dot(offset / distance) < -sine - radius / distance
+    }
+
+    private mutating fn visit(_ number: U32, _ claimed: inout Set<U32>, _ next: inout U32[]) {
+        let cluster = records.clusters[instance.firstCluster as Int + (number as Int)]
+        if ClusterCut.pixels(cluster, instance, view) <= view.errorThreshold || cluster.childCount == 0 {
+            settle(number, cluster)
+            return
+        }
+
+        // What replaces it is anywhere in the group, and as far from it as the
+        // group's error is.
+        let deviation = (cluster.error + instance.motionRadius) * instance.scale
+        if !view.reaches(instance.place(cluster.errorCenter), cluster.errorRadius * instance.scale + deviation) {
+            return
+        }
+
+        let children = (0..<cluster.childCount as Int).map { records.children[cluster.firstChild as Int + $0] }
+        let pages = children.map { records.clusters[instance.firstCluster as Int + ($0 as Int)].page as Int }
+        let isReady = pages.allSatisfy { isResident($0) }
+        if claimed.insert(cluster.groupLead) {
+            if isReady {
+                next.append(contentsOf: children)
+            } else {
+                for page in pages {
+                    ask(page)
+                }
+            }
+        }
+
+        if !isReady {
+            settle(number, cluster)
+        }
+    }
+
+    private mutating fn settle(_ number: U32, _ cluster: CullCluster) {
+        let center = instance.place(cluster.center)
+        let radius = (cluster.radius + instance.motionRadius) * instance.scale
+        if !view.reaches(center, radius) {
+            return
+        }
+
+        // Of joints that move, nobody knows where the normals are.
+        let axis = instance.rotation.transform(cluster.coneAxis)
+        if instance.motionRadius <= 0 && ClusterCut.isBackfacing(center, radius, axis: axis, cosine: cluster.coneCosine, eye: view.position) {
+            return
+        }
+
+        ask(cluster.page as Int)
+        if !isResident(cluster.page as Int) {
+            return
+        }
+
+        visible.append(number as Int)
+        if isSoftware(center, radius) {
+            software.append(number as Int)
+        }
+    }
+
+    // One that reaches behind the near plane needs its triangles cut, which only
+    // the hardware does.
+    private fn isSoftware(_ center: Vector3, _ radius: F32) -> Bool {
+        if view.softwareThreshold <= 0 || view.errorScale <= 0 || view.clearance(center, radius) < 0 {
+            return false
+        }
+
+        let distance = ((center - view.position).length - radius).maximum(ClusterCut.nearest)
+        return 2 * radius * view.errorScale / distance <= view.softwareThreshold
+    }
+
+    private mutating fn ask(_ page: Int) {
+        if isResident(page) {
+            demand.use(page)
+        } else {
+            demand.miss(page)
+        }
+    }
+
+    private fn isResident(_ page: Int) -> Bool => table[page] != PageResidency.absent
+}

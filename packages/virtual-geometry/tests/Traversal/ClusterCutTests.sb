@@ -1,0 +1,135 @@
+module ClusterCutTests
+
+import GpuCulling
+import Platform.Graphics.Null
+import Rocks
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+import VirtualGeometry.Pages
+import VirtualGeometry.Streaming
+import VirtualGeometry.Traversal
+
+final class Ball {
+    let mesh: ClusteredMesh
+    let records: ClusterRecords = ClusterRecords(NullDevice())
+    let placed: ClusterMesh
+
+    init() throws {
+        mesh = try rock()
+        // Not the first, whose numbers are right by chance.
+        records.add(try rock(8), firstPage: 0)
+        placed = records.add(mesh, firstPage: 5)
+    }
+
+    // All pages there but these, which are numbered within the mesh.
+    fn table(without absent: Int...) -> U32[] {
+        return (0..<5 + mesh.pages.pages.count).map { absent.contains($0 - 5) ? PageResidency.absent : U32($0) }
+    }
+
+    fn cut(_ threshold: F32, at distance: F32 = 3, _ table: U32[], software: F32 = 0) -> ClusterCut {
+        let view = ClusterDetail(threshold: threshold, softwareThreshold: software).cullView(camera(), height: 1000)
+        return ClusterCut(records, instance(at: distance), view, table: table)
+    }
+
+    fn instance(at distance: F32) -> CullInstance => CullInstance(placed, at: Vector3(0.2, 0, distance), rotation: Quaternion(axis: .unitX, angle: 1), scale: 1.5, stages: .of(0))
+}
+
+// What each cluster would say of itself: fine enough, where what it is
+// simplified to is not. Without what is out of the picture or shows its back.
+fn asked(_ ball: Ball, _ threshold: F32, _ distance: F32) -> Int[] {
+    let view = ClusterDetail(threshold: threshold).cullView(camera(), height: 1000)
+    let instance = ball.instance(at: distance)
+    let clusters = ball.mesh.clusters
+    let record = { (index: Int) in ball.records.clusters[ball.placed.clusters.lowerBound + index] }
+    var above: [Int: Int] = [:]
+    for group in clusters.groups {
+        for child in group.children {
+            above[child] = group.parents[0]
+        }
+    }
+
+    return (0..<clusters.meshlets.count).filter { index in
+        let cluster = record(index)
+        let isFine = cluster.childCount == 0 || ClusterCut.pixels(cluster, instance, view) <= threshold
+        let isCoarseAbove = above[index].map { ClusterCut.pixels(record($0), instance, view) > threshold } ?? true
+        let center = instance.place(cluster.center)
+        let radius = cluster.radius * instance.scale
+        let axis = instance.rotation.transform(cluster.coneAxis)
+        return isFine && isCoarseAbove && view.reaches(center, radius) && !ClusterCut.isBackfacing(center, radius, axis: axis, cosine: cluster.coneCosine, eye: view.position)
+    }.toArray()
+}
+
+@test
+fn itIsWhatEachClusterSaysOfItself() throws {
+    let ball = try Ball()
+    var counts: Set<Int> = Set()
+    for threshold in [0.05, 0.3, 1, 4, 30, 1000] as F32[] {
+        for distance in [2.5, 6, 30] as F32[] {
+            let cut = ball.cut(threshold, at: distance, ball.table())
+            expect(cut.visible == asked(ball, threshold, distance), "\(threshold) at \(distance)")
+            counts.insert(cut.visible.count)
+        }
+    }
+
+    // And they are not all one.
+    expect(counts.count > 5)
+}
+
+@test
+fn aFartherOneIsCoarser() throws {
+    let ball = try Ball()
+    let counts = ([3, 10, 40, 200] as F32[]).map { ball.cut(0.5, at: $0, ball.table()).visible.count }
+    expect(counts[0] > counts[1] && counts[1] > counts[2] && counts[2] >= counts[3] && counts[3] >= 1)
+}
+
+@test
+fn whatIsNotThereIsAskedForAndDrawnCoarser() throws {
+    let ball = try Ball()
+    let whole = ball.cut(0.01, ball.table())
+    let last = require(whole.visible.map { ball.mesh.pages.clusters[$0].page }.max())
+    let page = 5 + last
+    expect(whole.demand.isUsed(page) && !whole.demand.isMissed(page))
+    let partial = ball.cut(0.01, ball.table(without: last))
+    expect(partial.demand.isMissed(page) && !partial.demand.isUsed(page))
+    expect(partial.visible.allSatisfy { ball.mesh.pages.clusters[$0].page != last } && partial.visible != whole.visible)
+}
+
+// Of a mesh of which nothing is there, nothing can be drawn.
+@test
+fn onlyTheRootsAreAskedForAtFirst() throws {
+    let ball = try Ball()
+    let cut = ball.cut(0.01, U32[](repeating: PageResidency.absent, count: 5 + ball.mesh.pages.pages.count))
+    expect(cut.visible.isEmpty && cut.demand.isMissed(5))
+}
+
+@test
+fn smallClustersAreForSoftware() throws {
+    let ball = try Ball()
+    expect(ball.cut(1, at: 30, ball.table()).software.isEmpty)
+    let small = ball.cut(0.2, at: 30, ball.table(), software: 8)
+    let all = ball.cut(0.2, at: 30, ball.table(), software: 1000)
+    expect(all.software == all.visible && small.software.count < all.software.count && !all.visible.isEmpty)
+    // One that reaches behind the near plane has to be cut.
+    let near = ball.cut(0.2, at: 1, ball.table(), software: 100_000)
+    expect(near.software.count < near.visible.count)
+}
+
+@test
+fn whatIsNotOfTheViewIsNotDrawn() throws {
+    let ball = try Ball()
+    let view = ClusterDetail().cullView(camera(), height: 1000)
+    expect(ClusterCut(ball.records, .empty, view, table: ball.table()).visible.isEmpty)
+    let other = CullInstance(ball.placed, at: Vector3(0, 0, 3), stages: .of(1))
+    expect(ClusterCut(ball.records, other, view, table: ball.table()).visible.isEmpty)
+    let behind = CullInstance(ball.placed, at: Vector3(0, 0, -3), stages: .of(0))
+    expect(ClusterCut(ball.records, behind, view, table: ball.table()).visible.isEmpty)
+}
+
+@test
+fn aConeIsHiddenWhereAllOfItFacesAway() {
+    let hidden = { (eye: Vector3, cosine: F32) in ClusterCut.isBackfacing(.zero, 0.01, axis: .unitZ, cosine: cosine, eye: eye) }
+    expect(hidden(Vector3(0, 0, -100), 0.99) && !hidden(Vector3(0, 0, 100), 0.99))
+    // Wider than half a sphere, and seen from inside.
+    expect(!hidden(Vector3(0, 0, -100), -0.1) && !ClusterCut.isBackfacing(.zero, 10, axis: .unitZ, cosine: 0.99, eye: Vector3(0, 0, -5)))
+}
