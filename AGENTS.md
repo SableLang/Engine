@@ -111,7 +111,8 @@ sable test --doc --affected origin/master
 - **A pull request's CI has 15 minutes on the slowest runner.** A slow test
   is `@test(tags: ["nightly"])`; a property test is tagged `property`, and
   runs with ten times the cases at night. Golden images and tests on a GPU
-  run only at night (#45).
+  run only at night (#45); a feature that draws has at least one, and
+  CONTRIBUTING.md, "Golden images", says how.
 - **What a runner may lack is a `skip(if:)` with the reason**, not a silent
   pass.
 - Each type has tests, doc comments with ```sable examples, and each package

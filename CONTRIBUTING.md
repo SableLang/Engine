@@ -84,9 +84,9 @@ nothing to run.
   runs every package's.
 - **Every night** (`nightly.yml`): the tests tagged `nightly`, the property
   tests (tagged `property`) with ten times the cases, and the whole suite
-  optimized. A job of its own runs what needs a Vulkan device, on lavapipe
-  (Mesa's, on the CPU). Golden images and tests on a GPU will run there and
-  nowhere else ([#45](https://github.com/SableLang/Engine/issues/45)).
+  optimized. A job of its own runs what needs a Vulkan device, the golden images
+  among it, on lavapipe (Mesa's, on the CPU). There is no runner with a GPU
+  ([#45](https://github.com/SableLang/Engine/issues/45)).
 
 A test too slow for a pull request is `@test(tags: ["nightly"])`.
 
@@ -98,12 +98,35 @@ Platform's CI does, or the layer's warning of an extension it does not know
 fails every one:
 
 ```bash
-sable test -p gpu-culling -p virtual-shadows -p post-effects -p distance-fields -p global-illumination -p ray-tracing -p vfx-renderer -p terrain-renderer -p foliage-renderer -p water-renderer --filter 'tag:nightly'
+sable test -p gpu-culling -p virtual-shadows -p post-effects -p distance-fields -p global-illumination -p ray-tracing -p vfx-renderer -p terrain-renderer -p foliage-renderer -p ground-renderer -p water-renderer -p video-renderer -p world-renderer -p xr --filter 'tag:nightly'
 ```
 
 MoltenVK traces no rays, so there `ray-tracing`'s are skipped; lavapipe does. On
 ARM it needs `LP_NATIVE_VECTOR_WIDTH=256`: with 4 lanes, as it has by itself
 there, Mesa 26.2.4 crashes while it builds an acceleration structure.
+
+`tools/lavapipe.sh` runs tests as that job does, in Docker, on any machine.
+
+## Golden images
+
+A feature that draws has a `tests/GoldenImageTests.sb`, which draws a scene and
+holds it to a picture that is kept, `tests/pictures/<name>.png`, with
+`expectPicture` of `test-pictures`. The pictures are lavapipe's; how far another
+driver's may be off is the test's `PictureTolerance`. A picture shows that
+something changed, not what is right: what can be worked out has a test of its
+own, that says the number.
+
+To draw those that are new, or that differ and should:
+
+```bash
+tools/lavapipe.sh --update -p terrain-renderer GoldenImageTests
+```
+
+One that agrees is left as it is, so that a small change does not go in unseen
+with another's; delete the file to have it drawn anew. Look at each before it is
+committed, and say in the commit why it changed. Where one differs in the nightly
+run, the run's summary names it, and its artifact `pictures` has the one that is
+kept, the one that was drawn and where they differ, side by side.
 
 Some tests hold what we write to another program, and are skipped where it is
 not there: Khronos's `ktx` and `ffmpeg` read our files, and a device reads our

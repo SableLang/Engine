@@ -1,0 +1,100 @@
+module GoldenImageTests
+
+import Ecs
+import Engine
+import Models
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestContent
+import TestPictures
+import TestShaders
+import TestWorlds
+import WorldRendering
+
+let side: Int = 192
+
+fn paint(_ number: U64, _ color: Vector3, metallic: F32, roughness: F32, in content: TestContent) {
+    let feature = MetalRoughnessFeature(baseColor: color, metalness: metallic, roughness: roughness)
+    content.add(MaterialContent(features: [try! MaterialFeatureKinds.record(feature)]), reference(number))
+}
+
+// A floor, a cube, a ball of metal and a rough one, in the sun and by a red lamp.
+fn build(_ world: inout World) {
+    fn shape(_ kind: PrimitiveKind, _ material: U64, _ position: Vector3, _ scale: Vector3 = .one, turn: F32 = 0) {
+        let made = Hierarchy.createTransform(LocalTransform(position: position, rotation: Quaternion(axis: .unitY, angle: turn), scale: scale), in: &world)
+        world.add(PrimitiveShape(kind, material: reference(material)), to: made)
+    }
+
+    shape(.Cube, 1, Vector3(0, -0.5, 0), Vector3(20, 1, 20))
+    shape(.Cube, 2, Vector3(-1.4, 0.5, 0), turn: 0.5)
+    shape(.Sphere, 3, Vector3(0.2, 0.7, -0.4), Vector3(repeating: 1.4))
+    shape(.Sphere, 2, Vector3(1.7, 0.4, 0.6), Vector3(repeating: 0.8))
+    let eye = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 2.2, 5), rotation: Quaternion(axis: .unitX, angle: -0.3)), in: &world)
+    world.add(Camera(), to: eye)
+    let sun = Hierarchy.createTransform(LocalTransform(rotation: Quaternion(axis: .unitY, angle: 0.7) * Quaternion(axis: .unitX, angle: -0.9)), in: &world)
+    var light = Light(.Directional)
+    light.intensity = 3
+    world.add(light, to: sun)
+    var lamp = Light(.Point)
+    (lamp.color, lamp.intensity) = (Vector3(1, 0.2, 0.1), 8)
+    let place = Hierarchy.createTransform(LocalTransform(position: Vector3(2.4, 1, 1.8)), in: &world)
+    world.add(lamp, to: place)
+}
+
+@test(arguments: [QualityTier.Low, .Medium, .High, .Epic], tags: ["nightly"])
+fn aSceneInEachQuality(_ quality: QualityTier) async throws {
+    try VulkanTestDevice.run { device in
+        let renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), vertexCapacity: 1 << 14, indexCapacity: 1 << 16, threads: 1)
+        var loop = EngineLoop(threads: 1)
+        loop.add(TransformSystem())
+        renderer.register(in: &loop)
+        renderer.frameSize = Int2(repeating: I32(side))
+        let content = TestContent()
+        paint(1, Vector3(0.5, 0.5, 0.45), metallic: 0, roughness: 0.8, in: content)
+        paint(2, Vector3(0.2, 0.5, 0.7), metallic: 0, roughness: 0.5, in: content)
+        paint(3, Vector3(0.9, 0.7, 0.3), metallic: 1, roughness: 0.3, in: content)
+        renderer.mount(content.open())
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: side, height: side, usage: TextureUsage.ColorTarget | .Sampled | .CopySource, name: "Window")
+        let texture = try device.createTexture(description)
+        renderer.imports["SceneColor"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: \(quality) }"))
+        build(&loop.world)
+        var settled = 0
+        while settled < 8 {
+            loop.frame(.milliseconds(16))
+            device.beginFrame()
+            let commands = device.beginCommandList()
+            try renderer.draw(commands)
+            commands.finish()
+            device.graphicsQueue.submit([commands])
+            device.endFrame()
+            settled = renderer.isLoading ? 0 : settled + 1
+        }
+
+        expect(renderer.compositor!.degradations.isEmpty && renderer.materialSource!.failures.isEmpty, "\(renderer.compositor!.degradations)")
+        expectPicture(picture(try read(texture, device), width: side), "frame-\(quality)")
+        device.waitIdle()
+    }
+}
+
+fn read(_ texture: TextureHandle, _ device: any GraphicsDevice) throws -> Int3[] {
+    let buffer = try device.createBuffer(BufferDescription(size: side * side * 4, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+    device.beginFrame()
+    let commands = device.beginCommandList()
+    commands.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(I32(side), I32(side), 1), to: buffer, destinationOffset: 0)
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    device.endFrame()
+    device.waitIdle()
+    let bytes = U8[](repeating: 0, count: side * side * 4)
+    var all = bytes[0...]
+    try device.read(buffer, offset: 0, into: &all)
+    device.destroy(buffer)
+    return (0..<side * side).map { Int3(I32(all[$0 * 4 + 2]), I32(all[$0 * 4 + 1]), I32(all[$0 * 4])) }
+}
