@@ -1,0 +1,127 @@
+module VirtualGeometry.Pages
+
+import Models
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// The blend shapes of a mesh by vertex: for each, which shapes move it and how.
+///
+/// A `MorphTargetData` has it the other way around, as an ordinary mesh is moved a
+/// shape at a time, into vertices of its own. The pages of clusters are one for all
+/// instances of a mesh, so that a vertex is moved where it is read, by all of its
+/// shapes at once.
+///
+/// ```sable
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let jaw = try! MorphTargetData.encode("jawOpen", indices: [1], positions: [Vector3(0, -0.5, 0)])
+/// let index = try! MorphIndex.build([jaw], vertexCount: 2)!
+/// assert(index.runs == [0, 0, 1] && index.shapes[0].reach == 0.5)
+/// assert(index.moved(1, by: [1]).position == Vector3(0, -0.5, 0))
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct MorphIndex: Sendable {
+    /// The most shapes that may move one vertex, which is where the shaders stop.
+    public static const maxShapesPerVertex = 256
+
+    /// By the place of their weights.
+    public let shapes: MorphShape[]
+
+    /// Where the entries of each vertex begin, and where the last's end.
+    public let runs: U32[]
+
+    /// Of each entry the number of its shape, and the deltas as `MorphKernel.pack`
+    /// has them.
+    public let entries: U32[]
+
+    /// How many vertices the mesh has.
+    public var vertexCount: Int => runs.count - 1
+
+    /// None where no shape moves anything.
+    public static fn build(_ targets: MorphTargetData[], vertexCount: Int) throws(MeshletPageError) -> MorphIndex? {
+        let total = targets.reduce(0) { $0 + $1.count }
+        if total == 0 {
+            return none
+        }
+
+        var runs = U32[](repeating: 0, count: vertexCount + 1)
+        for target in targets {
+            for vertex in target.indices {
+                if (vertex as Int) >= vertexCount {
+                    throw .NoSuchShapeVertex(shape: target.name, vertex: vertex as Int, vertexCount: vertexCount)
+                }
+
+                runs[vertex as Int + 1] += 1
+            }
+        }
+
+        for vertex in 0..<vertexCount {
+            if runs[vertex + 1] > maxShapesPerVertex as U32 {
+                throw .TooManyShapes(vertex: vertex, count: runs[vertex + 1] as Int)
+            }
+
+            runs[vertex + 1] += runs[vertex]
+        }
+
+        var next = runs
+        var entries = U32[](repeating: 0, count: total * MorphKernel.entryWords)
+        var shapes: MorphShape[] = []
+        for (number, target) in targets.enumerated() {
+            let words = MorphKernel.pack(target)
+            var reach: F32 = 0
+            for entry in 0..<target.count {
+                let vertex = target.indices[entry] as Int
+                let (from, to) = (entry * MorphKernel.entryWords, next[vertex] as Int * MorphKernel.entryWords)
+                next[vertex] += 1
+                entries[to] = U32(number)
+                for word in 1..<MorphKernel.entryWords {
+                    entries[to + word] = words[from + word]
+                }
+
+                reach = reach.maximum(target.positionDelta(entry).length)
+            }
+
+            shapes.append(MorphShape(name: target.name, positionStep: MorphKernel.step(target.positionScale), normalStep: MorphKernel.step(target.normalScale), reach: reach))
+        }
+
+        return MorphIndex(shapes: shapes, runs: runs, entries: entries)
+    }
+
+    /// Whether it holds together: the runs go up to the last entry, and each entry
+    /// is of a shape there is. One that was damaged may not.
+    public var isWhole: Bool {
+        get {
+            let words = MorphKernel.entryWords
+            if runs.isEmpty || runs[0] != 0 || entries.count % words != 0 || (runs.last! as Int) != entries.count / words {
+                return false
+            }
+
+            return (0..<vertexCount).allSatisfy { runs[$0] <= runs[$0 + 1] } && (0..<entries.count / words).allSatisfy { (entries[$0 * words] as Int) < shapes.count }
+        }
+    }
+
+    /// By how much a vertex and its normal are moved: what `ClusterPages.rvn` does,
+    /// done here for tests to hold it to. A shape without a weight is at rest.
+    public fn moved(_ vertex: Int, by weights: F32[]) -> (position: Vector3, normal: Vector3) {
+        var (position, normal) = (Vector3.zero, Vector3.zero)
+        for entry in runs[vertex]..<runs[vertex + 1] {
+            let at = entry as Int * MorphKernel.entryWords
+            let shape = entries[at] as Int
+            if shape >= weights.count {
+                continue
+            }
+
+            let weight = shapes[shape].scaled(weights[shape])
+            position += Vector3(MorphIndex.low(entries[at + 1]), MorphIndex.high(entries[at + 1]), MorphIndex.low(entries[at + 2])) * weight.x
+            normal += Vector3(MorphIndex.high(entries[at + 2]), MorphIndex.low(entries[at + 3]), MorphIndex.high(entries[at + 3])) * weight.y
+        }
+
+        return (position: position, normal: normal)
+    }
+
+    private static fn low(_ word: U32) -> F32 => I16.truncating(word) as F32
+
+    private static fn high(_ word: U32) -> F32 => I16.truncating(word >> 16) as F32
+}
