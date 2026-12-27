@@ -6,23 +6,17 @@ package VirtualGeometry
 import Shaders.Core
 import GpuCulling
 
-// Binning the visibility buffer by material.
+// Which tiles of the screen each material is in.
 //
-// Nanite resolves its
-// visibility buffer into a GBuffer, which is a large part of why Unreal is deferred-first. The
-// alternative here is to bin the screen into tiles by which materials appear in them and dispatch the
-// *existing* clustered forward shading over each material's tiles — one shading path, one material
-// tree, and mobile bandwidth. A material covering one per cent of the screen then dispatches over one
-// per cent of the tiles rather than rasterizing a depth-tested full-screen quad.
+// The visibility buffer is shaded in place, by the same lighting and the same materials as everything else:
+// a dispatch for each material over the tiles it is in. One that covers a hundredth of the screen then costs
+// about a hundredth of it, and not a full-screen triangle with a depth test. Materials are together on a
+// screen, and that is what it counts on: where every tile has every material, each is dispatched for each.
 //
-// **The honest cost is stated rather than hidden.** A screen where every tile holds every material
-// degenerates to the same work UE does with extra bookkeeping on top. Materials are spatially coherent
-// in practice, and that is the assumption — not a claim that the worst case does not exist.
-//
-// **One pass, two outputs, no second dispatch to compact.** A tile appends itself to its material's
-// list with one atomic on that material's counter, which stands behind the indirect dispatch
-// arguments. The lane that opens a new column or row of workgroups raises those, so a
-// `DispatchIndirect` reads what this pass wrote with nothing in between.
+// Three dispatches. The first finds what is in each tile and makes one list of pairs, a tile and a material,
+// and counts those of each material. The second gives each material a stretch of the last list as long as its
+// count. The third deals the pairs out to them. The memory is that of the pairs there are, whatever the
+// number of materials; with a list for each that has room for the whole screen it is their product.
 
 /// The tiling's shape, and the arithmetic both the binner and the resolve address tiles with.
 ///
@@ -37,29 +31,29 @@ struct VisibilityTile {
     /// of the library uses, which is not a coincidence worth breaking.
     const val Size = 8
 
-    /// How many tiles one material's list can hold.
-    ///
-    /// A whole 1440p screen is 57 600 tiles, so this holds a material covering about a fifth of it.
-    /// **The starting size and not the limit**: the shader reads `tileCapacity`, which the host raises
-    /// after a frame that overflowed — see `GpuVisibilityTiles.TileCapacity`. Within a frame the
-    /// overflow still drops the tile rather than growing the list, because a list is a device buffer and
-    /// a frame cannot make one.
-    const val Capacity = 12288
+    /// How many materials there may be. A pair has ten bits for one, and twenty for the tile.
+    const val MaxMaterials = 1024
 
-    /// How many materials the binning covers.
-    ///
-    /// A ceiling on the *bins*, not on the scene: a material past this is not binned and so is not
-    /// resolved, which the host reports rather than draws wrong.
-    const val MaxMaterials = 64
+    const val TileBits = 20
 
-    /// What a material has in `arguments`: the three words a `DispatchIndirect` reads, workgroups in x, y
-    /// and z, and how many tiles there are, those that found no room with them.
-    ///
-    /// The host writes 0, 0, 1 and 0 before the pass.
-    const val ArgumentWords = 4
+    const val TileMask = 0xFFFFFu
 
-    /// Where the count is among them.
+    /// What a material has in `arguments`: the three words a `DispatchIndirect` reads, how many tiles it is
+    /// in, where they start in `tiles`, and how many of them are there yet. The host writes zeros.
+    const val ArgumentWords = 8
+
     const val ArgumentCount = 3
+
+    const val ArgumentStart = 4
+
+    const val ArgumentPlaced = 5
+
+    /// After the last material's: the arguments of the third dispatch, and how many pairs there are, those
+    /// that found no room with them.
+    const val Pairs = MaxMaterials * ArgumentWords
+
+    /// How many bits of `present` a word has.
+    const val PresentWords = 32
 
     /// How many tiles cover a screen of this many pixels.
     static func CountFor(size: int2): int2 => int2((size.x + Size - 1) / Size, (size.y + Size - 1) / Size)
@@ -75,77 +69,71 @@ struct VisibilityTile {
 }
 
 shader VisibilityTiles {
-    /// The identity buffer the raster wrote. See `ClusterRaster.rvn`.
-    ///
-    /// Integer-sampled, because the target is `R32_UINT` and the component type is part of the
-    /// descriptor: Vulkan checks the declared component against the bound view's format, so a
-    /// float-sampled `Texture2D` over this view is a validation error however the shader then
-    /// bitcasts what it fetched.
+    /// Which of the three dispatches it is.
+    [Permutation] val Step: int = 0
+
+    /// The visibility buffer. Of integers, which a view of `R32_UINT` has to be declared as.
     var identities: Texture2D<uint4>
 
-    /// One record per instance, for the mesh each visible cluster belongs to.
     var instances: Buffer<CullInstance>
 
-    /// Which material each cluster's mesh uses, indexed as `clusterRecords` is.
-    ///
-    /// Per cluster rather than per mesh, because a build knows whether a
-    /// material discards or perturbs position, and routing *those* clusters to a distinct raster
-    /// permutation needs the material to be a cluster's property. Today every cluster of a mesh shares
-    /// one value, and nothing here depends on that.
+    /// Which of its mesh's materials each cluster is made of, by the place of its record.
     var clusterMaterials: Buffer<uint>
+
+    /// The materials of the instances, from `CullInstance.firstMaterial` on.
+    var instanceMaterials: Buffer<uint>
 
     /// The clusters the traversal accepted, headed by its counters — see `Cull.VisibleBase`.
     var visible: Buffer<uint>
 
-    /// Each material's tile list, `tileCapacity` words apart.
+    /// The pairs: the material over `VisibilityTile.TileBits` for the tile.
+    var pairs: RWBuffer<uint>
+
+    /// Each material's tiles, one stretch after another.
     var tiles: RWBuffer<uint>
 
-    /// Each material's dispatch arguments and its tile count, `VisibilityTile.ArgumentWords` apart.
+    /// See `VisibilityTile.ArgumentWords`.
     var arguments: RWBuffer<uint>
 
     /// How many tiles cover the screen, in x and y.
     var tileCount: int2
 
-    /// How many materials are binned this frame, at most `VisibilityTile.MaxMaterials`.
-    var materialCount: int
+    /// How many materials there are.
+    var materialCount: uint
 
-    /// How many tiles one material's list holds this frame.
-    ///
-    /// **A uniform rather than `VisibilityTile.Capacity`, so a frame that overflowed can be answered.**
-    /// The constant is still the starting size and the shape of the arithmetic is unchanged; what a
-    /// value adds is that the host can grow the lists and the next frame stops dropping tiles. A
-    /// constant makes the overflow permanent, which is a hole in the picture that reports itself and
-    /// then happens again.
-    var tileCapacity: uint
+    /// How many pairs there is room for. One too many is dropped, which leaves a hole in the picture; the
+    /// host reads how many there were to be, and makes room.
+    var pairCapacity: uint
 
-    /// Which materials this tile holds, one bit each.
-    ///
-    /// **Shared, and the reason the pass is one workgroup per tile.** Sixty-four pixels each read one
-    /// identity and set one bit; then one lane walks the bits and appends the tile once per material
-    /// present. Without the shared word every pixel would have to append, and a tile of sixty-four
-    /// pixels of one material would append it sixty-four times.
-    groupshared var present: uint[2]
+    /// Which materials the tile has, a bit each. One lane then appends it once for each, however many of its
+    /// pixels they have.
+    groupshared var present: uint[VisibilityTile.PresentWords]
 
-    /// One workgroup per tile, one invocation per pixel of it.
-    ///
-    /// The dispatch is `(tileCount.x, tileCount.y, 1)` with a workgroup of `Size * Size`, so a tile is
-    /// a workgroup exactly and a pixel is a lane. Out-of-range pixels — the screen's right and bottom
-    /// edges, where a tile hangs over — read nothing and set no bit.
-    ///
-    /// The size is written as that product and not as the 64 it folds to, which is what makes the
-    /// sentence above checkable rather than a claim: changing `Size` moves the workgroup with it. It
-    /// read `[ComputeShader(64)]` while `RVN2105` took an integer literal only, and the two spellings
-    /// could have disagreed in the direction nothing reports — a workgroup narrower than the tile
-    /// leaves pixels nobody read, so a material present only there is missing from the tile's list.
     [ComputeShader(VisibilityTile.Size * VisibilityTile.Size)]
     func Main([Semantic("SV_GroupID")] group: uint3, [Semantic("SV_GroupIndex")] lane: uint) {
-        if (lane < 2u) {
+        if (Step == 0) {
+            Find(int2(int(group.x), int(group.y)), lane)
+        }
+
+        if (Step == 1) {
+            if (lane == 0u) {
+                Divide()
+            }
+        }
+
+        if (Step == 2) {
+            Deal(group.x * 64u + lane)
+        }
+    }
+
+    /// One workgroup per tile, one lane per pixel of it. Those past the edge of the screen find nothing.
+    func Find(tile: int2, lane: uint) {
+        if (lane < uint(VisibilityTile.PresentWords)) {
             present[int(lane)] = 0u
         }
 
         barrier()
 
-        val tile = int2(int(group.x), int(group.y))
         val pixel = tile * VisibilityTile.Size + int2(int(lane) % VisibilityTile.Size, int(lane) / VisibilityTile.Size)
         val size = identities.GetDimensions(0)
 
@@ -155,7 +143,7 @@ shader VisibilityTiles {
             if (Raster.Covered(identity)) {
                 val material = MaterialOf(identity)
 
-                if (material < uint(materialCount) && material < uint(VisibilityTile.MaxMaterials)) {
+                if (material < materialCount) {
                     atomicOr(present[int(material / 32u)], 1u << int(material % 32u))
                 }
             }
@@ -163,59 +151,85 @@ shader VisibilityTiles {
 
         barrier()
 
-        // One lane appends, because a tile belongs to a material once however many of its pixels do.
-        if (lane == 0u) {
-            val index = uint(VisibilityTile.Index(tile, tileCount))
+        if (lane != 0u) {
+            return
+        }
 
-            for (i in 0 .. VisibilityTile.MaxMaterials - 1) {
-                if (i >= materialCount) {
+        val index = uint(VisibilityTile.Index(tile, tileCount))
+
+        for (word in 0 .. VisibilityTile.PresentWords - 1) {
+            var bits = present[word]
+
+            for (turn in 0 .. 31) {
+                if (bits == 0u) {
                     break
                 }
 
-                if ((present[i / 32] & (1u << (i % 32))) != 0u) {
-                    Append(uint(i), index)
-                }
+                Append(uint(word * 32 + firstbitlow(bits)), index)
+                bits = bits & (bits - 1u)
             }
         }
     }
 
-    /// Which material a pixel's cluster uses.
+    /// Which material a pixel's cluster is made of.
     func MaterialOf(identity: uint): uint {
         val entry = Raster.Slot(identity) + uint(Cull.VisibleBase)
 
         if (entry >= uint(visible.Length)) {
-            return 0u
+            return materialCount
         }
 
         val packed = visible[int(entry)]
         val instance = instances[int(Cull.VisibleInstance(packed))]
 
-        return clusterMaterials[int(instance.firstCluster + Cull.VisibleCluster(packed))]
+        return instanceMaterials[int(instance.firstMaterial + clusterMaterials[int(instance.firstCluster + Cull.VisibleCluster(packed))])]
     }
 
-    /// Appends a tile to a material's list, and counts it for the dispatch.
-    ///
-    /// The overflow is a drop rather than a wrap: a wrapped write would overwrite a tile the resolve is
-    /// about to shade, which is a tile shaded twice and another not at all. A dropped tile is a hole,
-    /// which is worse to look at and far easier to find — and the count has it, so a host
-    /// comparing that against the capacity knows.
     func Append(material: uint, tile: uint) {
-        val first = int(material) * VisibilityTile.ArgumentWords
-        val at = atomicAdd(arguments[first + VisibilityTile.ArgumentCount], 1u)
+        val at = atomicAdd(arguments[VisibilityTile.Pairs + VisibilityTile.ArgumentCount], 1u)
 
-        if (at >= tileCapacity) {
+        if (at >= pairCapacity) {
             return
         }
 
-        tiles[int(material * tileCapacity + at)] = tile
+        pairs[int(at)] = (material << VisibilityTile.TileBits) | tile
+        val earlier = atomicAdd(arguments[int(material) * VisibilityTile.ArgumentWords + VisibilityTile.ArgumentCount], 1u)
+    }
 
-        // Rows of workgroups, all full but the last. The first row says how wide they are.
-        if (at < uint(DispatchRow.Length)) {
-            val columns = atomicMax(arguments[first], at + 1u)
+    /// Where each material's tiles start, and how many workgroups shade them.
+    func Divide() {
+        var start = 0u
+
+        for (material in 0 .. VisibilityTile.MaxMaterials - 1) {
+            if (uint(material) >= materialCount) {
+                break
+            }
+
+            val first = material * VisibilityTile.ArgumentWords
+            val count = arguments[first + VisibilityTile.ArgumentCount]
+
+            arguments[first] = DispatchRow.Columns(count)
+            arguments[first + 1] = DispatchRow.Rows(count)
+            arguments[first + 2] = 1u
+            arguments[first + VisibilityTile.ArgumentStart] = start
+            start += count
         }
 
-        if (at % uint(DispatchRow.Length) == 0u) {
-            val rows = atomicMax(arguments[first + 1], at / uint(DispatchRow.Length) + 1u)
+        arguments[VisibilityTile.Pairs] = (start + 63u) / 64u
+        arguments[VisibilityTile.Pairs + 1] = 1u
+        arguments[VisibilityTile.Pairs + 2] = 1u
+    }
+
+    /// Puts a pair's tile among those of its material.
+    func Deal(index: uint) {
+        if (index >= min(arguments[VisibilityTile.Pairs + VisibilityTile.ArgumentCount], pairCapacity)) {
+            return
         }
+
+        val pair = pairs[int(index)]
+        val first = int(pair >> VisibilityTile.TileBits) * VisibilityTile.ArgumentWords
+        val at = atomicAdd(arguments[first + VisibilityTile.ArgumentPlaced], 1u)
+
+        tiles[int(arguments[first + VisibilityTile.ArgumentStart] + at)] = pair & VisibilityTile.TileMask
     }
 }

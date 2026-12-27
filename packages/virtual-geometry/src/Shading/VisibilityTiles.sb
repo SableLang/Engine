@@ -1,0 +1,159 @@
+module VirtualGeometry.Shading
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+import VirtualGeometry.Traversal
+
+/// Which tiles of a visibility buffer each material is in, found on the device,
+/// with the arguments of a dispatch over them.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Sable.Math.Geometry
+///
+/// fn sort(_ tiles: VisibilityTiles, _ identities: TextureViewHandle, _ size: Int2, _ commands: any CommandList) throws {
+///     try tiles.collect()
+///     if try tiles.record(commands, identities, size, materials: 12) {
+///         print("\(tiles.pairCount) tiles were shaded some frames ago")
+///     }
+/// }
+/// ```
+public final class VisibilityTiles {
+    /// How many pixels a tile is wide.
+    public static const size = 8
+
+    /// The most materials there may be.
+    public static const maxMaterials = 1024
+
+    // The words of `arguments`, of which each material has some and those after
+    // are of the pairs.
+    package static const argumentWords = 8
+    static const argumentCount = 3
+    package static const wordCount = (maxMaterials + 1) * argumentWords
+
+    let traversal: ClusterTraversal
+    let resources: RenderResources
+    let constants: EffectConstants
+    let parameters: ParameterCollection = ParameterCollection()
+    var pairs: DeviceBuffer
+    var tiles: DeviceBuffer
+    var arguments: DeviceBuffer
+
+    // How many pairs there were, for each frame that may be running.
+    var answers: (buffer: DeviceBuffer, isAsked: Bool)[] = []
+    var answer: Int = 0
+
+    /// How many pairs of a tile and a material there is room for. It grows when a
+    /// frame had more, of which the rest was not shaded.
+    public private(set) var capacity: Int = 0
+
+    /// How many the last frame that is known of had.
+    public private(set) var pairCount: Int = 0
+
+    public init(_ traversal: ClusterTraversal, name: String = "Clusters") {
+        self.traversal = traversal
+        resources = traversal.resources
+        let device = resources.device
+        constants = EffectConstants(device, "\(name).Tiles")
+        pairs = DeviceBuffer(device, "\(name).Pairs", .Storage)
+        tiles = DeviceBuffer(device, "\(name).TileList", BufferUsage.Storage | .CopySource)
+        arguments = DeviceBuffer(device, "\(name).TileArguments", BufferUsage.Storage | .Indirect | .CopySource | .CopyDestination)
+        for _ in 0..<device.framesInFlight.max(other: 1) {
+            answers.append((buffer: DeviceBuffer(device, "\(name).TileAnswer", .CopyDestination, .HostReadback), isAsked: false))
+        }
+    }
+
+    deinit {
+        pairs.destroy()
+        tiles.destroy()
+        arguments.destroy()
+        for index in 0..<answers.count {
+            answers[index].buffer.destroy()
+        }
+    }
+
+    /// How many tiles cover so many pixels.
+    public static fn count(for size: Int2) -> Int2 => Int2((size.x + 7) / 8, (size.y + 7) / 8)
+
+    // What a material's dispatch reads, and where its arguments are.
+    package var tileBuffer: BufferHandle => tiles.handle
+    package var argumentBuffer: BufferHandle => arguments.handle
+
+    static fn offset(of material: Int) -> Int => material * argumentWords * 4
+
+    /// Takes what the frame before all that may still run came to. Called once a
+    /// frame.
+    public fn collect() throws(GraphicsError) {
+        answer = (answer + 1) % answers.count
+        if !answers[answer].isAsked {
+            return
+        }
+
+        answers[answer].isAsked = false
+        let bytes = U8[](repeating: 0, count: 4)
+        var all = bytes[0...]
+        try resources.device.read(answers[answer].buffer.handle, offset: 0, into: &all)
+        let wanted = U32.read(from: all, at: 0) as Int
+        pairCount = wanted.min(other: capacity)
+        if wanted > capacity {
+            capacity = wanted + wanted / 2
+        }
+    }
+
+    /// Records the three dispatches. False where a shader is not there yet, and
+    /// there is nothing to shade by. `materials` is how many there are: no
+    /// instance's is of a higher number.
+    public fn record(_ commands: any CommandList, _ identities: TextureViewHandle, _ size: Int2, materials: Int) throws -> Bool {
+        precondition(materials <= VisibilityTiles.maxMaterials, "\(materials) materials, of \(VisibilityTiles.maxMaterials) at most")
+        var steps: (variant: Effect, pipeline: PipelineHandle)[] = []
+        for step in 0..<3 {
+            guard let variant = resources.effects.resolve(EffectKey("VisibilityTiles", [NamedValue("Step", "\(step)")])), !variant.isPlaceholder,
+                let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+                return false
+            }
+
+            steps.append((variant: variant, pipeline: pipeline))
+        }
+
+        let count = VisibilityTiles.count(for: size)
+        // Most tiles have one material.
+        capacity = capacity.max(other: Int(count.x) * Int(count.y) * 2)
+        try pairs.reserve(capacity * 4)
+        try tiles.reserve(capacity * 4)
+        try arguments.reserve(VisibilityTiles.wordCount * 4)
+        try answers[answer].buffer.reserve(4)
+        parameters.set(VisibilityTilesKeys.tileCount, count)
+        parameters.set(VisibilityTilesKeys.materialCount, U32(materials))
+        parameters.set(VisibilityTilesKeys.pairCapacity, U32(capacity))
+        let filled = try constants.update(steps[0].variant, in: .PerMaterial, parameters)
+        var given = traversal.pages
+        given["identities"] = .texture(0, identities)
+        given["pairs"] = .storage(0, pairs.handle)
+        given["tiles"] = .storage(0, tiles.handle)
+        given["arguments"] = .storage(0, arguments.handle)
+        let all = VisibilityTiles.offset(of: VisibilityTiles.maxMaterials)
+
+        commands.barrier(BarrierGroup(buffers: [arguments.barrier(.CopyDestination)]))
+        commands.clearBuffer(arguments.handle, offset: 0, size: VisibilityTiles.wordCount * 4)
+        for (step, (variant, pipeline)) in steps.enumerated() {
+            // Each reads what the one before it wrote.
+            let state = step == 2 ? ResourceState.ShaderWrite | .ShaderRead | .IndirectArgument : ResourceState.ShaderWrite | .ShaderRead
+            commands.barrier(BarrierGroup(buffers: [arguments.barrier(state), pairs.barrier(step == 2 ? .ShaderRead : .ShaderWrite), tiles.barrier(.ShaderWrite)]))
+            commands.bindPipeline(pipeline)
+            try DispatchBindings(variant, resources, given, constants: filled, spare: arguments.handle).bind(commands)
+            match step {
+                case 0 => commands.dispatch(Int(count.x), Int(count.y))
+                case 1 => commands.dispatch(1)
+                case _ => commands.dispatchIndirect(arguments.handle, offset: all)
+            }
+        }
+
+        commands.barrier(BarrierGroup(buffers: [arguments.barrier(.CopySource)]))
+        commands.copyBuffer(arguments.handle, sourceOffset: all + VisibilityTiles.argumentCount * 4, to: answers[answer].buffer.handle, destinationOffset: 0, size: 4)
+        answers[answer].isAsked = true
+        commands.barrier(BarrierGroup(buffers: [arguments.barrier(ResourceState.ShaderRead | .IndirectArgument), tiles.barrier(.ShaderRead)]))
+        return true
+    }
+}

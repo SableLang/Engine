@@ -1,0 +1,159 @@
+module VirtualGeometry.Shading
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Shaders
+import VirtualGeometry.Traversal
+
+/// Shades the clusters of a visibility buffer, each material with a dispatch over
+/// the tiles it is in.
+///
+/// Its materials are those of everything else, by numbers it gives them.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Rendering
+/// import Rendering.Materials
+/// import VirtualGeometry.Traversal
+///
+/// fn give(_ rock: ClusterMesh, _ resolve: VisibilityResolve, _ stone: Material, _ scene: ClusterScene) -> CullInstance {
+///     let materials = scene.records.add(materials: [resolve.number(of: stone)])
+///     return CullInstance(rock, at: .zero, stages: .of(0), firstMaterial: materials.lowerBound)
+/// }
+/// ```
+public final class VisibilityResolve {
+    static const shaderName = "VisibilityResolve"
+
+    public let tiles: VisibilityTiles
+    let traversal: ClusterTraversal
+    let resources: RenderResources
+    let materials: MaterialRenderFeature
+    let name: String
+    var entries: ResolveEntry[] = []
+    var numbers: [ObjectIdentity: Int] = [:]
+
+    // What the shader has of the pass and of no material.
+    let given: ResourceParameters = ResourceParameters()
+
+    /// How many materials the last frame shaded with.
+    public private(set) var shadedCount: Int = 0
+
+    /// Those that could not be, and why: they leave holes in the picture.
+    public private(set) var unshaded: String[] = []
+
+    public init(_ traversal: ClusterTraversal, _ materials: MaterialRenderFeature, name: String = "Clusters") {
+        self.traversal = traversal
+        self.materials = materials
+        self.name = name
+        resources = traversal.resources
+        tiles = VisibilityTiles(traversal, name: name)
+        materials.register(VisibilityResolveKeys.splitOutputs.any, VisibilityResolveKeys.analyticGradients.any)
+    }
+
+    /// The number of a material, for `ClusterRecords.add(materials:)`. It keeps it.
+    public fn number(of material: Material) -> Int {
+        if let number = numbers[ObjectIdentity(material)] {
+            return number
+        }
+
+        precondition(entries.count < VisibilityTiles.maxMaterials, "more than \(VisibilityTiles.maxMaterials) materials of virtual geometry")
+        entries.append(ResolveEntry(material: material, constants: EffectConstants(resources.device, "\(name).Material")))
+        numbers[ObjectIdentity(material)] = entries.count - 1
+        return entries.count - 1
+    }
+
+    /// Records the shading, after the pass that drew the visibility buffer.
+    /// `composition` is what the frame has in the slots a material leaves
+    /// (`RenderSystem.composition`), and `scene` binds the lights for a shader.
+    ///
+    /// The targets are to be ready for writing by a shader, and the visibility
+    /// buffer for reading.
+    @discardable
+    public fn record(_ commands: any CommandList, _ view: RenderView, _ targets: ResolveTargets, _ composition: ShaderComposition, scene: (Effect) throws -> Void) throws -> Bool {
+        shadedCount = 0
+        unshaded = []
+        if entries.isEmpty {
+            return false
+        }
+
+        // Found out before anything is recorded, so that what is there is drawn
+        // as soon as it can be.
+        if try !tiles.record(commands, targets.identities, targets.size, materials: entries.count) {
+            return false
+        }
+
+        fill(targets)
+        let permutations = targets.isSplit ? ["UseAnalyticGradients", "SplitOutputs"] : ["UseAnalyticGradients"]
+        for (index, entry) in entries.enumerated() {
+            let key = materials.key(of: entry.material, drawnBy: VisibilityResolve.shaderName, composition, permutations)
+            guard let variant = resources.effects.resolve(key), !variant.isPlaceholder, let pipeline = try resources.computePipelines.getOrCreate(variant) else {
+                unshaded.append("'\(key)' is not there")
+                continue
+            }
+
+            entry.parameters.apply(entry.material.parameters)
+            entry.parameters.set(VisibilityResolveKeys.material, U32(index))
+            entry.parameters.set(VisibilityResolveKeys.tileCount, VisibilityTiles.count(for: targets.size))
+            entry.parameters.set(VisibilityResolveKeys.viewProjection, view.viewProjection)
+            entry.parameters.set(VisibilityResolveKeys.pageSize, U32(traversal.scene.pool.pageSize))
+            let constants = try entry.constants.update(variant, in: .PerMaterial, entry.parameters, writtenFor: entry.material.shaderName)
+            let set = ResourceSet(variant, .PerMaterial, given, fallback: entry.material.resources, writtenFor: entry.material.shaderName, constants: constants)
+            if !set.isComplete {
+                unshaded.append("'\(key)' is given no \(set.missing.joined(separator: ", "))")
+                continue
+            }
+
+            commands.bindPipeline(pipeline)
+            try scene(variant)
+            try resources.views.bind(commands, view, for: variant)
+            if variant.data.bindings.contains(where: { $0.slot == .Bindless }) {
+                guard let table = resources.textures else {
+                    unshaded.append("'\(key)' indexes its textures, and there is no table of them")
+                    continue
+                }
+
+                commands.bindDescriptorSet(.Bindless, table.descriptorSet)
+            }
+
+            commands.bindDescriptorSet(.PerMaterial, try resources.descriptors.allocate(variant.setLayouts[DescriptorSetSlot.PerMaterial as Int], set.writes[0...]))
+            commands.dispatchIndirect(tiles.argumentBuffer, offset: VisibilityTiles.offset(of: index))
+            shadedCount += 1
+        }
+
+        return shadedCount > 0
+    }
+
+    fn fill(_ targets: ResolveTargets) {
+        let spare = traversal.buffer
+        let pages = traversal.pages
+        for name in ["visible", "instances", "geometry", "meshes", "residency", "pages", "clusterMaterials", "instanceMaterials"] {
+            let write = pages[name]!
+            given.set(VisibilityResolveKeys.page(name), write.buffer, offset: write.offset, size: write.size)
+        }
+
+        for name in ["bones", "morphs", "morphWeights"] {
+            given.set(VisibilityResolveKeys.page(name), spare)
+        }
+
+        given.set(VisibilityResolveKeys.tiles, tiles.tileBuffer)
+        given.set(VisibilityResolveKeys.tileArguments, tiles.argumentBuffer)
+        given.set(VisibilityResolveKeys.identities, targets.identities)
+        given.set(VisibilityResolveKeys.target, targets.color)
+        given.set(VisibilityResolveKeys.albedoTarget, targets.planes?.albedo ?? targets.color)
+        given.set(VisibilityResolveKeys.normalTarget, targets.planes?.normals ?? targets.color)
+        given.set(VisibilityResolveKeys.specularTarget, targets.planes?.specular ?? targets.color)
+    }
+}
+
+// A material, and what its shader is given of it and of the pass.
+final class ResolveEntry {
+    let material: Material
+    let constants: EffectConstants
+    let parameters: ParameterCollection = ParameterCollection()
+
+    init(material: Material, constants: EffectConstants) {
+        self.material = material
+        self.constants = constants
+    }
+}

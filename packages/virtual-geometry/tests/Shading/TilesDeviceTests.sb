@@ -1,0 +1,85 @@
+module TilesDeviceTests
+
+// The tiles of each material on a Vulkan device, held to the picture they are
+// of. Lavapipe is one. Without any they are skipped, or fail where
+// PLATFORM_REQUIRE_VULKAN is set.
+
+import ClusterRig
+import DrawnClusters
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rocks
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import VirtualGeometry.Shading
+import VirtualGeometry.Traversal
+
+@test(tags: ["nightly"])
+fn eachMaterialHasTheTilesItIsIn() throws {
+    try VulkanTestDevice.run { device in
+        let rig = try ClusterRig(device, slots: 60, capacity: 1 << 16)
+        let mesh = require(rig.scene.add(try rock()))
+        let numbers = [3, 40, 700, 0, 999]
+        let ranges = numbers.map { rig.scene.records.add(materials: [$0]) }
+        let drawn = try DrawnClusters(rig)
+        let tiles = VisibilityTiles(rig.traversal)
+        let camera = camera()
+        let view = ClusterDetail(threshold: 1).cullView(camera, height: DrawnClusters.side)
+        let size = Int2(I32(DrawnClusters.side), I32(DrawnClusters.side))
+        let words = 1024 * 2
+        let read = try device.createBuffer(BufferDescription(size: VisibilityTiles.wordCount * 4 + words * 4, usage: .CopyDestination, access: .HostReadback, name: "ReadTiles"))
+        var hardware: U32[] = []
+        for _ in 0..<8 {
+            _ = scatter(mesh, 40, in: rig.scene, materials: ranges)
+            (hardware, _) = try rig.frame(view) { commands in
+                try drawn.record(commands, camera.viewProjection)
+                try tiles.collect()
+                require(try tiles.record(commands, drawn.identityView, size, materials: 1000))
+                commands.barrier(BarrierGroup(buffers: [
+                    BufferBarrier(buffer: tiles.argumentBuffer, before: ResourceState.ShaderRead | .IndirectArgument, after: .CopySource),
+                    BufferBarrier(buffer: tiles.tileBuffer, before: .ShaderRead, after: .CopySource),
+                ]))
+                commands.copyBuffer(tiles.argumentBuffer, sourceOffset: 0, to: read, destinationOffset: 0, size: VisibilityTiles.wordCount * 4)
+                commands.copyBuffer(tiles.tileBuffer, sourceOffset: 0, to: read, destinationOffset: VisibilityTiles.wordCount * 4, size: words * 4)
+                commands.barrier(BarrierGroup(buffers: [
+                    BufferBarrier(buffer: tiles.argumentBuffer, before: .CopySource, after: ResourceState.ShaderRead | .IndirectArgument),
+                    BufferBarrier(buffer: tiles.tileBuffer, before: .CopySource, after: .ShaderRead),
+                ]))
+            }
+        }
+
+        let bytes = U8[](repeating: 0, count: VisibilityTiles.wordCount * 4 + words * 4)
+        var all = bytes[0...]
+        try device.read(read, offset: 0, into: &all)
+        device.destroy(read)
+        let word = { (index: Int) in U32.read(from: all, at: index * 4) as Int }
+
+        // Which tiles they are in, by the picture.
+        let (identities, _) = try drawn.pixels()
+        var expected: [Int: Set<Int>] = [:]
+        for (pixel, identity) in identities.enumerated() where identity != 0 {
+            let material = numbers[Int(hardware[Int(identity >> 7) - 1] >> 16) % numbers.count]
+            let (x, y) = (pixel % DrawnClusters.side, pixel / DrawnClusters.side)
+            expected[material, default: Set<Int>()].insert(y / 8 * (DrawnClusters.side / 8) + x / 8)
+        }
+
+        expect(expected.count == numbers.count)
+        var total = 0
+        for material in 0..<1000 {
+            let first = material * VisibilityTiles.argumentWords
+            let (count, start) = (word(first + 3), word(first + 4))
+            var found: Set<Int> = Set()
+            for place in 0..<count {
+                expect(found.insert(word(VisibilityTiles.wordCount + start + place)))
+            }
+
+            expect(found == (expected[material] ?? Set<Int>()) && word(first) == count && start == total)
+            total += count
+        }
+
+        try tiles.collect()
+        expect(tiles.pairCount > 0 && total > 200)
+    }
+}
