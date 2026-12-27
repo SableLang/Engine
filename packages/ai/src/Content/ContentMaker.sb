@@ -1,0 +1,234 @@
+module Ai.Content
+
+import Ai
+import Ai.Plans
+import Ai.Queries
+import Ai.Running
+import Ai.Trees
+import Ai.Utility
+import Sable.Collections
+
+// Makes one mind, and all that it runs, each once.
+final class ContentMaker {
+    let library: AgentContentLibrary
+    let layout: BlackboardLayout
+    var problems: ContentProblem[]
+
+    // What it is at, for what it reports.
+    var content: String
+    var place: String = ""
+    var actions: [String: any AgentAction] = [:]
+    var queries: [String: EnvironmentQuery] = [:]
+
+    // What is being made now.
+    var open: Set<String> = Set()
+
+    init(_ library: AgentContentLibrary, _ mind: MindContent) {
+        var keys = KeyCollector(library)
+        keys.add(mind)
+        self.library = library
+        layout = keys.layout()
+        problems = keys.problems
+        content = mind.name
+    }
+
+    fn report(_ message: String) {
+        problems.append(ContentProblem(content: content, place: place, message: message))
+    }
+
+    // ---- What there is in place of what cannot be made --------------------
+
+    var failing: any AgentAction => FinishAction(.Failed)
+
+    var never: BlackboardCondition => BlackboardCondition([]) { _ in false }
+
+    // Has no answer, which rejects a point.
+    var unknown: QueryReading => QueryReading { _, _, _, _ in none }
+
+    // ---- Parts ------------------------------------------------------------
+
+    fn action(_ part: PartContent) -> any AgentAction {
+        guard let reader = reader(.Action, part), case .Action(let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return failing
+        }
+
+        return made
+    }
+
+    fn condition(_ part: PartContent) -> BlackboardCondition => soundCondition(part) ?? never
+
+    fn soundCondition(_ part: PartContent) -> BlackboardCondition? {
+        guard let reader = reader(.Condition, part), case .Condition(let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return none
+        }
+
+        return made
+    }
+
+    fn decorator(_ part: PartContent) -> any BehaviorDecorator {
+        guard let reader = reader(.Decorator, part), case .Decorator(let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return ConditionDecorator(never)
+        }
+
+        return made
+    }
+
+    fn service(_ part: PartContent) -> (any BehaviorService)? {
+        guard let reader = reader(.Service, part), case .Service(let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return none
+        }
+
+        return made
+    }
+
+    // One that writes a key. If it could not, it would panic as it runs.
+    fn sensor(_ part: PartContent, for key: BlackboardKey) -> (any WorldSensor)? {
+        guard let reader = reader(.Sensor, part), case .Sensor(let types, let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return none
+        }
+
+        let type = layout[key].type
+        if !types.contains(type) {
+            report("has \(part.type) write '\(layout[key].name)', which holds \(type)")
+            return none
+        }
+
+        return made
+    }
+
+    fn place(of part: PartContent) -> AgentPlace {
+        guard let reader = reader(.Place, part), case .Place(let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return AgentPlace { _, _ in none }
+        }
+
+        return made
+    }
+
+    fn input(_ part: PartContent) -> UtilityInput {
+        guard let reader = reader(.Input, part), case .Input(let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return .constant(0)
+        }
+
+        return made
+    }
+
+    fn value(_ part: PartContent, _ name: String) -> PlanValue {
+        guard let reader = reader(.Value, part), case .Value(let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return PlanValue(name) { _, _ in 0 }
+        }
+
+        return PlanValue(name) { agent, world in made.read(agent, world) }
+    }
+
+    fn source(_ part: PartContent) -> QuerySource? {
+        guard let reader = reader(.Source, part), case .Source(let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return none
+        }
+
+        return made
+    }
+
+    fn reading(_ part: PartContent) -> QueryReading {
+        guard let reader = reader(.Reading, part), case .Reading(let make) = reader.type.maker, let made = make(reader), reader.isSound else {
+            return unknown
+        }
+
+        return made
+    }
+
+    fn sense(_ sense: SenseContent) -> Sense? {
+        place = sense.key
+        guard let key = layout.key(sense.key) else {
+            report("is no key of the mind's, and is to be sensed")
+            return none
+        }
+
+        return sensor(sense.sensor, for: key).map { sense.isCommon ? .common(key, $0) : .each(key, $0) }
+    }
+
+    fn reader(_ kind: PartKind, _ part: PartContent) -> PartReader? {
+        guard let type = library.parts[kind, part.type] else {
+            report("has '\(part.type)', which is no type of \(kind)")
+            return none
+        }
+
+        for name in part.values.map({ $0.0 }).sorted() where type.field(name) == none {
+            report("has a value '\(name)' for \(type.name), which takes none")
+        }
+
+        let reader = PartReader(self, part, type)
+        if type.inside == none ? !part.parts.isEmpty : !type.count.contains(part.parts.count) {
+            reader.report("has \(part.parts.count) parts within it")
+            return none
+        }
+
+        return reader
+    }
+
+    // ---- What has a name --------------------------------------------------
+
+    fn action(named name: String) -> any AgentAction {
+        if let made = actions[name] {
+            return made
+        }
+
+        guard let content = begin(name) else {
+            return failing
+        }
+
+        let (outer, outerPlace) = (self.content, place)
+        (self.content, place) = (name, "")
+        let made: (any AgentAction)? = match content {
+            case .Tree(let tree)       => tree.make(self)
+            case .Utility(let set)     => set.make(self)
+            case .Planner(let planner) => planner.make(self)
+            case .Query(_)             => none
+        }
+
+        (self.content, place) = (outer, outerPlace)
+        open.remove(name)
+        if case .Query(_) = content {
+            report("runs '\(name)', which is a query")
+        }
+
+        actions[name] = made ?? failing
+        return actions[name]!
+    }
+
+    fn query(named name: String) -> EnvironmentQuery {
+        if let made = queries[name] {
+            return made
+        }
+
+        var made = EnvironmentQuery(name, [], [])
+        if let content = begin(name) {
+            if case .Query(let query) = content {
+                let (outer, outerPlace) = (self.content, place)
+                (self.content, place) = (name, "")
+                made = query.make(self)
+                (self.content, place) = (outer, outerPlace)
+            } else {
+                report("asks '\(name)', which is no query")
+            }
+
+            open.remove(name)
+        }
+
+        queries[name] = made
+        return made
+    }
+
+    fn begin(_ name: String) -> AgentContent? {
+        guard let content = library[name] else {
+            report("names '\(name)', which is not there")
+            return none
+        }
+
+        if !open.insert(name) {
+            report("names '\(name)', which it is within")
+            return none
+        }
+
+        return content
+    }
+}

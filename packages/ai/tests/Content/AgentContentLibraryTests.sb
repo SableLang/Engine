@@ -1,0 +1,330 @@
+module AgentContentLibraryTests
+
+import Ai
+import Ai.Content
+import Ai.Plans
+import Ai.Running
+import Ai.Trees
+import Ai.Utility
+import Ecs
+import Engine
+import Sable.Math.Geometry
+import Sable.Serialize.Cbor
+import Sable.Testing
+import Sable.Time
+
+fn again(_ content: AgentContent) -> AgentContent => try! Cbor.decode(AgentContent.self, from: try! Cbor.encode(content))
+
+fn again(_ content: MindContent) -> MindContent => try! Cbor.decode(MindContent.self, from: try! Cbor.encode(content))
+
+fn wait(_ seconds: String = "100") -> PartContent => PartContent("Wait", ["Seconds": seconds])
+
+fn run(_ name: String) -> PartContent => PartContent("Run", ["What": name])
+
+fn task(_ name: String, _ action: PartContent = wait()) -> BehaviorNodeContent => BehaviorNodeContent(name, action)
+
+fn problems(_ contents: AgentContent[], _ mind: MindContent, parts: PartLibrary = .standard) -> String[] => AgentContentLibrary(contents, parts: parts).mind(mind).problems.map { $0.description() }
+
+fn problems(_ action: PartContent, _ keys: BlackboardKeyContent[] = []) -> String[] => problems([], MindContent("mind", action, keys))
+
+// ---- What a file has runs -------------------------------------------------
+
+// A guard that fights whom it sees and else goes about its needs, of which one is
+// hunger, for which it plans.
+fn guardContent() -> (AgentContent[], MindContent) {
+    let sees = PartContent("When", ["Aborts": "Both"], [PartContent("IsSet", ["Key": "enemy"])])
+    var fight = BehaviorNodeContent("fight", .Sequence, [task("aim", wait("1")), task("shoot")])
+    fight.decorators = [sees]
+    let tree = BehaviorTreeContent("guard", [BlackboardKeyContent("enemy", .Entity)], BehaviorNodeContent("root", .Selector, [fight, task("needs", run("needs"))]))
+    let needs = UtilitySetContent("needs", [BlackboardKeyContent("hunger", .Float)], [
+        UtilityOptionContent("eat", run("eating"), [ConsiderationContent("hungry", PartContent("Key", ["Key": "hunger"]), CurveContent(.Logistic, exponent: 12, center: 0.6))]),
+        UtilityOptionContent("patrol", wait(), [ConsiderationContent("always", PartContent("Constant", ["Number": "0.4"]))]),
+    ])
+    let eating = PlannerContent("eating", [BlackboardKeyContent("pears", .Int)], values: [
+        PlanValueContent("pears", PartContent("Key", ["Key": "pears"])),
+        PlanValueContent("isFed", PartContent("Constant")),
+    ], options: [
+        PlanOptionContent("pick", PartContent("Set", ["Key": "pears", "Value": "1"]), gives: [.more("pears")]),
+        PlanOptionContent("eat", wait(), needs: [.above("pears", 0)], gives: [.more("isFed"), .less("pears")]),
+    ], goals: [PlanGoalContent("be fed", [.isSo("isFed")])])
+    let mind = MindContent("guard", run("guard"), [BlackboardKeyContent("day", .Float)], senses: [SenseContent("day", PartContent("Day", ["Seconds": "10"]), isCommon: true)])
+    return ([.Tree(tree), .Utility(needs), .Planner(eating)], mind)
+}
+
+@test
+fn aMindOutOfAFileDecides() {
+    let (contents, mind) = guardContent()
+    expect(contents.map { again($0) } == contents && again(mind) == mind)
+    let made = AgentContentLibrary(contents.map { again($0) }).mind(again(mind))
+    expect(made.problems.isEmpty)
+    expect(made.mind.layout.keys.map { $0.name.toString() } == ["day", "enemy", "hunger", "pears"])
+    var world = World()
+    let runner = AgentRunner([made.mind], governor: UnboundedGovernor())
+    let entity = world.create(AiAgent("guard"))
+    var time = GameTime.zero
+    fn step(_ times: Int = 1) {
+        for _ in 0..<times {
+            time = time.advanced(by: .milliseconds(500))
+            runner.step(in: &world, at: time)
+        }
+    }
+
+    step()
+    let agent = runner[entity]!
+    let board = agent.agent.blackboard
+    let tree = agent.mind.action as! BehaviorTree
+    expect(tree.instance(agent.state)!.activeName.toString() == "needs" && board.read(F32.self, made.mind.layout.key("day")!) == 0.05)
+    board.write(made.mind.layout.key("hunger")!, 0.9 as F32)
+    step(3)
+    expect(board.read(I32.self, made.mind.layout.key("pears")!) == 1)
+    board.write(made.mind.layout.key("enemy")!, entity)
+    step()
+    expect(tree.instance(agent.state)!.activeName.toString() == "aim")
+    step(3)
+    expect(tree.instance(agent.state)!.activeName.toString() == "shoot")
+}
+
+@test
+fn itIsMadeOnce() {
+    let twice = BehaviorTreeContent("twice", [], BehaviorNodeContent("root", .Sequence, [task("a", run("one")), task("b", run("one"))]))
+    let one = BehaviorTreeContent("one", [], task("wait", PartContent("Oops")))
+    // What is wrong with it is said once as well.
+    expect(problems([.Tree(twice), .Tree(one)], MindContent("mind", run("twice"))) == ["'wait' of 'one' has 'Oops', which is no type of Action"])
+}
+
+// ---- What is wrong --------------------------------------------------------
+
+@test
+fn whatCannotBeMadeDoesTheLeast() {
+    var broken = BehaviorNodeContent("broken", .Sequence, [task("never")])
+    broken.decorators = [PartContent("When", [:], [PartContent("No", [:], [PartContent("IsSet", ["Key": "nothing"])])])]
+    let tree = BehaviorTreeContent("tree", [], BehaviorNodeContent("root", .Selector, [broken, task("lost", run("lost")), task("sound")]))
+    let made = AgentContentLibrary([.Tree(tree)]).mind(MindContent("mind", run("tree")))
+    expect(made.problems.map { $0.description() } == [
+        "'broken' of 'tree' has the part IsSet that says 'nothing' for Key, which is no key",
+        "'lost' of 'tree' names 'lost', which is not there",
+    ])
+    var world = World()
+    let agent = Agent(.null, Blackboard(made.mind.layout))
+    let state = AgentMemory(made.mind.action.stateSize).state(at: 0, size: made.mind.action.stateSize)
+    expect(made.mind.action.tick(agent, state, in: &world, for: 0) == .Running)
+    expect((made.mind.action as! BehaviorTree).instance(state)!.activeName.toString() == "sound")
+}
+
+@test(arguments: [
+    (PartContent("Wait", ["Seconds": "soon"]), "says 'soon' for Seconds, which is no number from 0"),
+    (PartContent("Wait", ["Seconds": "-1"]), "says '-1' for Seconds"),
+    (PartContent("Wait", ["Second": "1"]), "has a value 'Second' for Wait, which takes none"),
+    (PartContent("Wait", [:], [PartContent("Wait")]), "has 1 parts within it"),
+    (PartContent("Finish", ["Succeeds": "yes"]), "is neither true nor false"),
+    (PartContent("WaitForKey"), "does not say Key"),
+    (PartContent("WaitForKey", ["Key": "count"]), "holds Int, and not Float"),
+    (PartContent("Set", ["Key": "count", "Value": "1.5"]), "is no whole number"),
+    (PartContent("Set", ["Key": "place", "Value": "1, 2"]), "is no place"),
+    (PartContent("Set", ["Key": "lost", "Value": "1"]), "is no key"),
+    (PartContent("Copy", ["From": "count", "To": "place"]), "copies Int to a key of Vector3"),
+    (PartContent("Copy", ["From": "lost", "To": "place"]), "is no key"),
+    (PartContent("RunByKey", ["Key": "word", "Trees": "a, b"]), "names 'a', which is no tree"),
+    (PartContent("RunQuery", ["Query": "lost", "Into": "place"]), "names 'lost', which is not there"),
+    (PartContent("Is", [:]), "has 'Is', which is no type of Action"),
+])
+fn whatIsWrongWithAPartIsSaid(_ part: PartContent, _ message: String) {
+    let keys = [BlackboardKeyContent("count", .Int), BlackboardKeyContent("place", .Vector3), BlackboardKeyContent("word", .Symbol)]
+    let found = problems(part, keys)
+    expect(!found.isEmpty && found.contains { $0.contains(message) }, "\(found)")
+}
+
+@test(arguments: [
+    (PartContent("Compare", ["Key": "flag", "Test": "Less", "Value": "true"]), "holds no number"),
+    (PartContent("Compare", ["Key": "count", "Test": "Bigger", "Value": "1"]), "is none of its choices"),
+    (PartContent("Compare", ["Key": "lost", "Value": "1"]), "is no key"),
+    (PartContent("CompareKeys", ["Key": "flag", "Other": "count"]), "holds Bool against Int"),
+    (PartContent("CompareKeys", ["Key": "flag", "Test": "Less", "Other": "flag"]), "holds no number"),
+    (PartContent("CompareKeys", ["Key": "flag", "Other": "lost"]), "is no key"),
+    (PartContent("All"), "has 0 parts within it"),
+])
+fn whatIsWrongWithAConditionIsSaid(_ part: PartContent, _ message: String) {
+    let keys = [BlackboardKeyContent("count", .Int), BlackboardKeyContent("flag", .Bool)]
+    var node = BehaviorNodeContent("root", .Selector, [task("wait")])
+    node.decorators = [PartContent("When", [:], [part])]
+    let found = problems([.Tree(BehaviorTreeContent("tree", keys, node))], MindContent("mind", run("tree")))
+    expect(found.count == 1 && found[0].contains(message), "\(found)")
+}
+
+@test
+fn aTreeThatIsNoneIsSaid() {
+    fn found(_ root: BehaviorNodeContent) -> String[] => problems([.Tree(BehaviorTreeContent("tree", [], root))], MindContent("mind", run("tree")))
+    expect(found(BehaviorNodeContent("root", .Selector, [])) == ["'root' of 'tree' has nothing under it"])
+    expect(found(BehaviorNodeContent("root", .Parallel, [task("one")])) == ["'root' of 'tree' is a parallel of 1, and one is of a task and what is beside it"])
+    expect(found(BehaviorNodeContent("root", .Parallel, [task("one"), task("two")])).isEmpty)
+    var idle = BehaviorNodeContent("idle", .Task, [task("under")])
+    expect(found(idle).count == 2)
+    idle = BehaviorNodeContent("any", .RandomSelector, [BehaviorNodeContent("first", .Priority, [task("wait")])])
+    expect(found(idle).isEmpty)
+}
+
+@test
+fn whatRunsItselfIsSaid() {
+    let a = BehaviorTreeContent("a", [], BehaviorNodeContent("root", .Selector, [task("b", run("b"))]))
+    let b = BehaviorTreeContent("b", [], BehaviorNodeContent("root", .Selector, [task("a", run("a"))]))
+    expect(problems([.Tree(a), .Tree(b)], MindContent("mind", run("a"))) == ["'a' of 'b' names 'a', which it is within"])
+}
+
+@test
+fn keysThatDoNotGoTogetherAreSaid() {
+    let tree = BehaviorTreeContent("tree", [BlackboardKeyContent("home", .Entity), BlackboardKeyContent("", .Bool)], task("wait"))
+    let mind = MindContent("mind", run("tree"), [BlackboardKeyContent("home", .Vector3)])
+    expect(problems([.Tree(tree)], mind) == ["'tree' has the key 'home' hold Entity, and it holds Vector3 elsewhere", "'tree' has a key without a name"])
+}
+
+@test
+fn whatIsNoneOfItsKindIsSaid() {
+    let query = AgentContent.Query(QueryContent("query", [], []))
+    let tree = AgentContent.Tree(BehaviorTreeContent("tree", [], task("wait")))
+    expect(problems([query], MindContent("mind", run("query"))) == ["'mind' runs 'query', which is a query"])
+    let ask = PartContent("RunQuery", ["Query": "tree", "Into": "place"])
+    expect(problems([tree], MindContent("mind", ask, [BlackboardKeyContent("place", .Vector3)])) == ["'mind' asks 'tree', which is no query"])
+    expect(problems([tree, tree], MindContent("mind", run("tree"))) == ["'mind' is in a library with two that are called 'tree'"])
+}
+
+@test
+fn aSensorThatCannotWriteItsKeyIsLeftOut() {
+    let keys = [BlackboardKeyContent("day", .Int)]
+    let made = AgentContentLibrary([]).mind(MindContent("mind", wait(), keys, senses: [SenseContent("day", PartContent("Day")), SenseContent("night", PartContent("Day"))]))
+    expect(made.mind.senses.isEmpty)
+    expect(made.problems.map { $0.description() } == ["'day' of 'mind' has Day write 'day', which holds Int", "'night' of 'mind' is no key of the mind's, and is to be sensed"])
+}
+
+@test
+fn aSetsAndAPlannersMistakesAreSaid() {
+    let empty = UtilitySetContent("empty", [], [])
+    expect(problems([.Utility(empty)], MindContent("mind", run("empty"))) == ["'empty' has nothing to choose among"])
+    let set = UtilitySetContent("set", [], [UtilityOptionContent("a", wait(), [
+        ConsiderationContent("no points", PartContent("Constant"), CurveContent([])),
+        ConsiderationContent("back", PartContent("Constant"), CurveContent([CurveContent.Point(1, 0), CurveContent.Point(0, 1)])),
+        ConsiderationContent("lost", PartContent("Key", ["Key": "lost"])),
+        ConsiderationContent("no way", PartContent("Key", ["Key": "hunger", "From": "1"])),
+    ])])
+    let found = problems([.Utility(set)], MindContent("mind", run("set"), [BlackboardKeyContent("hunger", .Float)]))
+    expect(found.count == 4 && found[0].contains("through no points") && found[1].contains("goes back") && found[2].contains("no key") && found[3].contains("counts from 1.0 to 1.0"), "\(found)")
+    let planner = PlannerContent("planner", [], values: [PlanValueContent("a", PartContent("Lost"))], options: [], goals: [PlanGoalContent("g", [.isSo("b")])])
+    let wrong = problems([.Planner(planner)], MindContent("mind", run("planner")))
+    expect(wrong.count == 2 && wrong[1].contains("'planner' is no planner") && wrong[1].contains("'g' is about 'b'"), "\(wrong)")
+}
+
+// ---- What each comes to ---------------------------------------------------
+
+@test
+fn curvesAreThoseOfTheirShapes() {
+    let shapes: (CurveContent, ResponseCurve)[] = [
+        (CurveContent(slope: -1, shift: 1), .linear(slope: -1, shift: 1)),
+        (CurveContent(.Power, exponent: 2), .power(2)),
+        (CurveContent(.Logistic, exponent: 9, center: 0.4), .threshold(0.4, steepness: 9)),
+        (CurveContent(.Logit, exponent: 3), .logit(steepness: 3)),
+        (CurveContent(.Bell, exponent: 0.2, center: 0.5), .bell(0.5, width: 0.2)),
+        (CurveContent([CurveContent.Point(0, 0), CurveContent.Point(0.5, 1), CurveContent.Point(1, 0)]), .points([(0, 0), (0.5, 1), (1, 0)])),
+    ]
+    for (content, curve) in shapes {
+        let set = AgentContent.Utility(UtilitySetContent("set", [BlackboardKeyContent("x", .Float)], [UtilityOptionContent("a", wait(), [ConsiderationContent("c", PartContent("Key", ["Key": "x"]), content)])]))
+        let made = AgentContentLibrary([again(set)]).mind(MindContent("mind", run("set")))
+        let agent = Agent(.null, Blackboard(made.mind.layout))
+        for x in [0.1 as F32, 0.3, 0.7] {
+            agent.blackboard.write(BlackboardKey(0), x)
+            expect((made.mind.action as! UtilitySet).scores(agent, World()) == [curve.at(x)])
+        }
+    }
+}
+
+@test
+fn aQueryOutOfAFileFindsAPlace() {
+    var safe = QueryTestContent("safe", PartContent("Distance", ["From": "Subject"]))
+    (safe.isScoring, safe.least) = (false, 8)
+    let query = QueryContent("retreat", [PartContent("Grid")], [safe, QueryTestContent("near", PartContent("Distance"), from: 15, to: 0)])
+    let keys = [BlackboardKeyContent("enemy", .Vector3), BlackboardKeyContent("cover", .Vector3)]
+    let ask = PartContent("RunQuery", ["Query": "retreat", "About": "enemy", "Into": "cover"])
+    let made = AgentContentLibrary([again(.Query(query))]).mind(MindContent("mind", ask, keys))
+    expect(made.problems.isEmpty)
+    var world = World()
+    let agent = Agent(world.create(WorldTransform(.identity)), Blackboard(made.mind.layout))
+    agent.blackboard.write(BlackboardKey(0), Vector3(5, 0, 0))
+    let state = AgentMemory(made.mind.action.stateSize).state(at: 0, size: made.mind.action.stateSize)
+    expect(made.mind.action.tick(agent, state, in: &world, for: 0) == .Succeeded)
+    expect(agent.blackboard.read(Vector3.self, BlackboardKey(1)) == Vector3(-3, 0, 0))
+}
+
+@test
+fn aQuerysMistakesRejectAll() {
+    var (backwards, still, heavy) = (QueryTestContent("backwards", PartContent("Distance")), QueryTestContent("still", PartContent("Distance"), from: 1, to: 1), QueryTestContent("heavy", PartContent("Distance")))
+    (backwards.least, backwards.most, heavy.weight) = (2, 1, 3)
+    let rings = PartContent("Rings", ["From": "9"])
+    for (test, message) in [(backwards, "has nothing between 2.0 and 1.0"), (still, "counts from 1.0 to 1.0"), (heavy, "has a weight of 3.0"), (QueryTestContent("lost", PartContent("Lost")), "no type of Reading")] {
+        let query = AgentContent.Query(QueryContent("query", [PartContent("Here"), rings], [test]))
+        let made = AgentContentLibrary([query]).mind(MindContent("mind", PartContent("RunQuery", ["Query": "query", "Into": "to"]), [BlackboardKeyContent("to", .Vector3)]))
+        expect(made.problems.count == 2 && made.problems[0].message.contains("goes from 9.0 back to 8.0") && made.problems[1].message.contains(message))
+        var world = World()
+        let agent = Agent(world.create(WorldTransform(.identity)), Blackboard(made.mind.layout))
+        let state = AgentMemory(1).state(at: 0, size: 1)
+        expect(made.mind.action.tick(agent, state, in: &world, for: 0) == .Failed)
+    }
+}
+
+// Whether a condition holds, by a tree that only then waits.
+fn holds(_ part: PartContent, _ write: (Blackboard) -> Void) -> Bool {
+    let keys = [
+        BlackboardKeyContent("flag", .Bool), BlackboardKeyContent("count", .Int), BlackboardKeyContent("number", .Float), BlackboardKeyContent("place", .Vector3), BlackboardKeyContent("word", .Symbol),
+        BlackboardKeyContent("flag2", .Bool), BlackboardKeyContent("count2", .Int), BlackboardKeyContent("number2", .Float), BlackboardKeyContent("place2", .Vector3), BlackboardKeyContent("word2", .Symbol),
+        BlackboardKeyContent("who", .Entity), BlackboardKeyContent("who2", .Entity),
+    ]
+    var node = BehaviorNodeContent("root", .Selector, [task("wait")])
+    node.decorators = [PartContent("When", [:], [part])]
+    let made = AgentContentLibrary([.Tree(BehaviorTreeContent("tree", keys, node))]).mind(MindContent("mind", run("tree")))
+    expect(made.problems.isEmpty)
+    var world = World()
+    let agent = Agent(.null, Blackboard(made.mind.layout))
+    write(agent.blackboard)
+    return made.mind.action.tick(agent, AgentMemory(1).state(at: 0, size: 1), in: &world, for: 0) == .Running
+}
+
+@test
+fn eachKindOfValueIsHeldAgainstAnother() {
+    fn write(_ board: Blackboard) {
+        for index in [0, 5] {
+            board.write(BlackboardKey(U16(index)), true)
+            board.write(BlackboardKey(U16(index + 1)), 3 as I32)
+            board.write(BlackboardKey(U16(index + 2)), 1.5 as F32)
+            board.write(BlackboardKey(U16(index + 3)), Vector3(1, 2, 3))
+            board.write(BlackboardKey(U16(index + 4)), Symbol("alarm"))
+        }
+
+        board.write(BlackboardKey(10), Entity(id: 1, version: 0, worldId: 1))
+        board.write(BlackboardKey(11), Entity(id: 1, version: 0, worldId: 1))
+    }
+
+    for (key, value, other) in [("flag", "true", "false"), ("count", "3", "4"), ("number", "1.5", "2"), ("place", "1, 2,3", "0,0,0"), ("word", "alarm", "calm")] {
+        expect(holds(PartContent("Compare", ["Key": key, "Value": value]), write) && !holds(PartContent("Compare", ["Key": key, "Value": other]), write))
+        expect(!holds(PartContent("Compare", ["Key": key, "Test": "NotEqual", "Value": value]), write) && holds(PartContent("Compare", ["Key": key, "Test": "NotEqual", "Value": other]), write))
+    }
+
+    for key in ["flag", "count", "number", "place", "word", "who"] {
+        expect(holds(PartContent("CompareKeys", ["Key": key, "Other": key + "2"]), write) && !holds(PartContent("CompareKeys", ["Key": key, "Test": "NotEqual", "Other": key + "2"]), write))
+        // Of keys that are not set nothing holds.
+        expect(!holds(PartContent("CompareKeys", ["Key": key, "Test": "NotEqual", "Other": key + "2"])) { _ in })
+    }
+
+    expect(holds(PartContent("Compare", ["Key": "count", "Test": "Greater", "Value": "2"]), write))
+    expect(holds(PartContent("All", [:], [PartContent("IsSet", ["Key": "flag"]), PartContent("No", [:], [PartContent("IsNotSet", ["Key": "word"])])]), write))
+}
+
+@test
+fn keysAreWrittenAndCopied() {
+    let kinds = [("Bool", "true"), ("Int", "3"), ("Float", "1.5"), ("Vector3", "1, 2, 3"), ("Symbol", "alarm")]
+    for (kind, value) in kinds {
+        let type = try! BlackboardValueType.parse(kind)
+        let steps = BehaviorNodeContent("root", .Sequence, [task("set", PartContent("Set", ["Key": "a", "Value": value])), task("copy", PartContent("Copy", ["From": "a", "To": "b"])), task("clear", PartContent("Clear", ["Key": "a"]))])
+        let made = AgentContentLibrary([.Tree(BehaviorTreeContent("tree", [BlackboardKeyContent("a", type), BlackboardKeyContent("b", type)], steps))]).mind(MindContent("mind", run("tree")))
+        var world = World()
+        let agent = Agent(.null, Blackboard(made.mind.layout))
+        expect(made.problems.isEmpty && made.mind.action.tick(agent, AgentMemory(1).state(at: 0, size: 1), in: &world, for: 0) == .Succeeded)
+        expect(!agent.blackboard.isSet(BlackboardKey(0)) && agent.blackboard.isSet(BlackboardKey(1)))
+    }
+}
