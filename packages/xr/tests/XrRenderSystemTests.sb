@@ -1,0 +1,139 @@
+module XrRenderSystemTests
+
+import Engine
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Vulkan.Testing
+import Platform.Xr
+import Platform.Xr.Null
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestHeadset
+import WorldRendering
+import Xr
+
+let plain: String = "game: { kind: RenderPass, name: Clear, colorTargets: [SceneColor], clearColor: { x: 0, y: 0, z: 0, w: 1 } }"
+
+@test
+fn eachEyeIsDrawnFromItsPlaceAndHandedOver() throws {
+    let room = try Showroom(NullDevice(), frame: plain)
+    room.test.frame()
+    require(room.drawing.error == none, room.drawing.error ?? "")
+    expect(room.drawing.frameCount == 1 && room.test.session.renderedFrames == 1 && room.test.headset.frame == none)
+    let views = room.drawing.views
+    let apart = views[1].view.position - views[0].view.position
+    expect(views.count == 2 && (apart.x - 0.063).abs() < 0.0001 && apart.y == 0)
+    expect((views[0].view.position.y - 1.7).abs() < 0.0001 && views[0].frameSize == Int2(128, 128))
+
+    // The views stay, with all that they remember.
+    room.test.frame()
+    expect(room.drawing.views[0] === views[0] && room.drawing.frameCount == 2)
+}
+
+@test
+fn itSeesAsTheWorldsCameraAndTheOriginSay() throws {
+    let room = try Showroom(NullDevice(), frame: plain)
+    _ = room.test.loop.world.create(XrOrigin(unitsPerMeter: 10), LocalTransform(position: Vector3(100, 0, 0)))
+    room.test.frame()
+    expect((room.drawing.views[0].view.camera!.near - 0.5).abs() < 0.001)
+    expect((room.drawing.views[0].view.position.y - 17).abs() < 0.001 && (room.drawing.views[0].view.position.x - 99.685).abs() < 0.001)
+    var camera = Camera()
+    (camera.near, camera.far) = (0.25, 80)
+    let head = Hierarchy.createTransform(LocalTransform(), in: &room.test.loop.world)
+    room.test.loop.world.add(camera, to: head)
+    room.test.frame()
+    expect(room.drawing.views[1].view.camera!.near == 0.25 && room.drawing.views[1].view.camera!.far == 80)
+}
+
+@test
+fn anotherSizeOrFormatHasOtherPicturesAndTheSameViews() throws {
+    let room = try Showroom(NullDevice(), frame: plain)
+    room.test.frame()
+    let views = room.drawing.views
+    room.drawing.resolutionScale = 0.25
+    room.test.frame()
+    expect(room.drawing.views[0] === views[0] && views[0].frameSize == Int2(256, 256))
+    room.drawing.format = .Bgra8UNormSrgb
+    room.test.frame()
+    expect(views[0].imports["SceneColor"]!.description.format == .Bgra8UNormSrgb && room.drawing.frameCount == 3)
+    room.drawing.dispose()
+    expect(room.drawing.views.isEmpty)
+}
+
+@test
+fn aFrameThatNobodySeesIsEndedAndNotDrawn() throws {
+    let room = try Showroom(NullDevice(), frame: plain)
+    room.test.session.simulate(.HeadsetRemoved)
+    for _ in 0..<8 {
+        room.test.frame()
+    }
+
+    expect(room.drawing.frameCount <= 1 && room.test.headset.frame == none && room.test.headset.error == none)
+}
+
+@test
+fn aDocumentThatCannotBeDrawnIsToldAndTheFrameEnds() throws {
+    let room = try Showroom(NullDevice(), frame: "game: { kind: Nothing }")
+    room.test.frame()
+    room.test.frame()
+    expect(room.drawing.error != none && room.drawing.frameCount == 0 && room.test.headset.frame == none)
+}
+
+@test(tags: ["nightly"])
+fn theLeftEyeSeesWhatIsNearFurtherToTheRight() throws {
+    try VulkanTestDevice.run { device in
+        let room = try Showroom(device)
+        room.drawing.usage = room.drawing.usage | .CopySource
+        room.load()
+        require(room.drawing.error == none, room.drawing.error ?? "")
+        for view in room.drawing.views {
+            require(view.compositor.degradations.isEmpty, "\(view.compositor.degradations)")
+        }
+
+        let middles = try room.drawing.views.map { try middle(of: $0, device) }
+
+        // A cube whose face is 2.5 meters away, by eyes 63 mm apart, in 128
+        // pixels that are 2 · tan 50° across.
+        let apart = middles[0] - middles[1]
+        let wanted: F32 = 0.063 / 2.5 / (2 * F32.tan(50 * F32.pi / 180)) * 128
+        expect((apart - wanted).abs() < 0.5, "\(middles), and not \(wanted) apart")
+        expect(((middles[0] + middles[1]) / 2 - 64).abs() < 0.75, "\(middles)")
+        room.drawing.dispose()
+        room.test.session.dispose()
+        device.waitIdle()
+    }
+}
+
+// Where the middle of what is bright is, in pixels from the left, in the picture
+// drawn last.
+fn middle(of view: WorldView, _ device: any GraphicsDevice) throws -> F32 {
+    let picture = view.imports["SceneColor"]!
+    let (width, height) = (picture.description.width, picture.description.height)
+    let buffer = try device.createBuffer(BufferDescription(size: width * height * 4, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+    device.beginFrame()
+    let commands = device.beginCommandList()
+    commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: picture.texture, before: .ColorTarget, after: .CopySource)]))
+    commands.copyTextureToBuffer(TextureRegion(texture: picture.texture), size: Int3(I32(width), I32(height), 1), to: buffer, destinationOffset: 0)
+    commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: picture.texture, before: .CopySource, after: .ColorTarget)]))
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    device.endFrame()
+    device.waitIdle()
+    var bytes = U8[](repeating: 0, count: width * height * 4)
+    var all = bytes[0...]
+    try device.read(buffer, offset: 0, into: &all)
+    bytes = all.toArray()
+    device.destroy(buffer)
+    var (sum, count) = (0 as F32, 0 as F32)
+    for y in 0..<height {
+        for x in 0..<width where bytes[(y * width + x) * 4 + 1] > 60 {
+            sum += (x as F32) + 0.5
+            count += 1
+        }
+    }
+
+    expect(count > 100 && count < (width * height / 4) as F32, "\(count) pixels are bright")
+    return sum / count
+}

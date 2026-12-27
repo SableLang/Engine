@@ -1,0 +1,190 @@
+module Xr
+
+import Ecs
+import Engine
+import Platform.Graphics
+import Platform.Xr
+import Rendering
+import Sable.Math.Geometry
+import WorldRendering
+
+/// Draws a world for a headset: once for each eye, one after the other, with a
+/// frame of the same document. What the world needs of a frame is done once.
+///
+/// It takes near and far from the world's first camera, which is where the head
+/// is where that entity has an `XrTrackedPose`. The systems that give the
+/// renderer a world go before it, as they are of an earlier phase.
+///
+/// ```sable
+/// import Engine
+/// import Rendering
+/// import WorldRendering
+///
+/// fn show(_ headset: XrHeadset, _ renderer: WorldRenderer, in loop: inout EngineLoop) throws -> XrRenderSystem {
+///     let frame = try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame }")
+///     let drawing = XrRenderSystem(headset, renderer, frame)
+///     loop.add(drawing)
+///     return drawing
+/// }
+/// ```
+@system(.Render)
+public final class XrRenderSystem {
+    /// What the document calls the picture it ends in.
+    public static const output = "SceneColor"
+
+    let headset: XrHeadset
+    let renderer: WorldRenderer
+    let document: GraphicsCompositorAsset
+    var eyes: XrEyeTarget[] = []
+
+    /// How fine the pictures are, beside what the headset recommends.
+    public var resolutionScale: F32 = 1
+
+    /// The format to ask the headset for.
+    public var format: PixelFormat = .Rgba8UNormSrgb
+
+    /// What else is done with the pictures: `.CopySource` for a copy of them.
+    public var usage: TextureUsage = TextureUsage.ColorTarget | .Sampled
+
+    /// Why the last frame was not drawn.
+    public private(set) var error: String? = none
+
+    /// How many frames were drawn.
+    public private(set) var frameCount: Int = 0
+
+    public init(_ headset: XrHeadset, _ renderer: WorldRenderer, _ document: GraphicsCompositorAsset) {
+        self.headset = headset
+        self.renderer = renderer
+        self.document = document
+    }
+
+    /// What each eye sees, once a frame was drawn: for the nodes of its frame.
+    public var views: WorldView[] => eyes.map { $0.view }.toArray()
+
+    fn update(_ origins: Query<XrOrigins>) {
+        guard let frame = headset.frame else {
+            return
+        }
+
+        let seen = headset.views
+        if !frame.shouldRender || seen.isEmpty || !seen.allSatisfy({ $0.fov.isValid }) {
+            headset.end([])
+            return
+        }
+
+        error = none
+        do {
+            let pictures = try draw(seen, .find(origins))
+            headset.end(pictures)
+            frameCount += 1
+        } catch {
+            self.error = "\(error)"
+            headset.end([])
+        }
+    }
+
+    fn draw(_ seen: XrView[], _ rig: XrRig) throws -> XrCompositionView[] {
+        let frusta = seen.map { XrEyeFrustum(enclosing: $0.fov) }
+        try fit(frusta)
+        let camera = renderer.cameras.chosen
+        for (index, eye) in eyes.enumerated() {
+            let place = rig.place(seen[index].pose)
+            var from = RenderCamera()
+            from.position = place.position
+            from.forward = place.orientation.transform(.forward)
+            from.up = place.orientation.transform(.up)
+            from.fieldOfView = frusta[index].fieldOfView
+            from.aspectRatio = frusta[index].aspectRatio
+            from.near = camera?.near ?? 0.05 * rig.scale
+            from.far = camera?.far ?? 1000 * rig.scale
+            eye.view.aim(from)
+        }
+
+        var pictures: XrCompositionView[] = []
+        for (index, eye) in eyes.enumerated() {
+            try draw(eye)
+            pictures.append(XrCompositionView(swapchain: eye.chain, viewport: .full(eye.chain.size), pose: seen[index].pose, fov: frusta[index].drawn))
+        }
+
+        return pictures
+    }
+
+    // A frame of the device for each: what is written for one is still read
+    // while the other is recorded.
+    fn draw(_ eye: XrEyeTarget) throws {
+        let device = renderer.resources.device
+        let image = try eye.chain.acquireImage()
+        eye.view.imports[XrRenderSystem.output] = ImportedTexture(
+            texture: eye.chain.image(image), view: eye.chain.view(image), description: eye.description, entry: .Undefined, exit: .ColorTarget)
+        device.beginFrame()
+        let commands = device.beginCommandList(.Graphics, name: eye.view.view.name)
+        var failure: (any Error)? = none
+        do {
+            try renderer.draw(commands, eye.view)
+        } catch {
+            failure = error
+        }
+
+        commands.finish()
+        if failure == none {
+            device.graphicsQueue.submit([commands])
+        }
+
+        device.endFrame()
+        try eye.chain.releaseImage()
+        if let failure {
+            throw failure
+        }
+    }
+
+    // Has a picture for each eye that is large enough, and no larger.
+    fn fit(_ frusta: XrEyeFrustum[]) throws {
+        let system = headset.session.system
+        let sizes = frusta.map { $0.imageSize(system.recommendedImageSize, scale: resolutionScale, most: system.maximumImageSize) }
+        if eyes.count == sizes.count && eyes.enumerated().allSatisfy({ $0.element.asked == sizes[$0.offset] && $0.element.format == format && $0.element.usage == usage }) {
+            return
+        }
+
+        let views = eyes.count == sizes.count ? views : try sizes.enumerated().map { index, _ in try renderer.makeView("Eye\(index)", document) }
+        dispose()
+        for (index, size) in sizes.enumerated() {
+            let name = "Eye\(index)"
+            let chain = try headset.session.createSwapchain(XrSwapchainDescription(size: size, format: format, usage: usage, name: name))
+            views[index].frameSize = chain.size
+            eyes.append(XrEyeTarget(views[index], chain, asked: size, format, usage))
+        }
+    }
+
+    /// Gives the pictures back, for a session that goes on without: disposed, it
+    /// takes them with it.
+    public fn dispose() {
+        if eyes.isEmpty {
+            return
+        }
+
+        renderer.resources.device.waitIdle()
+        for eye in eyes {
+            eye.chain.dispose()
+        }
+
+        eyes = []
+    }
+}
+
+// An eye's view, and the headset's pictures it is drawn into.
+final class XrEyeTarget {
+    let view: WorldView
+    let chain: any XrSwapchain
+
+    // What was asked for, which need not be what was given.
+    let asked: Int2
+    let format: PixelFormat
+    let usage: TextureUsage
+
+    init(_ view: WorldView, _ chain: any XrSwapchain, asked: Int2, _ format: PixelFormat, _ usage: TextureUsage) {
+        (self.view, self.chain, self.asked, self.format, self.usage) = (view, chain, asked, format, usage)
+    }
+
+    var description: TextureDescription => TextureDescription(
+        format: chain.format, width: Int(chain.size.x), height: Int(chain.size.y), usage: usage, name: view.view.name)
+}
