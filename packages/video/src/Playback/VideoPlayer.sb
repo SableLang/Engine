@@ -1,0 +1,275 @@
+module Video.Playback
+
+import Audio
+import Sable.Concurrency
+import Sable.Time
+import Video
+import Video.Codecs
+import Video.Containers
+import Video.Sound
+
+/// Plays a clip: call `update` once a frame, and show `frame`.
+///
+/// ```sable
+/// import Sable.Time
+/// import Video
+/// import Video.Playback
+///
+/// // Plays the first second of a clip.
+/// fn start(_ clip: VideoClip) throws(VideoError) -> VideoFrame? {
+///     let player = try VideoPlayer(clip)
+///     player.play()
+///     for _ in 0..<60 {
+///         player.update(.milliseconds(16))
+///     }
+///
+///     return player.frame
+/// }
+/// ```
+public final class VideoPlayer {
+    // How far it may be ahead of what the engine says of its sound, which it
+    // does only a block at a time.
+    static let slack: Duration = .milliseconds(40)
+
+    let work: VideoWork
+    var thread: JoinHandle<(), Never>? = none
+
+    public let clip: VideoClip
+
+    public private(set) var state: VideoState = .Stopped
+
+    /// The picture that is shown, or none before the first. It has another in it
+    /// once `version` is another.
+    public private(set) var frame: VideoFrame? = none
+
+    /// A number that is another for every picture.
+    public private(set) var version: Int = 0
+
+    /// How many pictures were shown, and how many were not as the next was due
+    /// as well.
+    public private(set) var shown: Int = 0
+    public private(set) var dropped: Int = 0
+
+    /// How many times no picture was ready while it played.
+    public private(set) var stalls: Int = 0
+
+    /// Why it ended before its end, if it did.
+    public private(set) var error: VideoError? = none
+
+    /// Why it has no sound, if it was to have some.
+    public private(set) var soundError: VideoError? = none
+
+    // How far it is, with all that it played before it began again.
+    var time: Duration = .zero
+
+    // Whether no picture of where it is was shown yet.
+    var isFirst: Bool = true
+
+    let engine: AudioEngine?
+    let soundTrack: MatroskaTrack?
+
+    /// How its sound is played whenever it is begun: after going elsewhere, or
+    /// when it lost its voice to something more important. `sound` is what plays
+    /// now. How high it is is how fast the video is, too.
+    public var settings: PlaybackSettings
+
+    /// What plays its sound now, if anything does.
+    public private(set) var sound: VoiceHandle = .nothing
+
+    // Where in the video that began, and what it is played from.
+    var began: Duration = .zero
+    var stream: StreamSampleProvider? = none
+
+    // When it may be tried to begin it again.
+    var nextTry: Duration = .zero
+
+    /// One that keeps so many pictures ready, decoded on a thread of its own or
+    /// else by `update`. Its sound is played by an engine, or not at all, and is
+    /// that of a language if the file has it.
+    public init(_ clip: VideoClip, _ codecs: VideoCodecs = .standard, sound engine: AudioEngine? = none, _ settings: PlaybackSettings = PlaybackSettings(), language: String? = none, ahead: Int = 4, inBackground: Bool = true) throws(VideoError) {
+        precondition(ahead > 0, "VideoPlayer: \(ahead) pictures ahead")
+        self.clip = clip
+        self.engine = engine
+        self.settings = settings
+        soundTrack = engine == none ? none : clip.file.track(.Audio, language: language) ?? clip.file.track(.Audio)
+        loops = settings.loops
+        work = VideoWork(try VideoDecoding(clip, codecs), ahead: ahead)
+        let loops = loops
+        work.queue.withLock { $0.loops = loops }
+        if inBackground {
+            let work = work
+            // The two share no more than what is behind its locks, and a frame
+            // is of one of them at a time.
+            unsafe {
+                thread = Thread.spawn(name: "Video") {
+                    work.run()
+                }
+            }
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    /// Whether it begins again when it is through.
+    public var loops: Bool {
+        didSet {
+            if loops != oldValue {
+                let loops = loops
+                work.queue.withLock { $0.loops = loops }
+                if state != .Ended {
+                    // What is ready, and its sound, are of one that does the
+                    // other.
+                    seek(to: within(time, oldValue))
+                }
+            }
+        }
+    }
+
+    /// How far it is.
+    public var position: Duration => within(time, loops)
+
+    // A time of the first time around.
+    fn within(_ time: Duration, _ loops: Bool) -> Duration {
+        let length = clip.duration
+        if length.isZero || time < length {
+            return time > .zero ? time : .zero
+        }
+
+        return loops ? .nanoseconds(time.totalNanoseconds % length.totalNanoseconds) : length
+    }
+
+    /// Begins, or goes on. One that ended begins again.
+    public fn play() {
+        if state == .Ended {
+            seek(to: .zero)
+        }
+
+        state = .Playing
+        engine?.resume(sound)
+    }
+
+    /// Holds it where it is.
+    public fn pause() {
+        if state == .Playing {
+            state = .Paused
+            engine?.pause(sound)
+        }
+    }
+
+    /// Goes back to the beginning, and waits there.
+    public fn stop() {
+        seek(to: .zero)
+        state = .Stopped
+    }
+
+    /// Goes to a time. The picture there is shown once it is decoded, whether it
+    /// plays or not.
+    public fn seek(to place: Duration) {
+        time = within(place, loops)
+        isFirst = true
+        endSound()
+        error = none
+        if state == .Ended {
+            state = .Paused
+        }
+
+        let time = time
+        work.queue.withLock { $0.seek(to: time) }
+        work.changed.notifyAll()
+    }
+
+    /// Goes on by so much, or as far as its sound is, and chooses the picture.
+    public fn update(_ delta: Duration) {
+        if thread == none {
+            while work.step() { }
+        }
+
+        let isWaiting = isFirst && work.queue.withLock { $0.ready.isEmpty && !$0.isOver }
+        if state == .Playing && !isWaiting {
+            advance(delta)
+        }
+
+        var end: (time: Duration, error: VideoError?)? = none
+        var due: (frame: VideoFrame, count: Int)? = none
+        var isEmpty = false
+        unsafe {
+            // What is taken out of the queue is of this side alone.
+            let (time, frame, isFirst) = (time, frame, isFirst)
+            work.queue.withLock { queue in
+                due = queue.due(time, after: frame, isFirst: isFirst)
+                isEmpty = queue.ready.isEmpty
+                if queue.isOver && isEmpty {
+                    end = (time: queue.end, error: queue.error)
+                }
+            }
+        }
+
+        if let due {
+            (frame, isFirst) = (due.frame, false)
+            shown += 1
+            dropped += due.count - 1
+            version += 1
+            work.changed.notifyAll()
+        } else if state == .Playing && isEmpty && end == none {
+            stalls += 1
+        }
+
+        if state == .Playing, let end, time >= end.time || end.error != none {
+            (state, error) = (.Ended, end.error)
+            endSound()
+        }
+    }
+
+    fn advance(_ delta: Duration) {
+        beginSound()
+        time += delta
+        guard let engine, let stream, engine.isPlaying(sound) else {
+            return
+        }
+
+        // Between the blocks that a device plays it goes on by itself, but no
+        // further than one of them.
+        let frames = (engine.played(sound) - stream.late).max(other: 0)
+        let heard = began + .seconds(F64(frames) / F64(stream.format.sampleRate))
+        let most = heard + VideoPlayer.slack
+        time = time < heard ? heard : time > most ? most : time
+    }
+
+    // Sees to it that its sound is played, if it isn't over.
+    fn beginSound() {
+        guard let engine, let soundTrack, soundError == none else {
+            return
+        }
+
+        if engine.isPlaying(sound) || time < nextTry || (!loops && time + VideoPlayer.slack >= clip.duration) {
+            return
+        }
+
+        // One that isn't important enough is not tried every frame.
+        nextTry = time + .seconds(1)
+        do {
+            let decoder = try SoundTrackDecoder(clip.file, soundTrack, lasting: clip.duration)
+            let first = SoundTrackDecoder.frame(position, decoder.format.sampleRate)
+            let stream = StreamSampleProvider(decoder, loop: loops ? 0..<decoder.frames : none, from: first)
+            (sound, began, self.stream) = (engine.play(stream, settings), time, stream)
+        } catch {
+            soundError = error
+        }
+    }
+
+    fn endSound() {
+        engine?.stop(sound)
+        (sound, stream, nextTry) = (.nothing, none, .zero)
+    }
+
+    /// Ends it, its thread and its sound. It shows no other picture.
+    public fn close() {
+        endSound()
+        work.queue.withLock { $0.isClosed = true }
+        work.changed.notifyAll()
+        thread?.join()
+        thread = none
+    }
+}

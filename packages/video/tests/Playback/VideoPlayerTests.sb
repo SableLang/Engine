@@ -1,0 +1,281 @@
+module VideoPlayerTests
+
+import Audio
+import Platform.Audio
+import Platform.Audio.Null
+import Sable.Testing
+import Sable.Time
+import Video
+import Video.Containers
+import Video.Playback
+import WebMBuilder
+
+let picture: Duration = .milliseconds(40)
+
+// Which picture of a film it shows.
+fn shows(_ player: VideoPlayer) -> Int? => player.frame.map { Int($0.plane(0)[0]) - 16 }
+
+fn player(_ frames: Int, loops: Bool = false) throws -> VideoPlayer {
+    var settings = PlaybackSettings()
+    settings.loops = loops
+    return try VideoPlayer(try VideoClip(film(4, 2, frames).build()), sound: none, settings, inBackground: false)
+}
+
+@test
+fn itShowsEachPictureWhenItIsDue() throws {
+    let player = try player(5)
+    expect(player.state == .Stopped && player.frame == none)
+    player.play()
+
+    // Four updates to a picture, the first of which begins it.
+    var seen: Int[] = []
+    for _ in 0..<19 {
+        player.update(picture / 4)
+        seen.append(require(shows(player)))
+    }
+
+    expect(seen == [0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4])
+    expect(player.state == .Playing)
+    player.update(picture / 4)
+    expect(player.state == .Ended && shows(player) == 4 && player.error == none)
+    expect((player.shown, player.dropped, player.stalls, player.version) == (5, 0, 0, 5))
+    expect(player.position == .milliseconds(200))
+    player.play()
+    player.update(.zero)
+    expect(player.state == .Playing && shows(player) == 0)
+}
+
+@test
+fn picturesThatAreLateAreDropped() throws {
+    let player = try player(20)
+    player.play()
+    player.update(.zero)
+    player.update(picture * 3)
+    expect(shows(player) == 3 && player.dropped == 2 && player.shown == 2)
+}
+
+@test
+fn itShowsWhereItIsBeforeItPlays() throws {
+    let player = try player(5)
+    player.update(picture)
+    player.update(picture)
+    expect(shows(player) == 0 && player.position == .zero && player.state == .Stopped)
+    player.seek(to: .milliseconds(100))
+    player.update(picture)
+    expect(shows(player) == 2 && player.position == .milliseconds(100))
+}
+
+@test
+fn itKeepsItsPlaceWhilePaused() throws {
+    let player = try player(9)
+    player.play()
+    player.update(picture * 2)
+    player.pause()
+    player.update(picture * 2)
+    expect(player.state == .Paused && player.position == picture * 2)
+    player.play()
+    player.update(picture)
+    expect(shows(player) == 3)
+    player.stop()
+    player.update(picture)
+    expect(player.state == .Stopped && player.position == .zero && shows(player) == 0)
+}
+
+@test
+fn itGoesOverAndOver() throws {
+    let player = try player(3, loops: true)
+    player.play()
+    player.update(.zero)
+    var seen: Int[] = []
+    for _ in 0..<8 {
+        player.update(picture)
+        seen.append(require(shows(player)))
+    }
+
+    expect(seen == [1, 2, 0, 1, 2, 0, 1, 2] && player.dropped == 0)
+    expect(player.position == .milliseconds(80))
+
+    // It is through at the end of the time around that it is in.
+    player.loops = false
+    player.update(.zero)
+    expect(shows(player) == 2 && player.state == .Playing)
+    player.update(picture)
+    expect(player.state == .Ended)
+}
+
+@test
+fn beyondTheEndIsTheLastPicture() throws {
+    let player = try player(5)
+    player.seek(to: .seconds(9))
+    player.update(.zero)
+    expect(shows(player) == 4 && player.position == .milliseconds(200))
+    player.seek(to: .seconds(-9))
+    player.update(.zero)
+    expect(shows(player) == 0 && player.position == .zero)
+}
+
+@test
+fn oneThatIsDamagedEndsThereAndSaysWhy() throws {
+    // The second picture is cut short.
+    let bytes = film(4, 2, 1).cluster(40).block(1, 0, [1, 2]).build()
+    let player = try VideoPlayer(try VideoClip(bytes), inBackground: false)
+    player.play()
+    player.update(.zero)
+    player.update(picture)
+    expect(player.state == .Ended && shows(player) == 0)
+    expect(player.error == .Damaged("a picture of 12 bytes has only 2"))
+}
+
+@test
+fn aCodecThatIsMissingIsSaidAtOnce() throws {
+    let clip = try VideoClip(WebMBuilder().video(1, 4, 2, codec: "V_AV1").build())
+    expectThrows(VideoError.self) { _ = try VideoPlayer(clip) }
+}
+
+// ---- On its thread ----
+
+@test
+fn theThreadDecodesAheadAndEnds() throws {
+    let player = try VideoPlayer(try VideoClip(film(4, 2, 6).build()), ahead: 2)
+    player.play()
+
+    // Waits for each picture, however long it takes.
+    for index in 0..<6 {
+        while shows(player) != index {
+            player.update(.zero)
+            if player.state == .Playing && shows(player) == index - 1 {
+                player.update(index == 0 ? .zero : picture * index - player.position)
+            }
+        }
+    }
+
+    expect(player.dropped == 0 && player.shown == 6)
+    player.close()
+    player.close()
+}
+
+// ---- With sound ----
+
+struct Rig {
+    let device: NullAudioDevice
+    let engine: AudioEngine
+
+    init(voices: Int = 4) throws {
+        device = try NullAudioBackend().openDevice(AudioDeviceOptions(format: AudioFormat(sampleRate: 1000, channels: 1), bufferFrames: 10)) as! NullAudioDevice
+        var options = AudioEngineOptions()
+        options.voices = voices
+        options.limits = false
+        options.streamsInBackground = false
+        engine = try AudioEngine(device, options)
+    }
+
+    @discardable
+    fn render(_ frames: Int) -> F32[] {
+        var room = F32[](repeating: 0, count: frames)
+        device.render(&room)
+        engine.update(F32(frames) / 1000)
+        return room
+    }
+}
+
+// Ten pictures, and sound that rises by a thousandth every thousandth of a
+// second.
+fn talkie() throws -> VideoClip {
+    var film = film(4, 2, 10).audio(2, 1000, 1)
+    for index in 0..<10 {
+        film.clusters[index].content.append(contentsOf: element(0xa3, blockHeader(2, 0, 0x80) + (0..<40).flatMap { (F32(index * 40 + $0) / 1000).bits.littleEndianBytes() }.toArray()))
+    }
+
+    return try VideoClip(film.build())
+}
+
+@test
+fn itIsWhereItsSoundIs() throws {
+    let rig = try Rig()
+    let player = try VideoPlayer(try talkie(), sound: rig.engine, inBackground: false)
+    player.play()
+    player.update(.zero)
+    expect(rig.engine.isPlaying(player.sound))
+
+    // The game's time is a tenth too fast, and the sound isn't.
+    for step in 1...30 {
+        let heard = rig.render(10)
+        expect((heard[9] - F32(step * 10 - 1) / 1000).abs() < 0.0001)
+        player.update(.milliseconds(11))
+        let off = player.position - .milliseconds(step * 10)
+        expect(off >= .zero && off <= .milliseconds(40), "\(off)")
+    }
+
+    // With no more of it, it goes no further than a little.
+    player.update(.seconds(5))
+    expect(player.position == .milliseconds(340))
+}
+
+@test
+fn soundGoesWhereItGoes() throws {
+    let rig = try Rig()
+    let player = try VideoPlayer(try talkie(), sound: rig.engine, inBackground: false)
+    player.play()
+    player.update(.zero)
+    rig.render(50)
+    player.seek(to: .milliseconds(200))
+    rig.render(50)
+    player.update(.zero)
+    expect((rig.render(10)[9] - 0.209).abs() < 0.0001 && shows(player) == 5)
+    player.pause()
+    rig.render(50)
+    expect(rig.render(10)[9] == 0)
+    player.play()
+    rig.render(50)
+    expect(rig.render(10)[9] > 0.21)
+    player.stop()
+    rig.render(50)
+    expect(rig.render(10)[9] == 0 && !rig.engine.isPlaying(player.sound))
+}
+
+@test
+fn bothBeginAgainTogether() throws {
+    let rig = try Rig()
+    var settings = PlaybackSettings()
+    settings.loops = true
+    let player = try VideoPlayer(try talkie(), sound: rig.engine, settings, inBackground: false)
+    player.play()
+    player.update(.zero)
+    var last: F32 = 0
+    for _ in 0..<130 {
+        last = rig.render(10)[9]
+        player.update(.milliseconds(10))
+    }
+
+    // Three times around and a quarter.
+    expect((last - 0.099).abs() < 0.0001 && shows(player) == 2)
+    expect(player.position == .milliseconds(100))
+}
+
+@test
+fn soundThatLostItsVoiceComesBack() throws {
+    let rig = try Rig(voices: 1)
+    let player = try VideoPlayer(try talkie(), sound: rig.engine, inBackground: false)
+    player.loops = true
+    player.play()
+    player.update(.zero)
+    rig.engine.stopAll()
+    rig.render(100)
+    player.update(.milliseconds(100))
+    expect(!rig.engine.isPlaying(player.sound) && player.position == .milliseconds(100))
+    for _ in 0..<19 {
+        player.update(.milliseconds(50))
+    }
+
+    expect(rig.engine.isPlaying(player.sound))
+}
+
+@test
+fn soundThatCanNotBePlayedLeavesThePicture() throws {
+    let rig = try Rig()
+    let clip = try VideoClip(film(4, 2, 3).audio(2, 48000, 6, codec: "A_AC3").build())
+    let player = try VideoPlayer(clip, sound: rig.engine, inBackground: false)
+    player.play()
+    player.update(picture)
+    expect(shows(player) == 1 && player.soundError == .Unsupported("sound of A_AC3") && player.error == none)
+}
