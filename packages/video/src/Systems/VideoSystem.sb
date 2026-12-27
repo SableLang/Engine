@@ -1,0 +1,188 @@
+module Video.Systems
+
+import Audio
+import Audio.Spatial
+import Audio.Systems
+import Ecs
+import Engine
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Time
+import Video
+import Video.Codecs
+import Video.Playback
+
+@query
+struct Placed {
+    var source: VideoSource
+    let spatial: AudioSpatial
+    let world: WorldTransform
+}
+
+@query(none: [AudioSpatial.self])
+struct Unplaced {
+    var source: VideoSource
+}
+
+/// Plays the videos of a world. They go on in real time, as sound does: not
+/// slower where the game is.
+///
+/// ```sable
+/// import Engine
+/// import Video.Systems
+///
+/// let system = VideoSystem()
+/// var loop = EngineLoop()
+/// loop.add(system)
+/// let entity = loop.world.create(VideoSource())
+/// loop.frame(.milliseconds(16))
+///
+/// // It has no clip yet, and so nothing to show.
+/// assert(system.player(of: entity) == none)
+/// ```
+@system(.PreRender, after: [TransformSystem.self])
+public final class VideoSystem {
+    let codecs: VideoCodecs
+    let engine: AudioEngine?
+    let inBackground: Bool
+    var held: [Entity: HeldVideo] = [:]
+    var turn: Int = 0
+
+    /// One whose videos sound on an engine, or not at all. `inBackground` says
+    /// whether each is decoded on a thread of its own.
+    public init(_ codecs: VideoCodecs = .standard, sound engine: AudioEngine? = none, inBackground: Bool = true) {
+        (self.codecs, self.engine, self.inBackground) = (codecs, engine, inBackground)
+    }
+
+    /// What plays an entity's video, once its clip is loaded: to ask which
+    /// picture it shows and how far it is, and to go elsewhere. Whether it plays
+    /// is for its `VideoSource` to say.
+    public fn player(of entity: Entity) -> VideoPlayer? => held[entity]?.player
+
+    /// Why an entity's video is not played, or not to its end.
+    public fn error(of entity: Entity) -> VideoError? => held[entity].flatMap { $0.error ?? $0.player?.error }
+
+    fn update(_ placed: Query<Placed>, _ unplaced: Query<Unplaced>, _ time: GameTime) {
+        turn += 1
+        let delta = time.unscaledElapsed
+        var chunks = placed.chunks()
+        while let chunk = chunks.next() {
+            for entity in chunk.entities {
+                guard let place = placed.place(of: entity) else {
+                    continue
+                }
+
+                let matrix = placed.read(WorldTransform.self, at: place).matrix
+                var spatial = placed.read(AudioSpatial.self, at: place).settings
+                spatial.position = matrix.translation
+                spatial.coneDirection = matrix.forward.normalized()
+                var source = placed.read(VideoSource.self, at: place)
+                if follow(entity, &source, spatial, delta) {
+                    placed.write(source, at: place)
+                }
+            }
+        }
+
+        var others = unplaced.chunks()
+        while let chunk = others.next() {
+            for entity in chunk.entities {
+                guard let place = unplaced.place(of: entity) else {
+                    continue
+                }
+
+                var source = unplaced.read(VideoSource.self, at: place)
+                if follow(entity, &source, none, delta) {
+                    unplaced.write(source, at: place)
+                }
+            }
+        }
+
+        // Those whose entities are gone.
+        for (entity, video) in held where video.turn != turn {
+            video.player?.close()
+            held[entity] = none
+        }
+    }
+
+    // Has a player do what its source says. Says whether that has changed.
+    fn follow(_ entity: Entity, _ source: inout VideoSource, _ place: SpatialSettings?, _ delta: Duration) -> Bool {
+        guard let clip = source.clip?.value else {
+            return false
+        }
+
+        var video = held[entity]
+        if video == none || video!.clip !== clip {
+            video?.player?.close()
+            video = make(clip, source, place)
+        }
+
+        video!.turn = turn
+        held[entity] = video
+        guard let player = video!.player else {
+            let isNew = source.state != .Ended
+            source.state = .Ended
+            return isNew
+        }
+
+        player.settings.gain = source.gain
+        player.settings.spatial = place
+        engine?.setGain(player.sound, source.gain)
+        if let place {
+            engine?.setSpatial(player.sound, place)
+        }
+
+        player.loops = source.loops
+        if source.state != player.state {
+            match source.state {
+                case .Stopped => player.stop()
+                case .Playing => player.play()
+                case .Paused  => player.pause()
+                case .Ended   => { }
+            }
+        }
+
+        player.update(delta)
+        let isNew = source.state != player.state
+        source.state = player.state
+        return isNew
+    }
+
+    fn make(_ clip: VideoClip, _ source: VideoSource, _ place: SpatialSettings?) -> HeldVideo {
+        var settings = PlaybackSettings(gain: source.gain)
+        settings.bus = source.bus == "" ? none : engine?.mixer.bus(source.bus)
+        settings.priority = source.priority
+        settings.loops = source.loops
+        settings.spatial = place
+        var video = HeldVideo(clip)
+        do {
+            video.player = try VideoPlayer(clip, codecs, sound: engine, settings, language: source.language == "" ? none : source.language, inBackground: inBackground)
+        } catch {
+            video.error = error
+        }
+
+        return video
+    }
+
+    /// Ends all of them, and their threads. Those that are still to play begin
+    /// anew with the next update.
+    public fn close() {
+        for (_, video) in held {
+            video.player?.close()
+        }
+
+        held.removeAll()
+    }
+}
+
+struct HeldVideo {
+    let clip: VideoClip
+    var player: VideoPlayer? = none
+    var error: VideoError? = none
+
+    // When its entity was last seen.
+    var turn: Int = 0
+
+    init(_ clip: VideoClip) {
+        self.clip = clip
+    }
+}

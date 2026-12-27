@@ -1,0 +1,152 @@
+module VideoSystemTests
+
+import Audio
+import Audio.Spatial
+import Audio.Systems
+import Content
+import Ecs
+import Engine
+import Platform.Audio
+import Platform.Audio.Null
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import Video
+import Video.Playback
+import Video.Systems
+import WebMBuilder
+
+struct Scene {
+    let system: VideoSystem
+    var loop: EngineLoop = EngineLoop()
+
+    init(_ engine: AudioEngine? = none) {
+        system = VideoSystem(sound: engine, inBackground: false)
+        loop.add(system)
+    }
+
+    mutating fn add(_ bytes: U8[], _ change: (inout VideoSource) -> () = { _ in }) -> Entity {
+        var source = VideoSource(reference(bytes), .Playing)
+        change(&source)
+        return loop.world.create(source)
+    }
+
+    mutating fn frame(_ milliseconds: Int = 40, timeScale: F32 = 1) {
+        loop.frame(.milliseconds(milliseconds), timeScale: timeScale)
+    }
+
+    fn source(_ entity: Entity) -> VideoSource => loop.world.read(VideoSource.self, of: entity)
+
+    mutating fn change(_ entity: Entity, _ body: (inout VideoSource) -> ()) {
+        var source = source(entity)
+        body(&source)
+        loop.world.set(source, on: entity)
+    }
+
+    // Which picture an entity shows.
+    fn shows(_ entity: Entity) -> Int? => system.player(of: entity)?.frame.map { Int($0.plane(0)[0]) - 16 }
+}
+
+fn reference(_ bytes: U8[]) -> ContentReference<VideoClip> => ContentReference(ObjectId(high: 0, low: 1), loaded: LoadedContent(try! VideoClip(bytes)))
+
+@test
+fn itPlaysToItsEndAndAgainIfAsked() {
+    var scene = Scene()
+    let entity = scene.add(film(4, 2, 3).build())
+    var seen: Int?[] = []
+    for _ in 0..<2 {
+        scene.frame()
+        seen.append(scene.shows(entity))
+    }
+
+    expect(seen == [1, 2] && scene.source(entity).state == .Playing)
+    scene.frame()
+    expect(scene.source(entity).state == .Ended && scene.shows(entity) == 2)
+    scene.change(entity) { $0.state = .Playing }
+    scene.frame()
+    expect(scene.source(entity).state == .Playing && scene.shows(entity) == 1)
+}
+
+@test
+fn itIsStoppedAndPausedByWhatItSays() {
+    var scene = Scene()
+    let entity = scene.add(film(4, 2, 9).build())
+    scene.frame()
+    scene.change(entity) { $0.state = .Paused }
+    scene.frame()
+    expect(scene.shows(entity) == 1 && scene.source(entity).state == .Paused)
+    scene.system.player(of: entity)!.seek(to: .milliseconds(200))
+    scene.frame()
+    expect(scene.shows(entity) == 5)
+    scene.change(entity) { $0.state = .Stopped }
+    scene.frame()
+    expect(scene.shows(entity) == 0 && scene.system.player(of: entity)!.position == .zero)
+}
+
+@test
+fn itGoesOnWhereTheGameIsHeld() {
+    var scene = Scene()
+    let entity = scene.add(film(4, 2, 9).build()) { $0.loops = true }
+    scene.frame(timeScale: 0)
+    scene.frame(timeScale: 0)
+    expect(scene.shows(entity) == 2)
+}
+
+@test
+fn anotherClipIsAnotherVideo() {
+    var scene = Scene()
+    let entity = scene.add(film(4, 2, 9).build())
+    scene.frame()
+    let first = scene.system.player(of: entity)!
+    scene.change(entity) { $0.clip = reference(film(8, 2, 9).build()) }
+    scene.frame()
+    expect(scene.system.player(of: entity)! !== first && scene.system.player(of: entity)!.frame!.format!.width == 8)
+}
+
+@test
+fn oneWhoseEntityIsGoneIsLetGoOf() {
+    var scene = Scene()
+    let entity = scene.add(film(4, 2, 9).build())
+    let other = scene.add(film(4, 2, 9).build())
+    scene.frame()
+    scene.loop.world.destroy(entity)
+    scene.frame()
+    expect(scene.system.player(of: entity) == none && scene.shows(other) == 2)
+    scene.system.close()
+    expect(scene.system.player(of: other) == none)
+}
+
+@test
+fn oneThatCanNotBePlayedSaysWhy() {
+    var scene = Scene()
+    let entity = scene.add(WebMBuilder().video(1, 4, 2, codec: "V_AV1").build())
+    let cut = scene.add(film(4, 2, 1).cluster(40).block(1, 0, [1]).build())
+    scene.frame()
+    scene.frame()
+    expect(scene.source(entity).state == .Ended && scene.system.error(of: entity) != none)
+    expect(scene.source(cut).state == .Ended && scene.system.error(of: cut) == .Damaged("a picture of 12 bytes has only 1"))
+    expect(scene.system.error(of: scene.add(film(4, 2, 1).build())) == none)
+}
+
+@test
+fn itSoundsFromWhereItIs() throws {
+    let device = try NullAudioBackend().openDevice(AudioDeviceOptions(format: AudioFormat(sampleRate: 1000, channels: 2), bufferFrames: 10)) as! NullAudioDevice
+    var options = AudioEngineOptions()
+    options.streamsInBackground = false
+    let engine = try AudioEngine(device, options)
+    var scene = Scene(engine)
+    let sound = (0..<400).flatMap { _ in F32(0.5).bits.littleEndianBytes() }.toArray()
+    var talkie = film(4, 2, 10).audio(2, 1000, 1)
+    talkie.clusters[0].content.append(contentsOf: element(0xa3, blockHeader(2, 0, 0x80) + sound))
+    let entity = scene.add(talkie.build())
+    let right = scene.loop.world.create(scene.source(entity), AudioSpatial(), WorldTransform(Matrix4x4(translation: Vector3(2, 0, 0))))
+    scene.change(entity) { $0.gain = 0 }
+    scene.frame()
+    var room = F32[](repeating: 0, count: 100)
+    device.render(&room)
+    engine.update(0.05)
+    let voice = scene.system.player(of: right)!.sound
+    expect(engine.isPlaying(voice) && engine.spatial(of: voice) != none)
+    expect(engine.gain(of: scene.system.player(of: entity)!.sound) == 0)
+    expect(room[99] > 0.1 && room[98].abs() < room[99] / 2, "\(room[98]) \(room[99])")
+}

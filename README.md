@@ -44,6 +44,7 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting, inverse kinematics, move sets and constraints, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer;
 `app`, which starts a game and runs its frames, with or without anything that draws them, so a server is this and a platform without windows;
 `audio`, which so far has voices, buses, effects, spatial sound, streaming, events, music, their records, an ECS system and a mix that a tool can turn;
+`video`, which reads WebM and Matroska files and plays their pictures in step with their sound, so far only pictures that aren't compressed;
 `physics`, bodies, shapes, constraints, queries and characters, simulated by
 Jolt Physics, whose source is in the package, with the systems that have
 entities be them, and `audio-physics`, which has walls muffle sounds;
