@@ -1,0 +1,242 @@
+module Video.Containers
+
+import Sable.Time
+import Video
+
+/// A place in a file, that gives the packets of one track after another. A copy
+/// of it is a place of its own.
+///
+/// ```sable
+/// import Sable.Time
+/// import Video
+///
+/// // How long the pictures of a file are, in bytes.
+/// fn sizes(_ file: U8[]) throws(VideoError) -> Int[] {
+///     let film = try MatroskaFile(file)
+///     guard let track = film.track(.Video) else {
+///         return []
+///     }
+///
+///     var packets = try film.packets(of: track)
+///     var sizes: Int[] = []
+///     while let packet = try packets.next() {
+///         sizes.append(packet.bytes.count)
+///     }
+///
+///     return sizes
+/// }
+///
+/// assert((try? sizes([])) == none)
+/// ```
+public struct MatroskaPackets {
+    // Where in a file it is.
+    struct Cursor {
+        var position: Int
+
+        // The cluster it is in, and its time.
+        var end: Int
+        var ticks: Int = 0
+    }
+
+    let file: MatroskaFile
+    public let track: MatroskaTrack
+
+    var cursor: Cursor
+
+    // Where the block that was read last begins, what was in it, and how many of
+    // these were given.
+    var last: Cursor
+    var held: MatroskaPacket[] = []
+    var given: Int = 0
+
+    // How long the packets of a block are.
+    var sizes: Int[] = []
+
+    init(_ file: MatroskaFile, _ track: MatroskaTrack) {
+        self.file = file
+        self.track = track
+        cursor = Cursor(position: file.body.lowerBound, end: file.body.lowerBound)
+        last = cursor
+    }
+
+    /// The next packet, or none at the end. After an error there are no more.
+    public mutating fn next() throws(VideoError) -> MatroskaPacket? {
+        while given == held.count {
+            do {
+                if !(try read()) {
+                    return none
+                }
+            } catch {
+                go(to: file.body.upperBound)
+                throw error
+            }
+        }
+
+        given += 1
+        return held[given - 1]
+    }
+
+    mutating fn go(to position: Int) {
+        cursor = Cursor(position: position, end: position)
+        held.removeAll(keepingCapacity: true)
+        given = 0
+    }
+
+    // Reads the next block of the track, or says that there is none.
+    mutating fn read() throws(VideoError) -> Bool {
+        held.removeAll(keepingCapacity: true)
+        given = 0
+        var reader = EbmlReader(file.bytes, at: cursor.position)
+        while true {
+            last = cursor
+            guard let element = try reader.element(until: cursor.position < cursor.end ? cursor.end : file.body.upperBound) else {
+                return false
+            }
+
+            // What is in a cluster and what comes after it have nothing in
+            // common, so one that doesn't say where it ends needs no care.
+            if element.id == MatroskaId.cluster {
+                cursor = Cursor(position: element.payload.lowerBound, end: element.isUnknownSize ? file.body.upperBound : element.payload.upperBound)
+                reader.position = cursor.position
+                continue
+            }
+
+            if element.id == MatroskaId.clusterTimestamp {
+                cursor.ticks = try reader.unsigned(element)
+            } else if element.id == MatroskaId.simpleBlock {
+                try readBlock(element.payload)
+            } else if element.id == MatroskaId.blockGroup {
+                try readGroup(element)
+            }
+
+            reader.skip(element)
+            cursor.position = reader.position
+            if !held.isEmpty {
+                return true
+            }
+        }
+    }
+
+    // A block, and what is said of it that has no place in one.
+    mutating fn readGroup(_ group: EbmlElement) throws(VideoError) {
+        var reader = EbmlReader(file.bytes, at: group.payload.lowerBound)
+        var block: Range<Int>? = none
+        var duration: Duration? = none
+        var padding = Duration.zero
+        var isKeyFrame = true
+        while let element = try reader.element(until: group.payload.upperBound) {
+            if element.id == MatroskaId.block {
+                block = element.payload
+            } else if element.id == MatroskaId.blockDuration {
+                duration = try MatroskaContents.time(reader.unsigned(element), file.scale)
+            } else if element.id == MatroskaId.discardPadding {
+                padding = .nanoseconds(try reader.integer(element))
+            } else if element.id == MatroskaId.referenceBlock {
+                // Which one it refers to is the decoder's business.
+                isKeyFrame = false
+            }
+
+            reader.skip(element)
+        }
+
+        if let block = block {
+            try readBlock(block, isKeyFrame: isKeyFrame, duration: duration)
+            if !held.isEmpty {
+                held[held.count - 1].padding = padding
+            }
+        }
+    }
+
+    mutating fn readBlock(_ block: Range<Int>, isKeyFrame: Bool? = none, duration: Duration? = none) throws(VideoError) {
+        var reader = EbmlReader(file.bytes, at: block.lowerBound)
+        let number = try reader.number(until: block.upperBound)
+        if number != track.number {
+            return
+        }
+
+        let start = reader.position
+        if block.upperBound - start < 3 {
+            throw .Damaged("the block at byte \(block.lowerBound) ends within its header")
+        }
+
+        let ticks = (U16(file.bytes[start]) << 8 | U16(file.bytes[start + 1])) unchecked as I16
+        let flags = file.bytes[start + 2]
+        guard let sum = cursor.ticks.checkedAdd(Int(ticks)) else {
+            throw .Damaged("the block at byte \(block.lowerBound) has no time")
+        }
+
+        let time = try MatroskaContents.time(sum, file.scale)
+        reader.position = start + 3
+        try MatroskaLacing.read(&reader, until: block.upperBound, (flags >> 1) & 3, into: &sizes)
+
+        // The pieces of one last as long as the track says, or share its time.
+        let step = duration.map { Duration.nanoseconds($0.totalNanoseconds / sizes.count) } ?? track.frameDuration
+        var at = time
+        for size in sizes {
+            held.append(MatroskaPacket(bytes: file.bytes[reader.position..<reader.position + size], time: at, duration: step, isKeyFrame: isKeyFrame ?? ((flags & 0x80) != 0)))
+            reader.position += size
+            guard let after = at.totalNanoseconds.checkedAdd(step.totalNanoseconds) else {
+                throw .Damaged("the block at byte \(block.lowerBound) has no end")
+            }
+
+            at = .nanoseconds(after)
+        }
+    }
+
+    /// Goes to the last packet at or before a time that a decoder can begin
+    /// with, or to the first of all.
+    public mutating fn seek(to time: Duration) throws(VideoError) {
+        // Places after it are of no use. From the last before it, until a packet
+        // is found.
+        var index = file.places.partitionPoint { $0.time <= time }
+        var until = file.body.upperBound
+        while index > 0 {
+            index -= 1
+            let position = file.places[index].position
+            if position >= until || !isCluster(at: position) {
+                continue
+            }
+
+            if try find(time, from: position, until: until) {
+                return
+            }
+
+            until = position
+        }
+
+        if !(try find(time, from: file.body.lowerBound, until: until)) {
+            go(to: file.body.lowerBound)
+        }
+    }
+
+    // An index may say what isn't so.
+    fn isCluster(at position: Int) -> Bool {
+        var reader = EbmlReader(file.bytes, at: position)
+        let element = try? reader.element(until: file.body.upperBound)
+        return element?.id == MatroskaId.cluster
+    }
+
+    // Looks for it in a part of the file.
+    mutating fn find(_ time: Duration, from position: Int, until end: Int) throws(VideoError) -> Bool {
+        go(to: position)
+        var found: (block: Cursor, given: Int)? = none
+        while cursor.position < end || given < held.count, let packet = try next() {
+            if packet.time <= time {
+                if packet.isKeyFrame && last.position < end {
+                    found = (block: last, given: given - 1)
+                }
+            } else if packet.isKeyFrame {
+                break
+            }
+        }
+
+        guard let there = found else {
+            return false
+        }
+
+        cursor = there.block
+        _ = try read()
+        given = there.given
+        return true
+    }
+}

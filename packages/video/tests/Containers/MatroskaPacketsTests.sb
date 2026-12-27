@@ -1,0 +1,239 @@
+module MatroskaPacketsTests
+
+import Sable.Testing
+import Sable.Time
+import Video
+import Video.Containers
+import WebMBuilder
+
+fn packets(_ builder: WebMBuilder, _ number: Int = 1) throws -> MatroskaPackets {
+    let file = try MatroskaFile(builder.build())
+    return try file.packets(of: require(file.tracks.first { $0.number == number }))
+}
+
+// All that are left.
+fn rest(_ packets: inout MatroskaPackets) throws -> MatroskaPacket[] {
+    var made: MatroskaPacket[] = []
+    while let packet = try packets.next() {
+        made.append(packet)
+    }
+
+    return made
+}
+
+fn times(_ builder: WebMBuilder, _ number: Int = 1) throws -> Int[] {
+    var from = try packets(builder, number)
+    return try rest(&from).map { $0.time.totalMilliseconds }
+}
+
+@test
+fn packetsComeInOrderWithTheTimeOfTheirCluster() throws {
+    expect(try times(WebMBuilder().video(1, 16, 16).cluster(0).block(1, 0, [1]).block(1, 10, [2], key: false).cluster(100).block(1, 5, [3])) == [0, 10, 105])
+}
+
+@test
+fn oneMayBeBeforeItsCluster() throws {
+    expect(try times(WebMBuilder().video(1, 16, 16).cluster(100).block(1, -20, [1])) == [80])
+}
+
+@test
+fn itsUnitIsThatOfTheFile() throws {
+    var builder = WebMBuilder().video(1, 16, 16).cluster(10).block(1, 0, [1])
+    builder.scale = 100000
+    expect(try times(builder) == [1])
+}
+
+@test
+fn itSaysWhetherADecoderCanBeginWithIt() throws {
+    var from = try packets(WebMBuilder().video(1, 16, 16).cluster(0)
+        .block(1, 0, [1]).block(1, 1, [2], key: false)
+        .group(1, 2, [3], duration: 40).group(1, 42, [4], refers: true))
+    let all = try rest(&from)
+    expect(all.map { $0.isKeyFrame } == [true, false, true, false])
+    expect(all.map { $0.duration } == [.zero, .zero, .milliseconds(40), .zero])
+}
+
+@test
+fn whatIsAddedToFillAPacketIsSaid() throws {
+    var from = try packets(WebMBuilder().audio(1, 48000, 1).cluster(0).group(1, 0, [1], more: element(0x75a2, unsigned(5000000))))
+    expect(try require(try from.next()).padding == .milliseconds(5))
+}
+
+@test(arguments: [1, 2, 3])
+fn packetsThatShareABlockComeOneByOne(_ way: Int) throws {
+    let long = U8[](repeating: 9, count: way == 2 ? 3 : 600)
+    let frames = way == 2 ? [[1, 1, 1], [2, 2, 2], long] : [[1], long, [2, 2], [3, 3, 3]] as U8[][]
+    var from = try packets(WebMBuilder().video(1, 16, 16, frame: 20000000).cluster(0).laced(1, 0, way, frames).block(1, 200, [5]))
+    var all = try rest(&from)
+    expect(all.removeLast().time == .milliseconds(200))
+    expect(all.map { $0.bytes.toArray() } == frames)
+    expect(all.map { $0.time.totalMilliseconds } == (0..<frames.count).map { $0 * 20 })
+}
+
+@test
+fn theyShareTheTimeOfTheBlock() throws {
+    // 60 milliseconds, and three of them.
+    let lace = blockHeader(1, 0, 0x02 << 1) + [2, 7, 8, 9]
+    var from = try packets(WebMBuilder().audio(1, 48000, 1).cluster(0).adding(element(0xa0, element(0xa1, lace) + element(0x9b, [60]))))
+    expect(try rest(&from).map { $0.time.totalMilliseconds } == [0, 20, 40])
+}
+
+@test
+fn eachTrackIsReadOnItsOwn() throws {
+    let file = try MatroskaFile(WebMBuilder().video(1, 16, 16).audio(2, 48000, 1).cluster(0).block(2, 0, [9]).block(1, 0, [7]).cluster(40).block(1, 0, [8]).build())
+    var pictures = try file.packets(of: file.tracks[0])
+    expect(try rest(&pictures).map { $0.bytes[0] } == [7, 8])
+
+    // Though the pictures are long over.
+    var sound = try file.packets(of: file.tracks[1])
+    expect(try rest(&sound).map { $0.bytes[0] } == [9])
+}
+
+@test
+fn sizesNeedNotBeKnown() throws {
+    var builder = WebMBuilder().video(1, 16, 16).cluster(0).block(1, 0, [1]).block(1, 10, [2]).cluster(50).block(1, 0, [3])
+    builder.hasUnknownSizes = true
+    expect(try times(builder) == [0, 10, 50])
+    builder.hasCues = true
+    var from = try packets(builder)
+    try from.seek(to: .milliseconds(60))
+    expect(try rest(&from).map { $0.time.totalMilliseconds } == [50])
+}
+
+@test
+fn whatIsNotKnownIsPassedOver() throws {
+    expect(try times(WebMBuilder().video(1, 16, 16).cluster(0).block(1, 0, [1]).adding(element(0xec, U8[](repeating: 0, count: 16))).block(1, 10, [2])) == [0, 10])
+}
+
+@test(arguments: [false, true])
+fn itGoesToThePictureAtOrBeforeATime(_ hasCues: Bool) throws {
+    var builder = film(16, 16, 5)
+    builder.hasCues = hasCues
+    var from = try packets(builder)
+    for (asked, given) in [(130, 120), (0, 0), (160, 160), (39, 0), (9999, 160), (-5, 0)] {
+        try from.seek(to: .milliseconds(asked))
+        expect(try require(try from.next()).time == .milliseconds(given))
+    }
+
+    expect(try from.next()?.time == .milliseconds(40))
+}
+
+@test
+fn itGoesBackToOneThatADecoderCanBeginWith() throws {
+    // Only the first of the first cluster and the second of the third are.
+    var builder = WebMBuilder().video(1, 16, 16)
+        .cluster(0).block(1, 0, [1]).block(1, 10, [2], key: false)
+        .cluster(20).block(1, 0, [3], key: false).block(1, 10, [4], key: false)
+        .cluster(40).block(1, 0, [5], key: false).block(1, 10, [6]).block(1, 20, [7], key: false)
+    for hasCues in [false, true] {
+        builder.hasCues = hasCues
+        var from = try packets(builder)
+        for (asked, given) in [(35, 1), (45, 1), (50, 6), (70, 6), (5, 1)] {
+            try from.seek(to: .milliseconds(asked))
+            expect(try require(try from.next()).bytes[0] == given as U8)
+        }
+    }
+}
+
+@test
+fn itGoesIntoTheMiddleOfABlock() throws {
+    var from = try packets(WebMBuilder().video(1, 16, 16, frame: 20000000).cluster(0).laced(1, 0, 2, [[1], [2], [3]]).block(1, 60, [4]))
+    try from.seek(to: .milliseconds(25))
+    expect(try rest(&from).map { $0.bytes[0] } == [2, 3, 4])
+}
+
+@test
+fn anIndexThatLiesIsNotBelieved() throws {
+    // One of its places is in the middle of something, and one is nowhere.
+    let places = element(0xf1, [3]) + element(0xf1, [0xff, 0xff])
+    let point = element(0xbb, element(0xb3, [80]) + element(0xb7, places))
+    var builder = WebMBuilder().video(1, 16, 16).cluster(0).block(1, 0, [1]).cluster(80).block(1, 0, [2])
+        .adding(element(0x1c53bb6b, point))
+    builder.hasUnknownSizes = true
+    var from = try packets(builder)
+    expect(try MatroskaFile(builder.build()).hasIndex)
+    try from.seek(to: .milliseconds(90))
+    expect(require(try from.next()).bytes[0] == 2)
+}
+
+@test
+fn oneWhosePacketsAreCompressedAgainIsRefused() throws {
+    let file = try MatroskaFile(WebMBuilder().video(1, 16, 16, entry: element(0x6d80, [])).build())
+    expectThrows(VideoError.self) { _ = try file.packets(of: file.tracks[0]) }
+}
+
+@test(arguments: [
+    // Too short for a header, and with no number of a track.
+    [0x81], [0x81, 0, 0], [0x00, 0, 0, 0],
+    // Those that share it are not there, have no sizes, or are longer than it.
+    [0x81, 0, 0, 2], [0x81, 0, 0, 2, 1], [0x81, 0, 0, 2, 1, 255], [0x81, 0, 0, 2, 1, 9, 1],
+    [0x81, 0, 0, 6, 1], [0x81, 0, 0, 6, 1, 0xff, 1], [0x81, 0, 0, 6, 2, 0x81, 0x80, 1, 1], [0x81, 0, 0, 6, 1, 0x89, 1],
+    // Two that can't be as long.
+    [0x81, 0, 0, 4, 1, 1, 2, 3],
+] as U8[][])
+fn aBlockThatIsNotWholeIsAnErrorAndTheEnd(_ block: U8[]) throws {
+    var from = try packets(WebMBuilder().video(1, 16, 16).cluster(0).adding(element(0xa3, block)).block(1, 0, [1]))
+    expectThrows(VideoError.self) { _ = try from.next() }
+    expect(try from.next() == none)
+}
+
+// Reads all there is of a file, and goes to some places in it.
+fn exhaust(_ bytes: U8[]) {
+    guard let file = try? MatroskaFile(bytes) else {
+        return
+    }
+
+    for track in file.tracks {
+        if var from = try? file.packets(of: track) {
+            while let packet = try? from.next() {
+                require(packet.bytes.count <= bytes.count)
+            }
+
+            for time in [0, 50, 100, 1000000] {
+                _ = try? from.seek(to: .milliseconds(time))
+                _ = try? from.next()
+            }
+        }
+    }
+}
+
+fn sample() -> U8[] {
+    var builder = WebMBuilder().video(1, 4, 4, frame: 20000000).audio(2, 48000, 2)
+        .cluster(0).laced(1, 0, 1, [[1], [2, 2], [3]]).block(2, 0, [9, 9, 9, 9]).group(1, 60, [4], duration: 20)
+        .cluster(80).laced(2, 0, 3, [[1], [2, 2], [3]]).block(1, 0, [5], key: false).laced(2, 10, 2, [[1], [2]])
+    (builder.ticks, builder.hasCues, builder.hasSeekHead) = (100, true, true)
+    return builder.build()
+}
+
+@test
+fn aFileThatIsCutOffIsNoCrash() {
+    let bytes = sample()
+    for count in 0..<bytes.count {
+        exhaust(bytes[0..<count].toArray())
+    }
+}
+
+@test
+fn aFileWithAWrongByteIsNoCrash() {
+    let bytes = sample()
+    for index in 0..<bytes.count {
+        for wrong in [0, 1, 0x7f, 0x80, 0xff] as U8[] {
+            var damaged = bytes
+            damaged[index] = wrong
+            exhaust(damaged)
+        }
+    }
+}
+
+@test(tags: ["property"])
+fn aFileWithManyWrongBytesIsNoCrash() {
+    let bytes = sample()
+    forAll(Gen.number(in: 0...bytes.count - 1).array(count: 1...12), Gen.number(in: 0...255).array(count: 12...12)) { places, values in
+        var damaged = bytes
+        for (index, place) in places.enumerated() {
+            damaged[place] = values[index] as U8
+        }
+
+        exhaust(damaged)
+    }
+}

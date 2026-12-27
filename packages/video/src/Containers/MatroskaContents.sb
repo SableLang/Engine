@@ -1,0 +1,191 @@
+module Video.Containers
+
+import Sable.Time
+import Video
+
+// Reads what the headers of a segment say.
+struct MatroskaContents {
+    // Where a cluster is, and a time of something in it, in the file's own unit.
+    alias Mark = (ticks: Int, position: Int)
+
+    var reader: EbmlReader
+    let segment: Range<Int>
+
+    var scale: Int = 1000000
+    var length: F64 = 0
+    var tracks: MatroskaTrack[] = []
+
+    // As the index says, and as they were come by.
+    var cues: Mark[] = []
+    var clusters: Mark[] = []
+
+    // Where the index is said to be.
+    var index: Int? = none
+
+    init(_ reader: EbmlReader, _ segment: Range<Int>) {
+        self.reader = reader
+        self.segment = segment
+    }
+
+    var duration: Duration => length > 0 ? Duration.checked(length * F64(scale), of: .nanoseconds(1)) ?? .zero : .zero
+
+    // Reads until all is known that is to be: at the first cluster, if the file
+    // says where its index is, or else at the end.
+    mutating fn read() throws(VideoError) {
+        while let element = try reader.element(until: segment.upperBound) {
+            if element.id == MatroskaId.cluster {
+                clusters.append((ticks: try ticks(of: element), position: element.start))
+                if !tracks.isEmpty && (!cues.isEmpty || readIndex()) {
+                    break
+                }
+
+                // What is in one that doesn't say how long it is comes next, and
+                // is passed over piece by piece.
+                if element.isUnknownSize {
+                    reader.position = element.payload.lowerBound
+                    continue
+                }
+            } else if element.id == MatroskaId.info {
+                try readInfo(element)
+            } else if element.id == MatroskaId.tracks {
+                try readTracks(element)
+            } else if element.id == MatroskaId.seekHead {
+                try readSeekHead(element)
+            } else if element.id == MatroskaId.cues && cues.isEmpty {
+                try readCues(element)
+            }
+
+            reader.skip(element)
+        }
+
+        if tracks.isEmpty {
+            throw .Damaged("it has no tracks")
+        }
+    }
+
+    // Where there is something at a time, by time.
+    fn places() throws(VideoError) -> MatroskaFile.Place[] {
+        var places: MatroskaFile.Place[] = []
+        for mark in cues.isEmpty ? clusters : cues {
+            places.append(MatroskaFile.Place(time: try MatroskaContents.time(mark.ticks, scale), position: mark.position))
+        }
+
+        places.sort(byKey: { $0.time })
+        return places
+    }
+
+    static fn time(_ ticks: Int, _ scale: Int) throws(VideoError) -> Duration {
+        guard let nanoseconds = ticks.checkedMul(scale) else {
+            throw .Damaged("it has a time of \(ticks) times \(scale) nanoseconds")
+        }
+
+        return .nanoseconds(nanoseconds)
+    }
+
+    // The time of a cluster, which is the first thing in it.
+    fn ticks(of cluster: EbmlElement) throws(VideoError) -> Int {
+        var inside = EbmlReader(reader.bytes, at: cluster.payload.lowerBound)
+        while let element = try inside.element(until: cluster.payload.upperBound), element.id != MatroskaId.simpleBlock && element.id != MatroskaId.blockGroup && element.id != MatroskaId.cluster {
+            if element.id == MatroskaId.clusterTimestamp {
+                return try inside.unsigned(element)
+            }
+
+            inside.skip(element)
+        }
+
+        return 0
+    }
+
+    // Reads the index from where it is said to be. If it isn't there the file is
+    // read as one that has none.
+    mutating fn readIndex() -> Bool {
+        guard let index = index else {
+            return false
+        }
+
+        var there = self
+        there.reader.position = index
+        guard let element = try? there.reader.element(until: segment.upperBound), element.id == MatroskaId.cues, (try? there.readCues(element)) != none else {
+            self.index = none
+            return false
+        }
+
+        cues = there.cues
+        return !cues.isEmpty
+    }
+
+    // A place in the file that is given from the beginning of the segment, or
+    // none if it isn't in it.
+    fn place(_ offset: Int) -> Int? {
+        return offset < segment.count ? segment.lowerBound + offset : none
+    }
+
+    mutating fn readSeekHead(_ head: EbmlElement) throws(VideoError) {
+        while let entry = try reader.element(until: head.payload.upperBound) {
+            var (id, offset) = (0, none as Int?)
+            while entry.id == MatroskaId.seek, let element = try reader.element(until: entry.payload.upperBound) {
+                if element.id == MatroskaId.seekId {
+                    id = try reader.unsigned(element)
+                } else if element.id == MatroskaId.seekPosition {
+                    offset = try reader.unsigned(element)
+                }
+
+                reader.skip(element)
+            }
+
+            if id == Int(MatroskaId.cues) {
+                index = offset.flatMap { place($0) }
+            }
+
+            reader.skip(entry)
+        }
+    }
+
+    mutating fn readCues(_ index: EbmlElement) throws(VideoError) {
+        while let point = try reader.element(until: index.payload.upperBound) {
+            var ticks = 0
+            while point.id == MatroskaId.cuePoint, let element = try reader.element(until: point.payload.upperBound) {
+                if element.id == MatroskaId.cueTime {
+                    ticks = try reader.unsigned(element)
+                }
+
+                while element.id == MatroskaId.cueTrackPositions, let part = try reader.element(until: element.payload.upperBound) {
+                    if part.id == MatroskaId.cueClusterPosition, let position = place(try reader.unsigned(part)) {
+                        cues.append((ticks: ticks, position: position))
+                    }
+
+                    reader.skip(part)
+                }
+
+                reader.skip(element)
+            }
+
+            reader.skip(point)
+        }
+    }
+
+    mutating fn readInfo(_ info: EbmlElement) throws(VideoError) {
+        while let element = try reader.element(until: info.payload.upperBound) {
+            if element.id == MatroskaId.timestampScale {
+                scale = try reader.unsigned(element)
+                if scale == 0 {
+                    throw .Damaged("its times are counted in units of nothing")
+                }
+            } else if element.id == MatroskaId.duration {
+                length = try reader.float(element)
+            }
+
+            reader.skip(element)
+        }
+    }
+
+    mutating fn readTracks(_ list: EbmlElement) throws(VideoError) {
+        while let element = try reader.element(until: list.payload.upperBound) {
+            if element.id == MatroskaId.trackEntry {
+                tracks.append(try MatroskaTrack(&reader, element))
+            }
+
+            reader.skip(element)
+        }
+    }
+}
