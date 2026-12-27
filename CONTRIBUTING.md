@@ -17,6 +17,7 @@
 | `packages/<package>/shaders/<Shader>.rvn` | its shaders, in the Raven package named after it (`PostEffects` for `post-effects`); a subfolder is a Raven package of its own (`Renderer.Material`) |
 | `packages/physics/native/` | Jolt Physics, unchanged, and the C functions over it. Its `README.md` says how to take a newer one |
 | `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
+| `tools/compare-vixen.py` | runs the benchmarks that both have, and `sample-stress`, here and in a clone of Vixen, and prints time and memory side by side: `python3 -I tools/compare-vixen.py <Vixen>` |
 | `tools/check.py` | `sable check`, failing on any warning in this repository's files |
 | `tools/check-layout.py` | fails on a package, a dependency or a shader's import `layout.toml` does not allow, and on a native file name outside the packages with `files = true` |
 | `tools/check-alone.py` | builds and tests the core without any feature, a server without a GPU type, and each optional package with only what it declares |
