@@ -1,0 +1,344 @@
+module BehaviorTreeInstanceTests
+
+import Ai
+import Ai.Trees
+import Ecs
+import Engine
+import Sable.Collections
+import Sable.Testing
+import TreeRuns
+
+let layout: BlackboardLayout = try! BlackboardLayout([("alarm", .Bool), ("safe", .Bool), ("count", .Int)])
+let alarm: BlackboardKey = BlackboardKey(0)
+let safe: BlackboardKey = BlackboardKey(1)
+
+fn run(_ make: (TreeProbes) -> BehaviorNode) -> TreeRun => TreeRun(layout, make)
+
+@test
+fn aSelectorEndsWithTheFirstThatSucceeds() {
+    let tree = run { .selector("root", [$0.fails("a"), $0.succeeds("b"), $0.succeeds("c")]) }
+    expect(tree.step() == .Succeeded && tree.started() == ["a", "b"])
+    expect(run { .selector("root", [$0.fails("a"), $0.fails("b")]) }.step() == .Failed)
+}
+
+@test
+fn aSequenceEndsWithTheFirstThatFails() {
+    let tree = run { .sequence("root", [$0.succeeds("a"), $0.fails("b"), $0.succeeds("c")]) }
+    expect(tree.step() == .Failed && tree.started() == ["a", "b"])
+    expect(run { .sequence("root", [$0.succeeds("a"), $0.succeeds("b")]) }.step() == .Succeeded)
+}
+
+// Of an agent that has its turn every eighth frame, one a turn would be slow.
+@test
+fn whatIsOverAtOnceTakesNoTurn() {
+    let tree = run { .sequence("root", [$0.succeeds("a"), $0.succeeds("b"), $0.succeeds("c"), $0.succeeds("d")]) }
+    expect(tree.step() == .Succeeded && tree.started() == ["a", "b", "c", "d"] && !tree.run.isRunaway)
+}
+
+@test
+fn aTreeStaysAtATaskThatGoesOn() {
+    let tree = run { .selector("root", [.sequence("branch", [$0.runs("wait"), $0.succeeds("after")])]) }
+    expect(tree.run.activeNode == none && tree.step() == .Running)
+    expect(tree.active == "wait" && tree.run.activeNode == 2 && tree.run.transitions == 3 && tree.log.take() == ["+wait", "wait 0"])
+    tree.step()
+    // The time since the last turn, and nothing but the task.
+    expect(tree.run.transitions == 0 && tree.log.take() == ["wait 0.25"])
+}
+
+@test
+fn aTreeThatIsOverBeginsAgainWithTheNextTurn() {
+    let tree = run { .selector("root", [$0.fails("a")]) }
+    expect(tree.step() == .Failed && tree.run.completions == 1 && tree.run.activeNode == none && tree.log.take() == ["+a", "a 0"])
+    tree.step()
+    expect(tree.run.completions == 2 && tree.run.result == .Failed && tree.log.take() == ["+a", "a 0"])
+}
+
+@test
+fn aPriorityAsksAgainEachTurn() {
+    fn make(_ kind: (String, BehaviorNode[]) -> BehaviorNode) -> TreeRun => run { kind("root", [$0.runs("urgent").when(.equals(alarm, true)), $0.runs("other")]) }
+    for (tree, active) in [(make(BehaviorNode.priority), "urgent"), (make(BehaviorNode.selector), "other")] {
+        tree.step()
+        expect(tree.active == "other")
+        tree.board.write(alarm, true)
+        tree.step()
+        expect(tree.active == active)
+    }
+}
+
+// Or what runs would be aborted in each turn, and get nowhere.
+@test
+fn aPriorityDoesNotGoBackToWhatWasEnteredAndFailed() {
+    let tree = run { .priority("root", [$0.fails("urgent").when(.equals(alarm, true)), $0.fails("bare"), $0.runs("other")]) }
+    tree.board.write(alarm, true)
+    tree.step(3)
+    expect(tree.log.take() == ["+urgent", "urgent 0", "+bare", "bare 0", "+other", "other 0", "other 0.25", "other 0.25"])
+}
+
+@test
+fn aRandomSelectorTriesEachOnce() {
+    let tree = run { .randomSelector("root", [$0.fails("a"), $0.fails("b"), $0.fails("c")]) }
+    var orders: Set<String> = Set()
+    for _ in 0..<30 {
+        expect(tree.step() == .Failed)
+        let order = tree.started()
+        expect(order.sorted() == ["a", "b", "c"])
+        orders.insert(order.joined(separator: ""))
+    }
+
+    // All six there are, and the same again from the start.
+    expect(orders.count == 6)
+    let (one, other) = (run { .randomSelector("root", [$0.fails("a"), $0.fails("b"), $0.fails("c")]) }, run { .randomSelector("root", [$0.fails("a"), $0.fails("b"), $0.fails("c")]) })
+    one.step(10)
+    other.step(10)
+    expect(one.log.take() == other.log.take())
+}
+
+@test
+fn aRandomSelectorGoesByWeight() {
+    let tree = run { .randomSelector("root", [$0.succeeds("often").weighing(9), $0.succeeds("rare")]) }
+    tree.step(1000)
+    let rare = tree.started().filter { $0 == "rare" }.count
+    expect((60...140).contains(rare), "\(rare) of 1000")
+}
+
+@test
+fn aParallelDoesTwoThings() {
+    let tree = run { .parallel("root", $0.runs("walk"), beside: .sequence("beside", [$0.runs("look")])) }
+    tree.step(2)
+    expect(tree.active == "look" && tree.log.take() == ["+walk", "+look", "walk 0", "look 0", "walk 0.25", "look 0.25"])
+}
+
+@test
+fn aParallelEndsWithItsTask() {
+    let tree = run { .parallel("root", $0.succeeds("walk", after: 2), beside: $0.runs("look")) }
+    tree.step()
+    tree.log.take()
+    expect(tree.step() == .Succeeded && tree.log.take() == ["walk 0.25", "-look"])
+}
+
+@test
+fn aDelayedParallelHasTheOtherFinish() {
+    let tree = run { .parallel("root", $0.fails("walk"), beside: $0.succeeds("look", after: 3), finish: .Delayed) }
+    expect(tree.step(2) == .Running && tree.active == "look")
+    expect(tree.step() == .Failed && tree.log.take() == ["+walk", "+look", "walk 0", "look 0", "look 0.25", "look 0.25"])
+}
+
+@test
+fn whatIsBesideATaskRunsOnceATurn() {
+    let tree = run { .parallel("root", $0.succeeds("walk", after: 4), beside: .sequence("beside", [$0.succeeds("blink")])) }
+    tree.step(3)
+    expect(tree.active == "walk" && tree.started() == ["walk", "blink", "blink", "blink"] && !tree.run.isRunaway)
+    expect(tree.step() == .Succeeded && tree.log.take() == ["+blink", "walk 0.25", "-blink"])
+}
+
+@test
+fn aParallelInAParallelTicksBoth() {
+    let tree = run { .parallel("outer", $0.succeeds("walk", after: 3), beside: .parallel("inner", $0.succeeds("aim", after: 2), beside: $0.runs("look"))) }
+    tree.step()
+    tree.log.take()
+    tree.step()
+    // The inner one is over, and the outer goes on with its own.
+    expect(tree.log.take() == ["aim 0.25", "-look", "walk 0.25"] && tree.active == "walk")
+    expect(tree.step() == .Succeeded && tree.log.take() == ["+aim", "+look", "aim 0", "walk 0.25", "-look", "-aim"])
+}
+
+@test
+fn oneBeforeTakesOverFromOneAfter() {
+    let tree = run { .selector("root", [$0.runs("respond").when(.equals(alarm, true), aborts: .LowerPriority), $0.runs("patrol")]) }
+    tree.step()
+    tree.log.take()
+    tree.board.write(alarm, true)
+    tree.step()
+    expect(tree.log.take() == ["-patrol", "+respond", "respond 0"])
+    // And does not end when it does not hold any more.
+    tree.board.write(alarm, false)
+    tree.step()
+    expect(tree.active == "respond")
+}
+
+@test
+fn oneEndsItselfAndTheNextGoesOn() {
+    let tree = run { .selector("root", [$0.runs("respond").when(.equals(alarm, true), aborts: .Itself), $0.runs("patrol")]) }
+    tree.board.write(alarm, true)
+    tree.step()
+    tree.log.take()
+    tree.board.write(alarm, false)
+    tree.step()
+    expect(tree.log.take() == ["-respond", "+patrol", "patrol 0"])
+    tree.board.write(alarm, true)
+    tree.step()
+    expect(tree.active == "patrol")
+}
+
+@test
+fn aBranchThatEndsItselfFailsItsSequence() {
+    let tree = run { .sequence("root", [$0.succeeds("first"), $0.runs("second").when(.equals(alarm, true), aborts: .Itself)]) }
+    tree.board.write(alarm, true)
+    tree.step()
+    tree.log.take()
+    tree.board.write(alarm, false)
+    expect(tree.step() == .Failed && tree.log.take() == ["-second"])
+}
+
+@test
+fn whatDoesNotAbortIsAskedOnTheWayInOnly() {
+    let tree = run { .selector("root", [$0.runs("respond").when(.equals(alarm, true)), $0.runs("patrol")]) }
+    tree.step()
+    tree.board.write(alarm, true)
+    tree.step(5)
+    expect(tree.active == "patrol")
+}
+
+// A task writes what it finds out while it is ticked, and is not aborted in the
+// middle of that.
+@test
+fn whatATaskWritesCountsFromTheNextTurn() {
+    let writes = BlackboardAction { board in
+        board.write(alarm, false)
+        return true
+    }
+
+    let tree = run {
+        .selector("root", [
+            BehaviorNode.parallel("respond", $0.runs("fight"), beside: .task("calm", writes)).when(.equals(alarm, true), aborts: .Itself),
+            $0.runs("patrol"),
+        ])
+    }
+    tree.board.write(alarm, true)
+    tree.step()
+    expect(tree.active == "fight")
+    tree.step()
+    expect(tree.active == "patrol" && tree.log.take() == ["+fight", "fight 0", "-fight", "+patrol", "patrol 0"])
+}
+
+@test
+fn anObserverReachesAsFarAsItsComposite() {
+    let tree = run {
+        .selector("root", [
+            .sequence("left", [$0.runs("gated").when(.equals(alarm, true), aborts: .LowerPriority)]),
+            .sequence("right", [$0.runs("busy")]),
+        ])
+    }
+    tree.step()
+    tree.board.write(alarm, true)
+    tree.step(3)
+    expect(tree.active == "busy")
+
+    let near = run { .selector("root", [$0.runs("gated").when(.equals(alarm, true), aborts: .LowerPriority), .sequence("right", [$0.runs("busy")])]) }
+    near.step()
+    near.board.write(alarm, true)
+    near.step()
+    expect(near.active == "gated")
+}
+
+@test
+fn ofTwoThatTakeOverTheOuterDoes() {
+    let tree = run {
+        .selector("root", [
+            $0.runs("outer").when(.equals(alarm, true), aborts: .LowerPriority),
+            .selector("inner", [$0.runs("nested").when(.equals(safe, true), aborts: .LowerPriority), $0.runs("busy")]),
+        ])
+    }
+    tree.step()
+    tree.board.write(alarm, true)
+    tree.board.write(safe, true)
+    tree.step()
+    expect(tree.active == "outer" && tree.started() == ["busy", "outer"])
+}
+
+@test
+fn aKeyThatChangedBackDidNotChange() {
+    let tree = run { .selector("root", [$0.runs("respond").when(.equals(alarm, true), aborts: .Both), $0.runs("patrol")]) }
+    tree.step()
+    tree.board.write(alarm, true)
+    tree.board.write(alarm, false)
+    tree.step()
+    expect(tree.active == "patrol" && tree.started() == ["patrol"])
+}
+
+// What runs would be aborted for nothing.
+@test
+fn allDecoratorsHaveToLetItInForItToTakeOver() {
+    let tree = run {
+        .selector("root", [$0.runs("respond").when(.equals(safe, true)).when(.equals(alarm, true), aborts: .LowerPriority), $0.runs("patrol")])
+    }
+    tree.step()
+    tree.board.write(alarm, true)
+    tree.step()
+    expect(tree.active == "patrol" && tree.started() == ["patrol"])
+    tree.board.write(safe, true)
+    tree.board.clear(alarm)
+    tree.step()
+    tree.board.write(alarm, true)
+    tree.step()
+    expect(tree.active == "respond")
+}
+
+// Or a cooldown on what is taken over in would keep it from going on.
+@test
+fn whatTakesOverLeavesItsCompositeOpen() {
+    let tree = run {
+        .selector("root", [
+            BehaviorNode.selector("combat", [$0.runs("flee").when(.equals(alarm, true), aborts: .LowerPriority), $0.runs("fight")]).with(CooldownDecorator(10)),
+            $0.runs("idle"),
+        ])
+    }
+    tree.step()
+    tree.board.write(alarm, true)
+    tree.step()
+    expect(tree.active == "flee")
+}
+
+@test
+fn anAbortedTreeTellsAllThatRuns() {
+    let tree = run { .parallel("root", $0.runs("walk"), beside: .sequence("branch", [$0.runs("look")])) }
+    tree.step()
+    tree.log.take()
+    tree.run.abort(tree.agent, in: &tree.world)
+    expect(tree.log.take() == ["-look", "-walk"] && tree.run.activeNode == none)
+    tree.step()
+    expect(tree.active == "look")
+}
+
+@test
+fn aParallelAtItsTaskAloneAbortsThatOnce() {
+    let tree = run { .parallel("root", $0.runs("walk"), beside: $0.succeeds("blink")) }
+    tree.step()
+    tree.log.take()
+    tree.run.abort(tree.agent, in: &tree.world)
+    expect(tree.log.take() == ["-walk"])
+}
+
+// It was a chain of calls for each turn of the loop.
+@test
+fn aLoopWithoutEndGoesOnInTheNextTurn() {
+    let tree = run { .selector("root", [BehaviorNode.sequence("on", [$0.succeeds("a").when(.equals(alarm, true))]).with(LoopDecorator.during(.equals(safe, true)))]) }
+    tree.board.write(safe, true)
+    expect(tree.step() == .Running && tree.run.isRunaway && tree.run.activeNode == none)
+    // It may be aborted there, as anywhere.
+    tree.run.abort(tree.agent, in: &tree.world)
+    expect(tree.step() == .Running && tree.run.isRunaway)
+    tree.board.write(safe, false)
+    expect(tree.step() == .Failed && !tree.run.isRunaway && tree.log.take() == [])
+}
+
+@test
+fn aTreeThatIsResetNeverRan() {
+    let tree = run { .sequence("root", [$0.succeeds("a").with(CooldownDecorator(100))]) }
+    expect(tree.step(2) == .Failed)
+    tree.run.reset()
+    expect(tree.run.completions == 0 && tree.run.result == none && tree.step() == .Succeeded)
+}
+
+@test
+fn aBlackboardOfAnotherLayoutIsAMistake() {
+    let tree = run { $0.runs("root") }
+    let other = Agent(.null, Blackboard(.empty))
+    expectPanic("is of another layout than the tree 'root'") { tree.run.step(other, in: &tree.world, for: 0) }
+}
+
+@test
+fn theTreeMayBeOneTask() {
+    let tree = run { $0.succeeds("root", after: 2) }
+    expect(tree.step() == .Running && tree.active == "root" && tree.step() == .Succeeded)
+}

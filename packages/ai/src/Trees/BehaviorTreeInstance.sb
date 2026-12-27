@@ -1,0 +1,579 @@
+module Ai.Trees
+
+import Ai
+import Ecs
+import Engine
+
+/// An agent that runs a tree.
+///
+/// ```sable
+/// import Ai
+/// import Ecs
+///
+/// let layout = try! BlackboardLayout([("isAlarmed", .Bool)])
+/// let alarm = layout.key("isAlarmed")!
+/// let tree = try! BehaviorTree(.selector("sentry", [
+///     BehaviorNode.task("fight", WaitAction(5)).when(.equals(alarm, true), aborts: .Both),
+///     .task("stand", WaitAction(60)),
+/// ]), layout)
+///
+/// var world = World()
+/// let agent = Agent(world.create(), Blackboard(layout))
+/// let run = BehaviorTreeInstance(tree)
+/// run.step(agent, in: &world, for: 0.1)
+/// assert(run.activeName.toString() == "stand")
+/// agent.blackboard.write(alarm, true)
+/// run.step(agent, in: &world, for: 0.1)
+/// assert(run.activeName.toString() == "fight")
+/// ```
+public final class BehaviorTreeInstance {
+    public let tree: BehaviorTree
+    let memory: AgentMemory
+
+    // By node, whether its decorators let it in when they were asked last.
+    var wasOpen: U64[]
+
+    // Of the blackboard and of each observed key, as they were at the last turn.
+    var version: U32 = 0
+    var versions: U32[]
+
+    // The task that it is at, or -1. While a parallel has nothing to do beside its
+    // task, that is it.
+    var active: Int = -1
+    var activeSince: U32 = 0
+
+    // Else the node that it is to enter, and how many of its decorators it is in
+    // already.
+    var entering: Int = 0
+    var enteringInside: Int = 0
+    var turn: U32 = 0
+
+    /// How many nodes the last turn entered and left. None where nothing changed.
+    public private(set) var transitions: Int = 0
+
+    /// Whether the last turn was cut short, for a loop in the tree that does not
+    /// end: it goes on in the next.
+    public private(set) var isRunaway: Bool = false
+
+    /// What the tree came to when it was over last, and how often it was.
+    public private(set) var result: ActionStatus? = none
+    public private(set) var completions: Int = 0
+
+    public init(_ tree: BehaviorTree) {
+        self.tree = tree
+        memory = AgentMemory(tree.memorySize)
+        versions = U32[](repeating: 0, count: tree.observed.count)
+        wasOpen = U64[](repeating: 0, count: (tree.count + 63) / 64)
+        forgetComposites()
+    }
+
+    /// The task that the agent is at, by its index in the tree; none before the
+    /// first step, and when the tree is over.
+    public var activeNode: Int? => active < 0 ? none : active
+
+    /// Its name, or that of no symbol.
+    public var activeName: Symbol => active < 0 ? .empty : tree.nodes[active].name
+
+    /// What a task, or a decorator or service of a node, remembers.
+    public fn state(of node: Int) -> AgentState => memory.state(at: tree.nodes[node].start, size: tree.nodes[node].size)
+
+    /// Begins with the tree anew, as if it had never run. Nothing is told that it
+    /// ends: `abort` does that.
+    public fn reset() {
+        memory.clear()
+        forgetComposites()
+        for index in 0..<wasOpen.count {
+            wasOpen[index] = 0
+        }
+
+        (active, entering, enteringInside) = (-1, 0, 0)
+        (transitions, isRunaway, result, completions) = (0, false, none, 0)
+    }
+
+    /// Stops whatever runs. The next step begins at the root.
+    public fn abort(_ agent: Agent, in world: inout World) {
+        cut(agent, &world, to: 0, inclusive: true)
+        (entering, enteringInside) = (0, 0)
+    }
+
+    /// Gives the agent its turn, `seconds` after its last one. Goes on until a task
+    /// has to wait, or the tree is over: then the next step begins it again.
+    @discardable
+    public fn step(_ agent: Agent, in world: inout World, for seconds: F32) -> ActionStatus {
+        precondition(agent.blackboard.layout === tree.layout, "the agent's blackboard is of another layout than the tree '\(tree.name)'")
+        turn &+= 1
+        (transitions, isRunaway) = (0, false)
+        var entries = 0
+        if active >= 0 {
+            // First what may change what is known, then what goes by it, and tasks
+            // last: none is aborted in the middle of its tick.
+            tickServices(agent, &world, seconds)
+            if let status = reconsider(agent, &world) {
+                return end(status)
+            }
+
+            enterBeside()
+        } else {
+            noteVersions(agent.blackboard)
+        }
+
+        while true {
+            if entering >= 0 {
+                // Each node once is what a tree may take. No more than some loops.
+                if entries >= tree.count + 256 {
+                    isRunaway = true
+                    return .Running
+                }
+
+                entries += 1
+                if let status = enter(agent, &world) {
+                    return end(status)
+                }
+
+                continue
+            }
+
+            if let (parallel, status) = tickParallels(agent, &world, seconds) {
+                cut(agent, &world, to: parallel, inclusive: false)
+                if let status = leave(agent, &world, parallel, status) {
+                    return end(status)
+                }
+
+                continue
+            }
+
+            let node = active
+            if isParallelTask(node) {
+                return .Running
+            }
+
+            let status = tick(agent, &world, node, activeSince == turn ? 0 : seconds)
+            if status == .Running {
+                return .Running
+            }
+
+            active = -1
+            if let status = leave(agent, &world, node, status) {
+                return end(status)
+            }
+        }
+    }
+
+    // The tree is over. Not begun again in the same turn, or one that fails at
+    // once would never end.
+    fn end(_ status: ActionStatus) -> ActionStatus {
+        (active, entering, enteringInside) = (-1, 0, 0)
+        result = status
+        completions += 1
+        return status
+    }
+
+    // Goes into the node that it is to enter: to a task, or to what is next.
+    // Returns what the tree came to, if that ends it.
+    fn enter(_ agent: Agent, _ world: inout World) -> ActionStatus? {
+        let (index, inside) = (entering, enteringInside)
+        (entering, enteringInside) = (-1, 0)
+        transitions += 1
+        let node = tree.nodes[index]
+        if !allows(agent, world, index, from: inside) {
+            return leave(agent, &world, index, .Failed, from: inside, wasEntered: false)
+        }
+
+        for slot in node.decorators.lowerBound + inside..<node.decorators.upperBound {
+            tree.decorators[slot].decorator.enter(agent, decoratorState(slot))
+        }
+
+        if node.kind == .Task {
+            start(agent, &world, index)
+            (active, activeSince) = (index, turn)
+            return none
+        }
+
+        for slot in node.services {
+            let service = tree.services[slot]
+            let state = memory.state(at: service.start, size: service.size)
+            service.service.enter(agent, state, in: &world)
+            service.service.tick(agent, state, in: &world, for: 0)
+            memory.store(0 as F32, at: service.timer)
+        }
+
+        var composite = composite(index)
+        (composite.current, composite.tried, composite.task) = (-1, 0, CompositeState.idle)
+        if node.kind == .Parallel {
+            start(agent, &world, index + 1)
+            (composite.task, composite.began, composite.ticked) = (CompositeState.running, turn, turn &- 1)
+        }
+
+        memory.store(composite, at: node.start)
+        chooseNext(agent, in: index)
+        return none
+    }
+
+    // Has the next child of a composite entered. False where there is none.
+    @discardable
+    fn chooseNext(_ agent: Agent, in index: Int) -> Bool {
+        let node = tree.nodes[index]
+        var composite = composite(index)
+        let next: Int
+        if node.kind == .RandomSelector {
+            next = draw(agent, index, &composite)
+        } else if composite.current >= 0 {
+            next = tree.nodes[Int(composite.current)].last + 1
+        } else {
+            next = node.kind == .Parallel ? index + 2 : index + 1
+        }
+
+        if next < 0 || next > node.last {
+            return false
+        }
+
+        composite.current = I32(next)
+        memory.store(composite, at: node.start)
+        (entering, enteringInside) = (next, 0)
+        return true
+    }
+
+    // One of the children that were not tried yet, by weight, or -1.
+    fn draw(_ agent: Agent, _ index: Int, _ composite: inout CompositeState) -> Int {
+        var total: F32 = 0
+        var (child, bit) = (index + 1, 1 as U64)
+        while child <= tree.nodes[index].last {
+            if (composite.tried & bit) == 0 {
+                total += tree.nodes[child].weight
+            }
+
+            (child, bit) = (tree.nodes[child].last + 1, bit << 1)
+        }
+
+        var left = state(of: index).random(agent, Int(composite.draws)) * total
+        composite.draws &+= 1
+        (child, bit) = (index + 1, 1)
+        var (drawn, drawnBit) = (-1, 0 as U64)
+        while child <= tree.nodes[index].last && (drawn < 0 || left >= 0) {
+            // The last of them if rounding leaves something.
+            if (composite.tried & bit) == 0 {
+                (drawn, drawnBit) = (child, bit)
+                left -= tree.nodes[child].weight
+            }
+
+            (child, bit) = (tree.nodes[child].last + 1, bit << 1)
+        }
+
+        composite.tried |= drawnBit
+        return drawn
+    }
+
+    // Goes up from a node that came to something, until there is another to enter or
+    // something to wait for. Returns what the tree came to, if that ends it.
+    //
+    // `from` is how many of its decorators it is in, all if not said; one that was
+    // not let in is not over.
+    fn leave(_ agent: Agent, _ world: inout World, _ first: Int, _ came: ActionStatus, from: Int? = none, wasEntered: Bool = true) -> ActionStatus? {
+        var (index, status, inside, isOver) = (first, came, from ?? tree.nodes[first].decorators.count, wasEntered)
+        while true {
+            transitions += 1
+            let node = tree.nodes[index]
+            if isOver {
+                leaveServices(agent, &world, node)
+            }
+
+            while inside > 0 {
+                let slot = node.decorators.lowerBound + inside - 1
+                let (decorator, state) = (tree.decorators[slot].decorator, decoratorState(slot))
+                status = decorator.finish(agent, state, status)
+                if decorator.repeats(agent, state, status) {
+                    (entering, enteringInside) = (index, inside)
+                    return none
+                }
+
+                inside -= 1
+            }
+
+            if node.parent < 0 {
+                return status
+            }
+
+            let parent = tree.nodes[node.parent]
+            switch parent.kind {
+                case .Parallel:
+                    // What was beside its task is over.
+                    var composite = composite(node.parent)
+                    if composite.task == CompositeState.running {
+                        composite.current = -1
+                        memory.store(composite, at: parent.start)
+                        (active, activeSince) = (node.parent + 1, turn)
+                        return none
+                    }
+
+                    status = composite.task == CompositeState.succeeded ? .Succeeded : .Failed
+                case .Sequence:
+                    if status == .Succeeded && chooseNext(agent, in: node.parent) {
+                        return none
+                    }
+                default:
+                    if status == .Failed && chooseNext(agent, in: node.parent) {
+                        return none
+                    }
+            }
+
+            (index, inside, isOver) = (node.parent, parent.decorators.count, true)
+        }
+    }
+
+    // Aborts what runs, from the task up to a node, or to what is in it. It is then
+    // at nothing.
+    fn cut(_ agent: Agent, _ world: inout World, to scope: Int, inclusive: Bool) {
+        var index = active >= 0 ? active : entering
+        // In all of the task's decorators, or in some of those of what it was to enter.
+        var inside = active >= 0 ? tree.nodes[active].decorators.count : enteringInside
+        var isOpen = active >= 0
+        if active >= 0 && isParallelTask(active) {
+            // Which its parallel aborts.
+            index = tree.nodes[active].parent
+            inside = tree.nodes[index].decorators.count
+        }
+
+        (active, entering, enteringInside) = (-1, -1, 0)
+        while index >= 0 && (index != scope || inclusive) {
+            transitions += 1
+            let node = tree.nodes[index]
+            if isOpen {
+                if node.kind == .Task {
+                    tree.actions[node.action].abort(agent, state(of: index), in: &world)
+                } else if node.kind == .Parallel {
+                    var composite = composite(index)
+                    if composite.task == CompositeState.running {
+                        tree.actions[tree.nodes[index + 1].action].abort(agent, state(of: index + 1), in: &world)
+                        composite.task = CompositeState.idle
+                        memory.store(composite, at: node.start)
+                    }
+                }
+
+                leaveServices(agent, &world, node)
+            }
+
+            while inside > 0 {
+                inside -= 1
+                let slot = node.decorators.lowerBound + inside
+                _ = tree.decorators[slot].decorator.finish(agent, decoratorState(slot), .Failed)
+            }
+
+            if index == scope {
+                break
+            }
+
+            index = node.parent
+            (inside, isOpen) = (index < 0 ? 0 : tree.nodes[index].decorators.count, true)
+        }
+    }
+
+    // Asks again what may have turned out otherwise since the last turn. Whatever is
+    // nearest to the root decides, as that ends the rest with it. Returns what the
+    // tree came to, if that ends it.
+    fn reconsider(_ agent: Agent, _ world: inout World) -> ActionStatus? {
+        let hasChanged = agent.blackboard.version != version
+        if !hasChanged && !tree.isAsking {
+            return none
+        }
+
+        // The composite in which another child takes over, or else the node that has to
+        // end.
+        var (taken, over) = (-1, -1)
+        var index = active
+        while index >= 0 {
+            let node = tree.nodes[index]
+            for slot in node.decorators {
+                let decorator = tree.decorators[slot]
+                if decorator.isContinuous || hasChanged && decorator.aborts.isItself && isTouched(agent.blackboard, decorator) {
+                    if !decorator.decorator.allows(agent, decoratorState(slot), in: world) {
+                        (taken, over) = (-1, index)
+                        setOpen(index, false)
+                        break
+                    }
+                }
+            }
+
+            if node.parent >= 0 && hasOneBefore(agent, world, index, hasChanged) {
+                (taken, over) = (node.parent, -1)
+            }
+
+            index = node.parent
+        }
+
+        noteVersions(agent.blackboard)
+        if taken >= 0 {
+            cut(agent, &world, to: taken, inclusive: false)
+            var composite = composite(taken)
+            (composite.current, composite.tried) = (-1, 0)
+            memory.store(composite, at: tree.nodes[taken].start)
+            chooseNext(agent, in: taken)
+        } else if over >= 0 {
+            cut(agent, &world, to: over, inclusive: true)
+            return leave(agent, &world, over, .Failed, from: 0, wasEntered: false)
+        }
+
+        return none
+    }
+
+    // Whether one before a node, under the same composite, would now be entered and
+    // was not when it was asked last.
+    fn hasOneBefore(_ agent: Agent, _ world: World, _ index: Int, _ hasChanged: Bool) -> Bool {
+        let parent = tree.nodes[index].parent
+        let kind = tree.nodes[parent].kind
+        if kind == .Parallel || kind == .RandomSelector || kind != .Priority && !hasChanged {
+            return false
+        }
+
+        var child = parent + 1
+        while child < index {
+            let node = tree.nodes[child]
+            var isAsked = kind == .Priority && !node.decorators.isEmpty
+            for slot in node.decorators where !isAsked {
+                isAsked = tree.decorators[slot].aborts.isLowerPriority && isTouched(agent.blackboard, tree.decorators[slot])
+            }
+
+            if isAsked {
+                let was = isOpen(child)
+                if allows(agent, world, child, from: 0) && !was {
+                    return true
+                }
+            }
+
+            child = node.last + 1
+        }
+
+        return false
+    }
+
+    // Whether the decorators of a node let it be entered, the outermost asked first
+    // and none after one that does not.
+    fn allows(_ agent: Agent, _ world: World, _ index: Int, from inside: Int) -> Bool {
+        let slots = tree.nodes[index].decorators
+        for slot in slots.lowerBound + inside..<slots.upperBound {
+            if !tree.decorators[slot].decorator.allows(agent, decoratorState(slot), in: world) {
+                setOpen(index, false)
+                return false
+            }
+        }
+
+        setOpen(index, true)
+        return true
+    }
+
+    // A parallel at its task alone has what is beside it entered again, once a turn.
+    fn enterBeside() {
+        if active < 0 || !isParallelTask(active) {
+            return
+        }
+
+        let parallel = tree.nodes[active].parent
+        var composite = composite(parallel)
+        composite.current = I32(parallel + 2)
+        memory.store(composite, at: tree.nodes[parallel].start)
+        (active, entering, enteringInside) = (-1, parallel + 2, 0)
+    }
+
+    // Ticks the task of each parallel that it is in, once a turn. Returns the first
+    // that is over with that, and what it came to.
+    fn tickParallels(_ agent: Agent, _ world: inout World, _ seconds: F32) -> (Int, ActionStatus)? {
+        var index = tree.nodes[active].parent
+        while index >= 0 {
+            let node = tree.nodes[index]
+            if node.kind == .Parallel {
+                var composite = composite(index)
+                if composite.task == CompositeState.running && composite.ticked != turn {
+                    composite.ticked = turn
+                    memory.store(composite, at: node.start)
+                    let status = tick(agent, &world, index + 1, composite.began == turn ? 0 : seconds)
+                    if status != .Running {
+                        composite.task = status == .Succeeded ? CompositeState.succeeded : CompositeState.failed
+                        memory.store(composite, at: node.start)
+                        if node.finish == .Immediate || active == index + 1 {
+                            return (index, status)
+                        }
+                    }
+                }
+            }
+
+            index = node.parent
+        }
+
+        return none
+    }
+
+    fn tickServices(_ agent: Agent, _ world: inout World, _ seconds: F32) {
+        if tree.services.isEmpty {
+            return
+        }
+
+        var index = tree.nodes[active].parent
+        while index >= 0 {
+            for slot in tree.nodes[index].services {
+                let service = tree.services[slot]
+                let state = memory.state(at: service.start, size: service.size)
+                let waited = memory.load(F32.self, at: service.timer) + seconds
+                // The same of an agent each time: it is there to have agents differ.
+                let isDue = waited >= service.interval + (service.deviation == 0 ? 0 : (agent.random(AgentRandom.hash(U32(slot))) * 2 - 1) * service.deviation)
+                memory.store(isDue ? 0 : waited, at: service.timer)
+                if isDue {
+                    service.service.tick(agent, state, in: &world, for: waited)
+                }
+            }
+
+            index = tree.nodes[index].parent
+        }
+    }
+
+    fn leaveServices(_ agent: Agent, _ world: inout World, _ node: CompiledNode) {
+        for slot in node.services {
+            let service = tree.services[slot]
+            service.service.leave(agent, memory.state(at: service.start, size: service.size), in: &world)
+        }
+    }
+
+    fn start(_ agent: Agent, _ world: inout World, _ task: Int) {
+        let state = state(of: task)
+        state.clear()
+        tree.actions[tree.nodes[task].action].start(agent, state, in: &world)
+    }
+
+    fn tick(_ agent: Agent, _ world: inout World, _ task: Int, _ seconds: F32) -> ActionStatus {
+        return tree.actions[tree.nodes[task].action].tick(agent, state(of: task), in: &world, for: seconds)
+    }
+
+    // Whether a node is what a parallel does, and not what is beside it.
+    fn isParallelTask(_ index: Int) -> Bool {
+        let parent = tree.nodes[index].parent
+        return parent >= 0 && index == parent + 1 && tree.nodes[parent].kind == .Parallel
+    }
+
+    fn isTouched(_ board: Blackboard, _ decorator: CompiledDecorator) -> Bool => decorator.keys.contains { board.version(of: tree.observed[$0]) != versions[$0] }
+
+    fn noteVersions(_ board: Blackboard) {
+        if board.version == version {
+            return
+        }
+
+        version = board.version
+        for index in 0..<versions.count {
+            versions[index] = board.version(of: tree.observed[index])
+        }
+    }
+
+    fn isOpen(_ index: Int) -> Bool => (wasOpen[index >> 6] & ((1 as U64) << U64(index & 63))) != 0
+
+    fn setOpen(_ index: Int, _ isOpen: Bool) {
+        let bit = (1 as U64) << U64(index & 63)
+        wasOpen[index >> 6] = isOpen ? wasOpen[index >> 6] | bit : wasOpen[index >> 6] & ~bit
+    }
+
+    fn composite(_ index: Int) -> CompositeState => memory.load(CompositeState.self, at: tree.nodes[index].start)
+
+    fn decoratorState(_ slot: Int) -> AgentState => memory.state(at: tree.decorators[slot].start, size: tree.decorators[slot].size)
+
+    fn forgetComposites() {
+        for node in tree.nodes where node.kind != .Task {
+            memory.store(CompositeState(), at: node.start)
+        }
+    }
+}
