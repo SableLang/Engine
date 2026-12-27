@@ -1,0 +1,433 @@
+module PlannerTests
+
+import Ai
+import Ai.Plans
+import Ai.Trees
+import Ecs
+import Engine
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import TreeRuns
+
+let names = ["wood", "matches", "warmth", "hunger", "danger", "pears"]
+
+fn layout() -> BlackboardLayout {
+    var keys = names.map { (name: $0, type: BlackboardValueType.Int) }
+    keys.append((name: "place", type: .Vector3))
+    keys.append((name: "isAble", type: .Bool))
+    return try! BlackboardLayout(keys)
+}
+
+fn values() -> PlanValue[] => names.enumerated().map { PlanValue.key($0.element, BlackboardKey(U16($0.offset))) }
+
+let place = BlackboardKey(6)
+let isAble = BlackboardKey(7)
+
+fn agent(_ numbers: (String, I32)...) -> Agent {
+    let agent = Agent(Entity(id: 7, version: 0, worldId: 0), Blackboard(layout()))
+    for (name, number) in numbers {
+        set(agent, name, number)
+    }
+
+    return agent
+}
+
+fn set(_ agent: Agent, _ name: String, _ number: I32) {
+    agent.blackboard.write(agent.blackboard.layout.key(name)!, number)
+}
+
+fn planner(_ options: PlanOption[], _ goals: PlanGoal[], longest: Int = 8, budget: Int = 512) -> Planner {
+    return try! Planner("test", values: values(), options: options, goals: goals, longest: longest, budget: budget)
+}
+
+let warm = PlanGoal("be warm", [.isSo("warmth")])
+
+fn option(_ name: String, needs: PlanCondition[] = [], gives: PlanEffect[], cost: F32 = 1) -> PlanOption => PlanOption(name, WaitAction(1), needs: needs, gives: gives, cost: cost)
+
+fn steps(_ planner: Planner, _ agent: Agent, _ world: World = World()) -> String[] => planner.plan(agent, world).steps.map { planner.options[$0].name.toString() }
+
+// ---- What it plans --------------------------------------------------------
+
+@test
+fn itPlansForAllThatIsMissing() {
+    let planner = planner([
+        option("light", needs: [.isSo("wood"), .isSo("matches")], gives: [.more("warmth")]),
+        option("gather", gives: [.more("wood")]),
+        option("buy matches", gives: [.more("matches")]),
+    ], [warm])
+    let agent = agent()
+    let all = steps(planner, agent)
+    expect(all.count == 3 && all[2] == "light" && all.contains("gather") && all.contains("buy matches"))
+    set(agent, "wood", 1)
+    expect(steps(planner, agent) == ["buy matches", "light"])
+    set(agent, "matches", 1)
+    expect(steps(planner, agent) == ["light"])
+    set(agent, "warmth", 1)
+    let plan = planner.plan(agent, World())
+    expect(plan.steps.isEmpty && plan.failure == .NothingToDo && plan.goal == none && plan.expanded == 0)
+}
+
+@test
+fn whatLacksOneThingIsOutOfReach() {
+    // Nobody has matches, so wood is not gathered for nothing.
+    let planner = planner([
+        option("light", needs: [.isSo("wood"), .isSo("matches")], gives: [.more("warmth")]),
+        option("gather", gives: [.more("wood")]),
+    ], [warm])
+    let plan = planner.plan(agent(), World())
+    expect(plan.failure == .Unreachable && plan.goal == 0 && plan.steps.isEmpty)
+}
+
+@test
+fn theCheapestWayIsTaken() {
+    let options = [
+        option("buy heater", gives: [.more("warmth")], cost: 5),
+        option("light", needs: [.isSo("wood")], gives: [.more("warmth")]),
+        option("gather", gives: [.more("wood")], cost: 2),
+    ]
+    let plan = planner(options, [warm]).plan(agent(), World())
+    expect(plan.steps == [2, 1] && plan.cost == 3)
+    let dear = option("gather", gives: [.more("wood")], cost: 9)
+    expect(planner([options[0], options[1], dear], [warm]).plan(agent(), World()).steps == [0])
+}
+
+@test
+fn oneThatDoesTwoThingsIsTakenOnce() {
+    let planner = planner([
+        option("cut wood", gives: [.more("wood")]),
+        option("shop", gives: [.more("wood"), .more("matches")], cost: 1.5),
+        option("buy matches", gives: [.more("matches")]),
+        option("light", needs: [.isSo("wood"), .isSo("matches")], gives: [.more("warmth")]),
+    ], [warm])
+    expect(steps(planner, agent()) == ["shop", "light"])
+}
+
+@test
+fn whatUndoesAnotherComesFirst() {
+    // To gather costs warmth, so the fire is lit after it.
+    let planner = planner([
+        option("light", gives: [.more("warmth")]),
+        option("gather", gives: [.more("wood"), .less("warmth")]),
+    ], [PlanGoal("be ready", [.isSo("wood"), .isSo("warmth")])])
+    expect(steps(planner, agent()) == ["gather", "light"])
+}
+
+@test
+fn whatNeedEachOtherEnd() {
+    let both = [
+        option("up", needs: [.isSo("matches")], gives: [.more("warmth")]),
+        option("down", needs: [.isSo("warmth")], gives: [.more("matches")]),
+    ]
+    expect(planner(both, [warm]).plan(agent(), World()).failure == .Unreachable)
+    expect(steps(planner(both, [warm]), agent(("matches", 1))) == ["up"])
+}
+
+@test
+fn itCostsMoreToGoFurther() {
+    var world = World()
+    let near = PlanOption("near", WaitAction(1), gives: [.more("warmth")], cost: 2, at: AgentPlace { _, _ in Vector3(12, 0, 0) })
+    let far = PlanOption("far", WaitAction(1), gives: [.more("warmth")], at: AgentPlace { _, _ in Vector3(0, 0, 40) })
+    let nowhere = PlanOption("nowhere", WaitAction(1), gives: [.more("warmth")], at: .key(place))
+    let planner = planner([far, nowhere, near], [warm])
+    let traveler = Agent(world.create(WorldTransform(Matrix4x4(translation: Vector3(2, 0, 0)))), Blackboard(layout()))
+    let plan = planner.plan(traveler, world)
+    expect(plan.steps == [2] && plan.cost == 3)
+    traveler.blackboard.write(place, Vector3(2, 0, 1))
+    expect(planner.plan(traveler, world).steps == [1])
+    // Who is nowhere is as far from all.
+    expect(planner.plan(agent(), World()).cost == 1)
+}
+
+@test
+fn whatOneCannotDoIsNotPlanned() {
+    let planner = planner([
+        PlanOption("bend down", WaitAction(1), gives: [.more("warmth")], when: .equals(isAble, true)),
+        option("ask", gives: [.more("warmth")], cost: 5),
+    ], [warm])
+    let agent = agent()
+    expect(steps(planner, agent) == ["ask"])
+    agent.blackboard.write(isAble, true)
+    expect(steps(planner, agent) == ["bend down"])
+    agent.coolDown(planner.options[0].name, for: 1)
+    expect(steps(planner, agent) == ["ask"])
+}
+
+@test
+fn theGoalThatMattersMostAndCanBeReached() {
+    let options = [option("eat", gives: [.less("hunger")]), option("run", needs: [.isSo("matches")], gives: [.less("danger")])]
+    let goals = [
+        PlanGoal("not be hungry", [.below("hunger", 20)]),
+        PlanGoal("be safe", [.isNotSo("danger")], priority: 5),
+        PlanGoal("be warm", [.isSo("warmth")], priority: 9, when: .equals(isAble, true)),
+    ]
+    let planner = planner(options, goals)
+    // Safe it is already.
+    expect(planner.plan(agent(("hunger", 80)), World()).goal == 0)
+    expect(planner.plan(agent(("hunger", 80), ("danger", 1), ("matches", 1)), World()).goal == 1)
+    // It cannot be, so it eats.
+    expect(planner.plan(agent(("hunger", 80), ("danger", 1)), World()).goal == 0)
+    let agent = agent(("danger", 1))
+    agent.blackboard.write(isAble, true)
+    let plan = planner.plan(agent, World())
+    expect(plan.goal == 2 && plan.failure == .Unreachable)
+}
+
+// ---- Its bounds -----------------------------------------------------------
+
+// Each rung is reached from the one below it, and one stands on the last.
+fn ladder(_ rungs: Int, longest: Int, budget: Int = 512) -> Planner {
+    let values = (0...rungs).map { index in
+        PlanValue("rung \(index)") { _, _ in index == rungs ? 1 : 0 }
+    }
+
+    let options = (0..<rungs).map { option("climb \($0)", needs: [.isSo("rung \($0 + 1)")], gives: [.more("rung \($0)")]) }
+    return try! Planner("ladder", values: values, options: options, goals: [PlanGoal("top", [.isSo("rung 0")])], longest: longest, budget: budget)
+}
+
+@test
+fn aPlanHasOnlySoManySteps() {
+    expect(ladder(12, longest: 4).plan(agent(), World()).failure == .TooLong)
+    expect(ladder(12, longest: 12).plan(agent(), World()).steps == (0..<12).map { 11 - $0 })
+    // More conditions than one word has bits.
+    expect(ladder(120, longest: 120).plan(agent(), World()).steps == (0..<120).map { 119 - $0 })
+}
+
+@test
+fn aSearchLooksAtOnlySoMuch() {
+    let plan = ladder(12, longest: 12, budget: 5).plan(agent(), World())
+    expect(plan.failure == .TooMuch && plan.expanded == 5 && plan.goal == 0)
+}
+
+@test
+fn aTangleIsGivenUpSoon() {
+    // Each needs all, itself too.
+    let values = (0..<24).map { index in
+        PlanValue("v\(index)") { _, _ in 0 }
+    }
+
+    let needs = (0..<24).map { PlanCondition.isSo("v\($0)") }
+    let options = (0..<24).map { option("o\($0)", needs: needs, gives: [.more("v\($0)")]) }
+    let tangle = try! Planner("tangle", values: values, options: options, goals: [PlanGoal("impossible", [.isSo("v0")])])
+    let plan = tangle.plan(agent(), World())
+    expect(plan.failure == .Unreachable && plan.expanded < 10)
+}
+
+// ---- What is wrong with it ------------------------------------------------
+
+@test
+fn allThatIsWrongIsSaid() {
+    let error = expectThrows(PlanError.self) {
+        _ = try Planner("odd", values: [PlanValue("a") { _, _ in 0 }, PlanValue("a") { _, _ in 0 }],
+            options: [option("go", needs: [.isSo("b")], gives: [.more("c")]), option("go", gives: [])],
+            goals: [PlanGoal("g", [.isSo("d")])])
+    }
+    expect(error!.problems == [.SameName("a"), .SameName("go"), .UnknownValue("d", of: "g"), .UnknownValue("b", of: "go"), .UnknownValue("c", of: "go")])
+    expect(error!.description().contains("'go' is about 'b'") && error!.description().contains("two are called 'a'"))
+}
+
+@test
+fn thereAreOnlySoManyConditions() {
+    fn make(_ count: Int) throws(PlanError) -> Planner => try Planner("many", values: values(), options: [], goals: (0..<count).map { PlanGoal("g\($0)", [.atLeast("wood", I32($0))]) })
+    expect((try? make(128)) != none)
+    let error = expectThrows(PlanError.self) { _ = try make(129) }
+    expect(error!.problems == [.TooManyConditions(129)] && error!.description().contains("more than 128"))
+}
+
+// ---- Doing it -------------------------------------------------------------
+
+// Succeeds after so many ticks, and then has more or less of something.
+struct Work: AgentAction {
+    let probe: Probe
+    let ticks: I32
+    let changes: (String, I32)[]
+
+    var stateSize: Int => 4
+
+    fn start(_ agent: Agent, _ state: AgentState, in world: inout World) {
+        probe.start(agent, state, in: &world)
+    }
+
+    fn tick(_ agent: Agent, _ state: AgentState, in world: inout World, for seconds: F32) -> ActionStatus {
+        let done = state.read(I32.self) + 1
+        state.write(done)
+        if done < ticks {
+            return .Running
+        }
+
+        for (name, change) in changes {
+            let key = agent.blackboard.layout.key(name)!
+            agent.blackboard.write(key, (agent.blackboard.isSet(key) ? agent.blackboard.read(I32.self, key) : 0) + change)
+        }
+
+        return .Succeeded
+    }
+
+    fn abort(_ agent: Agent, _ state: AgentState, in world: inout World) {
+        probe.abort(agent, state, in: &world)
+    }
+}
+
+final class Doing {
+    var world: World = World()
+    let agent: Agent
+    let planner: Planner
+    let state: AgentState
+    let log: Log
+
+    init(_ agent: Agent, _ planner: Planner, _ log: Log) {
+        (self.agent, self.planner, self.log) = (agent, planner, log)
+        state = AgentMemory(planner.stateSize).state(at: 0, size: planner.stateSize)
+    }
+
+    @discardable
+    fn step(_ times: Int = 1) -> ActionStatus {
+        var status = ActionStatus.Running
+        for _ in 0..<times {
+            status = planner.tick(agent, state, in: &world, for: 0.25)
+            agent.time = agent.time.advanced(by: .milliseconds(250))
+        }
+
+        return status
+    }
+
+    var plans: Int => planner.running(state)!.count
+}
+
+fn work(_ name: String, _ log: Log, _ ticks: Int, needs: PlanCondition[] = [], gives: PlanEffect[], cost: F32 = 1, changes: (String, I32)[]) -> PlanOption {
+    return PlanOption(name, Work(probe: Probe(name, log), ticks: I32(ticks), changes: changes), needs: needs, gives: gives, cost: cost)
+}
+
+fn orchard(_ log: Log, interval: F32? = none) -> Planner => try! Planner("orchard", values: values(), options: [
+    work("pick", log, 2, gives: [.more("pears")], changes: [("pears", 1)]),
+    work("eat", log, 3, needs: [.isSo("pears")], gives: [.less("hunger"), .less("pears")], changes: [("pears", -1), ("hunger", -40)]),
+    work("run", log, 2, gives: [.less("danger")], changes: [("danger", -1)]),
+], goals: [PlanGoal("not be hungry", [.below("hunger", 20)]), PlanGoal("be safe", [.isNotSo("danger")], priority: 5)], interval: interval)
+
+@test
+fn itDoesOneThingAfterAnotherUntilTheGoalIsReached() {
+    let log = Log()
+    let run = Doing(agent(("hunger", 80)), orchard(log), log)
+    // One pear is not enough, which it finds out as it goes.
+    expect(run.step(10) == .Running)
+    expect(log.take() == ["+pick", "+eat", "+pick", "+eat"] && run.plans == 4)
+    expect(run.step() == .Succeeded && run.planner.choice(run.state) == none)
+    expect(run.step() == .Succeeded && log.take().isEmpty)
+}
+
+@test
+fn whatIsNoLongerPossibleIsStopped() {
+    let log = Log()
+    let planner = try! Planner("fire", values: values(), options: [
+        work("warm up", log, 9, needs: [.isSo("wood")], gives: [.more("warmth")], changes: []),
+        work("gather", log, 9, gives: [.more("wood")], changes: []),
+    ], goals: [warm])
+    let run = Doing(agent(("wood", 1)), planner, log)
+    run.step(2)
+    expect(run.plans == 1)
+    set(run.agent, "wood", 0)
+    run.step()
+    expect(log.take() == ["+warm up", "-warm up", "+gather"] && planner.choice(run.state) == 1)
+    planner.abort(run.agent, run.state, in: &run.world)
+    planner.abort(run.agent, run.state, in: &run.world)
+    expect(log.take() == ["-gather"] && planner.choice(run.state) == none)
+}
+
+@test
+fn whatItUsesUpMayGoWhileItDoes() {
+    let log = Log()
+    let run = Doing(agent(("hunger", 30), ("pears", 1)), orchard(log, interval: 0.25), log)
+    run.step()
+    set(run.agent, "pears", 0)
+    run.step()
+    expect(log.take() == ["+eat"] && run.plans == 2)
+    // Nor is it cut short when the goal is reached before it is over.
+    set(run.agent, "hunger", 0)
+    run.step()
+    expect(log.take().isEmpty)
+}
+
+@test
+fn aGoalThatMattersMoreIsSeenAtOnce() {
+    let log = Log()
+    let run = Doing(agent(("hunger", 30)), orchard(log), log)
+    run.step()
+    set(run.agent, "danger", 1)
+    run.step()
+    expect(log.take() == ["+pick", "-pick", "+run"])
+    run.step(2)
+    expect(log.take() == ["+pick"])
+}
+
+@test
+fn itPlansAgainWhenAsked() {
+    let log = Log()
+    let run = Doing(agent(("hunger", 30)), orchard(log), log)
+    run.step()
+    run.planner.running(run.state)!.isAsked = true
+    run.step()
+    expect(run.plans == 2 && log.take() == ["+pick"])
+}
+
+@test
+fn whatFailedIsLeftAloneForAWhile() {
+    let log = Log()
+    let planner = try! Planner("stuck", values: values(), options: [
+        PlanOption("door", Probe("door", log, .Failed), gives: [.more("warmth")]),
+        PlanOption("window", Probe("window", log), gives: [.more("warmth")], cost: 5),
+    ], goals: [warm], retry: 1)
+    let run = Doing(agent(), planner, log)
+    run.step(3)
+    expect(planner.choice(run.state) == 1)
+    run.step(2)
+    run.planner.running(run.state)!.isAsked = true
+    run.step()
+    expect(planner.choice(run.state) == none && log.take().filter { $0 == "+door" }.count == 2)
+}
+
+@test
+fn itDoesNotSearchAgainForWhatIsStillOutOfReach() {
+    let log = Log()
+    let planner = planner([option("light", needs: [.isSo("matches")], gives: [.more("warmth")])], [warm])
+    let run = Doing(agent(), planner, log)
+    expect(run.step(5) == .Failed && run.plans == 1)
+    set(run.agent, "matches", 1)
+    expect(run.step() == .Running && run.plans == 2 && planner.choice(run.state) == 0)
+}
+
+@test
+fn whereThingsAreIsLookedForNowAndThen() {
+    let log = Log()
+    let planner = try! Planner("lost", values: values(), options: [PlanOption("go", WaitAction(1), gives: [.more("warmth")], at: .key(place))], goals: [warm], retry: 1)
+    let run = Doing(agent(), planner, log)
+    expect(run.step(4) == .Failed && run.plans == 1)
+    expect(run.step() == .Failed && run.plans == 2)
+    run.agent.blackboard.write(place, Vector3(1, 0, 0))
+    expect(run.step(3) == .Failed && run.plans == 2)
+    expect(run.step() == .Running && run.plans == 3)
+}
+
+@test
+fn aSearchThatWasGivenUpIsNotRepeated() {
+    let run = Doing(agent(), ladder(12, longest: 12, budget: 5), Log())
+    expect(run.step(5) == .Failed && run.plans == 1)
+}
+
+@test
+fn aGoalThatComesUpIsSeenAtOnce() {
+    let log = Log()
+    let planner = try! Planner("moods", values: values(), options: [
+        work("eat", log, 9, gives: [.less("hunger")], changes: []),
+        work("light", log, 9, gives: [.more("warmth")], changes: []),
+    ], goals: [
+        PlanGoal("not be hungry", [.isNotSo("hunger")]),
+        PlanGoal("be warm", [.isSo("warmth")], priority: 5, when: .equals(isAble, true)),
+    ])
+    let run = Doing(agent(("hunger", 1)), planner, log)
+    run.step(2)
+    run.agent.blackboard.write(isAble, true)
+    run.step(2)
+    run.agent.blackboard.write(isAble, false)
+    run.step(2)
+    expect(log.take() == ["+eat", "-eat", "+light", "-light", "+eat"] && run.plans == 3)
+}

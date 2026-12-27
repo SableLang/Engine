@@ -1,0 +1,305 @@
+module Ai.Plans
+
+import Ai
+import Ecs
+import Sable.Math.Geometry
+
+/// What a kind of agent wants, and what it can do. It is an action, which does what
+/// a plan begins with, then plans again: until every goal is reached, which it
+/// succeeds with, or none can be, which it fails with.
+///
+/// ```sable
+/// import Ai
+/// import Ecs
+///
+/// let layout = try! BlackboardLayout([("pears", .Int), ("hunger", .Int)])
+/// let planner = try! Planner("villager", values: [
+///     .key("pears", layout.key("pears")!),
+///     .key("hunger", layout.key("hunger")!),
+/// ], options: [
+///     PlanOption("pick a pear", WaitAction(2), gives: [.more("pears")]),
+///     PlanOption("eat a pear", WaitAction(1), needs: [.above("pears", 0)], gives: [.less("hunger"), .less("pears")]),
+/// ], goals: [PlanGoal("not be hungry", [.below("hunger", 20)])])
+///
+/// let agent = Agent(.null, Blackboard(layout))
+/// agent.blackboard.write(layout.key("hunger")!, 80 as I32)
+/// assert(planner.plan(agent, World()).steps == [0, 1])
+/// agent.blackboard.write(layout.key("pears")!, 1 as I32)
+/// assert(planner.plan(agent, World()).steps == [1])
+/// ```
+@immutable
+public final class Planner: AgentAction {
+    /// How many different conditions there may be.
+    public static const mostConditions: Int = 128
+
+    public let name: String
+    public let values: PlanValue[]
+    public let options: PlanOption[]
+    public let goals: PlanGoal[]
+
+    /// How much a meter of the way to an option's place costs,
+    public let costPerMeter: F32
+
+    /// how many steps a plan has at most,
+    public let longest: Int
+
+    /// and how much is looked at for one, for all goals together.
+    public let budget: Int
+
+    /// How many seconds something is left alone that failed; and how long an agent
+    /// without a plan waits to look again, if nothing changed but where things are.
+    public let retry: F32
+
+    /// After how many seconds an agent plans again in the middle of what it does, for
+    /// a better way to be found. Without, only when that is over or no longer
+    /// possible, or a goal that matters more has come or gone.
+    public let interval: F32?
+    public let stateSize: Int
+
+    // The options and goals by conditions, and of which value each of those is.
+    let conditions: PlanCondition[]
+    let valueOf: Int[]
+    let compiled: CompiledOption[]
+    let wanted: ConditionSet[]
+    let mostServed: Int
+
+    // The goals, the one that matters most first.
+    let order: Int[]
+
+    public init(_ name: String, values: PlanValue[], options: PlanOption[], goals: PlanGoal[], costPerMeter: F32 = 0.1, longest: Int = 8, budget: Int = 512, retry: F32 = 2, interval: F32? = none) throws(PlanError) {
+        var compiler = PlanCompiler(values)
+        compiler.checkNames(options.map { $0.name.toString() })
+        compiler.checkNames(goals.map { $0.name })
+        wanted = goals.map { compiler.add($0.conditions, of: $0.name) }
+        let needs = options.map { compiler.add($0.needs, of: $0.name.toString()) }
+        for option in options {
+            for given in option.gives where compiler.values[given.value] == none {
+                compiler.problems.append(.UnknownValue(given.value, of: option.name.toString()))
+            }
+        }
+
+        if compiler.conditions.count > Planner.mostConditions {
+            compiler.problems.append(.TooManyConditions(compiler.conditions.count))
+        }
+
+        if !compiler.problems.isEmpty {
+            throw PlanError(planner: name, problems: compiler.problems)
+        }
+
+        (self.name, self.values, self.options, self.goals) = (name, values, options, goals)
+        (self.costPerMeter, self.longest, self.budget, self.retry, self.interval) = (costPerMeter, longest, budget, retry, interval)
+        (conditions, valueOf) = (compiler.conditions, compiler.valueOf)
+        compiled = (0..<options.count).map { compiler.option(needs[$0], options[$0].gives) }
+        mostServed = compiled.reduce(1) { $0.max(other: $1.serves.count) }
+        order = (0..<goals.count).sorted { goals[$0].priority != goals[$1].priority ? goals[$0].priority > goals[$1].priority : $0 < $1 }
+        // One at a time, so as much as the largest needs.
+        stateSize = MemoryLayout<PlanState>.size + options.reduce(0) { $0.max(other: $1.action.stateSize) }
+    }
+
+    /// What the agent would do now.
+    public fn plan(_ agent: Agent, _ world: World) -> Plan => plan(agent, world, held(agent, world), able(agent), wishes(agent))
+
+    /// Which option runs, if any.
+    public fn choice(_ state: AgentState) -> Int? {
+        let current = state.read(PlanState.self).current
+        return current == 0 ? none : Int(current) - 1
+    }
+
+    /// What an agent has of it, from its first turn on.
+    public fn running(_ state: AgentState) -> RunningPlan? {
+        let running = state.object as? RunningPlan
+        return running?.planner === self ? running : none
+    }
+
+    // ---- Planning ---------------------------------------------------------
+
+    fn held(_ agent: Agent, _ world: World) -> ConditionSet {
+        var numbers: I32[] = []
+        numbers.reserveCapacity(values.count)
+        for value in values {
+            numbers.append(value.read(agent, world))
+        }
+
+        var held = ConditionSet()
+        for index in 0..<conditions.count {
+            if conditions[index].holds(numbers[valueOf[index]]) {
+                held.insert(index)
+            }
+        }
+
+        return held
+    }
+
+    // Whether each option can be done, but for what it needs and its place.
+    fn able(_ agent: Agent) -> Bool[] => options.map { option in
+        (option.filter?.holds(agent.blackboard) ?? true) && agent.cooldown(option.name) <= 0
+    }
+
+    // Whether it has each goal.
+    fn wishes(_ agent: Agent) -> Bool[] => goals.map { $0.filter?.holds(agent.blackboard) ?? true }
+
+    fn plan(_ agent: Agent, _ world: World, _ held: ConditionSet, _ able: Bool[], _ wishes: Bool[]) -> Plan {
+        var search: PlanSearch? = none
+        var first: Int? = none
+        var failure = PlanFailure.NothingToDo
+        for goal in order {
+            let missing = wanted[goal].without(held)
+            if missing.isEmpty || !wishes[goal] {
+                continue
+            }
+
+            // Where things are is looked for only if there is something to do.
+            var trial = search ?? begin(agent, world, held, able)
+            let found = trial.run(missing)
+            search = trial
+            guard let problem = found.failure else {
+                return Plan(goal: goal, steps: found.steps, cost: found.cost, expanded: trial.expanded, failure: none)
+            }
+
+            if first == none {
+                (first, failure) = (goal, problem)
+            }
+        }
+
+        return Plan(goal: first, steps: [], cost: 0, expanded: search?.expanded ?? 0, failure: failure)
+    }
+
+    fn begin(_ agent: Agent, _ world: World, _ held: ConditionSet, _ able: Bool[]) -> PlanSearch {
+        let here = AgentPlace.itself.find(agent, world)
+        var possible = able
+        var costs: F32[] = []
+        costs.reserveCapacity(options.count)
+        for (index, option) in options.enumerated() {
+            var cost = option.cost
+            if let place = option.place, possible[index] {
+                if let there = place.find(agent, world) {
+                    cost += here.map { (there - $0).length * costPerMeter } ?? 0
+                } else {
+                    possible[index] = false
+                }
+            }
+
+            costs.append(cost.max(other: 1))
+        }
+
+        return PlanSearch(self, able: possible, costs: costs, held: held)
+    }
+
+    // ---- Doing it ---------------------------------------------------------
+
+    public fn tick(_ agent: Agent, _ state: AgentState, in world: inout World, for seconds: F32) -> ActionStatus {
+        let running = running(state) ?? begin(state)
+        var own = state.read(PlanState.self)
+        own.seconds += seconds
+        let current = own.current == 0 ? none : Int(own.current) - 1
+        var held = held(agent, world)
+        var hasBegun = false
+        let wishes = wishes(agent)
+        if isToPlan(running, own, current, held, wishes) {
+            if let current {
+                // What it uses up is not missing for it to go on.
+                held = held.with(compiled[current].needs.within(compiled[current].undoes))
+            }
+
+            let able = able(agent)
+            let isSame = running.held == held && running.able == able && running.wishes == wishes && !running.isAsked
+            let hasFailed = running.plan.failure != none && running.plan.failure != .NothingToDo
+            if !(hasFailed && isSame && (!hasPlaces || own.seconds < retry)) {
+                running.plan = plan(agent, world, held, able, wishes)
+                running.count += 1
+                own.seconds = 0
+            }
+
+            (running.held, running.able, running.wishes, running.isAsked) = (held, able, wishes, false)
+            let next = running.plan.steps.first
+            let isDone = running.plan.failure == .NothingToDo
+            if let current, next != current && !(isDone && compiled[current].keeps.without(held).isEmpty) {
+                options[current].action.abort(agent, inner(state, current), in: &world)
+                end(agent, &own, for: 0)
+            }
+
+            if own.current == 0 {
+                guard let next else {
+                    state.write(own)
+                    return isDone ? .Succeeded : .Failed
+                }
+
+                own.current = I32(next) + 1
+                hasBegun = true
+            }
+        }
+
+        state.write(own)
+        let index = Int(own.current) - 1
+        let (action, inner) = (options[index].action, inner(state, index))
+        if hasBegun {
+            inner.clear()
+            action.start(agent, inner, in: &world)
+        }
+
+        let status = action.tick(agent, inner, in: &world, for: hasBegun ? 0 : seconds)
+        if status != .Running {
+            end(agent, &own, for: status == .Failed ? retry : 0)
+            state.write(own)
+        }
+
+        return .Running
+    }
+
+    public fn abort(_ agent: Agent, _ state: AgentState, in world: inout World) {
+        if let current = choice(state) {
+            options[current].action.abort(agent, inner(state, current), in: &world)
+            var own = state.read(PlanState.self)
+            end(agent, &own, for: 0)
+            state.write(own)
+        }
+    }
+
+    // Whether there may be a plan later though nothing else has changed.
+    var hasPlaces: Bool => options.contains { $0.place != none }
+
+    fn isToPlan(_ running: RunningPlan, _ own: PlanState, _ current: Int?, _ held: ConditionSet, _ wishes: Bool[]) -> Bool {
+        guard let current else {
+            return true
+        }
+
+        if running.isAsked || own.seconds >= (interval ?? F32.infinity) || !compiled[current].keeps.without(held).isEmpty {
+            return true
+        }
+
+        // Whether one that matters more than what it is at is another than it was.
+        for goal in order {
+            if wishes[goal] != running.wishes[goal] {
+                return true
+            }
+
+            if goal == running.plan.goal {
+                return false
+            }
+
+            if wishes[goal] && wanted[goal].within(held) != wanted[goal].within(running.held) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn begin(_ state: AgentState) -> RunningPlan {
+        let running = RunningPlan(self)
+        state.keep(running)
+        return running
+    }
+
+    fn end(_ agent: Agent, _ own: inout PlanState, for seconds: F32) {
+        let option = options[Int(own.current) - 1]
+        let rest = option.cooldown.max(other: seconds)
+        if rest > 0 {
+            agent.coolDown(option.name, for: rest)
+        }
+
+        own.current = 0
+    }
+
+    fn inner(_ state: AgentState, _ index: Int) -> AgentState => state.part(at: MemoryLayout<PlanState>.size, size: options[index].action.stateSize)
+}
