@@ -1,0 +1,131 @@
+module VideoFrameTests
+
+import Sable.Math
+import Sable.Testing
+import Sable.Time
+import Video
+
+fn frame(_ width: Int, _ height: Int, _ layout: VideoLayout, _ range: VideoColorRange = .Limited, _ matrix: VideoColorMatrix = .Bt709) -> VideoFrame {
+    let frame = VideoFrame()
+    frame.reset(VideoFormat(width, height, layout, range: range, matrix: matrix))
+    return frame
+}
+
+// A picture of one color.
+fn filled(_ luma: U8, _ blue: U8, _ red: U8, _ range: VideoColorRange, _ matrix: VideoColorMatrix = .Bt709, _ layout: VideoLayout = .Yuv420) -> U8[] {
+    let made = frame(2, 2, layout, range, matrix)
+    for (plane, value) in [(0, luma), (1, blue), (2, red)] {
+        made.write(U8[](repeating: value, count: 4), to: plane, stride: made.format!.stride(of: plane))
+    }
+
+    return made.bgra()
+}
+
+@test
+fn oneThatWasNeverResetHasNothing() {
+    expect(VideoFrame().bytes.isEmpty && VideoFrame().bgra().isEmpty)
+}
+
+@test
+fn blackIsNotAllZeros() {
+    let limited = frame(4, 4, .Yuv420)
+    limited.clear()
+    expect((limited.plane(0)[0], limited.plane(1)[0], limited.plane(2)[3]) == (16, 128, 128))
+    expect(limited.bgra()[..<4].toArray() == [0, 0, 0, 255])
+    let full = frame(4, 4, .Gray, .Full)
+    full.clear()
+    expect(full.plane(0)[15] == 0)
+}
+
+@test
+fn rowsMayBeFurtherApart() {
+    let picture = frame(2, 2, .Yuv444)
+    picture.clear()
+    picture.write([1, 2, 99, 3, 4, 99], to: 1, stride: 3)
+    expect(picture.bytes.toArray() == [16, 16, 16, 16, 1, 2, 3, 4, 128, 128, 128, 128])
+}
+
+@test
+fn aSmallerPictureTakesNoNewRoom() {
+    let picture = frame(64, 64, .Yuv420)
+    picture.time = .seconds(1)
+    let small = VideoFormat(8, 8, .Gray)
+    let large = VideoFormat(64, 64, .Yuv420)
+    assertNoAllocations {
+        picture.reset(small)
+        picture.reset(large)
+    }
+
+    expect(picture.bytes.count == 64 * 64 * 3 / 2)
+    expect(picture.time == .zero)
+}
+
+@test
+fn blackAndWhiteAreAllThereIs() {
+    expect(filled(16, 128, 128, .Limited)[0] == 0 && filled(235, 128, 128, .Limited)[0] == 255)
+    expect(filled(0, 128, 128, .Full)[0] == 0 && filled(255, 128, 128, .Full)[0] == 255)
+
+    // Taken for the other it is a little off, not broken.
+    expect((1...40).contains(Int(filled(128, 128, 128, .Limited)[2]) - Int(filled(128, 128, 128, .Full)[2])))
+}
+
+@test
+fn whatIsRedIsRed() {
+    let red = filled(81, 90, 240, .Limited, .Bt601)
+    expect(red[0] < 30 && red[1] < 30 && red[2] > 230)
+}
+
+@test
+fn grayHasNoColorAndBgraIsAsItIs() {
+    let gray = frame(1, 2, .Gray, .Full)
+    gray.write([200, 7])
+    expect(gray.bgra() == [200, 200, 200, 255, 7, 7, 7, 255])
+    let packed = frame(1, 1, .Bgra)
+    packed.write([1, 2, 3, 4])
+    expect(packed.bgra() == [1, 2, 3, 4])
+}
+
+@test(arguments: [.Yuv420, .Yuv422, .Yuv444] as VideoLayout[])
+fn aColorIsThatOfItsSamples(_ layout: VideoLayout) {
+    // Of four by two, the right half has another color.
+    let picture = frame(4, 2, layout, .Full)
+    let stride = picture.format!.stride(of: 1)
+    picture.write(U8[](repeating: 100, count: 8), to: 0, stride: 4)
+    for plane in 1...2 {
+        picture.write((0..<8).map { ($0 % stride < stride / 2 ? 128 : 150) as U8 }, to: plane, stride: stride)
+    }
+
+    let made = picture.bgra()
+    for pixel in 0..<8 {
+        expect((made[pixel * 4] == 100) == (pixel % 4 < 2))
+    }
+}
+
+// As the ITU writes it, not worked out from what is tested.
+fn encoded(_ color: (U8, U8, U8), _ matrix: VideoColorMatrix, _ range: VideoColorRange) -> (U8, U8, U8) {
+    let (kr, kb): (F32, F32) = matrix == .Bt601 ? (0.299, 0.114) : (0.2126, 0.0722)
+    let (r, g, b) = (F32(color.0) / 255, F32(color.1) / 255, F32(color.2) / 255)
+    let luma = kr * r + (1 - kr - kb) * g + kb * b
+    let (base, light, hue): (F32, F32, F32) = range == .Full ? (0, 255, 255) : (16, 219, 224)
+    let parts = [base + light * luma, 128 + hue / 2 * (b - luma) / (1 - kb), 128 + hue / 2 * (r - luma) / (1 - kr)]
+    let bytes = parts.map { $0.rounded().clamped(to: 0...255) as U8 }
+    return (bytes[0], bytes[1], bytes[2])
+}
+
+@test(arguments: [(.Bt709, .Limited), (.Bt709, .Full), (.Bt601, .Limited), (.Bt601, .Full)] as (VideoColorMatrix, VideoColorRange)[])
+fn colorsComeBackAsTheyWere(_ given: (VideoColorMatrix, VideoColorRange)) {
+    let colors = [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0), (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0), (128, 128, 128), (30, 90, 200)] as (U8, U8, U8)[]
+    for color in colors {
+        let (y, u, v) = encoded(color, given.0, given.1)
+        let back = filled(y, u, v, given.1, given.0)
+        for (index, wanted) in [color.2, color.1, color.0].enumerated() {
+            expect((Int(back[index]) - Int(wanted)).abs() <= 2)
+        }
+    }
+}
+
+@test
+fn theWrongMatrixIsSeen() {
+    let (y, u, v) = encoded((30, 200, 90), .Bt601, .Limited)
+    expect((Int(filled(y, u, v, .Limited, .Bt601)[1]) - Int(filled(y, u, v, .Limited)[1])).abs() > 10)
+}
