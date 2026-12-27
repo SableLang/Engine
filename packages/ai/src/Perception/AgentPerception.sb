@@ -1,0 +1,352 @@
+module Ai.Perception
+
+import Ai
+import Ecs
+import Engine
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Works out what everyone with an `AiPerception` perceives of those with an
+/// `AiStimuliSource`. An `AgentRunner` that is given one has it step before its agents.
+///
+/// ```sable
+/// import Ai
+/// import Ecs
+/// import Engine
+/// import Sable.Math.Geometry
+/// import Sable.Time
+///
+/// var world = World()
+/// let guard1 = world.create(AiPerception("human"), WorldTransform(.identity))
+/// let thief = world.create(AiStimuliSource(team: 1), WorldTransform(Matrix4x4(translation: Vector3(0, 0, -8))))
+/// let perception = AgentPerception([PerceptionKind("human")])
+/// perception.step(&world, GameTime.zero.advanced(by: .milliseconds(200)))
+/// assert(perception.perceived(guard1)![thief]!.sense == .Sight)
+/// ```
+public final class AgentPerception {
+    static let listening: QueryDescription = QueryDescription().withAll(AiPerception.self)
+    static let changes: QueryDescription = QueryDescription().withAll(AiPerception.self).withChanged(AiPerception.self)
+    static let perceivable: QueryDescription = QueryDescription().withAll(AiStimuliSource.self, WorldTransform.self)
+
+    public let kinds: PerceptionKind[]
+
+    /// Where noises and damage are reported.
+    public let stimuli: Stimuli = Stimuli()
+
+    /// Whether nothing is in between. Without, nothing ever is.
+    public var isClear: ((Sightline, World) -> Bool)? = none
+
+    /// Whom one may perceive, for what a `TeamRule` cannot say: the listener, the
+    /// source, and by which sense.
+    public var filter: ((Entity, Entity, AgentSense) -> Bool)? = none
+    public var detail: PerceptionDetail = PerceptionDetail()
+    public private(set) var stats: PerceptionStats = PerceptionStats()
+
+    /// The kinds that were asked for and that it has not. Those perceive nothing.
+    public private(set) var missing: String[] = []
+
+    // In seconds, since it began.
+    var clock: F64 = 0
+
+    // In the order in which they came.
+    var listeners: Listener[] = []
+    var places: [Entity: Int] = [:]
+
+    // What happened that not all had a chance to notice, and when; and how many things
+    // happened before those.
+    var events: (stimulus: Stimulus, seconds: F64)[] = []
+    var past: Int = 0
+
+    // The world as it was last looked over.
+    var seen: U64 = 0
+
+    // Those that can be perceived, while somebody looks.
+    var sources: (entity: Entity, data: AiStimuliSource)[] = []
+    var points: Vector3[] = []
+    var grid: PlaceGrid = PlaceGrid()
+
+    // Those that look, for who is told by them.
+    var allies: PlaceGrid? = none
+    var allyPoints: Vector3[] = []
+    var allySlots: Int[] = []
+    var near: Int[] = []
+
+    /// Panics where two kinds have the same name.
+    public init(_ kinds: PerceptionKind[]) {
+        for (index, kind) in kinds.enumerated() {
+            precondition(!kinds[..<index].contains { $0.name == kind.name }, "two kinds of senses are called '\(kind.name)'")
+        }
+
+        self.kinds = kinds
+    }
+
+    /// How many perceive.
+    public var count: Int => listeners.count
+
+    /// What one perceives, from the first step that it was there for.
+    public fn perceived(_ entity: Entity) -> PerceivedTargets? => places[entity].map { listeners[$0].perceived }
+
+    /// The senses that one has.
+    public fn kind(_ entity: Entity) -> PerceptionKind? => places[entity].flatMap { listeners[$0].kind < 0 ? none : kinds[listeners[$0].kind] }
+
+    /// A tick, `time.deltaSeconds` after the last.
+    public fn step(_ world: inout World, _ time: GameTime) {
+        // Who comes now hears what happened since the last tick, and nothing older.
+        let before = past + events.count
+        let start = clock
+        clock += F64(time.deltaSeconds)
+        events.append(contentsOf: stimuli.take().map { (stimulus: $0, seconds: clock) })
+        join(&world, before, start)
+        if world.entityCount(matching: AgentPerception.listening) != count {
+            leave(world)
+        }
+
+        stats = PerceptionStats()
+        stats.listeners = count
+        var hasLooked = false
+        for slot in 0..<count {
+            // Not in the next frame for what a number is rounded by.
+            let listener = listeners[slot]
+            if !listener.isEnabled || listener.kind < 0 || listener.due > clock + 1e-4 || !world.has(WorldTransform.self, on: listener.entity) {
+                continue
+            }
+
+            if !hasLooked {
+                hasLooked = true
+                gather(&world)
+            }
+
+            look(slot, world)
+        }
+
+        allies = none
+        forget()
+    }
+
+    // ---- Who is there -----------------------------------------------------
+
+    fn join(_ world: inout World, _ heard: Int, _ start: F64) {
+        world.forEachChunk(AgentPerception.changes, since: seen) { chunk in
+            let values = chunk.values(AiPerception.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                let value = values[index]
+                if let slot = places[entity], listeners[slot].kindName == value.kind {
+                    listeners[slot].team = value.team
+                    if value.isEnabled != listeners[slot].isEnabled {
+                        // It knows nothing of what was while it did not perceive.
+                        listeners[slot].isEnabled = value.isEnabled
+                        listeners[slot].heard = heard
+                        listeners[slot].perceived.clear()
+                    }
+
+                    continue
+                }
+
+                let kind = kinds.firstIndex { $0.name == value.kind } ?? -1
+                if kind < 0 && !missing.contains(value.kind) {
+                    missing.append(value.kind)
+                }
+
+                // Not all that came at once look at once from then on.
+                let spread = kind < 0 ? 0 : kinds[kind].interval * AgentRandom.value(entity, seed: AgentRandom.seed(of: entity), salt: 0x5E4)
+                let listener = Listener(entity: entity, kind: kind, kindName: value.kind, perceived: PerceivedTargets(), team: value.team, isEnabled: value.isEnabled, due: start + F64(spread), heard: heard)
+                if let slot = places[entity] {
+                    listeners[slot] = listener
+                } else {
+                    places[entity] = listeners.count
+                    listeners.append(listener)
+                }
+            }
+        }
+
+        seen = world.version
+        _ = world.advanceVersion()
+    }
+
+    fn leave(_ world: World) {
+        listeners.removeAll { !world.isAlive($0.entity) || !world.has(AiPerception.self, on: $0.entity) }
+        places.removeAll(keepingCapacity: true)
+        for (slot, listener) in listeners.enumerated() {
+            places[listener.entity] = slot
+        }
+    }
+
+    fn gather(_ world: inout World) {
+        sources.removeAll(keepingCapacity: true)
+        points.removeAll(keepingCapacity: true)
+        world.forEachChunk(AgentPerception.perceivable) { chunk in
+            let (values, transforms) = (chunk.values(AiStimuliSource.self), chunk.values(WorldTransform.self))
+            for (index, entity) in chunk.entities.enumerated() where values[index].senses != .empty {
+                sources.append((entity: entity, data: values[index]))
+                points.append(transforms[index].position)
+            }
+        }
+
+        // About as wide as they look: with much smaller ones a look goes through many
+        // that are empty, and with much larger ones through all that are there.
+        let reach = kinds.reduce(0 as F32) { $0.max(other: $1.reach) }
+        grid = PlaceGrid(points, cell: reach.clamped(to: 2...128))
+        stats.sources = points.count
+    }
+
+    fn gatherAllies(_ world: World) -> PlaceGrid {
+        allyPoints.removeAll(keepingCapacity: true)
+        allySlots.removeAll(keepingCapacity: true)
+        for (slot, listener) in listeners.enumerated() where listener.isEnabled && listener.kind >= 0 && world.has(WorldTransform.self, on: listener.entity) {
+            allyPoints.append(world.read(WorldTransform.self, of: listener.entity).position)
+            allySlots.append(slot)
+        }
+
+        let reach = kinds.reduce(0 as F32) { $0.max(other: $1.team ?? 0) }
+        return PlaceGrid(allyPoints, cell: reach.clamped(to: 2...128))
+    }
+
+    // ---- Looking ----------------------------------------------------------
+
+    fn look(_ slot: Int, _ world: World) {
+        let listener = listeners[slot]
+        let kind = kinds[listener.kind]
+        let matrix = world.read(WorldTransform.self, of: listener.entity).matrix
+        let place = matrix.translation
+        stats.passes += 1
+        listener.perceived.begin(at: clock)
+        stats.examined += grid.find(place, kind.reach, &near)
+        stats.candidates += near.count
+        if near.count > kind.most {
+            // Those that it has no room for are those furthest away.
+            let distances = near.map { (index: $0, distance: (points[$0] - place).lengthSquared) }
+            near = distances.sorted { $0.distance != $1.distance ? $0.distance < $1.distance : $0.index < $1.index }.map { $0.index }
+        }
+
+        let facing = matrix.transformDirection(.forward)
+        let ahead = facing.lengthSquared > 1e-8 ? facing.normalized() : .forward
+        for index in near {
+            if listener.perceived.isFull(kind.most) {
+                break
+            }
+
+            meet(listener, kind, place, ahead, index, world)
+        }
+
+        for index in (listener.heard - past).max(other: 0)..<events.count {
+            notice(listener, kind, place, events[index].stimulus, events[index].seconds, world)
+        }
+
+        if let reach = kind.team {
+            let grid = allies ?? gatherAllies(world)
+            allies = grid
+            listen(slot, kind, place, reach, grid, world)
+        }
+
+        listener.perceived.forget(after: kind.memory)
+        listeners[slot].heard = past + events.count
+        listeners[slot].passes &+= 1
+        let jitter = kind.deviation > 0 ? AgentRandom.value(listener.entity, seed: AgentRandom.seed(of: listener.entity), salt: listener.passes, in: -kind.deviation...kind.deviation) : 0
+        listeners[slot].due = clock + F64((kind.interval * detail.scale(at: place) + jitter).max(other: 0.001))
+    }
+
+    // Whether it feels or sees one that is near.
+    fn meet(_ listener: Listener, _ kind: PerceptionKind, _ place: Vector3, _ ahead: Vector3, _ index: Int, _ world: World) {
+        let (source, data) = sources[index]
+        let way = points[index] - place
+        let distance = way.length
+        if source == listener.entity {
+            return
+        }
+
+        if let sight = kind.sight, data.senses.contains(.Sight) && allows(listener, kind, source, data.team, .Sight) && isSeen(listener, sight, place, ahead, index, way, distance, world) {
+            listener.perceived.add(PerceivedTarget(source, .Sight, points[index], data.strength, at: clock), most: kind.most)
+        } else if let touch = kind.touch, distance <= touch && data.senses.contains(.Touch) && allows(listener, kind, source, data.team, .Touch) {
+            listener.perceived.add(PerceivedTarget(source, .Touch, points[index], data.strength, at: clock), most: kind.most)
+        }
+    }
+
+    // What costs most is asked last.
+    fn isSeen(_ listener: Listener, _ sight: SightSettings, _ place: Vector3, _ ahead: Vector3, _ index: Int, _ way: Vector3, _ distance: F32, _ world: World) -> Bool {
+        let (source, data) = sources[index]
+        if distance > sight.radius && (distance > sight.reach || listener.perceived[source]?.wasSeen != true) {
+            return false
+        }
+
+        if distance > 1e-4 && way.dot(ahead) < sight.cosine * distance {
+            return false
+        }
+
+        guard let isClear, sight.isBlocked else {
+            return true
+        }
+
+        stats.traces += 1
+        return isClear(Sightline(listener: listener.entity, source: source, from: place + Vector3.up * sight.eyeHeight, to: points[index] + Vector3.up * data.height), world)
+    }
+
+    fn notice(_ listener: Listener, _ kind: PerceptionKind, _ place: Vector3, _ stimulus: Stimulus, _ seconds: F64, _ world: World) {
+        if stimulus.source == listener.entity {
+            return
+        }
+
+        if stimulus.sense == .Damage {
+            guard let least = kind.damage, stimulus.target == listener.entity && stimulus.strength >= least && (filter?(listener.entity, stimulus.source, .Damage) ?? true) else {
+                return
+            }
+        } else {
+            guard let reach = kind.hearing, (stimulus.place - place).length <= reach * stimulus.strength else {
+                return
+            }
+
+            let (senses, team) = data(of: stimulus.source, world)
+            if !senses.contains(.Hearing) || !allows(listener, kind, stimulus.source, team, .Hearing) {
+                return
+            }
+        }
+
+        listener.perceived.add(PerceivedTarget(stimulus.source, stimulus.sense, stimulus.place, stimulus.strength, at: seconds), most: kind.most)
+    }
+
+    // What its allies have by senses of their own.
+    fn listen(_ slot: Int, _ kind: PerceptionKind, _ place: Vector3, _ reach: F32, _ grid: PlaceGrid, _ world: World) {
+        let listener = listeners[slot]
+        _ = grid.find(place, reach, &near)
+        for index in near {
+            let other = listeners[allySlots[index]]
+            if allySlots[index] == slot || other.team != listener.team {
+                continue
+            }
+
+            for target in other.perceived.targets where target.isCurrent && target.sense != .Team && target.source != listener.entity {
+                if allows(listener, kind, target.source, data(of: target.source, world).team, .Team) {
+                    listener.perceived.add(PerceivedTarget(target.source, .Team, target.place, target.strength, at: target.seconds), most: kind.most)
+                }
+            }
+        }
+    }
+
+    fn allows(_ listener: Listener, _ kind: PerceptionKind, _ source: Entity, _ team: U8, _ sense: AgentSense) -> Bool => kind.rule.allows(listener.team, team) && (filter?(listener.entity, source, sense) ?? true)
+
+    // By which senses one can be perceived, and its team, of who may be gone by now.
+    fn data(of source: Entity, _ world: World) -> (senses: SenseMask, team: U8) {
+        if !world.isAlive(source) {
+            return (senses: .all, team: TeamRule.neutral)
+        }
+
+        if world.has(AiStimuliSource.self, on: source) {
+            let data = world.read(AiStimuliSource.self, of: source)
+            return (senses: data.senses, team: data.team)
+        }
+
+        return (senses: .all, team: world.has(AiPerception.self, on: source) ? world.read(AiPerception.self, of: source).team : TeamRule.neutral)
+    }
+
+    // Lets go of what everyone had a chance to notice.
+    fn forget() {
+        var first = past + events.count
+        for listener in listeners where listener.isEnabled && listener.kind >= 0 {
+            first = first.min(other: listener.heard)
+        }
+
+        if first > past {
+            events = events.dropFirst(first - past).map { $0 }
+            past = first
+        }
+    }
+}

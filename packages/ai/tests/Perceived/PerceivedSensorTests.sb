@@ -1,0 +1,125 @@
+module PerceivedSensorTests
+
+import Ai
+import Ai.Diagnostics
+import Ai.Perception
+import Ai.Running
+import Ai.Trees
+import Ecs
+import Engine
+import Fleet
+import Sable.Math.Geometry
+import Sable.Serialize.Json
+import Sable.Testing
+import Sable.Time
+
+fn layout() -> BlackboardLayout => try! BlackboardLayout([("who", .Entity), ("where", .Vector3), ("age", .Float), ("count", .Int), ("any", .Bool)])
+
+// A guard with eyes that does what one likes.
+final class Watch {
+    var world: World = World()
+    let runner: AgentRunner
+    let guard1: Entity
+    var time: GameTime = .zero
+
+    init(_ sensor: PerceivedSensor, _ action: any AgentAction = WaitAction(100), _ layout: BlackboardLayout = layout()) {
+        let senses = (0..<layout.count).map { Sense.each(BlackboardKey(U16($0)), sensor) }
+        runner = AgentRunner([Mind("guard", layout, action, senses: senses)], governor: UnboundedGovernor(), perception: AgentPerception([everything()]))
+        guard1 = world.create(AiAgent("guard"), AiPerception("all"), at(.zero))
+    }
+
+    var board: Blackboard => runner[guard1]!.agent.blackboard
+
+    fn step(_ times: Int = 1) {
+        for _ in 0..<times {
+            time = time.advanced(by: .milliseconds(100))
+            runner.step(in: &world, at: time)
+        }
+    }
+}
+
+@test
+fn eachKeyHasWhatItHolds() {
+    let watch = Watch(PerceivedSensor(within: 1))
+    watch.step()
+    let board = watch.board
+    expect(!board.isSet(BlackboardKey(0)) && board.isSet(BlackboardKey(3)) && !board.read(Bool.self, BlackboardKey(4)))
+    let far = watch.world.create(AiStimuliSource(), at(Vector3(0, 0, -9)))
+    let near = watch.world.create(AiStimuliSource(), at(Vector3(0, 0, -5)))
+    watch.step()
+    expect(board.read(Entity.self, BlackboardKey(0)) == near && board.read(Vector3.self, BlackboardKey(1)) == Vector3(0, 0, -5) && board.read(F32.self, BlackboardKey(2)) == 0)
+    expect(board.read(I32.self, BlackboardKey(3)) == 2 && board.read(Bool.self, BlackboardKey(4)))
+    // Still known when it is gone, and for how long; and then not.
+    watch.world.destroy(far)
+    watch.world.set(at(Vector3(0, 0, -100)), on: near)
+    watch.step(5)
+    expect(board.read(Entity.self, BlackboardKey(0)) == near && board.read(Vector3.self, BlackboardKey(1)) == Vector3(0, 0, -5) && (board.read(F32.self, BlackboardKey(2)) - 0.5).abs() < 0.001)
+    watch.step(6)
+    expect(!board.isSet(BlackboardKey(0)) && !board.isSet(BlackboardKey(2)) && board.read(I32.self, BlackboardKey(3)) == 0)
+}
+
+@test
+fn theLatestIsOneThatIsStillThere() {
+    let watch = Watch(PerceivedSensor(.all, .Latest, within: 5))
+    let first = watch.world.create(AiStimuliSource(), at(Vector3(0, 0, -2)))
+    watch.step()
+    watch.world.set(at(Vector3(0, 0, -100)), on: first)
+    let second = watch.world.create(AiStimuliSource(), at(Vector3(0, 0, -9)))
+    watch.step()
+    expect(watch.board.read(Entity.self, BlackboardKey(0)) == second)
+    watch.world.set(at(Vector3(0, 0, -100)), on: second)
+    watch.step()
+    expect(watch.board.read(Entity.self, BlackboardKey(0)) == second)
+}
+
+@test
+fn aTreeGoesAfterWhomItSees() {
+    let layout = try! BlackboardLayout([("sees", .Bool)])
+    let chase = BehaviorNode.task("chase", WaitAction(100)).when(.equals(BlackboardKey(0), true), aborts: .Both)
+    let watch = Watch(PerceivedSensor(SenseMask([.Sight])), try! BehaviorTree(.selector("guard", [chase, .task("stand", WaitAction(100))]), layout), layout)
+    watch.step()
+    expect(watch.runner[watch.guard1]!.path.last!.toString() == "stand")
+    let thief = watch.world.create(AiStimuliSource(), at(Vector3(0, 0, -5)))
+    watch.step()
+    expect(watch.runner[watch.guard1]!.path.last!.toString() == "chase")
+    expect(watch.runner[watch.guard1]!.report(watch.world).rows(.Perceives).map { $0.toString() } == ["> \(thief): Sight, 0.0 s ago"])
+}
+
+@test
+fn aNoiseThatAnAgentMakesIsHeard() {
+    let watch = Watch(PerceivedSensor(), MakeNoiseAction(2))
+    let other = watch.world.create(AiPerception("all"), at(Vector3(0, 0, -50)))
+    watch.step(2)
+    expect(watch.runner.perception!.perceived(other)![watch.guard1]!.sense == .Hearing)
+    // With nobody to hear it.
+    let agent = Agent(watch.guard1, Blackboard(.empty))
+    expect(MakeNoiseAction().tick(agent, AgentMemory(0).state(at: 0, size: 0), in: &watch.world, for: 0) == .Failed)
+}
+
+@test
+fn aKindIsWrittenAndRead() {
+    var kind = everything()
+    (kind.hearing, kind.rule) = (none, .enemiesOnly)
+    expect(try! Json.decode(PerceptionKind.self, from: try! Json.encode(kind)) == kind)
+    let (listener, source) = (AiPerception("all", team: 3), AiStimuliSource(team: 2, senses: SenseMask([.Sight])))
+    expect(try! Json.decode(AiPerception.self, from: try! Json.encode(listener)) == listener)
+    expect(try! Json.decode(AiStimuliSource.self, from: try! Json.encode(source)) == source)
+}
+
+@test
+fn stimuliAreTakenTheSameWhoeverWasFirst() {
+    let (one, other) = (Fleet(only { $0.hearing = 30 }), Fleet(only { $0.hearing = 30 }))
+    var heard: Vector3[] = []
+    for (fleet, places) in [(one, [1 as F32, 2, 3]), (other, [3, 1, 2])] {
+        let listener = fleet.listener()
+        let source = fleet.source(Vector3(0, 0, -100))
+        for place in places {
+            fleet.perception.stimuli.noise(by: source, at: Vector3(place, 0, 0), loudness: place == 1 ? 1 : 2)
+        }
+
+        fleet.step()
+        heard.append(fleet[listener][source]!.place)
+    }
+
+    expect(heard == [Vector3(2, 0, 0), Vector3(2, 0, 0)])
+}
