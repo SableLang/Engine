@@ -150,7 +150,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `post-effects` | screen effects | `shaders`, `textures`, `renderer`; Platform | [#26](https://github.com/SableLang/Engine/issues/26) |
 | `distance-fields` | distance fields and irradiance fields | `content`, `shaders`, `textures`, `models`, `renderer`; Platform, Geometry | [#27](https://github.com/SableLang/Engine/issues/27) |
 | `global-illumination` | the surface cache, screen probes and reflections | `shaders`, `textures`, `models`, `renderer`, `distance-fields`; Platform, Geometry | [#28](https://github.com/SableLang/Engine/issues/28) |
-| `virtual-geometry` | dense meshes as clusters | `content`, `shaders`, `textures`, `models`, `renderer`, `gpu-culling`; Platform, Geometry | [#29](https://github.com/SableLang/Engine/issues/29) |
+| `virtual-geometry` | dense meshes as clusters | `content`, `assets`, `shaders`, `textures`, `models`, `renderer`, `world-renderer`, `gpu-culling`; Platform, Geometry | [#29](https://github.com/SableLang/Engine/issues/29) |
 | `ray-tracing` | ray tracing on the hardware | `shaders`, `textures`, `models`, `renderer`; Platform | [#30](https://github.com/SableLang/Engine/issues/30) |
 | `ui-renderer` | Anbu's draw list on the GPU | `shaders`, `textures`, `renderer`; Platform, Anbu | [#42](https://github.com/SableLang/Engine/issues/42) |
 | `xr` | tracking, and rendering to a headset | `ecs`, `engine`, `input`, `renderer`, `world-renderer`; Platform | [#41](https://github.com/SableLang/Engine/issues/41) |

@@ -77,6 +77,9 @@ public final class MeshExtractionSystem {
     /// Where the materials come from. Without one, all has `material`.
     public var materialSource: (any MaterialSource)? = none
 
+    /// What draws some of the meshes in another way, if anything does.
+    public private(set) var path: (any MeshPath)? = none
+
     /// What is drawn with that names no material. Set before there is any.
     public var material: Material? = none
 
@@ -118,10 +121,14 @@ public final class MeshExtractionSystem {
         var chunks = changedMeshes.chunks()
         while let chunk = chunks.next() {
             let isStatic = chunk.signature.contains(StaticShadowCaster.self)
+            let isLevel = chunk.signature.contains(LodLevel.self)
             let values = chunk.values(MeshRenderable.self)
             for (row, entity) in chunk.entities.enumerated() {
                 let one = values[row]
-                want(entity, MeshLook(geometry: one.mesh.map { GeometryKey.Asset($0) }, material: one.material, castsShadows: one.castsShadows, isStatic: isStatic))
+                want(
+                    entity, MeshLook(
+                        geometry: one.mesh.map { GeometryKey.Asset($0) }, material: one.material, castsShadows: one.castsShadows, isStatic: isStatic,
+                        isLevel: isLevel))
             }
         }
 
@@ -162,8 +169,15 @@ public final class MeshExtractionSystem {
         for place in 0..<drawn.knownCount {
             undraw(place)
             drawn.looks[place].refusedAt = -1
+            drawn.looks[place].isOrdinary = false
             wait(place)
         }
+    }
+
+    /// Has a path draw what it can of the meshes, those there are too.
+    public fn use(_ path: (any MeshPath)?) {
+        renew()
+        self.path = path
     }
 
     // ---- What there is -----------------------------------------------------
@@ -184,6 +198,7 @@ public final class MeshExtractionSystem {
         if drawn.looks[place].wanted != look {
             drawn.looks[place].wanted = look
             drawn.looks[place].refusedAt = -1
+            drawn.looks[place].isOrdinary = false
             wait(place)
         }
     }
@@ -209,15 +224,19 @@ public final class MeshExtractionSystem {
 
     fn undraw(_ place: Int) {
         let object = Int(drawn.placed[place].object)
-        if object < 0 {
+        if object == -1 {
             return
         }
 
-        let id = RenderObjectId(object)
-        morphs?.forget(id)
-        system.objects.remove(id)
-        if let key = drawn.looks[place].shown.geometry {
-            residency.release(key)
+        if object < 0 {
+            path!.remove(-2 - object)
+        } else {
+            let id = RenderObjectId(object)
+            morphs?.forget(id)
+            system.objects.remove(id)
+            if let key = drawn.looks[place].shown.geometry {
+                residency.release(key)
+            }
         }
 
         drawn.placed[place].object = -1
@@ -261,6 +280,28 @@ public final class MeshExtractionSystem {
             return true
         }
 
+        if let path, let meshSource, case .Asset(let reference) = key, !look.isLevel && !drawn.looks[place].isOrdinary {
+            match path.find(reference, from: meshSource) {
+                case .Ordinary => { }
+                case .Waiting => {
+                    waitingCount += 1
+                    return false
+                }
+                case .Ready => {
+                    var paint = material
+                    if !findPaint(look, &paint) {
+                        return false
+                    }
+
+                    if let paint, isTaken(place, by: path, reference, paint, look, there) {
+                        return true
+                    }
+
+                    drawn.looks[place].isOrdinary = true
+                }
+            }
+        }
+
         let isThere = drawn.placed[place].object >= 0 && drawn.looks[place].shown.geometry == key
         guard isThere || isAvailable(key, place) else {
             return false
@@ -268,13 +309,8 @@ public final class MeshExtractionSystem {
 
         // After the mesh, so that nothing is loaded for what is not drawn yet.
         var paint = material
-        if let reference = look.material, let materialSource {
-            guard let found = materialSource.material(for: reference) else {
-                waitingCount += 1
-                return false
-            }
-
-            paint = found
+        if !findPaint(look, &paint) {
+            return false
         }
 
         if isThere, let paint {
@@ -290,6 +326,35 @@ public final class MeshExtractionSystem {
         }
 
         draw(place, mesh, paint, look, there)
+        return true
+    }
+
+    // Whether the material it names is there, and which.
+    fn findPaint(_ look: MeshLook, _ paint: inout Material?) -> Bool {
+        if let reference = look.material, let materialSource {
+            guard let found = materialSource.material(for: reference) else {
+                waitingCount += 1
+                return false
+            }
+
+            paint = found
+        }
+
+        return true
+    }
+
+    fn isTaken(_ place: Int, by path: any MeshPath, _ mesh: AssetReference, _ paint: Material, _ look: MeshLook, _ there: Query<MovedMeshes>) -> Bool {
+        let matrix = there.read(WorldTransform.self, at: there.place(of: drawn.placed[place].entity)!).matrix
+        guard let number = path.add(mesh, paint, at: matrix, castsShadows: look.castsShadows, moves: !look.isStatic) else {
+            return false
+        }
+
+        // What it was drawn as goes only now.
+        undraw(place)
+        drawn.placed[place].object = I32(-2 - number)
+        drawn.looks[place].shown = look
+        drawn.count += 1
+        drawn.version += 1
         return true
     }
 
@@ -389,6 +454,11 @@ public final class MeshExtractionSystem {
                     let index = Int(one.object)
                     world[index] = places[row].matrix
                     system.objects[RenderObjectId(index)].bounds = one.local.transformed(by: places[row].matrix)
+                } else if one.object < -1 && !path!.move(-2 - Int(one.object), to: places[row].matrix) {
+                    // From its vertices, once they are there, until it is to be
+                    // something else: one that is stretched may be so again.
+                    drawn.looks[place].isOrdinary = true
+                    wait(place)
                 }
             }
         }

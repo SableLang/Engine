@@ -1,0 +1,158 @@
+module WorldClustersTests
+
+import ClusteredWorld
+import Content
+import Ecs
+import Engine
+import Models
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import VirtualGeometry.Frame
+import VirtualGeometry.Traversal
+import VirtualGeometry.World
+import WorldRendering
+
+fn open(_ content: BallContent) throws -> ClusteredWorld {
+    let world = try ClusteredWorld(NullDevice())
+    world.renderer.mount(try content.open())
+    return world
+}
+
+fn place(_ world: ClusteredWorld, _ number: Int = 0) -> ClusterPlace => world.clusters.feature.place(of: number)!
+
+@test
+fn aMeshWithClustersIsDrawnAsThem() async throws {
+    let world = try open(try BallContent())
+    let clustered = world.add(MeshRenderable(clusteredBall), LocalTransform(position: Vector3(1, 2, 3), scale: Vector3(repeating: 2)))
+    let plain = world.add(MeshRenderable(plainBall))
+    try await world.load()
+    expect(world.clusters.count == 1 && world.object(clustered) == none && world.object(plain) != none)
+    expect(place(world).position == Vector3(1, 2, 3) && nearEqual(place(world).scale, 2, tolerance: 0.0001))
+    // Its vertices were never on the device.
+    expect(world.renderer.extraction.residency.claimCount(of: .Asset(clusteredBall)) == 0)
+    world.loop.world.set(LocalTransform(position: Vector3(4, 0, 0)), on: clustered)
+    try world.frame()
+    expect(place(world).position.x == 4)
+}
+
+@test
+fn theClustersGoWithTheLastThatIsDrawnOfThem() async throws {
+    let world = try open(try BallContent())
+    let first = world.add(MeshRenderable(clusteredBall))
+    let second = world.add(MeshRenderable(clusteredBall))
+    try await world.load()
+    let pool = world.clusters.feature.scene.pool.residency
+    expect(world.clusters.count == 2 && pool.residentCount > 0)
+    world.loop.world.destroy(first)
+    try world.frame()
+    expect(world.clusters.count == 1 && pool.residentCount > 0)
+    world.loop.world.destroy(second)
+    try world.frame()
+    expect(world.clusters.count == 0 && pool.residentCount == 0)
+    world.add(MeshRenderable(clusteredBall))
+    try await world.load()
+    expect(world.clusters.count == 1 && pool.residentCount > 0)
+}
+
+@test
+fn oneThatIsStretchedIsDrawnFromTheFallback() async throws {
+    let world = try open(try BallContent())
+    let long = world.add(MeshRenderable(clusteredBall), LocalTransform(scale: Vector3(1, 3, 1)))
+    let round = world.add(MeshRenderable(clusteredBall))
+    try await world.load()
+    expect(world.clusters.count == 1 && world.object(long) != none && world.object(round) == none)
+    let count = world.renderer.meshes.draws[world.object(long)!.index].count
+    expect(count > 0 && count <= 600 * 3)
+    // The other is, once it is as well.
+    world.loop.world.set(LocalTransform(scale: Vector3(1, 1, 2)), on: round)
+    try world.frame()
+    try await world.load()
+    expect(world.clusters.count == 0 && world.object(round) != none)
+}
+
+@test
+fn whatClustersCannotBeIsDrawnFromItsVertices() async throws {
+    let changes: ((inout MeshData) -> Void)[] = [
+        { mesh in mesh.morphTargets = [try! MorphTargetData.encode("up", indices: [0], positions: [.unitY])] },
+        { mesh in
+            mesh.boneIndices = U32[](repeating: 0, count: mesh.vertexCount * 4)
+            mesh.boneWeights = F32[](repeating: 0.25, count: mesh.vertexCount * 4)
+        },
+        { mesh in mesh.clusterPages = none },
+    ]
+
+    for change in changes {
+        let world = try open(try BallContent(change))
+        let one = world.add(MeshRenderable(clusteredBall))
+        try await world.load()
+        expect(world.clusters.count == 0 && world.object(one) != none && world.clusters.refusedCount == 0)
+    }
+}
+
+@test
+fn whatIsNotAsItShouldBeIsDrawnFromItsVertices() async throws {
+    // Cut into other pages than there is room for; without its pages; and with no
+    // room for its first.
+    for (content, slots, refused) in [(try BallContent(pageSize: 16 << 10), 32, 1), (try BallContent(hasPages: false), 32, 0)] as (BallContent, Int, Int)[] {
+        let world = try ClusteredWorld(NullDevice(), slotCount: slots)
+        world.renderer.mount(try content.open())
+        let one = world.add(MeshRenderable(clusteredBall))
+        try await world.load()
+        expect(world.clusters.count == 0 && world.object(one) != none && world.clusters.refusedCount == refused)
+    }
+}
+
+@test
+fn otherAssetsAreDrawnAnew() async throws {
+    let content = try BallContent()
+    let world = try open(content)
+    world.add(MeshRenderable(clusteredBall))
+    try await world.load()
+    let source = require(world.clusters.source as? AssetClusterSource)
+    world.renderer.mount(try content.open())
+    expect(world.clusters.count == 0 && world.clusters.feature.scene.pool.residency.residentCount == 0 && (world.clusters.source as? AssetClusterSource) !== source)
+    try await world.load()
+    expect(world.clusters.count == 1)
+}
+
+final class Never: ClusterSource {
+    var asked: Int = 0
+
+    fn clusters(for records: AssetReference, pages: AssetReference) -> ClusterLoad {
+        asked += 1
+        return .Failed
+    }
+
+    fn release(_ records: AssetReference) { }
+}
+
+@test
+fn aSourceThatIsGivenStays() async throws {
+    let never = Never()
+    let world = try ClusteredWorld(NullDevice(), never)
+    world.renderer.mount(try BallContent().open())
+    let one = world.add(MeshRenderable(clusteredBall))
+    try await world.load()
+    expect(never.asked == 1 && world.object(one) != none && (world.clusters.source as? Never) === never)
+}
+
+@test
+fn aViewIsToldWhatItMaySee() async throws {
+    let world = try open(try BallContent())
+    world.add(MeshRenderable(clusteredBall), LocalTransform(position: Vector3(0, 0, 10), scale: Vector3(repeating: 2)))
+    world.add(MeshRenderable(clusteredBall), LocalTransform(position: Vector3(0, 0, -10)))
+    try await world.load()
+    let view = RenderView("Other")
+    view.camera = RenderCamera(position: .zero, forward: Vector3(0, 0, 1), fieldOfView: F32.pi / 2, aspectRatio: 1)
+    var seen: BoundingSphere[] = []
+    world.clusters.survey(view) { material, bounds in
+        expect(material === world.renderer.material!)
+        seen.append(bounds)
+    }
+
+    expect(seen.count == 1 && (seen[0].center - Vector3(0, 0, 10)).length < 0.1)
+}

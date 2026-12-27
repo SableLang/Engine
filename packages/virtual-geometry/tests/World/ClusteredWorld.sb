@@ -1,0 +1,146 @@
+module ClusteredWorld
+
+// A world and its renderer, whose meshes are assets: a ball that was built with
+// clusters, and one that was not.
+
+import Assets
+import Content
+import Ecs
+import Engine
+import Geometry.Clusters
+import Models
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Materials
+import Rocks
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Serialize
+import Shaders
+import TestShaders
+import VirtualGeometry.Frame
+import VirtualGeometry.Pages
+import VirtualGeometry.World
+import WorldRendering
+
+public fn reference(_ number: U64) -> AssetReference => AssetReference(AssetId(UUID(high: 7, low: number)))
+
+public let clusteredBall: AssetReference = reference(1)
+public let plainBall: AssetReference = reference(2)
+public let records: AssetReference = reference(3)
+public let pages: AssetReference = reference(4)
+
+/// Loose files of whatever is added.
+public final class BallContent {
+    let files: VirtualFileSystem = VirtualFileSystem()
+    let database: ObjectDatabase
+    var entries: CatalogEntry[] = []
+
+    /// Both balls, the clustered one with what it names unless that is left out.
+    public init(pageSize: Int = 128 << 10, compression: CompressionMethod = .Uncompressed, hasRecords: Bool = true, hasPages: Bool = true, _ change: (inout MeshData) -> Void = { _ in }) throws {
+        files.mount(InMemoryFileSystem(), at: MountPoints.database)
+        database = ObjectDatabase([FileOdbBackend(files, at: MountPoints.database)])
+        let mesh = ball(48)
+        let built = try ClusteredMesh.build(mesh, settings: MeshletBuildSettings(fallbackTriangles: 600), pageSize: pageSize)
+        var small = built.fallback(of: mesh)
+        (small.clusters, small.clusterPages) = (records, pages)
+        change(&small)
+        try add(small, clusteredBall)
+        try add(ball(8), plainBall)
+        if hasRecords {
+            try add(ClusteredMesh(clusters: built.clusters, pages: built.pages.withoutData()), records)
+        }
+
+        if hasPages {
+            entries.append(CatalogEntry("ball/\(entries.count)", try database.writeRaw(built.pages.data[0...], typeId: 1, compression: compression), reference: pages))
+        }
+    }
+
+    fn add<T: Serializable>(_ value: T, _ reference: AssetReference) throws {
+        entries.append(CatalogEntry("ball/\(entries.count)", try database.write(value), reference: reference))
+    }
+
+    public fn open() throws -> AssetManager => AssetManager(try ContentCatalog(target: "Test", entries: entries, bundles: []), LocalBundleSource(files, at: MountPoints.database), database)
+}
+
+public final class ClusteredWorld {
+    public static const side = 256
+
+    public let device: any GraphicsDevice
+    public let renderer: WorldRenderer
+    public let clusters: WorldClusters
+    public var loop: EngineLoop = EngineLoop(threads: 1)
+
+    let target: ImportedTexture
+
+    public init(_ device: any GraphicsDevice, _ source: (any ClusterSource)? = none, slotCount: Int = 32) throws {
+        self.device = device
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), [VirtualGeometryPackage()], vertexCapacity: 1 << 14, indexCapacity: 1 << 16, threads: 1)
+        clusters = try WorldClusters(renderer, source, slotCount: slotCount, readsAtOnce: true)
+        loop.add(TransformSystem())
+        renderer.register(in: &loop)
+        renderer.frameSize = Int2(I32(ClusteredWorld.side), I32(ClusteredWorld.side))
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: ClusteredWorld.side, height: ClusteredWorld.side, usage: TextureUsage.ColorTarget | .Sampled | .CopySource, name: "Window")
+        let texture = try device.createTexture(description)
+        target = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+        renderer.imports["SceneColor"] = target
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: High }"))
+    }
+
+    @discardable
+    public fn add(_ mesh: MeshRenderable, _ place: LocalTransform = LocalTransform()) -> Entity {
+        let made = Hierarchy.createTransform(place, in: &loop.world)
+        loop.world.add(mesh, to: made)
+        return made
+    }
+
+    public fn object(_ entity: Entity) -> RenderObjectId? => renderer.extraction.drawn.object(of: entity)
+
+    /// The systems only.
+    public fn step() {
+        loop.frame(.milliseconds(16))
+    }
+
+    public fn frame() throws {
+        step()
+        try submit { _ = try renderer.draw($0) }
+    }
+
+    /// Until nothing is waited for.
+    public fn load() async throws {
+        for _ in 0..<20 {
+            try frame()
+            if renderer.extraction.waitingCount == 0 && clusters.feature.waitingCount == 0 {
+                return
+            }
+
+            await renderer.finishLoading()
+            await (clusters.source as? AssetClusterSource)?.finishLoading()
+        }
+    }
+
+    fn submit(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    public fn pixels() throws -> Int3[] {
+        let size = ClusteredWorld.side * ClusteredWorld.side * 4
+        let buffer = try device.createBuffer(BufferDescription(size: size, usage: .CopyDestination, access: .HostReadback, name: "Pixels"))
+        try submit { commands in
+            commands.copyTextureToBuffer(TextureRegion(texture: target.texture), size: Int3(I32(ClusteredWorld.side), I32(ClusteredWorld.side), 1), to: buffer, destinationOffset: 0)
+        }
+
+        let bytes = U8[](repeating: 0, count: size)
+        var all = bytes[0...]
+        try device.read(buffer, offset: 0, into: &all)
+        device.destroy(buffer)
+        return (0..<size / 4).map { Int3(I32(all[$0 * 4 + 2]), I32(all[$0 * 4 + 1]), I32(all[$0 * 4])) }.toArray()
+    }
+}

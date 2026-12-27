@@ -1,0 +1,210 @@
+module VirtualGeometry.World
+
+import Assets
+import Content
+import Rendering
+import Rendering.Materials
+import Sable.Math.Geometry
+import VirtualGeometry.Frame
+import VirtualGeometry.Traversal
+import WorldRendering
+
+/// Draws the meshes of a world that were built with clusters as those, wherever
+/// an entity names one. The others, and what clusters cannot be, are drawn from
+/// their vertices: one that is stretched or mirrored, that has joints or blend
+/// shapes, or that is a level of a `LodGroupComponent`.
+///
+/// The frame needs the `VirtualGeometryPackage` too, which draws what this adds.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Rendering
+/// import Shaders
+/// import VirtualGeometry.Frame
+/// import WorldRendering
+///
+/// fn open(_ device: any GraphicsDevice, _ effects: EffectSystem) throws -> (WorldRenderer, WorldClusters) {
+///     let renderer = try WorldRenderer(device, effects, [VirtualGeometryPackage()])
+///     return (renderer, try WorldClusters(renderer))
+/// }
+/// ```
+public final class WorldClusters: MeshPath, MaterialUser {
+    public let feature: VirtualGeometryRenderFeature
+
+    /// Where the clusters come from: the assets that the renderer mounts, unless
+    /// another is given.
+    public var source: (any ClusterSource)?
+
+    let isGiven: Bool
+    let isSupported: Bool
+    var meshes: [AssetReference: KnownMesh] = [:]
+
+    // By the number the feature has for each.
+    var drawn: DrawnMesh?[] = []
+
+    /// How many meshes with clusters there was no room for, so that they are drawn
+    /// from their vertices.
+    public private(set) var refusedCount: Int = 0
+
+    /// Has the renderer draw clusters, with room for so many pages of them on the
+    /// device.
+    public init(_ renderer: WorldRenderer, _ source: (any ClusterSource)? = none, slotCount: Int = 2048, readsAtOnce: Bool = false) throws {
+        feature = renderer.system.add(try VirtualGeometryRenderFeature(renderer.resources, slotCount: slotCount, readsAtOnce: readsAtOnce))
+        self.source = source
+        isGiven = source != none
+        isSupported = VirtualGeometryRenderFeature.isSupported(by: renderer.resources.device)
+        renderer.extraction.use(self)
+        renderer.materialUsers.append(self)
+        if let assets = renderer.assets {
+            mount(assets)
+        }
+    }
+
+    /// How many are drawn as clusters.
+    public var count: Int => feature.count
+
+    public fn find(_ mesh: AssetReference, from source: any MeshSource) -> MeshPathState {
+        let known: KnownMesh
+        if let there = meshes[mesh] {
+            known = there
+        } else {
+            guard isSupported, self.source != none else {
+                return .Ordinary
+            }
+
+            guard let data = source.mesh(for: mesh) else {
+                return .Waiting
+            }
+
+            if let records = data.clusters, let pages = data.clusterPages, !data.isSkinned && !data.isMorphed {
+                known = .Loading(records, pages: pages)
+                source.release(mesh)
+            } else {
+                known = .Ordinary
+            }
+
+            meshes[mesh] = known
+        }
+
+        return match known {
+            case .Ordinary                        => .Ordinary
+            case .Ready(_, _, _)                  => .Ready
+            case .Loading(let records, let pages) => load(mesh, records, pages)
+        }
+    }
+
+    fn load(_ mesh: AssetReference, _ records: AssetReference, _ pages: AssetReference) -> MeshPathState {
+        guard let source else {
+            return .Ordinary
+        }
+
+        match source.clusters(for: records, pages: pages) {
+            case .Waiting => {
+                return .Waiting
+            }
+            case .Failed => {
+                meshes[mesh] = .Ordinary
+                return .Ordinary
+            }
+            case .Ready(let clusters, let data) => {
+                let scene = feature.scene
+                if clusters.isWhole && scene.fits(clusters, data: data), let there = scene.add(clusters, data: data) {
+                    meshes[mesh] = .Ready(there, records: records, count: 0)
+                    return .Ready
+                }
+
+                refusedCount += 1
+                source.release(records)
+                meshes[mesh] = .Ordinary
+                return .Ordinary
+            }
+        }
+    }
+
+    public fn add(_ mesh: AssetReference, _ material: Material, at place: Matrix4x4, castsShadows: Bool, moves: Bool) -> Int? {
+        guard case .Some(.Ready(let there, let records, let count)) = meshes[mesh], let spot = ClusterPlace.of(place), feature.hasRoom else {
+            return none
+        }
+
+        let number = feature.add(ClusterObject(there, [material], at: spot, castsShadows: castsShadows, moves: moves))
+        while drawn.count <= number {
+            drawn.append(none)
+        }
+
+        drawn[number] = DrawnMesh(mesh: mesh, material: material, local: there.bounds)
+        meshes[mesh] = .Ready(there, records: records, count: count + 1)
+        return number
+    }
+
+    public fn move(_ number: Int, to place: Matrix4x4) -> Bool {
+        guard let spot = ClusterPlace.of(place) else {
+            return false
+        }
+
+        feature.move(number, to: spot)
+        return true
+    }
+
+    // The mesh goes with the last that is drawn of it. One of which none was ever
+    // drawn, as all were stretched, stays, or each of them would load it anew.
+    public fn remove(_ number: Int) {
+        let mesh = drawn[number]!.mesh
+        feature.remove(number)
+        drawn[number] = none
+        guard case .Some(.Ready(let there, let records, let count)) = meshes[mesh] else {
+            return
+        }
+
+        if count > 1 {
+            meshes[mesh] = .Ready(there, records: records, count: count - 1)
+            return
+        }
+
+        unload(there, records)
+        meshes.remove(mesh)
+    }
+
+    public fn mount(_ assets: AssetManager) {
+        for (_, known) in meshes {
+            if case .Ready(let there, let records, _) = known {
+                unload(there, records)
+            }
+        }
+
+        meshes.removeAll()
+        if !isGiven {
+            source = AssetClusterSource(assets)
+        }
+    }
+
+    fn unload(_ mesh: ClusterMesh, _ records: AssetReference) {
+        feature.scene.remove(mesh)
+        source?.release(records)
+    }
+
+    // The host does not know which the device draws, but which it may.
+    public fn survey(_ view: RenderView, _ see: (Material, BoundingSphere) -> Void) {
+        for number in 0..<drawn.count {
+            if let one = drawn[number], let place = feature.place(of: number) {
+                let bounds = BoundingSphere(place.position + place.rotation.transform(one.local.center) * place.scale, one.local.radius * place.scale)
+                if view.frustum.intersects(bounds) {
+                    see(one.material, bounds)
+                }
+            }
+        }
+    }
+}
+
+union KnownMesh {
+    Ordinary
+    Loading(AssetReference, pages: AssetReference)
+
+    // And how many are drawn of it.
+    Ready(ClusterMesh, records: AssetReference, count: Int)
+}
+
+struct DrawnMesh {
+    let mesh: AssetReference
+    let material: Material
+    let local: BoundingSphere
+}

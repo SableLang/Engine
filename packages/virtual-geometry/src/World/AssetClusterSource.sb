@@ -1,0 +1,121 @@
+module VirtualGeometry.World
+
+import Assets
+import Content
+import Sable.Concurrency
+import VirtualGeometry.Pages
+
+/// Loads clusters as assets. The pages are not read: where they are not
+/// compressed, what is given is the file itself.
+///
+/// ```sable
+/// import Assets
+/// import Content
+///
+/// fn look(_ assets: AssetManager, _ records: AssetReference, _ pages: AssetReference) async -> Bool {
+///     let source = AssetClusterSource(assets)
+///     _ = source.clusters(for: records, pages: pages)
+///     await source.finishLoading()
+///     if case .Ready(_, _) = source.clusters(for: records, pages: pages) {
+///         return true
+///     }
+///
+///     return false
+/// }
+/// ```
+public final class AssetClusterSource: ClusterSource {
+    let assets: AssetManager
+    var entries: [AssetReference: LoadingClusters] = [:]
+
+    /// Why those that failed did.
+    public private(set) var failures: [AssetReference: AssetError] = [:]
+
+    public init(_ assets: AssetManager) {
+        self.assets = assets
+    }
+
+    public fn clusters(for records: AssetReference, pages: AssetReference) -> ClusterLoad {
+        if failures[records] != none {
+            return .Failed
+        }
+
+        guard let entry = entries[records] else {
+            do {
+                let handle = try assets.load(ClusteredMesh.self, records)
+                entries[records] = LoadingClusters(handle, assets, try assets.address(of: pages))
+                return .Waiting
+            } catch {
+                return fail(records, error)
+            }
+        }
+
+        if let failure = entry.records.failure {
+            return fail(records, failure)
+        }
+
+        guard let mesh = entry.records.current, let result = entry.pages.result.withLock({ $0 }) else {
+            return .Waiting
+        }
+
+        do {
+            return .Ready(mesh, data: try result.get())
+        } catch {
+            return fail(records, error)
+        }
+    }
+
+    public fn release(_ records: AssetReference) {
+        entries.remove(records)
+    }
+
+    /// Waits for all that was asked for until now.
+    public fn finishLoading() async {
+        for (_, entry) in entries {
+            _ = try? await entry.records.value()
+            await entry.task.value
+        }
+    }
+
+    fn fail(_ records: AssetReference, _ error: AssetError) -> ClusterLoad {
+        entries.remove(records)
+        failures[records] = error
+        return .Failed
+    }
+}
+
+final class LoadingClusters {
+    let records: AssetHandle<ClusteredMesh>
+    let pages: PageBytes
+    let task: Task<Void>
+
+    init(_ records: AssetHandle<ClusteredMesh>, _ assets: AssetManager, _ address: String) {
+        self.records = records
+        let pages = PageBytes()
+        self.pages = pages
+        task = Task.detached {
+            await pages.load(assets, address)
+        }
+    }
+}
+
+// Those of the pages, once another thread has them.
+@immutable
+final class PageBytes: Sendable {
+    let result: Mutex<Outcome<U8[:], AssetError>?> = Mutex(none)
+
+    fn load(_ assets: AssetManager, _ address: String) async {
+        var found: Outcome<U8[:], AssetError>
+        do {
+            // Where they are compressed there is no file to give.
+            if let file = try await assets.stored(at: address) {
+                found = .Ok(file)
+            } else {
+                found = .Ok(try await assets.bytes(at: address))
+            }
+        } catch {
+            found = .Err(error)
+        }
+
+        result.withLock { $0 = found }
+    }
+}
