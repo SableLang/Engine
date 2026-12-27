@@ -3,6 +3,7 @@ module VirtualGeometry.Frame
 import Platform.Graphics
 import Rendering
 import Rendering.Materials
+import Sable.Math.Geometry
 import VirtualGeometry.Pages
 import VirtualGeometry.Shading
 import VirtualGeometry.Traversal
@@ -26,7 +27,7 @@ import VirtualGeometry.Traversal
 ///     return feature.add(ClusterObject(mesh, [stone], at: ClusterPlace(position: Vector3(0, 0, 10))))
 /// }
 /// ```
-public final class VirtualGeometryRenderFeature: RootRenderFeature {
+public final class VirtualGeometryRenderFeature: RootRenderFeature, SelfCulledFeature {
     public let resources: RenderResources
 
     /// The meshes, and their pages.
@@ -46,8 +47,20 @@ public final class VirtualGeometryRenderFeature: RootRenderFeature {
     var changed: Int[] = []
     var isChanged: Bool[] = []
 
-    // The stages for those that cast no shadows, and those that do.
-    var stages: RenderStageMask[] = [.empty, .empty]
+    // By the sort of an object, its stages; how many the device has of them; and
+    // how often one of them changed.
+    var stages: RenderStageMask[] = RenderStageMask[](repeating: .empty, count: 4)
+    var shownCounts: Int[] = [0, 0, 0, 0]
+    var versions: U64[] = [0, 0, 0, 0]
+
+    /// How many texels of a shadow what casts it may be from the mesh as it was
+    /// made.
+    public var shadowThreshold: F32 = 1
+
+    var shadows: ClusterShadow[] = []
+
+    // How often a shadow was drawn without all that is in it.
+    var shortcomings: U64 = 0
 
     // What draws each view, for the nodes of a frame that share it. The node that
     // made one keeps it.
@@ -108,6 +121,11 @@ public final class VirtualGeometryRenderFeature: RootRenderFeature {
         }
 
         scene.records.remove(materials: there.range)
+        if there.isShown {
+            shownCounts[there.object.sort] -= 1
+            versions[there.object.sort] += 1
+        }
+
         slots[slot] = none
         change(slot)
         free.append(slot)
@@ -138,11 +156,19 @@ public final class VirtualGeometryRenderFeature: RootRenderFeature {
     // ---- What the device has -----------------------------------------------
 
     public override fn work(_ system: RenderSystem, _ commands: any CommandList) throws {
-        let now = [system.stages(for: .Opaque), system.stages(for: RenderObjectTraits.Opaque | .CastsShadow)]
+        let now = (0..<4).map { system.stages(for: ClusterObject.traits(of: $0)) }.toArray()
         if now != stages {
             stages = now
+            versions = versions.map { $0 + 1 }.toArray()
             for slot in 0..<slots.count where slots[slot] != none {
                 change(slot)
+            }
+        }
+
+        shadows = shadows.filter { $0.view != none }.toArray()
+        for shadow in shadows {
+            if try shadow.collect() {
+                shortcomings += 1
             }
         }
 
@@ -167,8 +193,14 @@ public final class VirtualGeometryRenderFeature: RootRenderFeature {
             if scene.isReady(mesh) {
                 let place = one.place
                 let instance = CullInstance(
-                    mesh, at: place.position, rotation: place.rotation, scale: place.scale, stages: stages[one.object.castsShadows ? 1 : 0], firstMaterial: one.range.lowerBound)
+                    mesh, at: place.position, rotation: place.rotation, scale: place.scale, stages: stages[one.object.sort], firstMaterial: one.range.lowerBound)
                 scene.set(slot, instance, previous: one.shown)
+                if !one.isShown || one.shown != place {
+                    versions[one.object.sort] += 1
+                    shownCounts[one.object.sort] += one.isShown ? 0 : 1
+                    one.isShown = true
+                }
+
                 // It stands still in the next frame, unless it is moved again.
                 if one.shown != place {
                     one.shown = place
@@ -184,6 +216,49 @@ public final class VirtualGeometryRenderFeature: RootRenderFeature {
             slots[slot] = one
         }
     }
+
+    // ---- Shadows -----------------------------------------------------------
+
+    /// The pages in memory are a part of it: with more of them, there is more to
+    /// see.
+    public fn fingerprint(of stage: RenderStage) -> Fingerprint? {
+        var all: Fingerprint? = none
+        for sort in 0..<4 where shownCounts[sort] > 0 && stages[sort].intersects(stage.mask) {
+            all = all ?? Fingerprint()
+            all!.add(versions[sort])
+        }
+
+        if all != none {
+            all!.add(U64(scene.pool.residency.placedCount))
+            all!.add(shortcomings)
+        }
+
+        return all
+    }
+
+    public fn find(_ view: RenderView, _ stage: RenderStage, _ size: Int2, _ commands: any CommandList) throws {
+        if fingerprint(of: stage) == none || !VirtualGeometryRenderFeature.isSupported(by: resources.device) {
+            return
+        }
+
+        let shadow: ClusterShadow
+        if let there = self.shadow(of: view, in: stage) {
+            shadow = there
+        } else {
+            shadow = ClusterShadow(self, view, stage)
+            shadows.append(shadow)
+        }
+
+        if try !shadow.find(view, stage, shadowThreshold, size, commands) {
+            shortcomings += 1
+        }
+    }
+
+    public fn drawFound(_ view: RenderView, _ stage: RenderStage, _ context: RenderDrawContext) throws {
+        try shadow(of: view, in: stage)?.draw(stage, context)
+    }
+
+    fn shadow(of view: RenderView, in stage: RenderStage) -> ClusterShadow? => shadows.first(where: { $0.stage == stage.index && $0.view === view })
 
     // ---- Who draws it ------------------------------------------------------
 
@@ -207,6 +282,9 @@ struct ClusterSlot {
 
     // Where it was in the last frame.
     var shown: ClusterPlace
+
+    // Whether the device has it.
+    var isShown: Bool = false
 }
 
 struct ClusterDrawingLink {
