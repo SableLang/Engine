@@ -1,0 +1,148 @@
+module VirtualGeometry.Pages
+
+import Geometry.Clusters
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Cuts what the clusters of a mesh hold into pages.
+///
+/// The coarsest level comes first, and within a level the clusters stay in the
+/// order they were built in, which goes by where they are. So a page is one
+/// neighborhood at one level, and a camera that comes nearer wants the next page
+/// and not a little of each.
+///
+/// ```sable
+/// import Geometry.Clusters
+/// import Sable.Math.Geometry
+///
+/// let positions = [Vector3(0, 0, 0), Vector3(2, 0, 0), Vector3(0, 0, 1)]
+/// let mesh = try! MeshletBuilder.build(MeshletBuildInput(positions: positions, indices: [0, 1, 2]))
+/// let pages = try! MeshletPageBuilder.build(mesh, positions, settings: MeshletPageSettings(pageSize: 2048))
+/// assert(pages.pages[0].clusterCount == 1 && pages.quantizationStep == 2 / 65535)
+/// ```
+public enum MeshletPageBuilder {
+    /// How many bytes a position has: sixteen bits for each axis.
+    public static const positionSize = 6
+
+    /// How many bytes the joints of a vertex have: four numbers, then four
+    /// weights.
+    public static const influenceSize = 8
+
+    /// How many joints a skeleton may have, for a byte to number them.
+    public static const maxBones = 256
+
+    // How many steps of the grid the longest side of a mesh has.
+    private static const gridSteps: F32 = 65535
+
+    /// Cuts `mesh`, whose vertices are at `positions`, into pages. `attributes`
+    /// has `settings.attributeStride` bytes for each of them.
+    public static fn build(_ mesh: MeshletMesh, _ positions: Vector3[:], attributes: U8[:] = [], settings: MeshletPageSettings = MeshletPageSettings()) throws(MeshletPageError) -> MeshletPageSet {
+        try settings.validate()
+        if attributes.count != positions.count * settings.attributeStride {
+            throw .AttributeLength(expected: positions.count * settings.attributeStride, actual: attributes.count)
+        }
+
+        let (origin, step) = grid(positions)
+        var set = MeshletPageSet(
+            clusters: MeshletPageCluster[](repeating: MeshletPageCluster(), count: mesh.meshlets.count),
+            pageSize: settings.pageSize,
+            vertexStride: settings.vertexStride,
+            influenceOffset: settings.influenceOffset,
+            quantizationOrigin: origin,
+            quantizationStep: step)
+
+        try place(mesh, in: &set)
+        set.data = U8[](repeating: 0, count: set.totalBytes)
+        for index in 0..<mesh.meshlets.count {
+            try write(mesh, index, positions, attributes, settings.attributeStride, in: &set)
+        }
+
+        return set
+    }
+
+    // Says of each cluster in which page it is, and where.
+    private static fn place(_ mesh: MeshletMesh, in set: inout MeshletPageSet) throws(MeshletPageError) {
+        // Their numbers break a tie, as the order within a level is to stay.
+        let order = (0..<mesh.meshlets.count).toArray().sorted {
+            let (left, right) = (mesh.meshlets[$0].level, mesh.meshlets[$1].level)
+            return left > right || (left == right && $0 < $1)
+        }
+
+        for index in order {
+            let meshlet = mesh.meshlets[index]
+            let vertices = aligned(meshlet.vertexCount * set.vertexStride)
+            let size = vertices + aligned(meshlet.triangleCount * 3)
+            if size > set.pageSize {
+                throw .PageTooSmall(cluster: index, needed: size, pageSize: set.pageSize)
+            }
+
+            if set.pages.isEmpty || set.pages[set.pages.count - 1].size + size > set.pageSize {
+                set.pages.append(MeshletPage(offset: set.pages.count * set.pageSize, firstCluster: index, coarsestLevel: meshlet.level))
+            }
+
+            let page = set.pages.count - 1
+            let start = set.pages[page].size
+            set.clusters[index] = MeshletPageCluster(page: page, vertexOffset: start, triangleOffset: start + vertices)
+            set.pages[page].size += size
+            set.pages[page].clusterCount += 1
+        }
+    }
+
+    private static fn write(_ mesh: MeshletMesh, _ index: Int, _ positions: Vector3[:], _ attributes: U8[:], _ attributeStride: Int, in set: inout MeshletPageSet) throws(MeshletPageError) {
+        let meshlet = mesh.meshlets[index]
+        let place = set.clusters[index]
+        let start = set.pages[place.page].offset
+        var points: Int3[] = []
+        points.reserveCapacity(meshlet.vertexCount)
+        var lowest = Int3(.max, .max, .max)
+        for vertex in mesh.vertices[meshlet.vertexOffset..<meshlet.vertexOffset + meshlet.vertexCount] {
+            if vertex < 0 || vertex >= positions.count {
+                throw .NoSuchVertex(cluster: index, vertex: vertex, vertexCount: positions.count)
+            }
+
+            let point = snapped(positions[vertex], set.quantizationOrigin, set.quantizationStep)
+            points.append(point)
+            lowest = Int3(lowest.x.min(point.x), lowest.y.min(point.y), lowest.z.min(point.z))
+        }
+
+        set.clusters[index].origin = points.isEmpty ? .zero : lowest
+        for local in 0..<points.count {
+            let at = start + place.vertexOffset + local * set.vertexStride
+            let point = points[local] - lowest
+            set.data.writeU16(U16(point.x), at: at, endian: .Little)
+            set.data.writeU16(U16(point.y), at: at + 2, endian: .Little)
+            set.data.writeU16(U16(point.z), at: at + 4, endian: .Little)
+            let from = mesh.vertices[meshlet.vertexOffset + local] * attributeStride
+            for byte in 0..<attributeStride {
+                set.data[at + positionSize + byte] = attributes[from + byte]
+            }
+        }
+
+        for corner in 0..<meshlet.triangleCount * 3 {
+            set.data[start + place.triangleOffset + corner] = mesh.triangles[meshlet.triangleOffset * 3 + corner]
+        }
+    }
+
+    // The grid of a mesh. The longest side decides for all axes, so that it
+    // doesn't matter how the mesh is turned.
+    private static fn grid(_ positions: Vector3[:]) -> (origin: Vector3, step: F32) {
+        if positions.isEmpty {
+            return (.zero, 1)
+        }
+
+        let bounds = BoundingBox(containing: positions)
+        let size = bounds.size
+        let longest = size.x.maximum(size.y).maximum(size.z)
+        return (bounds.minimum, longest > 0 ? longest / gridSteps : 1)
+    }
+
+    private static fn snapped(_ position: Vector3, _ origin: Vector3, _ step: F32) -> Int3 {
+        let steps = (position - origin) / step
+        return Int3(onGrid(steps.x), onGrid(steps.y), onGrid(steps.z))
+    }
+
+    // The last step may be rounded up past the end.
+    private static fn onGrid(_ steps: F32) -> I32 => I32(steps.rounded().minimum(gridSteps).maximum(0))
+
+    private static fn aligned(_ bytes: Int) -> Int => (bytes + 3) / 4 * 4
+}

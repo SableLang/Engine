@@ -1,0 +1,108 @@
+module VirtualGeometry.Pages
+
+import Geometry.Clusters
+import Models
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// A mesh as virtual geometry draws it: its clusters at every level of detail,
+/// which stay in memory, and the pages of what they hold.
+///
+/// Building it takes time for the whole mesh, so that a game does it when it is
+/// made and not when it is played. The records are then one asset and the bytes
+/// of the pages another (`MeshletPageSet.withoutData`), read a page at a time.
+///
+/// ```sable
+/// import Models
+///
+/// let ball = try! ClusteredMesh.build(MeshPrimitives.sphere())
+/// assert(ball.clusters.meshlets.count == ball.pages.clusters.count && ball.pages.vertexStride == 16)
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct ClusteredMesh: Sendable {
+    /// How many bytes come after a vertex's position: its normal as three
+    /// halves, and its texture coordinates as two.
+    public static const attributeStride = 10
+
+    /// Where in a vertex of a mesh with joints those are: after the rest.
+    public static const influenceOffset = 16
+
+    /// The clusters, and what each is simplified to.
+    public var clusters: MeshletMesh = MeshletMesh()
+
+    /// Where the vertices and triangles of each are.
+    public var pages: MeshletPageSet = MeshletPageSet()
+
+    /// Builds the clusters of a mesh and cuts them into pages. Throws a
+    /// `MeshletBuildError` for a mesh that has no clusters, as one whose indices
+    /// name no vertex, and a `MeshletPageError` for one that no pages can hold.
+    public static fn build(_ mesh: MeshData, settings: MeshletBuildSettings = MeshletBuildSettings(), pageSize: Int = 128 * 1024) throws -> ClusteredMesh {
+        for joint in mesh.boneIndices {
+            if joint >= MeshletPageBuilder.maxBones as U32 {
+                throw MeshletPageError.TooManyBones(joint: joint as Int)
+            }
+        }
+
+        let input = MeshletBuildInput(
+            positions: mesh.positions,
+            indices: mesh.indices.map { $0 as Int },
+            normals: mesh.normals,
+            tangents: mesh.tangents,
+            texCoords: mesh.texCoords,
+            boneIndices: mesh.boneIndices.map { $0 as Int },
+            boneWeights: mesh.boneWeights,
+            materialIndex: mesh.materialIndex)
+
+        let clusters = try MeshletBuilder.build(input, settings)
+        var layout = MeshletPageSettings(pageSize: pageSize, attributeStride: attributeStride)
+        if mesh.isSkinned {
+            layout.attributeStride += MeshletPageBuilder.influenceSize
+            layout.influenceOffset = influenceOffset
+        }
+
+        let pages = try MeshletPageBuilder.build(clusters, mesh.positions, attributes: attributes(of: mesh, layout.attributeStride), settings: layout)
+        return ClusteredMesh(clusters: clusters, pages: pages)
+    }
+
+    /// Whether the clusters and the pages are of one build: a place in the pages
+    /// for each cluster. From two, they would draw a mesh of any shape.
+    public var isWhole: Bool => clusters.meshlets.count == pages.clusters.count && pages.clusters.allSatisfy { $0.page >= 0 && $0.page < pages.pages.count }
+
+    // What follows the position of each vertex. What a mesh doesn't have is as
+    // `SurfaceGeometry` makes it up, so that it looks alike however it is drawn.
+    private static fn attributes(of mesh: MeshData, _ stride: Int) -> U8[] {
+        var bytes = U8[](repeating: 0, count: mesh.vertexCount * stride)
+        for vertex in 0..<mesh.vertexCount {
+            let normal = vertex < mesh.normals.count ? mesh.normals[vertex] : .unitY
+            let place = vertex < mesh.texCoords.count ? mesh.texCoords[vertex] : .zero
+            let at = vertex * stride
+            bytes.writeF16(normal.x as F16, at: at, endian: .Little)
+            bytes.writeF16(normal.y as F16, at: at + 2, endian: .Little)
+            bytes.writeF16(normal.z as F16, at: at + 4, endian: .Little)
+            bytes.writeF16(place.x as F16, at: at + 6, endian: .Little)
+            bytes.writeF16(place.y as F16, at: at + 8, endian: .Little)
+            if mesh.isSkinned {
+                write(vertex, of: mesh, at: at + attributeStride, in: &bytes)
+            }
+        }
+
+        return bytes
+    }
+
+    // Rounded, as weights that were all cut off would draw the mesh together.
+    private static fn write(_ vertex: Int, of mesh: MeshData, at place: Int, in bytes: inout U8[]) {
+        var total: F32 = 0
+        for which in 0..<4 {
+            let weight = mesh.boneWeights[vertex * 4 + which].maximum(0).minimum(1)
+            total += weight
+            bytes[place + which] = U8(mesh.boneIndices[vertex * 4 + which])
+            bytes[place + 4 + which] = U8((weight * 255).rounded())
+        }
+
+        // A vertex no joint moves goes with the first.
+        if total <= 0 {
+            bytes[place] = 0
+            bytes[place + 4] = 255
+        }
+    }
+}

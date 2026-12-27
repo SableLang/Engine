@@ -1,0 +1,183 @@
+module MeshletPageBuilderTests
+
+import Geometry.Clusters
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Sphere
+import VirtualGeometry.Pages
+
+// A ball in small pages, so that there are many.
+struct Packed {
+    let input: MeshletBuildInput
+    let mesh: MeshletMesh
+    let pages: MeshletPageSet
+
+    init(_ rows: Int = 48) throws {
+        input = Sphere.input(rows)
+        mesh = try MeshletBuilder.build(input)
+        pages = try MeshletPageBuilder.build(mesh, input.positions, settings: MeshletPageSettings(pageSize: 8 * 1024))
+    }
+}
+
+@test
+fn eachClusterIsWithinItsPage() throws {
+    let packed = try Packed()
+    let pages = packed.pages
+    expect(pages.pages.count > 4 && pages.clusters.count == packed.mesh.meshlets.count)
+    for (index, meshlet) in packed.mesh.meshlets.enumerated() {
+        let place = pages.clusters[index]
+        expect(place.vertexOffset < place.triangleOffset)
+        expect(place.triangleOffset + meshlet.triangleCount * 3 <= pages.pages[place.page].size)
+    }
+
+    expect(pages.pages.allSatisfy { $0.size <= pages.pageSize } && pages.data.count == pages.totalBytes)
+    expect(pages.pages.map { $0.clusterCount }.reduce(0) { $0 + $1 } == packed.mesh.meshlets.count)
+}
+
+// They are what an object is drawn with while nothing else has been read.
+@test
+fn theCoarsestClustersAreInTheFirstPage() throws {
+    let packed = try Packed()
+    expect(packed.mesh.roots.allSatisfy { packed.pages.clusters[$0].page == 0 })
+    for index in 1..<packed.pages.pages.count {
+        expect(packed.pages.pages[index].coarsestLevel <= packed.pages.pages[index - 1].coarsestLevel)
+    }
+}
+
+@test
+fn aPageSaysTheCoarsestLevelItHas() throws {
+    let packed = try Packed()
+    for (index, page) in packed.pages.pages.enumerated() {
+        let levels = (0..<packed.mesh.meshlets.count).filter { packed.pages.clusters[$0].page == index }.map { packed.mesh.meshlets[$0].level }
+        expect(levels.max() == page.coarsestLevel)
+    }
+}
+
+// What the format is for: to the bit, as anything else is a crack.
+@test
+fn aVertexIsAtOnePlaceInAllClusters() throws {
+    let packed = try Packed()
+    var places: [Int: Vector3] = [:]
+    var shared = 0
+    for (index, meshlet) in packed.mesh.meshlets.enumerated() {
+        for (local, position) in packed.pages.positions(of: index, count: meshlet.vertexCount).enumerated() {
+            let vertex = packed.mesh.vertices[meshlet.vertexOffset + local]
+            if let first = places[vertex] {
+                expect(first == position)
+                shared += 1
+            }
+
+            places[vertex] = position
+        }
+    }
+
+    expect(shared > 100)
+}
+
+@test
+fn noVertexIsMovedByMoreThanHalfAStep() throws {
+    let packed = try Packed()
+    var worst: F32 = 0
+    for (index, meshlet) in packed.mesh.meshlets.enumerated() {
+        for (local, position) in packed.pages.positions(of: index, count: meshlet.vertexCount).enumerated() {
+            let moved = position - packed.input.positions[packed.mesh.vertices[meshlet.vertexOffset + local]]
+            worst = worst.maximum(moved.x.abs()).maximum(moved.y.abs()).maximum(moved.z.abs())
+        }
+    }
+
+    // And a little, as the numbers themselves are rounded.
+    expect(worst <= packed.pages.quantizationError * 1.02)
+    let finest = packed.mesh.meshlets.map { $0.error }.filter { $0 > 0 }.min()
+    expect(packed.pages.quantizationError < require(finest) * 0.1)
+}
+
+@test
+fn trianglesAreAsTheyWere() throws {
+    let packed = try Packed(24)
+    for (index, meshlet) in packed.mesh.meshlets.enumerated() {
+        let first = meshlet.triangleOffset * 3
+        expect(packed.pages.corners(of: index, triangleCount: meshlet.triangleCount).toArray() == packed.mesh.triangles[first..<first + meshlet.triangleCount * 3].toArray())
+    }
+}
+
+@test
+fn attributesStayWithTheirVertex() throws {
+    let packed = try Packed(24)
+    var attributes = U8[](repeating: 0, count: packed.input.vertexCount * 4)
+    for vertex in 0..<packed.input.vertexCount {
+        attributes.writeU32(U32(vertex * 7), at: vertex * 4, endian: .Little)
+    }
+
+    let pages = try MeshletPageBuilder.build(packed.mesh, packed.input.positions, attributes: attributes, settings: MeshletPageSettings(pageSize: 8192, attributeStride: 4))
+    expect(pages.vertexStride == 10)
+    for (index, meshlet) in packed.mesh.meshlets.enumerated() {
+        let place = pages.clusters[index]
+        for local in 0..<meshlet.vertexCount {
+            let at = pages.pages[place.page].offset + place.vertexOffset + local * 10 + 6
+            expect(pages.data.readU32(at: at, endian: .Little) == U32(packed.mesh.vertices[meshlet.vertexOffset + local] * 7))
+        }
+    }
+}
+
+@test
+fn jointsAreReadBack() throws {
+    let packed = try Packed(24)
+    let one: U8[] = [0, 0, 1, 2, 3, 4, 255, 0, 51, 204]
+    var attributes: U8[] = []
+    for _ in 0..<packed.input.vertexCount {
+        attributes.append(contentsOf: one)
+    }
+
+    let settings = MeshletPageSettings(pageSize: 8192, attributeStride: 10, influenceOffset: 8)
+    let pages = try MeshletPageBuilder.build(packed.mesh, packed.input.positions, attributes: attributes, settings: settings)
+    let influences = pages.influences(of: 1, count: 3)
+    expect(pages.isSkinned && influences.count == 3)
+    expect(influences.allSatisfy { $0 == VertexInfluence(joints: Int4(1, 2, 3, 4), weights: Vector4(1, 0, 0.2, 0.8)) })
+    expect((influences[0].normalized - Vector4(0.5, 0, 0.1, 0.4)).length < 1e-5)
+    expect(packed.pages.influences(of: 1, count: 3).isEmpty && !packed.pages.isSkinned)
+}
+
+@test
+fn aMeshWithoutExtentHasPagesToo() throws {
+    let positions = [Vector3.one, Vector3.one, Vector3.one]
+    let mesh = try MeshletBuilder.build(MeshletBuildInput(positions: positions, indices: [0, 1, 2]))
+    let pages = try MeshletPageBuilder.build(mesh, positions, settings: MeshletPageSettings(pageSize: 2048))
+    expect(pages.quantizationStep > 0 && !pages.pages.isEmpty && pages.positions(of: 0, count: mesh.meshlets[0].vertexCount).allSatisfy { $0 == .one })
+}
+
+@test
+fn whatNoPagesCanBeMadeOfIsRefused() throws {
+    let packed = try Packed(24)
+    let positions = packed.input.positions
+    let attributes = U8[](repeating: 0, count: positions.count * 10)
+    let small = expectThrows(MeshletPageError.self) {
+        _ = try MeshletPageBuilder.build(packed.mesh, positions, attributes: attributes, settings: MeshletPageSettings(pageSize: 1024, attributeStride: 10))
+    }
+
+    expect(small?.description().hasSuffix("a page has 1024") ?? false)
+    expectThrows(MeshletPageError.AttributeLength(expected: positions.count * 2, actual: 0)) {
+        _ = try MeshletPageBuilder.build(packed.mesh, positions, settings: MeshletPageSettings(attributeStride: 2))
+    }
+
+    let few = positions[0..<10].toArray()
+    let missing = expectThrows(MeshletPageError.self) { _ = try MeshletPageBuilder.build(packed.mesh, few) }
+    expect(missing?.description().hasSuffix("there are 10") ?? false)
+}
+
+@test(arguments: [
+    MeshletPageSettings(pageSize: 512), MeshletPageSettings(pageSize: 1026), MeshletPageSettings(attributeStride: -2), MeshletPageSettings(attributeStride: 3),
+    MeshletPageSettings(attributeStride: 10, influenceOffset: 4), MeshletPageSettings(attributeStride: 10, influenceOffset: 12),
+    MeshletPageSettings(attributeStride: 12, influenceOffset: 8),
+])
+fn settingsThatCannotBeAreRefused(_ settings: MeshletPageSettings) {
+    expectThrows(MeshletPageError.self) { try settings.validate() }
+}
+
+@test
+fn theRecordsAreOfUseWithoutThePages() throws {
+    let pages = try Packed(24).pages
+    let records = pages.withoutData()
+    expect(!records.hasData && records.pages == pages.pages)
+    expect(records.offset(of: 1) == pages.pages[1].offset && pages.bytes(of: 1).count == pages.pages[1].size)
+}
