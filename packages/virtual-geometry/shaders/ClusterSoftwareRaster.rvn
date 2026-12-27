@@ -7,36 +7,20 @@ import Shaders.Core
 import Shaders.Geometry
 import GpuCulling
 
-// Phase 6 of `docs/plan/22-virtualized-geometry.md`: the software raster, and the merge that lands it.
+// The raster for small triangles.
 //
-// **What this is for, stated as the number it is.** A hardware rasterizer shades in quads, so a
-// triangle covering less than one wastes roughly four fifths of the fragments it launches — and a
-// virtualized frame's cut is *chosen* to put a cluster's error under a pixel, which is the regime where
-// its triangles are sub-pixel by construction. A scanline raster in compute pays per covered pixel
-// instead. That is the whole of the trade, and it is a trade rather than a win: at anything above a few
-// pixels a triangle the fixed-function path is far faster, which is why the routing threshold is a
-// number a host measures and not a constant this file decides.
+// A hardware rasterizer shades in quads, so that a triangle smaller than one wastes most of what it
+// launches, and the cut is chosen to put a cluster's error under a pixel, where its triangles are that
+// small. A loop over pixels in a compute shader pays for the pixels that are covered instead. Above a few
+// pixels a triangle the hardware is far faster, so that a host measures the size at which it changes over.
 //
-// **Optional hardware, and the gate is real.** Resolving which surface is nearest without a depth
-// attachment means one `atomicMax` on a word packing depth above identity, and a 64-bit atomic is
-// optional on Vulkan, SM6.6 on D3D12 and absent from WebGPU — so this shader reports `Int64` and
-// `Int64Atomics` and `GraphicsDeviceFeatures.HasInt64Atomics` decides whether it is ever created. A
-// device without it routes every cluster to `ClusterRaster.rvn`, which needs none of this and is the
-// portable baseline for exactly that reason.
+// Which surface is the nearest is one `atomicMax` on a word with the depth above the identity. An atomic of
+// 64 bits is optional, and a device without it (`GraphicsDeviceFeatures.hasInt64Atomics`) draws all of it
+// with `ClusterRaster`.
 //
-// **Two dispatches, one entry point, one permutation** — `Culling.rvn`'s arrangement and Raven's rule
-// rather than a preference: a shader has one compute stage, so the raster and the merge branch on
-// `Merge` and the fold removes the other from each variant. They also want different bindings, and the
-// set is the union of both; a host binds all of it either way, which is what `Culling.rvn` already does
-// for the object cull and the traversal.
-//
-// **The merge is what makes the two rasters one picture.** The software pass cannot write the hardware
-// depth buffer, so it resolves among *itself* in a packed buffer and the merge then asks, per pixel,
-// whether what it found is nearer than what the hardware draw left behind. Both orderings therefore
-// come out of a real depth comparison rather than out of which pass ran last. And the merge clears the
-// packed buffer as it reads it, which is the frame's whole cost of clearing it: a screen of
-// sixty-four-bit words is sixteen megabytes at 1080p, and copying that in every frame to avoid reading
-// last frame's answer would cost more than the raster it serves.
+// `ClusterLanding` then puts what is here into the visibility buffer and the depth buffer, within the pass
+// the hardware's clusters are drawn in: the depth test decides between the two, and what comes after sees
+// one depth buffer with both in it.
 
 /// The packing, the quantization and the bounds the raster, the merge and the host agree on.
 struct Software {
@@ -145,14 +129,6 @@ struct Software {
 }
 
 shader ClusterSoftwareRaster : ClusterPages {
-    /// Whether this variant merges the packed buffer into the visibility buffer rather than filling it.
-    ///
-    /// **A permutation and not a second entry point**, because Raven refuses a second compute stage in
-    /// one shader — see `Culling.rvn`, which found the same constraint agreeing with the same intent.
-    /// The fold is what keeps the raster free of the merge's full-screen indexing and the merge free of
-    /// the raster's page decode.
-    [Permutation] val Merge: bool = false
-
     /// How fine a grid the hardware puts its vertices on: `subPixelPrecisionBits` of the device's limits.
     [Permutation] val SubPixelBits: int = 8
 
@@ -163,42 +139,17 @@ shader ClusterSoftwareRaster : ClusterPages {
     /// filtering or its layout.
     var depths: RWBuffer<uint64>
 
-    /// The depth the hardware raster left behind, which the merge tests against. `Merge` only.
-    var hardwareDepth: DepthTexture2D
-
-    /// The visibility buffer, which the merge writes where the software surface is nearer. `Merge` only.
-    ///
-    /// A storage image rather than an attachment, because a compute pass has no attachments. The texel
-    /// format is part of the declaration in both targets and has to be the one
-    /// `GpuClusterRaster.Format` is.
-    ///
-    /// Four components because a storage image is read and written four at a time whatever its format
-    /// says — `r32ui` discards the other three, which is the same shape `VisibilityResolve`'s target has
-    /// with the components it does use.
-    [Format("r32ui")] var identities: RWTexture2D<uint4>
-
     /// How many pixels the screen is, which is what turns a clip position into a coverage test.
     var screen: int2
 
     /// The camera. The same matrix `ClusterRaster` is handed, because it draws the same clusters.
     var viewProjection: mat4
 
-    /// One workgroup per software-routed cluster, or one per tile of the merge.
-    ///
-    /// The raster's dispatch is indirect — its `x` extent is the traversal's own count word, so the host
-    /// never learns how many clusters went this way — and the merge's is `(tiles in x, tiles in y, 1)`, with
-    /// `VisibilityTile.CountFor` of the screen: numbered along one axis, a 4K screen would have more
-    /// workgroups than a device has to take. Sixty-four lanes either way: a cluster's triangles are dealt out
-    /// to them a stride at a time, and a merge lane owns one pixel.
+    /// A workgroup for each cluster of the list's end, in rows as `ClusterArguments` lays them out. Its lanes
+    /// deal out the cluster's triangles among them.
     [ComputeShader(64)]
     func Main([Semantic("SV_GroupID")] group: uint3, [Semantic("SV_GroupIndex")] lane: uint) {
-        if (Merge) {
-            val offset = int2(int(lane) % VisibilityTile.Size, int(lane) / VisibilityTile.Size)
-            Land(int2(int(group.x), int(group.y)) * VisibilityTile.Size + offset)
-            return
-        }
-
-        Rasterize(group.x, lane)
+        Rasterize(group.y * uint(DispatchRow.Length) + group.x, lane)
     }
 
     /// The cluster's vertices in clip space. Four kilobytes of the sixteen every device has.
@@ -368,41 +319,9 @@ shader ClusterSoftwareRaster : ClusterPages {
         // functions over their sum, which is the area.
         val depth = (e0 * z0 + e1 * z1 + e2 * z2) / area
 
-        // One atomic, and the whole reason phase 6 needed a 64-bit one. With thirty-two bits the word
+        // One atomic, and why it is of 64 bits. With thirty-two bits the word
         // holds a depth or an identity, and the alternative is two passes over the same triangles: a
         // depth pass by `atomicMin` and an identity pass testing equality against it.
         val previous = atomicMax(depths[y * screen.x + x], Software.Key(depth, identity))
-    }
-
-    /// Merges one pixel of the packed buffer into the visibility buffer, and clears it.
-    ///
-    /// **The comparison is against the hardware depth and not against a flag.** A frame where some
-    /// clusters went each way has to resolve between the two, and the only thing that can decide it is
-    /// the depth both of them computed — so the hardware pass writes its depth as it always did and this
-    /// asks whether the software surface is in front of it. Equal loses, which makes the tie
-    /// deterministic and gives the fixed-function depth the last word on the pixels it drew.
-    ///
-    /// **And it clears as it reads.** The next frame's raster wants an empty buffer, and this pass
-    /// visits every pixel of it anyway.
-    func Land(pixel: int2) {
-        if (pixel.x >= screen.x || pixel.y >= screen.y) {
-            return
-        }
-
-        val index = pixel.y * screen.x + pixel.x
-        val key = depths[index]
-        depths[index] = Software.Empty()
-
-        if (key == Software.Empty()) {
-            return
-        }
-
-        if (Software.Depth(key) <= hardwareDepth.Load(int3(pixel.x, pixel.y, 0))) {
-            return
-        }
-
-        val identity = Software.Identity(key)
-
-        identities.Store(pixel, uint4(identity, 0u, 0u, 0u))
     }
 }

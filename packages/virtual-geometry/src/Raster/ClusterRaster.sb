@@ -1,0 +1,165 @@
+module VirtualGeometry.Raster
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+import VirtualGeometry.Traversal
+
+/// Draws the clusters that a traversal found into a visibility buffer and the
+/// depth buffer beside it.
+///
+/// A pixel of the visibility buffer is one `U32`: 0 where there is no cluster,
+/// and else the place in the traversal's list, one up, over seven bits for the
+/// triangle.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Rendering
+/// import Sable.Math.Geometry
+///
+/// fn draw(_ raster: ClusterRaster, _ camera: RenderView, _ pass: RenderPassDescription, size: Int2, _ commands: any CommandList) throws {
+///     // Before the pass: what runs as compute.
+///     try raster.prepare(commands, camera.viewProjection, size)
+///     commands.beginRenderPass(pass)
+///     _ = try raster.draw(commands, depth: .Depth32Float)
+///     commands.endRenderPass()
+/// }
+/// ```
+public final class ClusterRaster {
+    /// What a visibility buffer's pixels are.
+    public static const format: PixelFormat = .R32UInt
+
+    static const pixelBytes = 8
+
+    public let traversal: ClusterTraversal
+    let resources: RenderResources
+    var parameters: ParameterCollection = ParameterCollection()
+    let constants: EffectConstants
+    let softwareConstants: EffectConstants
+    let landingConstants: EffectConstants
+
+    // A depth and an identity for each pixel of the software raster.
+    var pixels: DeviceBuffer
+    var pipelines: [ClusterPipelineKey: PipelineHandle] = [:]
+
+    // What `prepare` made ready for `draw`.
+    var drawing: (variant: Effect, bindings: DispatchBindings)? = none
+    var landing: (variant: Effect, bindings: DispatchBindings)? = none
+
+    public init(_ traversal: ClusterTraversal, name: String = "Clusters") {
+        self.traversal = traversal
+        resources = traversal.resources
+        let device = resources.device
+        constants = EffectConstants(device, "\(name).Raster")
+        softwareConstants = EffectConstants(device, "\(name).SoftwareRaster")
+        landingConstants = EffectConstants(device, "\(name).Landing")
+        pixels = DeviceBuffer(device, "\(name).Pixels", BufferUsage.Storage | .CopyDestination)
+    }
+
+    deinit {
+        pixels.destroy()
+        for (_, pipeline) in pipelines {
+            resources.device.destroy(pipeline)
+        }
+    }
+
+    /// Records what comes before the pass: the software raster. False where a
+    /// shader is not there yet, and `draw` then draws nothing. Called after the
+    /// traversal's `record`, if that came to something.
+    ///
+    /// `size` is that of the targets.
+    @discardable
+    public fn prepare(_ commands: any CommandList, _ viewProjection: Matrix4x4, _ size: Int2) throws -> Bool {
+        drawing = none
+        landing = none
+        guard let variant = resources.effects.resolve(EffectKey("ClusterRaster")), !variant.isPlaceholder else {
+            return false
+        }
+
+        let pages = traversal.pages
+        let spare = traversal.buffer
+        parameters.set(ClusterRasterKeys.viewProjection, viewProjection)
+        parameters.set(ClusterRasterKeys.pageSize, U32(traversal.scene.pool.pageSize))
+        parameters.set(ClusterRasterKeys.softwareViewProjection, viewProjection)
+        parameters.set(ClusterRasterKeys.softwarePageSize, U32(traversal.scene.pool.pageSize))
+        parameters.set(ClusterRasterKeys.softwareScreen, size)
+        parameters.set(ClusterRasterKeys.landingScreen, size)
+        if traversal.hasSoftware {
+            guard let software = resources.effects.resolve(EffectKey("ClusterSoftwareRaster")), !software.isPlaceholder,
+                let land = resources.effects.resolve(EffectKey("ClusterLanding")), !land.isPlaceholder,
+                let pipeline = try resources.computePipelines.getOrCreate(software) else {
+                return false
+            }
+
+            let bytes = Int(size.x) * Int(size.y) * ClusterRaster.pixelBytes
+            try pixels.reserve(bytes)
+            var given = pages
+            given["depths"] = .storage(0, pixels.handle, offset: 0, size: bytes)
+            commands.barrier(BarrierGroup(buffers: [pixels.barrier(.CopyDestination)]))
+            commands.clearBuffer(pixels.handle, offset: 0, size: bytes)
+            commands.barrier(BarrierGroup(buffers: [pixels.barrier(.ShaderWrite)]))
+            commands.bindPipeline(pipeline)
+            try DispatchBindings(software, resources, given, constants: try softwareConstants.update(software, in: .PerMaterial, parameters), spare: spare).bind(commands)
+            commands.dispatchIndirect(traversal.argumentBuffer, offset: ClusterTraversal.dispatchOffset)
+            commands.barrier(BarrierGroup(buffers: [pixels.barrier(.ShaderRead)]))
+            landing = (variant: land, bindings: try DispatchBindings(land, resources, [
+                "depths": .storage(0, pixels.handle, offset: 0, size: bytes),
+            ], constants: try landingConstants.update(land, in: .PerMaterial, parameters), spare: spare))
+        }
+
+        drawing = (variant: variant, bindings: try DispatchBindings(variant, resources, pages, constants: try constants.update(variant, in: .PerMaterial, parameters), spare: spare))
+        return true
+    }
+
+    /// Draws within a pass whose one color target is a visibility buffer, or
+    /// which has depth alone. False, and nothing, unless `prepare` was true.
+    @discardable
+    public fn draw(_ commands: any CommandList, color: PixelFormat = ClusterRaster.format, depth: PixelFormat) throws(GraphicsError) -> Bool {
+        guard let drawing else {
+            return false
+        }
+
+        commands.bindPipeline(try pipeline(of: drawing.variant, color, depth))
+        drawing.bindings.bind(commands)
+        commands.drawIndirect(traversal.argumentBuffer)
+        if let landing {
+            commands.bindPipeline(try pipeline(of: landing.variant, color, depth))
+            landing.bindings.bind(commands)
+            commands.draw(3)
+        }
+
+        self.drawing = none
+        self.landing = none
+        return true
+    }
+
+    fn pipeline(of variant: Effect, _ color: PixelFormat, _ depth: PixelFormat) throws(GraphicsError) -> PipelineHandle {
+        let key = ClusterPipelineKey(variant: VariantIdentity(variant: variant), color: color, depth: depth)
+        if let made = pipelines[key] {
+            return made
+        }
+
+        // What the landing has for a pixel it says in its fragment stage, which
+        // the hardware's clusters need for an identity alone.
+        let hasFragments = color != .Undefined || variant.key.shaderName == "ClusterLanding"
+        let made = try resources.device.createGraphicsPipeline(GraphicsPipelineDescription(
+            vertex: try resources.modules.shader(of: variant, .Vertex),
+            fragment: hasFragments ? try resources.modules.shader(of: variant, .Fragment) : .null,
+            layout: variant.layout,
+            colorTargets: color == .Undefined ? [] : [ColorTargetState(format: color, blend: .opaque)],
+            rasterizer: .twoSided,
+            depthStencil: .standard,
+            depthFormat: depth,
+            name: "\(variant.key.shaderName)/\(depth)"))
+        pipelines[key] = made
+        return made
+    }
+}
+
+@derive(Equatable, Hashable)
+struct ClusterPipelineKey {
+    let variant: VariantIdentity
+    let color: PixelFormat
+    let depth: PixelFormat
+}

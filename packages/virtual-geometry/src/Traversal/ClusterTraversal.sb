@@ -34,11 +34,20 @@ public final class ClusterTraversal {
 
     static const shaderName = "Culling"
 
+    /// The most clusters a list may have: a pixel of the visibility buffer has
+    /// twenty-five bits to name one, less the one that is of nothing.
+    static const maxCapacity = (1 << 25) - 2
+
+    // Seven words: of a draw, and of a dispatch.
+    static const argumentBytes = 28
+    package static const dispatchOffset = 16
+
     public let scene: ClusterScene
-    let resources: RenderResources
+    package let resources: RenderResources
     let views: UploadBuffer<CullView>
     var list: DeviceBuffer
     var demand: DeviceBuffer
+    var arguments: DeviceBuffer
 
     // A buffer for each frame that may be running, and how many pages it has
     // bits for; 0 for one that nothing was copied to.
@@ -58,6 +67,9 @@ public final class ClusterTraversal {
     public private(set) var clusterCount: Int = 0
     public private(set) var softwareCount: Int = 0
 
+    // Whether any of the clusters of this frame may be for software.
+    package private(set) var hasSoftware: Bool = false
+
     public init(_ scene: ClusterScene, _ resources: RenderResources, capacity: Int = 1 << 16, name: String = "Clusters") {
         self.scene = scene
         self.resources = resources
@@ -66,6 +78,7 @@ public final class ClusterTraversal {
         views = UploadBuffer(device, "\(name).View")
         list = DeviceBuffer(device, "\(name).List", BufferUsage.Storage | .CopySource | .CopyDestination | .Indirect)
         demand = DeviceBuffer(device, "\(name).Demand", BufferUsage.Storage | .CopySource | .CopyDestination)
+        arguments = DeviceBuffer(device, "\(name).Arguments", BufferUsage.Storage | .Indirect)
         for _ in 0..<device.framesInFlight.max(other: 1) {
             answers.append((buffer: DeviceBuffer(device, "\(name).Answer", .CopyDestination, .HostReadback), pages: 0))
         }
@@ -74,6 +87,7 @@ public final class ClusterTraversal {
     deinit {
         list.destroy()
         demand.destroy()
+        arguments.destroy()
         for index in 0..<answers.count {
             answers[index].buffer.destroy()
         }
@@ -112,7 +126,7 @@ public final class ClusterTraversal {
         let wanted = U32.read(from: all, at: 8) as Int
         clusterCount = wanted.min(other: capacity)
         if wanted > capacity {
-            capacity = wanted + wanted / 2
+            capacity = (wanted + wanted / 2).min(other: ClusterTraversal.maxCapacity)
         }
 
         scene.report(PageDemand(bytes: all[ClusterTraversal.header * 4...]))
@@ -138,6 +152,11 @@ public final class ClusterTraversal {
             return false
         }
 
+        let counted = EffectKey("ClusterArguments")
+        guard let counting = resources.effects.resolve(counted), !counting.isPlaceholder, let countingPipeline = try resources.computePipelines.getOrCreate(counting) else {
+            return false
+        }
+
         var told = view
         if !resources.device.features.hasInt64Atomics {
             // Which the software raster is made of. Without it all is drawn by the
@@ -145,8 +164,11 @@ public final class ClusterTraversal {
             told.softwareThreshold = 0
         }
 
+        hasSoftware = told.softwareThreshold > 0
+
         let demandBytes = PageDemand.wordCount(for: pages) * 4
         try list.reserve(size)
+        try arguments.reserve(ClusterTraversal.argumentBytes)
         try demand.reserve(demandBytes)
         views.begin()
         _ = views.add(told)
@@ -179,9 +201,34 @@ public final class ClusterTraversal {
         let target = answers[answer].buffer.handle
         commands.copyBuffer(list.handle, sourceOffset: 0, to: target, destinationOffset: 0, size: ClusterTraversal.header * 4)
         commands.copyBuffer(demand.handle, sourceOffset: 0, to: target, destinationOffset: ClusterTraversal.header * 4, size: demandBytes)
-        commands.barrier(BarrierGroup(buffers: [list.barrier(.ShaderRead)]))
+        commands.barrier(BarrierGroup(buffers: [list.barrier(.ShaderRead), arguments.barrier(.ShaderWrite)]))
+        commands.bindPipeline(countingPipeline)
+        try DispatchBindings(counting, resources, [
+            "visible": .storage(0, list.handle, offset: 0, size: size),
+            "arguments": .storage(0, arguments.handle),
+        ], constants: none, spare: list.handle).bind(commands)
+        commands.dispatch(1)
+        commands.barrier(BarrierGroup(buffers: [arguments.barrier(.IndirectArgument)]))
         return true
     }
+
+    // What `ClusterPages.rvn` reads, by its names there.
+    package var pages: [String: DescriptorWrite] {
+        get {
+            let (records, instances, pool) = (scene.records, scene.instances, scene.pool)
+            return [
+                "visible": .storage(0, list.handle, offset: 0, size: size),
+                "instances": .storage(0, instances.buffer, offset: instances.offset, size: instances.count * MemoryLayout<CullInstance>.stride),
+                "geometry": .storage(0, records.rasterClusters.buffer.handle),
+                "meshes": .storage(0, records.rasterMeshes.buffer.handle),
+                "residency": .storage(0, pool.tableBuffer, offset: pool.tableOffset, size: pool.residency.pageCount * 4),
+                "pages": .storage(0, pool.buffer),
+            ]
+        }
+    }
+
+    // Where the arguments of the rasters are.
+    package var argumentBuffer: BufferHandle => arguments.handle
 
     private fn nothingHidden(_ commands: any CommandList) throws(GraphicsError) -> TextureViewHandle {
         if !blankView.isValid {
