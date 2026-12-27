@@ -1,0 +1,237 @@
+module PageResidencyTests
+
+import Sable.Collections
+import Sable.Testing
+import VirtualGeometry.Pages
+import VirtualGeometry.Streaming
+
+// Pages that each need the one before: a root, and ever finer ones.
+fn chain(_ count: Int, roots: Int = 1) -> MeshletPageSet {
+    let pages = (0..<count).map { MeshletPage(needs: $0 < roots ? [] : [$0 - 1]) }
+    return MeshletPageSet(pages: pages, rootPageCount: roots, pageSize: 1024)
+}
+
+extension PageResidency {
+    // A frame that used some pages and missed others, whose reads are done at
+    // once.
+    @discardable
+    fn frame(use used: Int[] = [], miss missed: Int[] = [], limit: Int = 8) -> Int[] {
+        var demand = PageDemand(pageCount: pageCount)
+        for page in used {
+            demand.use(page)
+        }
+
+        for page in missed {
+            demand.miss(page)
+        }
+
+        report(demand)
+        return begin(limit).filter { self.place($0) != none }
+    }
+
+    // All that a frame of a view of this page would use.
+    fn look(at page: Int, _ frames: Int = 6) {
+        for _ in 0..<frames {
+            frame(use: [page])
+        }
+    }
+
+    var resident: Int[] => (0..<pageCount).filter { self.slot(of: $0) != none }
+
+    // What there is to hold at any time.
+    fn verify() {
+        let slots = resident.map { self.slot(of: $0)! }
+        expect(Set(slots).count == slots.count && slots.count == residentCount && slots.count <= slotCount)
+        expect(resident.allSatisfy { page in
+            self.needs(of: page).allSatisfy { self.slot(of: $0) != none }
+        })
+    }
+}
+
+@test
+fn theRootsAreReadWithoutBeingAskedFor() {
+    let residency = PageResidency(slotCount: 8)
+    let first = require(residency.add(chain(5, roots: 2)))
+    expect(!residency.hasAllRoots && !residency.hasRoots(first))
+    expect(residency.frame() == [0, 1] && residency.hasAllRoots)
+    expect(residency.frame().isEmpty && residency.rootCount == 2 && residency.placedCount == 2)
+}
+
+@test
+fn aPageMissedIsRead() {
+    let residency = PageResidency(slotCount: 8)
+    residency.add(chain(3))
+    residency.frame()
+    expect(residency.frame(miss: [1]) == [1] && residency.slot(of: 1) == 1)
+    expect(residency.table.toArray() == [0, 1, PageResidency.absent])
+}
+
+@test
+fn aPageIsReadOnceHoweverOftenItIsMissed() {
+    let residency = PageResidency(slotCount: 8)
+    residency.add(chain(3))
+    residency.frame()
+    var demand = PageDemand(pageCount: 3)
+    demand.miss(1)
+    residency.report(demand)
+    expect(residency.begin(8) == [1] && residency.begin(8).isEmpty)
+    residency.report(demand)
+    expect(residency.begin(8).isEmpty && residency.loadingCount == 1)
+    expect(residency.place(1) == 1 && residency.loadingCount == 0)
+}
+
+@test
+fn aFrameBeginsNoMoreThanItMay() {
+    let residency = PageResidency(slotCount: 8)
+    let pages = (0..<6).map { MeshletPage(needs: $0 == 0 ? [] : [0]) }
+    residency.add(MeshletPageSet(pages: pages, rootPageCount: 1, pageSize: 1024))
+    residency.frame()
+    // The coarsest first.
+    expect(residency.frame(miss: [5, 3, 1, 4], limit: 2) == [1, 3])
+}
+
+@test
+fn whatAPageNeedsIsReadBeforeIt() {
+    let residency = PageResidency(slotCount: 8)
+    residency.add(chain(4))
+    residency.frame()
+    expect(residency.frame(miss: [3]) == [1])
+    expect(residency.frame(miss: [3]) == [2])
+    expect(residency.frame(miss: [3]) == [3])
+}
+
+@test
+fn theOneUnusedForTheLongestGoes() {
+    let residency = PageResidency(slotCount: 3)
+    let pages = (0..<5).map { MeshletPage(needs: $0 == 0 ? [] : [0]) }
+    residency.add(MeshletPageSet(pages: pages, rootPageCount: 1, pageSize: 1024))
+    residency.frame()
+    residency.frame(miss: [1])
+    residency.frame(miss: [2])
+    residency.look(at: 1)
+    expect(residency.frame(use: [1], miss: [3]) == [3] && residency.resident == [0, 1, 3] && residency.evictedCount == 1)
+}
+
+// The hole that Vixen has: a camera that goes back finds what is coarser.
+@test
+fn whatOthersNeedStays() {
+    let residency = PageResidency(slotCount: 4)
+    residency.add(chain(4))
+    residency.add(chain(3))
+    residency.frame()
+    residency.frame(miss: [1])
+    // Page 1 is used by nothing but what needs it.
+    residency.frame(miss: [2], limit: 1)
+    residency.verify()
+    residency.look(at: 4)
+    residency.frame(use: [4], miss: [5])
+    residency.verify()
+    expect(residency.resident == [0, 1, 4, 5])
+}
+
+@test
+fn whatIsDrawnFromIsNotGivenAway() {
+    let residency = PageResidency(slotCount: 2)
+    let pages = (0..<3).map { MeshletPage(needs: $0 == 0 ? [] : [0]) }
+    residency.add(MeshletPageSet(pages: pages, rootPageCount: 1, pageSize: 1024))
+    residency.frame()
+    residency.frame(miss: [1])
+    residency.look(at: 1)
+    expect(residency.frame(use: [1], miss: [2]).isEmpty && residency.isFull && residency.evictedCount == 0)
+    expect(residency.frame(use: [0], miss: [2]) == [2] && !residency.isFull)
+}
+
+// The device's reports are some frames old.
+@test
+fn aNewPageIsNotGivenAwayBeforeItCanHaveBeenUsed() {
+    let residency = PageResidency(slotCount: 2)
+    let pages = (0..<3).map { MeshletPage(needs: $0 == 0 ? [] : [0]) }
+    residency.add(MeshletPageSet(pages: pages, rootPageCount: 1, pageSize: 1024))
+    residency.frame()
+    residency.frame(miss: [1])
+    expect((0..<4).allSatisfy { _ in residency.frame(miss: [2]).isEmpty })
+    expect(residency.frame(miss: [2]) == [2])
+}
+
+@test
+fn aMeshWhoseRootsHaveNoRoomIsRefused() {
+    let residency = PageResidency(slotCount: 3)
+    let first = require(residency.add(chain(4, roots: 2)))
+    expect(residency.add(chain(4, roots: 2)) == none && residency.pageCount == 4)
+    residency.remove(first)
+    expect(residency.add(chain(4, roots: 2)) != none)
+}
+
+@test
+fn aRootHasASlotWhateverIsInUse() {
+    let residency = PageResidency(slotCount: 3)
+    residency.add(chain(3))
+    residency.frame()
+    residency.frame(miss: [1])
+    residency.frame(miss: [2])
+    residency.look(at: 2)
+    let second = require(residency.add(chain(1)))
+    residency.frame(use: [2])
+    expect(residency.hasRoots(second) && residency.resident == [0, 1, 3])
+    residency.verify()
+}
+
+@test
+fn aMeshThatIsGoneLeavesItsSlotsAndNumbers() {
+    let residency = PageResidency(slotCount: 4)
+    let first = require(residency.add(chain(3)))
+    residency.frame()
+    residency.frame(miss: [1])
+    residency.remove(first)
+    expect(residency.residentCount == 0 && residency.rootCount == 0 && residency.resident.isEmpty)
+    expect(residency.add(chain(3)) == first && residency.pageCount == 3)
+    residency.remove(99)
+}
+
+// Else another mesh would have its bytes.
+@test
+fn whatIsStillReadForAMeshThatIsGoneIsForNone() {
+    let residency = PageResidency(slotCount: 4)
+    let first = require(residency.add(chain(2)))
+    let begun = residency.begin(8)
+    residency.remove(first)
+    let second = require(residency.add(chain(2)))
+    expect(second != first && residency.loadingCount == 1)
+    expect(residency.place(begun[0]) == none && residency.loadingCount == 0)
+    expect(residency.add(chain(2)) == first)
+}
+
+@test
+fn whatCouldNotBeReadIsAskedForAgain() {
+    let residency = PageResidency(slotCount: 4)
+    residency.add(chain(2))
+    expect(residency.begin(8) == [0])
+    residency.fail(0)
+    expect(residency.begin(8) == [0] && residency.place(0) == 0)
+    var demand = PageDemand(pageCount: 2)
+    demand.miss(1)
+    residency.report(demand)
+    expect(residency.begin(8) == [1])
+    residency.fail(1)
+    residency.report(demand)
+    expect(residency.begin(8) == [1])
+    // And one that was not read at all is nothing's.
+    expect(residency.place(0) == none && residency.place(77) == none)
+}
+
+@test(tags: ["property"])
+fn whateverIsAskedForEveryPageHasWhatItNeeds() {
+    forAll(Gen.number(in: 0...23).array(count: 10...200)) { asked in
+        let residency = PageResidency(slotCount: 6)
+        residency.add(chain(8))
+        residency.add(chain(8, roots: 2))
+        residency.add(chain(8))
+        for page in asked {
+            let used = residency.resident.filter { $0 % 5 == page % 5 }
+            residency.frame(use: used, miss: [page, (page + 7) % 24], limit: 2)
+            residency.verify()
+        }
+
+        expect(residency.hasAllRoots)
+    }
+}

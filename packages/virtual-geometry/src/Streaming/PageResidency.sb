@@ -1,0 +1,411 @@
+module VirtualGeometry.Streaming
+
+import VirtualGeometry.Pages
+
+/// Which pages are in memory, and in which of a fixed number of slots.
+///
+/// Each frame goes so: `report` takes what the device did with the pages,
+/// `begin` gives those to be read now, and `place` finds a slot for each that
+/// has been read, giving away the one that was not used for the longest.
+///
+/// A page is there only while all that it needs is (`MeshletPage.needs`), and
+/// those with the roots of a mesh for as long as the mesh. So there is always
+/// something to draw, if only coarse.
+///
+/// ```sable
+/// import VirtualGeometry.Pages
+///
+/// let residency = PageResidency(slotCount: 2)
+/// let mesh = MeshletPageSet(pages: [MeshletPage(), MeshletPage(needs: [0])], rootPageCount: 1, pageSize: 1024)
+/// let first = residency.add(mesh)!
+/// // The page with the roots, without being asked for.
+/// assert(residency.begin(8) == [first])
+/// assert(residency.place(first) == 0 && residency.slot(of: first) == 0)
+///
+/// var demand = PageDemand(pageCount: residency.pageCount)
+/// demand.use(first)
+/// demand.miss(first + 1)
+/// residency.report(demand)
+/// assert(residency.begin(8) == [first + 1])
+/// ```
+public final class PageResidency {
+    /// What `table` has for a page that is not there.
+    public static const absent: U32 = 0xFFFF_FFFF
+
+    /// How many pages there is room for.
+    public let slotCount: Int
+
+    /// The slot of each page, or `absent`: what the shaders read.
+    public private(set) var table: U32[] = []
+
+    /// How many pages stay for as long as their mesh does.
+    public private(set) var rootCount: Int = 0
+
+    /// How many are in memory.
+    public private(set) var residentCount: Int = 0
+
+    /// How many are being read.
+    public private(set) var loadingCount: Int = 0
+
+    /// How many were ever put in a slot, and given away for another.
+    public private(set) var placedCount: Int = 0
+    public private(set) var evictedCount: Int = 0
+
+    /// Whether a page was wanted since the last report that there was no room
+    /// for, as all that is there is in use.
+    public private(set) var isFull: Bool = false
+
+    // For how many reports a page counts as used once it is there. The device's
+    // are some frames old, and know nothing of it before.
+    static const newFor: U64 = 4
+
+    // By page: the first of its mesh, what it needs, the last report it was used
+    // in, and what it is.
+    var firsts: Int[] = []
+    var needs: Int[][] = []
+    var used: U64[] = []
+    var kinds: PageKind[] = []
+
+    // By slot, or -1.
+    var owners: Int[]
+    var free: Int[]
+
+    var missed: Int[] = []
+    var waitingRoots: Int[] = []
+    var meshes: [Int: (count: Int, roots: Int)] = [:]
+
+    // The numbers, and how many pages of a mesh that is gone are still being
+    // read: until then no other mesh has its numbers.
+    let numbers: RangeAllocator = RangeAllocator(capacity: 1 << 30, checksLeaks: false)
+    var leaving: [Int: Int] = [:]
+
+    // Goes up with each report.
+    var clock: U64 = 1
+
+    // Pages that may be given away, the next last; made when one is first needed
+    // after a report.
+    var candidates: Int[]? = none
+
+    public init(slotCount: Int) {
+        precondition(slotCount > 0, "a pool of \(slotCount) pages")
+        self.slotCount = slotCount
+        owners = Int[](repeating: -1, count: slotCount)
+        // The last is taken first, so that the first page is in slot 0.
+        free = (0..<slotCount).reversed().toArray()
+    }
+
+    /// How many pages the table has, of meshes that are gone too.
+    public var pageCount: Int => table.count
+
+    /// Whether every page with a root has been read, so that every mesh is drawn.
+    public var hasAllRoots: Bool => meshes.allSatisfy { first, _ in self.hasRoots(first) }
+
+    /// Whether the pages with the roots of a mesh have been read, by the number
+    /// of its first. Before that it is not to be drawn from them.
+    public fn hasRoots(_ first: Int) -> Bool {
+        guard let mesh = meshes[first] else {
+            return false
+        }
+
+        return (first..<first + mesh.roots).allSatisfy { self.table[$0] != PageResidency.absent }
+    }
+
+    /// The slot of a page, if it is there.
+    public fn slot(of page: Int) -> Int? => page >= 0 && page < pageCount && table[page] != PageResidency.absent ? table[page] as Int : none
+
+    // Those a page needs.
+    package fn needs(of page: Int) -> Int[] => needs[page]
+
+    // ---- Meshes ------------------------------------------------------------
+
+    /// Adds a mesh, and gives the number of its first page here; or none, where
+    /// the pages with its roots have no room beside those of the others. It is
+    /// then to be drawn another way.
+    @discardable
+    public fn add(_ mesh: MeshletPageSet) -> Int? {
+        if rootCount + mesh.rootPageCount > slotCount {
+            return none
+        }
+
+        guard !mesh.pages.isEmpty, let range = numbers.allocate(mesh.pages.count) else {
+            return none
+        }
+
+        let first = range.lowerBound
+        if range.upperBound > pageCount {
+            let more = range.upperBound - pageCount
+            table.append(contentsOf: U32[](repeating: PageResidency.absent, count: more))
+            firsts.append(contentsOf: Int[](repeating: 0, count: more))
+            needs.append(contentsOf: Int[][](repeating: [], count: more))
+            used.append(contentsOf: U64[](repeating: 0, count: more))
+            kinds.append(contentsOf: PageKind[](repeating: .None, count: more))
+        }
+
+        for (index, page) in mesh.pages.enumerated() {
+            let isRoot = index < mesh.rootPageCount
+            firsts[first + index] = first
+            needs[first + index] = page.needs.map { first + $0 }
+            kinds[first + index] = isRoot ? .Root : .Detail
+            used[first + index] = 0
+            if isRoot {
+                waitingRoots.append(first + index)
+            }
+        }
+
+        rootCount += mesh.rootPageCount
+        meshes[first] = (count: mesh.pages.count, roots: mesh.rootPageCount)
+        return first
+    }
+
+    /// Takes a mesh out, by the number of its first page. Its slots are free at
+    /// once.
+    public fn remove(_ first: Int) {
+        guard let mesh = meshes.remove(first) else {
+            return
+        }
+
+        let pages = first..<first + mesh.count
+        var loading = 0
+        for page in pages {
+            if table[page] != PageResidency.absent {
+                release(page)
+            }
+
+            loading += kinds[page].isLoading ? 1 : 0
+            kinds[page] = kinds[page].isLoading ? .LoadingGone : .None
+            needs[page] = []
+        }
+
+        rootCount -= mesh.roots
+        missed.removeAll { pages.contains($0) }
+        waitingRoots.removeAll { pages.contains($0) }
+        candidates = none
+        if loading == 0 {
+            numbers.free(at: first)
+        } else {
+            leaving[first] = loading
+        }
+    }
+
+    // ---- A frame -----------------------------------------------------------
+
+    /// Takes what the device did with the pages in a frame. A page that is used
+    /// has those it needs be used too.
+    public fn report(_ demand: PageDemand) {
+        clock += 1
+        isFull = false
+        candidates = none
+        missed.removeAll(keepingCapacity: true)
+        for word in 0..<demand.words.count / 2 {
+            each(demand.words[word * 2], word) { page in
+                if self.table[page] != PageResidency.absent {
+                    self.use(page, until: self.clock)
+                }
+            }
+
+            each(demand.words[word * 2 + 1], word) { page in
+                if self.kinds[page] == .Detail && self.table[page] == PageResidency.absent {
+                    self.missed.append(page)
+                }
+            }
+        }
+
+        // The coarsest of each mesh first.
+        missed.sort {
+            let (left, right) = ($0 - self.firsts[$0], $1 - self.firsts[$1])
+            return left < right || (left == right && $0 < $1)
+        }
+    }
+
+    private fn each(_ word: U32, _ index: Int, _ body: (Int) -> Void) {
+        var bits = word
+        while bits != 0 {
+            let page = index * 32 + bits.trailingZeroCount
+            bits &= bits - 1
+            if page < pageCount && kinds[page] != .None {
+                body(page)
+            }
+        }
+    }
+
+    // What needs a page was never used later than it.
+    private fn use(_ page: Int, until report: U64) {
+        if used[page] >= report {
+            return
+        }
+
+        used[page] = report
+        for need in needs[page] {
+            use(need, until: report)
+        }
+    }
+
+    /// The pages to be read now, `limit` at most, which then count as being
+    /// read: first those with roots, then of those the last frame missed the
+    /// coarsest. One whose needs are not there has them read first.
+    public fn begin(_ limit: Int) -> Int[] {
+        var begun: Int[] = []
+        while begun.count < limit && !waitingRoots.isEmpty {
+            let page = waitingRoots.remove(at: 0)
+            kinds[page] = .LoadingRoot
+            loadingCount += 1
+            begun.append(page)
+        }
+
+        // How many could be placed, with what is being read already.
+        var room = free.count + replaceable().count - loadingCount
+        for page in missed {
+            if begun.count >= limit {
+                break
+            }
+
+            guard let next = firstNeeded(by: page) else {
+                continue
+            }
+
+            if room <= 0 {
+                isFull = true
+                break
+            }
+
+            kinds[next] = .LoadingDetail
+            loadingCount += 1
+            room -= 1
+            begun.append(next)
+        }
+
+        return begun
+    }
+
+    // The page itself, or what it needs that is not there; none where that is
+    // being read.
+    private fn firstNeeded(by page: Int) -> Int? {
+        for need in needs[page] where table[need] == PageResidency.absent {
+            return firstNeeded(by: need)
+        }
+
+        return kinds[page] == .Detail && table[page] == PageResidency.absent ? page : none
+    }
+
+    /// A slot for a page that has been read, or none: its mesh is gone, or what it
+    /// needs, or all that is there is in use. It is then asked for again.
+    public fn place(_ page: Int) -> Int? {
+        guard finish(page), kinds[page] == .Root || needs[page].allSatisfy({ self.table[$0] != PageResidency.absent }) else {
+            return none
+        }
+
+        // Before room is made, or it could be what it needs that goes.
+        for need in needs[page] {
+            use(need, until: clock + PageResidency.newFor)
+        }
+
+        guard let slot = takeSlot(forRoot: kinds[page] == .Root) else {
+            isFull = true
+            return none
+        }
+
+        owners[slot] = page
+        table[page] = slot as U32
+        residentCount += 1
+        placedCount += 1
+        use(page, until: clock + PageResidency.newFor)
+        return slot
+    }
+
+    /// Says that a page could not be read. It is asked for again.
+    public fn fail(_ page: Int) {
+        if finish(page) && kinds[page] == .Root {
+            waitingRoots.append(page)
+        }
+    }
+
+    // Whether it was being read, and for a mesh that is still there.
+    private fn finish(_ page: Int) -> Bool {
+        guard page >= 0 && page < pageCount && kinds[page].isLoading else {
+            return false
+        }
+
+        loadingCount -= 1
+        if kinds[page] == .LoadingGone {
+            kinds[page] = .None
+            let first = firsts[page]
+            let left = (leaving[first] ?? 1) - 1
+            leaving[first] = left
+            if left == 0 {
+                leaving.remove(first)
+                numbers.free(at: first)
+            }
+
+            return false
+        }
+
+        kinds[page] = kinds[page] == .LoadingRoot ? .Root : .Detail
+        return true
+    }
+
+    // ---- Slots -------------------------------------------------------------
+
+    private fn takeSlot(forRoot: Bool) -> Int? {
+        if let slot = free.popLast() {
+            return slot
+        }
+
+        var pages = replaceable()
+        // Those used since they were found are in use after all.
+        while let page = pages.popLast() {
+            if used[page] < clock && table[page] != PageResidency.absent {
+                candidates = pages
+                return evicted(page)
+            }
+        }
+
+        candidates = []
+        // A root goes before anything else that is drawn, but what goes must be
+        // needed by nothing: the last of a mesh.
+        if forRoot, let page = owners.filter({ $0 >= 0 && self.kinds[$0] == .Detail }).max() {
+            return evicted(page)
+        }
+
+        return none
+    }
+
+    private fn evicted(_ page: Int) -> Int {
+        let slot = table[page] as Int
+        release(page)
+        evictedCount += 1
+        return free.popLast() ?? slot
+    }
+
+    // Pages the last report had no use for, the first to go last: the longest
+    // unused, and of those as long the last of a mesh, which none of the others
+    // needs.
+    private fn replaceable() -> Int[] {
+        if let candidates {
+            return candidates
+        }
+
+        let pages = owners.filter { $0 >= 0 && self.kinds[$0] == .Detail && self.used[$0] < self.clock }
+        let sorted = pages.sorted { self.used[$0] > self.used[$1] || (self.used[$0] == self.used[$1] && $0 < $1) }
+        candidates = sorted
+        return sorted
+    }
+
+    private fn release(_ page: Int) {
+        let slot = table[page] as Int
+        table[page] = PageResidency.absent
+        owners[slot] = -1
+        free.append(slot)
+        residentCount -= 1
+    }
+}
+
+enum PageKind {
+    None
+    Root
+    Detail
+    LoadingRoot
+    LoadingDetail
+    LoadingGone
+
+    var isLoading: Bool => self == .LoadingRoot || self == .LoadingDetail || self == .LoadingGone
+}
