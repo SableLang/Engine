@@ -51,6 +51,8 @@ entities be them, and `audio-physics`, which has walls muffle sounds;
 them on the GPU as well and draws both, as quads, bands, meshes and lights;
 `navigation`, paths over a mesh of tiles that Geometry baked, crowds that walk it
 round each other, and the systems that have entities be of one;
+`ai`, agents that decide by behavior trees, scores or plans, from code or from files, see, hear
+and remember, and say why they do what they do, and `ai-nodes`, which has them walk, patrol, turn, look past walls, play animations and make sounds;
 `terrain`, ground of heights, layers of paint and holes, with its brushes, roads and
 levels of detail, `terrain-physics`, which has it be solid, and `terrain-renderer`,
 which draws it with its shadows and motion, each view of a terrain in one draw;

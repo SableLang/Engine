@@ -1,0 +1,155 @@
+module Level
+
+import Ai
+import Ai.Perception
+import Ai.Running
+import AiNodes.Movement
+import AiNodes.Senses
+import Ecs
+import Engine
+import Geometry.Navigation
+import Navigation
+import Navigation.Agents
+import Navigation.Systems
+import Physics
+import Physics.Shapes
+import Sable.Math.Geometry
+import Sable.Time
+
+// Squares of 4 meters, as many as the text has letters: one can walk on all but '#'.
+public fn floor(_ rows: String[]) -> NavMesh {
+    var places: [Int: I32] = [:]
+    let width = rows[0].count
+    let cells = rows.enumerated().flatMap { row in
+        row.element.enumerated().filter { $0.element != '#' }.map { (x: $0.offset, z: row.offset) }
+    }
+
+    for (index, cell) in cells.enumerated() {
+        places[cell.z * width + cell.x] = I32(index)
+    }
+
+    var vertices: Vector3[] = []
+    var neighbors: I32[] = []
+    for (x, z) in cells {
+        for (right, front) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+            vertices.append(Vector3(F32(x + right) * 4, 0, F32(z + front) * 4))
+        }
+
+        for (right, front) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+            let isInside = x + right >= 0 && x + right < width
+            neighbors.append(isInside ? places[(z + front) * width + x + right] ?? -1 : -1)
+        }
+    }
+
+    let mesh = NavMesh(.single)
+    try! mesh.add(NavMeshTileData(
+        vertices: vertices,
+        polys: (0..<cells.count).map { NavMeshPolyData(firstVertex: I32($0 * 4), vertexCount: 4, area: NavArea.walkable, flags: .Walk) },
+        polyVertices: (0..<vertices.count).map { I32($0) },
+        polyNeighbors: neighbors,
+    ))
+    return mesh
+}
+
+public let open: String[] = String[](repeating: "..........", count: 10)
+
+// A game with a floor, in frames of a sixtieth of a second.
+public final class Level {
+    public var loop: EngineLoop = EngineLoop()
+    public let runner: AgentRunner
+    public let paths: AgentPaths
+    public let physics: PhysicsWorld = PhysicsWorld()
+
+    public init(_ minds: Mind[], _ rows: String[] = open, perception: AgentPerception? = none) {
+        paths = AgentPaths(floor(rows))
+        runner = AgentRunner(minds, governor: UnboundedGovernor(), perception: perception)
+        runner.tools.add(paths)
+        runner.tools.add(AgentPhysics(physics))
+        loop.addNavigation(Crowd(paths.mesh))
+        loop.add(FacingSystem())
+        loop.add(TransformSystem())
+        loop.behaviors.add(runner, to: loop.world.create(), in: &loop.world)
+    }
+
+    public fn put(_ place: Vector3) -> Entity => Hierarchy.createTransform(LocalTransform(position: place), in: &loop.world)
+
+    public fn agent(_ mind: String, _ place: Vector3, walks: Bool = true) -> Entity {
+        let entity = put(place)
+        loop.world.add(AiAgent(mind), to: entity)
+        if walks {
+            loop.world.add(NavigationAgent(), to: entity)
+        }
+
+        return entity
+    }
+
+    public fn wall(_ place: Vector3, _ halfExtents: Vector3) -> BodyHandle => physics.createBody(BodyDescription(try! physics.shapes.box(halfExtents), at: place, motion: .Static))
+
+    public fn move(_ entity: Entity, _ place: Vector3) {
+        loop.world.modify(LocalTransform.self, of: entity) { $0.position = place }
+    }
+
+    public fn place(_ entity: Entity) -> Vector3 => loop.world.read(LocalTransform.self, of: entity).position
+
+    // The way it faces.
+    public fn ahead(_ entity: Entity) -> Vector3 => loop.world.read(LocalTransform.self, of: entity).rotation.transform(.forward)
+
+    public fn board(_ entity: Entity) -> Blackboard => runner[entity]!.agent.blackboard
+
+    public fn path(_ entity: Entity) -> String => runner[entity]!.path.map { $0.toString() }.joined(separator: "/")
+
+    public fn run(_ frames: Int = 1) {
+        for _ in 0..<frames {
+            loop.frame(.microseconds(16667))
+        }
+    }
+}
+
+public fn distance(_ one: Vector3, _ other: Vector3) -> F32 => Vector3(one.x - other.x, 0, one.z - other.z).length
+
+// Does one thing once, and has what came of it.
+public final class Once {
+    public let level: Level
+    public let entity: Entity
+    public let layout: BlackboardLayout
+    let agent: Agent
+    let action: any AgentAction
+    let state: AgentState
+    public private(set) var status: ActionStatus = .Running
+
+    public init(_ keys: (BlackboardLayout) -> any AgentAction, _ rows: String[] = open, at place: Vector3 = Vector3(6, 0, 6), walks: Bool = true) {
+        layout = try! BlackboardLayout([("place", .Vector3), ("who", .Entity)])
+        level = Level([], rows)
+        action = keys(layout)
+        entity = level.put(place)
+        if walks {
+            level.loop.world.add(NavigationAgent(), to: entity)
+        }
+
+        agent = Agent(entity, Blackboard(layout))
+        agent.tools = level.runner.tools
+        state = AgentMemory(action.stateSize).state(at: 0, size: action.stateSize)
+        level.run()
+    }
+
+    public var board: Blackboard => agent.blackboard
+
+    // Until it is over, or so many frames went by.
+    @discardable
+    public fn run(_ frames: Int = 1200) -> ActionStatus {
+        for index in 0..<frames {
+            if status != .Running {
+                break
+            }
+
+            status = action.tick(agent, state, in: &level.loop.world, for: index == 0 ? 0 : 1.0 / 60)
+            level.run()
+        }
+
+        return status
+    }
+
+    public fn abort() {
+        action.abort(agent, state, in: &level.loop.world)
+    }
+}
