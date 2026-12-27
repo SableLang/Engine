@@ -1,0 +1,281 @@
+module UtilitySetTests
+
+import Ai
+import Ai.Utility
+import Ecs
+import Sable.Collections
+import Sable.Math
+import Sable.Testing
+import Sable.Time
+import TreeRuns
+
+// An agent with a set whose options are as good as the keys "a" to "d" say.
+final class SetRun {
+    var world: World = World()
+    let agent: Agent
+    let set: UtilitySet
+    let state: AgentState
+    let log: Log
+    var status: ActionStatus = .Running
+
+    init(_ set: UtilitySet, _ log: Log, id: Int = 7) {
+        agent = Agent(Entity(id: I32(id), version: 0, worldId: 0), Blackboard(try! BlackboardLayout([("a", .Float), ("b", .Float), ("c", .Float), ("d", .Float)])))
+        (self.set, self.log) = (set, log)
+        state = AgentMemory(set.stateSize).state(at: 0, size: set.stateSize)
+    }
+
+    fn good(_ scores: F32...) {
+        for (index, score) in scores.enumerated() {
+            agent.blackboard.write(BlackboardKey(U16(index)), score)
+        }
+    }
+
+    // Which option runs after a turn.
+    @discardable
+    fn step(_ seconds: F32 = 0.25) -> Int? {
+        status = set.tick(agent, state, in: &world, for: seconds)
+        agent.time = agent.time.advanced(by: .seconds(F64(seconds)))
+        return set.choice(state)
+    }
+}
+
+fn option(_ index: Int, _ action: any AgentAction, weight: F32 = 1, cooldown: F32 = 0, bucket: Int = 0) -> UtilityOption {
+    let name = "abcd"
+    let key = String(name.dropFirst(index).prefix(1))
+    return UtilityOption(key, action, [Consideration(key, .key(BlackboardKey(U16(index))))], weight: weight, cooldown: cooldown, bucket: bucket)
+}
+
+fn run(_ selector: UtilitySelector = .Highest, commitment: F32 = 0, interval: F32 = 0, id: Int = 7) -> SetRun {
+    let log = Log()
+    let options = (0..<4).map { option($0, Probe("\($0)", log), bucket: $0 / 2) }
+    return SetRun(UtilitySet("probe", options, selector: selector, commitment: commitment, interval: interval), log, id: id)
+}
+
+@test
+fn theBestIsDoneUntilAnotherIsBetter() {
+    let run = run()
+    run.good(0.5, 0.2)
+    expect(run.step() == 0 && run.step() == 0)
+    expect(run.log.take() == ["+0", "0 0", "0 0.25"])
+    run.good(0.5, 0.9)
+    expect(run.step() == 1)
+    expect(run.log.take() == ["-0", "+1", "1 0"])
+}
+
+@test
+fn whenNothingIsGoodItFailsAndStops() {
+    let run = run()
+    expect(run.step() == none && run.status == .Failed)
+    run.good(0.5)
+    expect(run.step() == 0 && run.status == .Running)
+    run.log.take()
+    run.good(0)
+    expect(run.step() == none && run.log.take() == ["-0"])
+    expect(run.step() == none && run.log.take().isEmpty)
+}
+
+@test
+fn anotherBeginsWithNothingOfTheOne() {
+    let log = Log()
+    let set = UtilitySet("probe", [option(0, Probe("a", log)), option(1, Probe("b", log, .Succeeded, after: 3))], commitment: 0, interval: 0)
+    let run = SetRun(set, log)
+    run.good(0.5, 0.2)
+    for _ in 0..<5 {
+        run.step()
+    }
+
+    run.good(0.5, 0.9)
+    // It counts its own three turns.
+    expect(run.step() == 1 && run.step() == 1)
+    expect(run.step() == none)
+}
+
+@test
+fn whatRunsIsNotLeftForWhatIsHardlyBetter() {
+    let run = run(commitment: 0.15)
+    run.good(0.5, 0.4)
+    run.step()
+    run.good(0.5, 0.6)
+    expect(run.step() == 0)
+    run.good(0.5, 0.7)
+    expect(run.step() == 1)
+    // A veto is one all the same.
+    run.good(0.01, 0)
+    expect(run.step() == 0)
+}
+
+@test
+fn itChoosesAtIntervals() {
+    let run = run(interval: 1)
+    run.good(0.5, 0.2)
+    run.step()
+    // The first may be shorter, for agents not to choose all at once.
+    for _ in 0..<4 {
+        run.step()
+    }
+
+    run.good(0.5, 0.9)
+    var turns = 0
+    while run.step() == 0 {
+        turns += 1
+    }
+
+    expect(turns < 4)
+    run.good(0.5, 0.2)
+    expect(run.step() == 1 && run.step() == 1 && run.step() == 1 && run.step() == 0)
+}
+
+@test
+fn agentsMadeAtOnceDoNotChooseAtOnce() {
+    var seen: Set<Int> = Set()
+    for id in 1...32 {
+        let run = run(interval: 2, id: id)
+        run.good(0.5, 0.2)
+        run.step()
+        run.good(0.5, 0.9)
+        var turns = 0
+        while run.step() == 0 {
+            turns += 1
+        }
+
+        seen.insert(turns)
+    }
+
+    expect(seen.count > 4)
+}
+
+@test
+fn whatIsOverIsChosenAnewAtOnce() {
+    let log = Log()
+    let set = UtilitySet("probe", [option(0, Probe("a", log, .Failed)), option(1, Probe("b", log))], interval: 100)
+    let run = SetRun(set, log)
+    run.good(0.9, 0.5)
+    expect(run.step() == none && run.status == .Running)
+    run.good(0.1, 0.5)
+    expect(run.step() == 1)
+}
+
+@test
+fn aCooldownKeepsItOut() {
+    let log = Log()
+    let set = UtilitySet("probe", [option(0, Probe("a", log, .Succeeded), cooldown: 1), option(1, Probe("b", log))], commitment: 0, interval: 0)
+    let run = SetRun(set, log)
+    run.good(0.9, 0.5)
+    expect(run.step() == none)
+    expect(run.step() == 1 && run.step() == 1 && run.step() == 1)
+    // It is over as soon as it began.
+    expect(run.step() == none)
+    // The agent's, so another set of the same names has it too.
+    expect(run.agent.cooldown(set.options[0].name) > 0)
+}
+
+@test
+fn whatIsLeftCoolsDownAsWell() {
+    let log = Log()
+    let set = UtilitySet("probe", [option(0, Probe("a", log), cooldown: 1), option(1, Probe("b", log))], commitment: 0, interval: 0)
+    let run = SetRun(set, log)
+    run.good(0.5, 0.2)
+    // While it runs there is nothing to wait for.
+    expect(run.step() == 0 && run.step() == 0)
+    run.good(0.5, 0.9)
+    expect(run.step() == 1)
+    run.good(0.5, 0.2)
+    expect(run.step() == 1)
+    set.abort(run.agent, run.state, in: &run.world)
+    expect(set.choice(run.state) == none && log.take().last == "-b")
+    set.abort(run.agent, run.state, in: &run.world)
+    expect(log.take().isEmpty)
+}
+
+@test
+fn theHighestBucketWithAnythingGood() {
+    let run = run(.Bucketed)
+    run.good(0.95, 0.2, 0.05, 0.1)
+    expect(run.step() == 3)
+    run.good(0.2, 0.95, 0, 0)
+    expect(run.step() == 1)
+    run.good(0, 0, 0, 0)
+    expect(run.step() == none)
+}
+
+@test
+fn chanceNeverTakesWhatIsNoGood() {
+    var seen: Set<Int> = Set()
+    for id in 1...200 {
+        let run = run(.WeightedRandom, id: id)
+        run.good(0.2, 0.9, 0.5, 0)
+        seen.insert(run.step()!)
+    }
+
+    expect(seen.count == 3 && !seen.contains(3))
+}
+
+@test
+fn chanceAmongTheBestFew() {
+    var counts = [0, 0, 0, 0]
+    for id in 1...400 {
+        let few = run(.BestFew(2), id: id)
+        few.good(0.2, 0.75, 0.25, 0)
+        counts[few.step()!] += 1
+        let best = run(.BestFew(1), id: id)
+        best.good(0.2, 0.75, 0.25, 0)
+        expect(best.step() == 1)
+    }
+
+    expect(counts[0] == 0 && counts[3] == 0 && counts[1] > 260 && counts[1] < 340)
+    expect(run(.WeightedRandom).step() == none)
+}
+
+@test
+fn aRandomChoiceStaysUntilItIsOver() {
+    let run = run(.WeightedRandom)
+    run.good(0.5, 0.5, 0.5, 0.5)
+    let first = run.step()
+    for _ in 0..<20 {
+        expect(run.step() == first)
+    }
+
+    var seen: Set<Int> = Set()
+    for _ in 0..<40 {
+        run.set.abort(run.agent, run.state, in: &run.world)
+        seen.insert(run.step()!)
+    }
+
+    expect(seen.count == 4)
+}
+
+@test
+fn twoThatAreCloseAreNotSwappedAllTheTime() {
+    fn swaps(_ commitment: F32, _ interval: F32) -> Int {
+        let run = run(commitment: commitment, interval: interval)
+        var (swaps, last) = (0, none as Int?)
+        for frame in 0..<3600 {
+            run.good(0.5, 0.49 + 0.02 * F32.sin(F32(frame) / 60 * 6.2831853))
+            let choice = run.step(1.0 / 60)
+            swaps += last != none && choice != last ? 1 : 0
+            last = choice
+        }
+
+        return swaps
+    }
+
+    expect(swaps(0.15, 0.2) < 3 && swaps(0, 0) > 50)
+}
+
+@test
+fn itRunsWithinATree() {
+    let log = Log()
+    let layout = try! BlackboardLayout([("a", .Float), ("b", .Float)])
+    let set = UtilitySet("mood", [option(0, Probe("quiet", log)), option(1, Probe("loud", log))], commitment: 0, interval: 0)
+    let run = TreeRun(layout) { probes in .selector("root", [.task("mood", set), probes.runs("idle")]) }
+    run.step()
+    expect(run.active == "idle")
+    run.run.abort(run.agent, in: &run.world)
+    run.board.write(BlackboardKey(0), 0.5 as F32)
+    run.step(2)
+    expect(run.active == "mood")
+    run.board.write(BlackboardKey(1), 0.9 as F32)
+    run.step()
+    run.run.abort(run.agent, in: &run.world)
+    expect(log.take() == ["+quiet", "quiet 0", "quiet 0.25", "-quiet", "+loud", "loud 0", "-loud"])
+}

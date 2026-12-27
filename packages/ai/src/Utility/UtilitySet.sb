@@ -1,0 +1,141 @@
+module Ai.Utility
+
+import Ai
+import Ecs
+import Engine
+
+/// What an agent chooses among, and how. It is an action, which does whatever is
+/// best, and never ends of itself but for failing when nothing is any good.
+///
+/// ```sable
+/// import Ai
+/// import Ecs
+///
+/// let layout = try! BlackboardLayout([("hunger", .Float)])
+/// let hunger = layout.key("hunger")!
+/// let villager = UtilitySet("villager", [
+///     UtilityOption("eat", WaitAction(10), [Consideration("hungry", .key(hunger), .threshold(0.6))]),
+///     UtilityOption("work", WaitAction(60), [Consideration("always", .constant(0.4))]),
+/// ])
+///
+/// var world = World()
+/// let agent = Agent(.null, Blackboard(layout))
+/// let state = AgentMemory(villager.stateSize).state(at: 0, size: villager.stateSize)
+/// _ = villager.tick(agent, state, in: &world, for: 0)
+/// assert(villager.choice(state) == 1)
+/// agent.blackboard.write(hunger, 0.9 as F32)
+/// _ = villager.tick(agent, state, in: &world, for: 1)
+/// assert(villager.choice(state) == 0)
+/// ```
+@immutable
+public final class UtilitySet: AgentAction {
+    public let name: Symbol
+    public let options: UtilityOption[]
+    public let selector: UtilitySelector
+
+    /// What is added to the score of the option that runs, for it not to be left for
+    /// one that is hardly better. Not if it is vetoed.
+    public let commitment: F32
+
+    /// Seconds from one choice to the next. In between nothing is looked at, unless
+    /// what runs is over.
+    public let interval: F32
+    public let stateSize: Int
+
+    public init(_ name: String, _ options: UtilityOption[], selector: UtilitySelector = .Highest, commitment: F32 = 0.15, interval: F32 = 0.2) {
+        self.name = Symbol(name)
+        self.options = options
+        self.selector = selector
+        self.commitment = commitment
+        self.interval = interval
+        // One at a time, so as much as the largest needs.
+        stateSize = MemoryLayout<UtilityState>.size + options.reduce(0) { $0.max(other: $1.action.stateSize) }
+    }
+
+    /// Which option runs, if any.
+    public fn choice(_ state: AgentState) -> Int? {
+        let current = state.read(UtilityState.self).current
+        return current == 0 ? none : Int(current) - 1
+    }
+
+    /// How good each would be now, with `current` running.
+    public fn scores(_ agent: Agent, _ world: World, current: Int? = none) -> F32[] {
+        var scores: F32[] = []
+        scores.reserveCapacity(options.count)
+        for (index, option) in options.enumerated() {
+            let isCooling = option.cooldown > 0 && index != current && agent.cooldown(option.name) > 0
+            let score = isCooling ? 0 : option.score(agent, world)
+            scores.append(score > 0 && index == current ? score + commitment : score)
+        }
+
+        return scores
+    }
+
+    public fn tick(_ agent: Agent, _ state: AgentState, in world: inout World, for seconds: F32) -> ActionStatus {
+        var own = state.read(UtilityState.self)
+        own.seconds += seconds
+        var hasBegun = false
+        if own.current == 0 || own.seconds >= interval {
+            let current = own.current == 0 ? none : Int(own.current) - 1
+            let chance = state.random(agent, Int(own.ends))
+            let chosen = selector.pick(scores(agent, world, current: current), options, chance: chance)
+            // Not all agents that were made at once choose at once from then on.
+            own.seconds = own.decisions == 0 ? chance * interval : 0
+            own.decisions &+= 1
+            if chosen != current {
+                if let current {
+                    options[current].action.abort(agent, inner(state, current), in: &world)
+                    end(agent, &own)
+                }
+
+                guard let chosen else {
+                    state.write(own)
+                    return .Failed
+                }
+
+                own.current = I32(chosen) + 1
+                hasBegun = true
+            } else if chosen == none {
+                state.write(own)
+                return .Failed
+            }
+        }
+
+        state.write(own)
+        let index = Int(own.current) - 1
+        let (action, inner) = (options[index].action, inner(state, index))
+        if hasBegun {
+            inner.clear()
+            action.start(agent, inner, in: &world)
+        }
+
+        if action.tick(agent, inner, in: &world, for: hasBegun ? 0 : seconds) != .Running {
+            // Another is chosen in the next turn, whatever it came to.
+            end(agent, &own)
+            state.write(own)
+        }
+
+        return .Running
+    }
+
+    public fn abort(_ agent: Agent, _ state: AgentState, in world: inout World) {
+        if let current = choice(state) {
+            options[current].action.abort(agent, inner(state, current), in: &world)
+            var own = state.read(UtilityState.self)
+            end(agent, &own)
+            state.write(own)
+        }
+    }
+
+    fn end(_ agent: Agent, _ own: inout UtilityState) {
+        let option = options[Int(own.current) - 1]
+        if option.cooldown > 0 {
+            agent.coolDown(option.name, for: option.cooldown)
+        }
+
+        own.current = 0
+        own.ends &+= 1
+    }
+
+    fn inner(_ state: AgentState, _ index: Int) -> AgentState => state.part(at: MemoryLayout<UtilityState>.size, size: options[index].action.stateSize)
+}
