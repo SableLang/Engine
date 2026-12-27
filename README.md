@@ -68,13 +68,13 @@ cuts and falls into them, `water-flow`, water that runs down slopes, over banks 
 `ground`, sand, snow and mud that take footprints, ruts and hollows, get wet and dry, `ground-renderer`, which draws that on terrain,
 `ground-physics`, which has feet, wheels and bodies press into it and be slowed by it, `ground-animation`, which has feet stand in their prints, `ground-audio`, which has steps sound like what they are taken on, and
 `water-ground`, which has waves and rivers wet it and wipe its marks away; and
-eight that are not for programs: `engine-pins`, which pins Anbu
+nine that are not for programs: `engine-pins`, which pins Anbu
 until a package draws with it, and tries it with a test, `test-shaders`, which compiles the shaders for tests, `test-commands`, which gives them the
 numbers of what a device was told, `test-app`, which runs a game in a test, without a screen, a disk or a clock,
 `test-pictures`, which holds what was drawn to pictures that are kept,
 `sample-stress`, a hundred thousand entities that all move, to measure,
 `sample-showcase`, balls of all materials on hills with grass, to look at and
-to measure, and
+to measure, `sample-gallery`, sculptures of hundreds of thousands of triangles in a court with bounced light, and
 `sample-beach`, a beach that many of these make together, to walk on:
 `sable run --release -p sample-beach`. None is published (`publish: false` in each
 `package.sb`).
