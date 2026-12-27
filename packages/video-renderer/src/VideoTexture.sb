@@ -1,0 +1,160 @@
+module VideoRendering
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+import Video
+
+// The picture of a video on the device: its planes as they were decoded, and the
+// one texture that is made of them.
+final class VideoTexture {
+    static let format: PixelFormat = .Rgba8UNormSrgb
+
+    let resources: RenderResources
+    let pipelines: VideoPipelines
+    let given: ResourceParameters = ResourceParameters()
+    var ring: UploadRing
+    var padded: U8[] = []
+
+    // What the textures are for, and three planes, with the first in the place
+    // of those that there are none of.
+    var held: VideoFormat? = none
+    var planes: (texture: TextureHandle, view: TextureViewHandle)[] = []
+    var picture: TextureHandle = .null
+    var isNew: Bool = true
+
+    // None before the first picture.
+    var view: TextureViewHandle = .null
+
+    // The version of the last that was sent.
+    var version: Int = 0
+
+    init(_ resources: RenderResources, _ pipelines: VideoPipelines) {
+        self.resources = resources
+        self.pipelines = pipelines
+        ring = UploadRing(resources.device, "Video.Staging", .CopySource)
+    }
+
+    deinit {
+        ring.destroy()
+        destroy()
+    }
+
+    // Has the texture be of a picture, outside of any pass, and says how many
+    // bytes were sent.
+    fn update(_ frame: VideoFrame, _ commands: any CommandList) throws(GraphicsError) -> Int {
+        guard let format = frame.format, let variant = pipelines.shader(for: VideoTexture.format) else {
+            return 0
+        }
+
+        if held.map({ $0.width != format.width || $0.height != format.height || $0.layout != format.layout }) ?? true {
+            try make(format)
+        }
+
+        held = format
+        let sent = try send(frame, format, commands)
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: picture, before: isNew ? .Undefined : .ShaderRead, after: .ColorTarget)]))
+        commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: view, load: .DontCare)], name: "Video"))
+        commands.setViewport(Viewport(width: format.width as F32, height: format.height as F32))
+        commands.setScissor(PixelRect(x: 0, y: 0, width: format.width, height: format.height))
+        try pipelines.bind(commands, variant, VideoTexture.format, given)
+        let numbers = VideoColorCoefficients(format.matrix, format.range)
+        VideoPipelines.push("brightness", Vector4(numbers.offset, numbers.scale, numbers.redV, numbers.blueU), variant, commands)
+        VideoPipelines.push("color", VideoTexture.color(numbers, format), variant, commands)
+        VideoPipelines.push("layout", (format.layout == .Bgra ? 2 : format.layout == .Gray ? 1 : 0) as F32, variant, commands)
+        commands.draw(3)
+        commands.endRenderPass()
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: picture, before: .ColorTarget, after: .ShaderRead)]))
+        isNew = false
+        return sent
+    }
+
+    static fn color(_ numbers: VideoColorCoefficients, _ format: VideoFormat) -> Vector4 {
+        let isHalf = format.layout == .Yuv420 || format.layout == .Yuv422
+        let across = isHalf ? format.width as F32 / ((format.width + 1) / 2 * 2) as F32 : 1
+        let down = format.layout == .Yuv420 ? format.height as F32 / ((format.height + 1) / 2 * 2) as F32 : 1
+        return Vector4(numbers.greenU, numbers.greenV, across, down)
+    }
+
+    fn send(_ frame: VideoFrame, _ format: VideoFormat, _ commands: any CommandList) throws(GraphicsError) -> Int {
+        // Rows are copied from multiples of 256.
+        padded.removeAll(keepingCapacity: true)
+        var offsets: Int[] = []
+        for plane in 0..<format.planes {
+            offsets.append(padded.count)
+            let (row, bytes) = (format.stride(of: plane), frame.plane(plane))
+            let gap = (256 - row % 256) % 256
+            if gap == 0 {
+                padded.append(contentsOf: bytes)
+                continue
+            }
+
+            for index in 0..<format.rows(of: plane) {
+                let first = bytes.startIndex + index * row
+                padded.append(contentsOf: bytes[first..<first + row])
+                padded.append(repeating: 0, count: gap)
+            }
+        }
+
+        ring.advance()
+        _ = try ring.reserve(padded.count, elementSize: 1)
+        try ring.write(padded[0...], at: 0)
+        commands.barrier(BarrierGroup(textures: planes.map { TextureBarrier(texture: $0.texture, before: isNew ? .Undefined : .ShaderRead, after: .CopyDestination) }))
+        for plane in 0..<format.planes {
+            let size = VideoTexture.size(of: plane, format)
+            commands.copyBufferToTexture(ring.buffer, sourceOffset: ring.offset + offsets[plane], to: TextureRegion(texture: planes[plane].texture), size: Int3(size.x, size.y, 1))
+        }
+
+        commands.barrier(BarrierGroup(textures: planes.map { TextureBarrier(texture: $0.texture, before: .CopyDestination, after: .ShaderRead) }))
+        return padded.count
+    }
+
+    static fn size(of plane: Int, _ format: VideoFormat) -> Int2 {
+        return Int2((format.stride(of: plane) / (format.layout == .Bgra ? 4 : 1)) as I32, format.rows(of: plane) as I32)
+    }
+
+    fn make(_ format: VideoFormat) throws(GraphicsError) {
+        destroy()
+        let device = resources.device
+        for plane in 0..<format.planes {
+            let size = VideoTexture.size(of: plane, format)
+            let texture = try device.createTexture(TextureDescription(
+                format: format.layout == .Bgra ? .Bgra8UNorm : .R8UNorm, width: Int(size.x), height: Int(size.y), usage: TextureUsage.Sampled | .CopyDestination, name: "Video.Plane\(plane)"))
+            planes.append((texture: texture, view: .null))
+            planes[plane].view = try device.createTextureView(texture)
+        }
+
+        picture = try device.createTexture(TextureDescription(
+            format: VideoTexture.format, width: format.width, height: format.height, usage: TextureUsage.Sampled | .ColorTarget | .CopySource, name: "Video.Picture"))
+        view = try device.createTextureView(picture)
+        isNew = true
+        for (index, name) in ["first", "blue", "red"].enumerated() {
+            given.set(ParameterKey("VideoPicture.\(name)"), planes[index < planes.count ? index : 0].view)
+        }
+
+        given.set(ParameterKey("VideoPicture.linearSampler"), try resources.samplers.getOrCreate(.linearClamp))
+    }
+
+    fn destroy() {
+        // The device keeps them for as long as a frame reads them.
+        for (texture, view) in planes {
+            if view.isValid {
+                resources.device.destroy(view)
+            }
+
+            resources.device.destroy(texture)
+        }
+
+        planes.removeAll()
+        if view.isValid {
+            resources.device.destroy(view)
+        }
+
+        if picture.isValid {
+            resources.device.destroy(picture)
+        }
+
+        (view, picture) = (.null, .null)
+    }
+}

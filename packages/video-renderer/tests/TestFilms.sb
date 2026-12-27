@@ -1,0 +1,145 @@
+module TestFilms
+
+// Films and worlds that show them, on whatever device.
+
+import Content
+import Ecs
+import Engine
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import Shaders
+import TestShaders
+import Video.Playback
+import Video.Systems
+import VideoRendering
+import WorldRendering
+
+// An element whose length has eight bytes.
+fn element(_ id: U8[], _ parts: U8[]...) -> U8[] {
+    let count = parts.reduce(0) { $0 + $1.count }
+    var made = id
+    made.append(contentsOf: (U64(count) | 1 << 56).bigEndianBytes())
+    for part in parts {
+        made.append(contentsOf: part)
+    }
+
+    return made
+}
+
+/// A file of pictures, each 40 ms long and in a cluster of its own. `more` is
+/// what else its settings say.
+public fn film(_ width: Int, _ height: Int, _ pictures: U8[][], fourCc: String = "I420", more: U8[] = []) -> VideoClip {
+    let settings = element([0xe0], element([0xb0], [width as U8]), element([0xba], [height as U8]), element([0x2e, 0xb5, 0x24], fourCc.utf8.toArray()), more)
+    let track = element([0xae], element([0xd7], [1]), element([0x83], [1]), element([0x86], "V_UNCOMPRESSED".utf8.toArray()), element([0x23, 0xe3, 0x83], [2, 0x62, 0x5a, 0]), settings)
+    var parts = element([0x16, 0x54, 0xae, 0x6b], track)
+    for (index, picture) in pictures.enumerated() {
+        var block: U8[] = [0x81, 0, 0, 0x80]
+        block.append(contentsOf: picture)
+        parts.append(contentsOf: element([0x1f, 0x43, 0xb6, 0x75], element([0xe7], [(index * 40) as U8]), element([0xa3], block)))
+    }
+
+    var file = element([0x1a, 0x45, 0xdf, 0xa3], element([0x42, 0x82], "webm".utf8.toArray()))
+    file.append(contentsOf: element([0x18, 0x53, 0x80, 0x67], parts))
+    return try! VideoClip(file)
+}
+
+/// How large a film is meant to look.
+public fn displayed(_ width: U8, _ height: U8) -> U8[] {
+    var made = element([0x54, 0xb0], [width])
+    made.append(contentsOf: element([0x54, 0xba], [height]))
+    return made
+}
+
+/// Bytes one after another: so many of each.
+public fn bytes(_ parts: (count: Int, value: U8)...) -> U8[] => parts.flatMap { U8[](repeating: $0.value, count: $0.count) }.toArray()
+
+/// A gray picture of the smallest kind.
+public fn gray(_ width: Int, _ height: Int, _ value: U8) -> U8[] => bytes((width * height, value), ((width + 1) / 2 * ((height + 1) / 2) * 2, 128))
+
+/// A world with videos, drawn over green in a picture 64 wide and 32 high.
+public final class Cinema {
+    public static let size: Int2 = Int2(64, 32)
+
+    public let device: any GraphicsDevice
+    public let renderer: WorldRenderer
+    public let videos: VideoSystem = VideoSystem(inBackground: false)
+    public let shown: VideoExtractionSystem
+    public var loop: EngineLoop = EngineLoop(threads: 1)
+    public let target: TextureHandle
+
+    public init(_ device: any GraphicsDevice, hasShaders: Bool = true, format: PixelFormat = .Rgba8UNorm) throws {
+        self.device = device
+        let sources: (any EffectSource)[] = hasShaders ? [ShaderSources()] : []
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: sources), [VideoPackage()], vertexCapacity: 64, indexCapacity: 64, threads: 1)
+        shown = VideoExtractionSystem(renderer, videos)
+        loop.add(TransformSystem())
+        loop.add(videos)
+        renderer.register(in: &loop)
+        loop.add(shown)
+        renderer.frameSize = Cinema.size
+        let description = TextureDescription(format: format, width: Int(Cinema.size.x), height: Int(Cinema.size.y), usage: TextureUsage.ColorTarget | .Sampled | .CopySource, name: "Out")
+        target = try device.createTexture(description)
+        renderer.imports["Out"] = ImportedTexture(texture: target, view: try device.createTextureView(target), description: description, entry: .Undefined, exit: .CopySource)
+        try renderer.load(try GraphicsCompositorAsset.parse("""
+            game:
+              kind: Sequence
+              children:
+                - { kind: RenderPass, name: Clear, colorTargets: [Out], clearColor: { x: 0, y: 1, z: 0, w: 1 } }
+                - { kind: video-renderer/Screen, target: Out }
+            """))
+    }
+
+    public fn add(_ clip: VideoClip, _ state: VideoState = .Playing) -> Entity {
+        return loop.world.create(VideoSource(ContentReference(ObjectId(high: 0, low: 1), loaded: LoadedContent(clip)), state))
+    }
+
+    public fn add(_ clip: VideoClip, _ screen: VideoScreen) -> Entity {
+        let entity = add(clip)
+        loop.world.add(screen, to: entity)
+        return entity
+    }
+
+    /// Lets so much time pass, and draws.
+    public fn frame(_ milliseconds: Int = 0) throws {
+        loop.frame(.milliseconds(milliseconds))
+        try draw { commands in _ = try renderer.draw(commands) }
+    }
+
+    /// Draws until all shaders are there.
+    public fn load() throws {
+        try frame()
+        while renderer.isLoading {
+            try frame()
+        }
+
+        try frame()
+    }
+
+    public fn draw(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    /// The colors of the picture, row by row from the top.
+    public fn picture() throws -> Int4[] {
+        let (width, height) = (Int(Cinema.size.x), Int(Cinema.size.y))
+        let buffer = try device.createBuffer(BufferDescription(size: width * height * 4, usage: .CopyDestination, access: .HostReadback, name: "Picture"))
+        try draw { commands in
+            commands.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(Cinema.size.x, Cinema.size.y, 1), to: buffer, destinationOffset: 0)
+        }
+
+        let bytes = U8[](repeating: 0, count: width * height * 4)
+        var all = bytes[0...]
+        try device.read(buffer, offset: 0, into: &all)
+        device.destroy(buffer)
+        return (0..<width * height).map { Int4(I32(all[$0 * 4]), I32(all[$0 * 4 + 1]), I32(all[$0 * 4 + 2]), I32(all[$0 * 4 + 3])) }
+    }
+}
