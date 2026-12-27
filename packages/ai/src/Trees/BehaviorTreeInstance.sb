@@ -74,6 +74,75 @@ public final class BehaviorTreeInstance {
     /// Its name, or that of no symbol.
     public var activeName: Symbol => active < 0 ? .empty : tree.nodes[active].name
 
+    /// The node that it is at: its task, or what it is stopped before.
+    fn current(_ agent: Agent) -> Int => active < 0 && (agent.stop != none || isRunaway) ? entering : active
+
+    /// The nodes from the root to where it is.
+    fn path(_ agent: Agent) -> Int[] {
+        var path: Int[] = []
+        var index = current(agent)
+        while index >= 0 {
+            path.append(index)
+            index = tree.nodes[index].parent
+        }
+
+        return Int[](path.reversed())
+    }
+
+    fn trace(_ agent: Agent, in path: inout Symbol[]) {
+        path.append(tree.name)
+        let index = current(agent)
+        // A tree of one task has the task's name.
+        if index > 0 {
+            path.append(tree.nodes[index].name)
+        }
+
+        if active >= 0 {
+            tree.actions[tree.nodes[active].action].trace(agent, state(of: active), in: &path)
+        }
+    }
+
+    fn describe(_ agent: Agent, _ world: World, in report: inout AgentReport) {
+        let depth = report.depth
+        let path = path(agent)
+        if path.isEmpty {
+            report.add(.Doing, tree.name.toString(), result.map { "nothing, it \($0 == .Succeeded ? "succeeded" : "failed") last" } ?? "nothing yet")
+        }
+
+        for (place, index) in path.enumerated() {
+            let node = tree.nodes[index]
+            report.depth = depth + place
+            report.add(.Doing, node.name.toString(), "\(node.kind)", isActive: place == path.count - 1)
+            if node.kind == .Task && index == active {
+                report.add(tree.actions[node.action], agent, state(of: index), world)
+            }
+
+            if place == path.count - 1 {
+                break
+            }
+
+            let next = path[place + 1]
+            if node.kind == .Parallel && next != index + 1 && composite(index).task == CompositeState.running {
+                report.depth += 1
+                report.add(.Doing, tree.nodes[index + 1].name.toString(), "beside it", isActive: true)
+                report.add(tree.actions[tree.nodes[index + 1].action], agent, state(of: index + 1), world)
+                report.depth -= 1
+            } else if node.kind == .Selector || node.kind == .Priority {
+                // Why it is none of those before it.
+                report.depth += 1
+                var child = index + 1
+                while child < next {
+                    report.add(.Why, tree.nodes[child].name.toString(), isOpen(child) ? "failed" : "was not let in")
+                    child = tree.nodes[child].last + 1
+                }
+
+                report.depth -= 1
+            }
+        }
+
+        report.depth = depth
+    }
+
     /// What a task, or a decorator or service of a node, remembers.
     public fn state(of node: Int) -> AgentState => memory.state(at: tree.nodes[node].start, size: tree.nodes[node].size)
 
@@ -101,6 +170,16 @@ public final class BehaviorTreeInstance {
     @discardable
     public fn step(_ agent: Agent, in world: inout World, for seconds: F32) -> ActionStatus {
         precondition(agent.blackboard.layout === tree.layout, "the agent's blackboard is of another layout than the tree '\(tree.name)'")
+        if agent.stop != none {
+            return .Running
+        }
+
+        let status = advance(agent, &world, seconds)
+        agent.tally.move(transitions)
+        return status
+    }
+
+    fn advance(_ agent: Agent, _ world: inout World, _ seconds: F32) -> ActionStatus {
         turn &+= 1
         (transitions, isRunaway) = (0, false)
         var entries = 0
@@ -113,7 +192,9 @@ public final class BehaviorTreeInstance {
             }
 
             enterBeside()
-        } else {
+        } else if entering == 0 {
+            // Else it was cut short, or stopped: what changed since is looked at in the
+            // next.
             noteVersions(agent.blackboard)
         }
 
@@ -122,6 +203,10 @@ public final class BehaviorTreeInstance {
                 // Each node once is what a tree may take. No more than some loops.
                 if entries >= tree.count + 256 {
                     isRunaway = true
+                    return .Running
+                }
+
+                if agent.breakpoints != none && agent.stops(at: tree.nodes[entering].name, of: tree.name) {
                     return .Running
                 }
 
@@ -153,6 +238,7 @@ public final class BehaviorTreeInstance {
             }
 
             active = -1
+            agent.tally.finish(tree.nodes[node].name, status)
             if let status = leave(agent, &world, node, status) {
                 return end(status)
             }
@@ -401,6 +487,10 @@ public final class BehaviorTreeInstance {
         }
 
         noteVersions(agent.blackboard)
+        if taken >= 0 || over >= 0 {
+            agent.tally.interrupt()
+        }
+
         if taken >= 0 {
             cut(agent, &world, to: taken, inclusive: false)
             var composite = composite(taken)
@@ -486,6 +576,7 @@ public final class BehaviorTreeInstance {
                     memory.store(composite, at: node.start)
                     let status = tick(agent, &world, index + 1, composite.began == turn ? 0 : seconds)
                     if status != .Running {
+                        agent.tally.finish(tree.nodes[index + 1].name, status)
                         composite.task = status == .Succeeded ? CompositeState.succeeded : CompositeState.failed
                         memory.store(composite, at: node.start)
                         if node.finish == .Immediate || active == index + 1 {

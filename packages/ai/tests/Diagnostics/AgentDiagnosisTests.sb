@@ -1,0 +1,115 @@
+module AgentDiagnosisTests
+
+import Ai
+import Ai.Diagnostics
+import Ai.Plans
+import Ai.Trees
+import Ai.Utility
+import Ecs
+import Engine
+import MindRuns
+import Sable.Testing
+
+let danger = BlackboardKey(0)
+
+fn layout() -> BlackboardLayout => try! BlackboardLayout([("danger", .Float)])
+
+fn tree(_ root: BehaviorNode, _ layout: BlackboardLayout = .empty) -> BehaviorTree => try! BehaviorTree(root, layout)
+
+fn torn(commitment: F32, interval: F32) -> UtilitySet => UtilitySet("torn", [
+    UtilityOption("hide", WaitAction(100), [Consideration("always", .constant(0.5))]),
+    UtilityOption("fight", WaitAction(100), [Consideration("danger", .key(danger))]),
+], commitment: commitment, interval: interval)
+
+@test
+fn aSetThatCannotDecideIsFoundWavering() {
+    let run = MindRun(layout(), torn(commitment: 0, interval: 0))
+    run.step()
+    run.step(40) { run.board.write(danger, ($0 % 2 == 0 ? 0.9 : 0.1) as F32) }
+    let finding = AgentDiagnosis().findings(run.log)[0]
+    expect(finding.symptom == .Wavering && finding.count >= 30 && finding.entity == run.entity && finding.ticks.lowerBound < finding.ticks.upperBound)
+    expect(finding.toString().contains("changed its mind") && run.log.toString().starts(with: finding.toString()))
+    // What is there to have it not do so helps.
+    let calm = MindRun(layout(), torn(commitment: 0.5, interval: 2))
+    calm.step()
+    calm.step(40) { calm.board.write(danger, ($0 % 2 == 0 ? 0.9 : 0.1) as F32) }
+    expect(calm.findings() == [])
+}
+
+@test
+fn aTreeWhoseConditionsDisagreeIsFoundWavering() {
+    let fight = BehaviorNode.task("fight", WaitAction(100)).when(.compare(danger, .Greater, 0.5 as F32), aborts: .Both)
+    let layout = layout()
+    let run = MindRun(layout, tree(.selector("root", [fight, .task("stand", WaitAction(100))]), layout))
+    run.step()
+    run.step(12) { run.board.write(danger, ($0 % 2 == 0 ? 0.9 : 0.1) as F32) }
+    expect(run.findings() == ["Wavering stand 12"])
+}
+
+@test
+fn whatOnlyFailsIsFoundStuck() {
+    // As the only thing it does, in a tree, a set and a planner.
+    let fails = FinishAction(.Failed)
+    let alone = MindRun(.empty, fails)
+    alone.step(10)
+    expect(alone.findings() == ["Stuck mind 10"])
+    let inTree = MindRun(.empty, tree(.sequence("root", [.task("open the door", fails), .task("go in", WaitAction(1))])))
+    inTree.step(10)
+    expect(inTree.findings() == ["Stuck open the door 10"])
+    let inSet = MindRun(.empty, UtilitySet("set", [UtilityOption("open the door", fails)]))
+    inSet.step(10)
+    expect(inSet.findings() == ["Stuck open the door 10"])
+    let planner = try! Planner("planner", values: [PlanValue("is in") { _, _ in 0 }], options: [PlanOption("open the door", fails, gives: [.more("is in")])], goals: [PlanGoal("go in", [.isSo("is in")])], retry: 0.5)
+    let inPlan = MindRun(.empty, planner)
+    inPlan.step(20)
+    let findings = AgentDiagnosis().findings(inPlan.log)
+    expect(findings.count == 1 && findings[0].symptom == .Stuck && findings[0].name.toString() == "open the door")
+    expect(findings[0].toString().contains("at nothing else had success"))
+}
+
+@test
+fn whoFindsNothingIsFoundIdle() {
+    let run = MindRun(layout(), UtilitySet("set", [UtilityOption("fight", WaitAction(1), [Consideration("danger", .key(danger))])]))
+    run.step(6)
+    expect(run.findings() == ["Idle (none) 6"])
+    run.board.write(danger, 1 as F32)
+    run.step(3)
+    expect(run.findings() == [])
+}
+
+@test
+fn aLoopWithoutAWaitIsFoundRestless() {
+    let run = MindRun(.empty, tree(BehaviorNode.task("spin", FinishAction(.Succeeded)).with(LoopDecorator(times: 1_000_000))))
+    run.step(5)
+    let findings = AgentDiagnosis().findings(run.log)
+    expect(findings.count == 1 && findings[0].symptom == .Restless && findings[0].count > 100)
+    expect(findings[0].toString().contains("nodes a turn"))
+}
+
+@test
+fn whoDoesItsWorkHasNoFindings() {
+    // From one thing to the next, and around again; and a first choice that fails.
+    let work = MindRun(.empty, tree(.sequence("work", [.task("saw", WaitAction(0.5)), .task("hammer", WaitAction(0.25)), .task("look", WaitAction(0.5))])))
+    work.step(60)
+    expect(work.findings() == [])
+    let second = MindRun(.empty, tree(.selector("root", [.task("first", FinishAction(.Failed)), .task("second", WaitAction(0.5))])))
+    second.step(60)
+    expect(second.findings() == [])
+}
+
+@test
+fn changesFarApartAreNone() {
+    let log = AgentLog()
+    var tally = AgentTally()
+    tally.interrupt()
+    let entity = Entity(id: 1, version: 0, worldId: 1)
+    for index in 0..<20 {
+        log.add(AgentTurn(entity, "mind", tick: index, seconds: F64(index) * 4, .Running, [Symbol("a"), Symbol("b")], tally))
+    }
+
+    expect(AgentDiagnosis().findings(log).isEmpty)
+    var strict = AgentDiagnosis()
+    strict.changes = 3
+    // Ten seconds have three of them.
+    expect(strict.findings(log).map { $0.count } == [3])
+}

@@ -1,0 +1,144 @@
+module AgentReportTests
+
+import Ai
+import Ai.Plans
+import Ai.Queries
+import Ai.Trees
+import Ai.Utility
+import Ecs
+import Engine
+import MindRuns
+import Sable.Math.Geometry
+import Sable.Serialize.Cbor
+import Sable.Testing
+
+fn lines(_ run: MindRun, _ section: AgentReportSection) -> String[] => run.agent.report(run.world).rows(section).map { $0.toString() }
+
+// A guard's tree that has a set for a task, of which an option is a plan.
+fn guardRun() -> MindRun {
+    let layout = try! BlackboardLayout([("enemy", .Entity), ("hunger", .Float), ("pears", .Int)])
+    let (enemy, hunger, pears) = (layout.key("enemy")!, layout.key("hunger")!, layout.key("pears")!)
+    let planner = try! Planner("eating", values: [.key("pears", pears), PlanValue("fed") { _, _ in 0 }], options: [
+        PlanOption("pick", WaitAction(100), gives: [.more("pears")]),
+        PlanOption("eat", WaitAction(100), needs: [.above("pears", 0)], gives: [.more("fed"), .less("pears")]),
+    ], goals: [PlanGoal("be fed", [.isSo("fed")])])
+    let needs = UtilitySet("needs", [
+        UtilityOption("eat", planner, [Consideration("hungry", .key(hunger))]),
+        UtilityOption("patrol", WaitAction(100), [Consideration("always", .constant(0.4))]),
+        UtilityOption("sing", WaitAction(100), [Consideration("glad", .constant(0)), Consideration("always", .constant(1))]),
+    ], interval: 0)
+    let fight = BehaviorNode.task("fight", WaitAction(100)).when(.isSet(enemy), aborts: .Both)
+    return MindRun(layout, try! BehaviorTree(.selector("guard", [fight, .task("call", FinishAction(.Failed)), .task("needs", needs)]), layout))
+}
+
+@test
+fn oneWithinAnotherIsSeen() {
+    let run = guardRun()
+    run.step()
+    expect(run.path == "guard/needs/needs/patrol")
+    expect(lines(run, .Doing) == ["  guard: Selector", ">   needs: Task", "      eat: 0.000", ">     patrol: 0.550", "      sing: 0.000"])
+    expect(lines(run, .Why) == ["    fight: was not let in", "    call: failed", "        hungry: 0.000 for 0.000", ">       always: 0.400 for 0.400", "        glad: 0.000 for 0.000"])
+    // What is not set is not said to be 0.
+    expect(lines(run, .Knows) == [])
+    run.board.write(BlackboardKey(1), 0.9 as F32)
+    run.step()
+    expect(run.path == "guard/needs/needs/eat/eating/pick")
+    let report = run.agent.report(run.world)
+    expect(report.rows(.Doing).map { $0.name } == ["guard", "needs", "eat", "pick", "eat", "patrol", "sing"])
+    expect(report.rows(.Why).contains { $0.name == "eating" && $0.value == "for 'be fed', at a cost of 2.00" && $0.isActive })
+    expect(report.rows(.Knows).map { "\($0.name) \($0.value)" } == ["pears 0", "fed 0", "hunger 0.900"])
+    run.board.write(BlackboardKey(2), 1 as I32)
+    run.step(2)
+    run.board.write(BlackboardKey(0), run.entity)
+    run.step()
+    expect(run.path == "guard/fight")
+}
+
+@test
+fn aReportIsWrittenAndRead() {
+    let run = guardRun()
+    run.step()
+    let report = run.agent.report(run.world)
+    expect(try! Cbor.decode(AgentReport.self, from: try! Cbor.encode(report)) == report)
+    expect(report.toString().starts(with: "mind, Running after 1 turns: guard / needs / needs / patrol\n"))
+}
+
+@test
+fn toLookChangesNothing() {
+    let (seen, unseen) = (guardRun(), guardRun())
+    for index in 0..<40 {
+        for run in [seen, unseen] {
+            run.step()
+            run.board.write(BlackboardKey(1), F32(index % 7) / 7)
+        }
+
+        _ = seen.agent.report(seen.world)
+        expect(seen.path == unseen.path && seen.agent.agent.tally == unseen.agent.agent.tally)
+    }
+}
+
+@test
+fn aPlanSaysWhatItNeedsAndWhyThereIsNone() {
+    let layout = try! BlackboardLayout([("wood", .Int)])
+    let planner = try! Planner("planner", values: [.key("wood", BlackboardKey(0)), PlanValue("warmth") { _, _ in 0 }], options: [
+        PlanOption("light", WaitAction(100), needs: [.above("wood", 4)], gives: [.more("warmth"), .less("wood")]),
+    ], goals: [PlanGoal("be warm", [.isSo("warmth")])])
+    let run = MindRun(layout, planner)
+    run.step()
+    expect(lines(run, .Why) == ["  planner: Unreachable, for 'be warm'"] && lines(run, .Doing) == [])
+    run.board.write(BlackboardKey(0), 5 as I32)
+    run.step()
+    expect(lines(run, .Why) == ["> planner: for 'be warm', at a cost of 1.00", "> wood: 5, needs 5 or more"])
+}
+
+@test
+fn aParallelsTaskAndAnotherTreeAreSeen() {
+    let layout = try! BlackboardLayout([("tree", .Symbol)])
+    let inner = try! BehaviorTree(.sequence("inner", [.task("stand", WaitAction(100))]), layout)
+    let run = MindRun(layout, try! BehaviorTree(.parallel("root", .task("walk", WaitAction(100)), beside: .task("run", RunTreeAction(BlackboardKey(0), BehaviorTreeLibrary([inner])))), layout))
+    run.step()
+    expect(run.path == "root/walk")
+    run.board.write(BlackboardKey(0), Symbol("inner"))
+    run.step()
+    expect(run.path == "root/run/inner/stand")
+    expect(lines(run, .Doing) == ["  root: Parallel", ">   walk: beside it", ">   run: Task", "      inner: Sequence", ">       stand: Task"])
+}
+
+@test
+fn whatIsOverSaysSo() {
+    let tree = try! BehaviorTree(.sequence("tree", [.task("one", FinishAction(.Succeeded))]), .empty)
+    let run = MindRun(.empty, tree)
+    run.step()
+    expect(run.path == "tree" && lines(run, .Doing) == ["  tree: nothing, it succeeded last"])
+    let instance = BehaviorTreeInstance(tree)
+    let state = AgentMemory(1).state(at: 0, size: 1)
+    state.keep(instance)
+    var report = AgentReport()
+    tree.describe(run.agent.agent, state, run.world, in: &report)
+    expect(report.rows[0].value == "nothing yet")
+}
+
+@test
+fn aQuerySaysHowFarItIs() {
+    let layout = try! BlackboardLayout([("place", .Vector3)])
+    let run = MindRun(layout, RunQueryAction(EnvironmentQuery("cover", [.grid(2, spacing: 1)], []), into: BlackboardKey(0), pointsPerTurn: 10))
+    run.world.add(WorldTransform(.identity), to: run.entity)
+    run.step()
+    expect(lines(run, .Doing) == ["> cover: 10 of 25 points"])
+}
+
+@test
+fn eachKindOfValueIsSaid() {
+    let layout = try! BlackboardLayout([("a", .Bool), ("b", .Int), ("c", .Float), ("d", .Vector3), ("e", .Entity), ("f", .Symbol), ("g", .Bool)])
+    let board = Blackboard(layout)
+    let entity = Entity(id: 1, version: 0, worldId: 1)
+    board.write(BlackboardKey(0), true)
+    board.write(BlackboardKey(1), 3 as I32)
+    board.write(BlackboardKey(2), 1.5 as F32)
+    board.write(BlackboardKey(3), Vector3(1, 2, 3.5))
+    board.write(BlackboardKey(4), entity)
+    board.write(BlackboardKey(5), Symbol("word"))
+    var report = AgentReport()
+    report.add(board)
+    expect(report.rows.map { $0.value } == ["true", "3", "1.500", "1.00, 2.00, 3.50", "\(entity)", "word"])
+}
