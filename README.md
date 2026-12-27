@@ -121,7 +121,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `water-flow` | water that flows over the ground | `ecs`, `engine`, `water`, `terrain` | [#107](https://github.com/SableLang/Engine/issues/107) |
 | `ground` | marks in sand, snow and mud | `ecs`, `engine`, `content` | [#106](https://github.com/SableLang/Engine/issues/106) |
 | `vfx` | particle graphs on the CPU | `ecs`, `engine`, `content` | [#35](https://github.com/SableLang/Engine/issues/35) |
-| `video` | playback | `ecs`, `engine`, `content`, `audio` | [#40](https://github.com/SableLang/Engine/issues/40) |
+| `video` | playback | `ecs`, `engine`, `content`, `audio`; Platform | [#40](https://github.com/SableLang/Engine/issues/40) |
 
 **What draws them**
 

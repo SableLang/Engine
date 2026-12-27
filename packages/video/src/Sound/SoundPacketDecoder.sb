@@ -1,0 +1,143 @@
+module Video.Sound
+
+import Audio.Codecs
+import Sable.Audio
+import Sable.Time
+import Video
+import Video.Containers
+
+// Makes samples of the packets of a track.
+struct SoundPacketDecoder {
+    // One of these is, or else the samples are written as they are.
+    var opus: OpusDecoder? = none
+    var vorbis: VorbisDecoder? = none
+
+    // How many bytes a sample has, whether it is a real number, and whether its
+    // high byte is first.
+    var bytes: Int = 0
+    var isReal: Bool = false
+    var isBig: Bool = false
+
+    let rate: Int
+    let channels: Int
+
+    // How many frames at the beginning aren't to be heard.
+    let skipped: Int
+
+    let gain: F32
+
+    // How much is to be decoded, and not heard, before it is as it would be if
+    // all had been. Files say 80 ms of Opus, after which one that is loud was
+    // still a third off, and after this a fiftieth.
+    var settles: Duration => opus == none && vorbis == none ? .zero : .milliseconds(240)
+
+    init(_ track: MatroskaTrack) throws(VideoError) {
+        if track.codec == "A_OPUS" {
+            var header: OpusHeader
+            do {
+                header = try OpusHeader(track.setup[0...])
+            } catch {
+                throw .Unsupported("its sound, of which is said: \(error.description()),")
+            }
+
+            // By the file where that says it: one whose beginning was cut off
+            // has more than its codec knows of.
+            skipped = track.delay.isZero ? header.skipped : SoundTrackDecoder.frame(track.delay, 48000)
+            (rate, channels, gain) = (48000, header.channels, header.gain)
+            opus = header.decoder()
+            return
+        }
+
+        if track.codec == "A_VORBIS" {
+            let decoder = try SoundPacketDecoder.vorbis(track.setup)
+            (rate, channels) = (decoder.sampleRate, decoder.channels)
+            vorbis = decoder
+        } else if track.codec == "A_PCM/INT/LIT" || track.codec == "A_PCM/INT/BIG" || track.codec == "A_PCM/FLOAT/IEEE" {
+            isReal = track.codec == "A_PCM/FLOAT/IEEE"
+            isBig = track.codec == "A_PCM/INT/BIG"
+            let bits = track.bitDepth == 0 ? (isReal ? 32 : 16) : track.bitDepth
+            if !(isReal ? [32, 64] : [8, 16, 24, 32]).contains(bits) {
+                throw .Unsupported("sound of \(bits) bits")
+            }
+
+            bytes = bits / 8
+            (rate, channels) = (track.sampleRate, track.channels)
+        } else {
+            throw .Unsupported("sound of \(track.codec)")
+        }
+
+        gain = 1
+        skipped = SoundTrackDecoder.frame(track.delay, rate)
+    }
+
+    // Its three headers are one after another, with the lengths of the first two
+    // before them.
+    static fn vorbis(_ setup: U8[]) throws(VideoError) -> VorbisDecoder {
+        var reader = EbmlReader(setup)
+        var sizes: Int[] = []
+        if setup.first == 2 {
+            try MatroskaLacing.read(&reader, until: setup.count, 1, into: &sizes)
+        }
+
+        if sizes.count != 3 {
+            throw .Damaged("its sound has not the three headers of Vorbis")
+        }
+
+        let first = reader.position
+        let second = first + sizes[0]
+        let third = second + sizes[1]
+        do {
+            return try VorbisDecoder(identification: setup[first..<second], comments: setup[second..<third], setup: setup[third...])
+        } catch {
+            throw .Damaged("its sound is no Vorbis: \(error)")
+        }
+    }
+
+    // Adds the samples of a packet: none of one that is damaged.
+    mutating fn decode(_ packet: U8[:], into samples: inout F32[]) {
+        if opus != none {
+            let first = samples.count
+            _ = try? opus!.decode(packet, into: &samples)
+            if gain != 1 {
+                for index in first..<samples.count {
+                    samples[index] *= gain
+                }
+            }
+        } else if vorbis != none {
+            _ = try? vorbis!.decode(packet, into: &samples)
+        } else {
+            for index in 0..<packet.count / (bytes * channels) * channels {
+                samples.append(sample(packet, index * bytes))
+            }
+        }
+    }
+
+    fn sample(_ packet: U8[:], _ at: Int) -> F32 {
+        var value: U64 = 0
+        for index in 0..<bytes {
+            value = value << 8 | U64(packet[at + (isBig ? index : bytes - 1 - index)])
+        }
+
+        if isReal {
+            return bytes == 4 ? .fromBits(value as U32) : F32(F64.fromBits(value))
+        }
+
+        // Those of eight bits have their middle at 128, and no others.
+        let number = Int(value) - (bytes == 1 ? 128 : value >> U64(8 * bytes - 1) == 1 ? 1 << (8 * bytes) : 0)
+        return F32(number) / F32(1 << (8 * bytes - 1))
+    }
+
+    mutating fn reset() {
+        opus?.reset()
+        vorbis?.reset()
+    }
+
+    // How many frames a packet has, or none if only decoding it says.
+    fn frames(_ packet: U8[:]) -> Int {
+        if opus != none {
+            return (try? OpusDecoder.frameCount(of: packet)) ?? 0
+        }
+
+        return vorbis == none ? packet.count / (bytes * channels) : 0
+    }
+}

@@ -1,0 +1,214 @@
+module SoundTrackDecoderTests
+
+import Audio
+import Audio.Codecs
+import Platform.Audio
+import Sable.Audio
+import Sable.IO
+import Sable.Testing
+import Sable.Time
+import Video
+import Video.Containers
+import Video.Sound
+import WebMBuilder
+
+// The first second of a sound, in files that ffmpeg made: Opus with a video of
+// 25 pictures, and Vorbis alone. The whole of it is in the two Ogg files.
+fn sample(_ name: String) -> U8[] => try! File.readBytes("packages/video/tests/data/\(name)")
+
+fn original(_ name: String) -> AudioBuffer {
+    let bytes = try! File.readBytes("packages/video/tests/data/\(name)")
+    return name.hasSuffix("opus") ? try! OggOpusFile(parsing: bytes[0...]).decode() : try! OggVorbisFile(parsing: bytes[0...]).decode()
+}
+
+fn open(_ bytes: U8[]) throws -> SoundTrackDecoder {
+    let file = try MatroskaFile(bytes)
+    return try SoundTrackDecoder(file, require(file.track(.Audio)))
+}
+
+// So many frames, asked for a few at a time.
+fn take(_ decoder: SoundTrackDecoder, _ frames: Int = .max) -> F32[] {
+    var made: F32[] = []
+    var room = F32[](repeating: 9, count: 700 * decoder.format.channels)
+    var left = frames
+    while left > 0 {
+        let given = decoder.decode(into: &room[0...], frames: left.min(other: 700))
+        if given == 0 {
+            break
+        }
+
+        made.append(contentsOf: room[..<given * decoder.format.channels])
+        left -= given
+    }
+
+    return made
+}
+
+// How far one is off the other at most, from a frame of each on.
+fn off(_ a: F32[], _ b: F32[]) -> F32 {
+    return a.enumerated().map { ($0.element - b[$0.offset]).abs() }.max() ?? 0
+}
+
+@test
+fn opusIsAsInItsOwnFile() throws {
+    let all = original("chirp.opus")
+    let decoder = try open(sample("opus.mkv"))
+    expect(decoder.format == AudioFormat(sampleRate: 48000, channels: 1))
+    expect(decoder.frames == 49008)
+
+    // The last packet is cut short with the file, and then it is silent.
+    let made = take(decoder)
+    expect(made.count == decoder.frames && decoder.position == decoder.frames)
+    expect(off(made[..<47000].toArray(), all.samples) == 0)
+    expect(made[49007] == 0)
+}
+
+@test
+fn vorbisIsWhereTheFileSaysItIs() throws {
+    // Its first packet gives nothing, and the second is at 23 ms.
+    let all = original("chirp.ogg")
+    let decoder = try open(sample("vorbis.webm"))
+    expect(decoder.format == AudioFormat(sampleRate: 44100, channels: 2))
+    let made = take(decoder)
+    expect(off(made[..<1014 * 2].toArray(), F32[](repeating: 0, count: 1014 * 2)) == 0)
+    expect(off(made[1014 * 2..<44000 * 2].toArray(), all.samples) < 0.00001)
+}
+
+@test(arguments: ["opus.mkv", "vorbis.webm"], [0, 1, 5000, 20000, 43000])
+fn itGoesToAnyFrame(_ name: String, _ target: Int) throws {
+    let whole = take(try open(sample(name)))
+    let decoder = try open(sample(name))
+    _ = take(decoder, 3000)
+    decoder.seek(to: target)
+    expect(decoder.position == target)
+    let made = take(decoder, 1000)
+    let channels = decoder.format.channels
+    expect(made.count == 1000 * channels)
+
+    // By the rounding of the file's times, that is up to a millisecond, and by
+    // that of the first of them.
+    let rate = decoder.format.sampleRate
+    let least = (-rate / 500...rate / 500).map { shift in
+        (100..<900).map { index in
+            let place = ((target + index + shift) * channels).max(other: 0)
+            return (made[index * channels] - whole[place]).abs()
+        }.max()!
+    }.min()!
+
+    expect(least < 0.02, "\(least)")
+}
+
+@test
+fn itStaysWithinWhatThereIs() throws {
+    let decoder = try open(sample("opus.mkv"))
+    decoder.seek(to: 10_000_000)
+    expect(decoder.position == decoder.frames && take(decoder).isEmpty)
+    decoder.seek(to: -5)
+    expect(decoder.position == 0)
+}
+
+fn floats(_ values: F32[]) -> U8[] => values.flatMap { $0.bits.littleEndianBytes() }.toArray()
+
+// Two packets of a hundredth of a second, the second at a time.
+fn plain(_ second: Int, _ ticks: Int = 0) -> U8[] {
+    var builder = WebMBuilder().audio(2, 1000, 2)
+    builder.ticks = ticks
+    return builder.cluster(0).block(2, 0, floats(F32[](repeating: 0.5, count: 20))).cluster(second).block(2, 0, floats(F32[](repeating: -0.5, count: 20))).build()
+}
+
+@test
+fn samplesAsTheyAreComeOneAfterAnother() throws {
+    let decoder = try open(plain(10))
+    expect(decoder.frames == 20)
+    let made = take(decoder)
+    expect(made.count == 40 && made[..<20].allSatisfy { $0 == 0.5 } && made[20...].allSatisfy { $0 == -0.5 })
+}
+
+@test
+fn whereTheFileHasNothingItIsSilent() throws {
+    // From 10 to 30, and from 40 on.
+    let made = take(try open(plain(30, 50)))
+    expect(made.count == 100)
+    expect((made[19], made[20], made[59], made[60], made[79], made[80]) == (0.5, 0, 0, -0.5, -0.5, 0))
+}
+
+@test
+fn itGoesIntoTheMiddleOfNothing() throws {
+    let decoder = try open(plain(30, 50))
+    decoder.seek(to: 25)
+    let made = take(decoder, 10)
+    expect((made[0], made[9], made[10]) == (0, 0, -0.5))
+}
+
+@test
+fn twoThatOverlapAreHeardOnce() throws {
+    // The second would begin where only half of the first was heard.
+    let bytes = WebMBuilder().audio(2, 100, 1).cluster(0)
+        .block(2, 0, floats([1, 2, 3, 4, 5, 6])).block(2, 30, floats([7, 8, 9, 10, 11, 12])).build()
+    let decoder = try open(bytes)
+    expect(decoder.frames == 9)
+    expect(take(decoder) == [1, 2, 3, 4, 5, 6, 10, 11, 12])
+}
+
+@test
+fn whatWasAddedToFillAPacketIsNotHeard() throws {
+    var builder = WebMBuilder().audio(2, 1000, 1)
+    builder.ticks = 10
+    let bytes = builder.cluster(0).group(2, 0, floats(F32[](repeating: 1, count: 10)), more: element(0x75a2, unsigned(4000000))).build()
+    expect(take(try open(bytes)) == [1, 1, 1, 1, 1, 1, 0, 0, 0, 0])
+}
+
+@test
+fn whatIsBeforeItBeginsIsNotHeard() throws {
+    let bytes = WebMBuilder().audio(2, 1000, 1, entry: element(0x56aa, unsigned(3000000))).cluster(0).block(2, 0, floats([1, 2, 3, 4, 5])).build()
+    let decoder = try open(bytes)
+    expect(decoder.frames == 2)
+    expect(take(decoder) == [4, 5])
+}
+
+@test(arguments: [
+    (8, "A_PCM/INT/LIT", [0, 128, 192], [-1, 0, 0.5]),
+    (16, "A_PCM/INT/LIT", [0, 0x80, 0, 0x40], [-1, 0.5]),
+    (16, "A_PCM/INT/BIG", [0x80, 0, 0x40, 0], [-1, 0.5]),
+    (0, "A_PCM/INT/LIT", [0, 0x80], [-1]),
+    (24, "A_PCM/INT/LIT", [0, 0, 0x80, 0, 0, 0x40], [-1, 0.5]),
+    (32, "A_PCM/INT/LIT", [0, 0, 0, 0x80, 0, 0, 0, 0xc0], [-1, -0.5]),
+    (0, "A_PCM/FLOAT/IEEE", [0, 0, 0x80, 0x3f], [1]),
+    (64, "A_PCM/FLOAT/IEEE", [0, 0, 0, 0, 0, 0, 0xe0, 0x3f], [0.5]),
+] as (Int, String, U8[], F32[])[])
+fn samplesOfAnySizeAreRead(_ given: (Int, String, U8[], F32[])) throws {
+    let bytes = WebMBuilder().audio(1, 48000, 1, bits: given.0, codec: given.1).cluster(0).block(1, 0, given.2).build()
+    expect(take(try open(bytes)) == given.3)
+}
+
+@test
+fn soundThatCanNotBePlayedSaysWhy() {
+    expectThrows(VideoError.Unsupported("sound of A_AC3")) { _ = try open(WebMBuilder().audio(1, 48000, 6, codec: "A_AC3").build()) }
+    expectThrows(VideoError.Unsupported("sound of 12 bits")) { _ = try open(WebMBuilder().audio(1, 48000, 1, bits: 12, codec: "A_PCM/INT/LIT").build()) }
+    expectThrows(VideoError.self) { _ = try open(WebMBuilder().audio(1, 48000, 0).build()) }
+    expectThrows(VideoError.self) { _ = try open(WebMBuilder().audio(1, 48000, 2, codec: "A_OPUS").build()) }
+    expectThrows(VideoError.self) { _ = try open(WebMBuilder().audio(1, 48000, 2, codec: "A_VORBIS").build()) }
+    expectThrows(VideoError.self) { _ = try open(WebMBuilder().audio(1, 48000, 2, codec: "A_VORBIS", entry: element(0x63a2, [2, 1, 1, 0, 0, 0])).build()) }
+}
+
+@test(arguments: ["opus.mkv", "vorbis.webm"])
+fn aDamagedFileIsNoCrash(_ name: String) {
+    let bytes = sample(name)
+    for index in stride(from: 40, to: bytes.count, by: 97) {
+        var damaged = bytes
+        damaged[index] = damaged[index] ^ 0xff
+        if let decoder = try? open(damaged) {
+            // The length may be what is wrong.
+            _ = take(decoder, 60000)
+            decoder.seek(to: 20000)
+            _ = take(decoder, 1000)
+        }
+    }
+}
+
+@test
+fn anEngineStreamsIt() throws {
+    let stream = StreamSampleProvider(try open(sample("opus.mkv")), loop: 0..<49008)
+    stream.fill()
+    expect(stream.ready == 24000 && !stream.isDecoded)
+}

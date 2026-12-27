@@ -1,0 +1,149 @@
+module Video.Sound
+
+import Audio.Codecs
+import Platform.Audio
+import Sable.Time
+import Video
+import Video.Containers
+
+/// Decodes the sound of a video as it is played, for a `StreamSampleProvider`.
+/// It is as long as the video, and silent where the file has no sound.
+///
+/// ```sable
+/// import Audio
+/// import Audio.Codecs
+/// import Video
+/// import Video.Containers
+///
+/// // Sound that an AudioEngine can play, if the file has any.
+/// fn sound(of file: MatroskaFile) throws(VideoError) -> StreamSampleProvider? {
+///     guard let track = file.track(.Audio) else {
+///         return none
+///     }
+///
+///     return StreamSampleProvider(try SoundTrackDecoder(file, track))
+/// }
+/// ```
+public final class SoundTrackDecoder: AudioStreamDecoder {
+    public let track: MatroskaTrack
+
+    public let format: AudioFormat
+
+    public let frames: Int
+
+    public private(set) var position: Int = 0
+
+    var packets: MatroskaPackets
+    var decoder: SoundPacketDecoder
+
+    // What the last packet gave, which of it is next, and the frame it ends at.
+    // That isn't known before the first after going elsewhere.
+    var held: F32[] = []
+    var taken: Int = 0
+    var end: Int? = none
+
+    public init(_ file: MatroskaFile, _ track: MatroskaTrack) throws(VideoError) {
+        self.track = track
+        packets = try file.packets(of: track)
+        let decoder = try SoundPacketDecoder(track)
+        let format = AudioFormat(sampleRate: decoder.rate, channels: decoder.channels)
+        if !format.isValid {
+            throw .Unsupported("sound of \(format)")
+        }
+
+        self.format = format
+        self.decoder = decoder
+        if !file.duration.isZero {
+            frames = SoundTrackDecoder.frame(file.duration, decoder.rate)
+            return
+        }
+
+        // Until its last packet, if the file doesn't say.
+        var (all, last) = (packets, 0)
+        while let packet = try? all.next() {
+            last = last.max(other: SoundTrackDecoder.frame(packet.time, decoder.rate) - decoder.skipped + decoder.frames(packet.bytes))
+        }
+
+        frames = last
+    }
+
+    // The frame at a time, however long the file says that is.
+    static fn frame(_ time: Duration, _ rate: Int) -> Int {
+        return Int((time.inSeconds * F64(rate)).rounded().clamped(to: -1e15...1e15))
+    }
+
+    public fn decode(into destination: inout F32[:], frames wanted: Int) -> Int {
+        let channels = format.channels
+        let count = wanted.min(other: destination.count / channels).min(other: frames - position)
+        var made = 0
+        while made < count {
+            let left = held.count / channels - taken
+            if left == 0 && more() {
+                continue
+            }
+
+            // Where the next that there is belongs.
+            let start = left == 0 ? .max : end! - left
+            if start < position {
+                taken += (position - start).min(other: left)
+                continue
+            }
+
+            let isSilent = start > position
+            let now = (count - made).min(other: isSilent ? start - position : left)
+            if isSilent {
+                destination[made * channels..<(made + now) * channels].fill(0)
+            } else {
+                destination[made * channels..<(made + now) * channels].copy(from: held[taken * channels..<(taken + now) * channels])
+                taken += now
+            }
+
+            made += now
+            position += now
+        }
+
+        return made
+    }
+
+    // Decodes the next packet, or says that there is none.
+    fn more() -> Bool {
+        // After one that is damaged there is nothing.
+        guard let packet = try? packets.next() else {
+            return false
+        }
+
+        held.removeAll(keepingCapacity: true)
+        taken = 0
+        decoder.decode(packet.bytes, into: &held)
+        let given = held.count / format.channels
+        if given == 0 {
+            return true
+        }
+
+        // The times in a file are rounded, often to a thousandth of a second, so
+        // it goes by them only where they are far off.
+        let start = SoundTrackDecoder.frame(packet.time, format.sampleRate) - decoder.skipped
+        if end == none || (start - end!).abs() > format.sampleRate / 100 {
+            end = start
+        }
+
+        end! += given
+        if packet.padding > .zero {
+            let kept = (given - SoundTrackDecoder.frame(packet.padding, format.sampleRate)).max(other: 0)
+            held.removeLast((given - kept) * format.channels)
+            end! -= given - kept
+        }
+
+        return true
+    }
+
+    public fn seek(to frame: Int) {
+        position = frame.clamped(to: 0...frames)
+        decoder.reset()
+        held.removeAll(keepingCapacity: true)
+        (taken, end) = (0, none)
+        let before = track.preRoll > decoder.settles ? track.preRoll : decoder.settles
+        let time = Duration.seconds(F64(position + decoder.skipped) / F64(format.sampleRate)) - before
+        try? packets.seek(to: time)
+    }
+}
