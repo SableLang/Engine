@@ -1,0 +1,214 @@
+module VirtualGeometry.Frame
+
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import VirtualGeometry.Pages
+import VirtualGeometry.Shading
+import VirtualGeometry.Traversal
+
+/// The objects drawn as virtual geometry, and what the device has of them.
+///
+/// It is added to the render system, and a frame that has `VirtualGeometryPackage`
+/// draws what is in it.
+///
+/// ```sable
+/// import Rendering.Materials
+/// import Sable.Math.Geometry
+/// import VirtualGeometry.Pages
+/// import VirtualGeometry.Traversal
+///
+/// fn stand(_ rock: ClusteredMesh, _ stone: Material, in feature: VirtualGeometryRenderFeature) -> Int? {
+///     guard let mesh = feature.scene.add(rock) else {
+///         return none
+///     }
+///
+///     return feature.add(ClusterObject(mesh, [stone], at: ClusterPlace(position: Vector3(0, 0, 10))))
+/// }
+/// ```
+public final class VirtualGeometryRenderFeature: RootRenderFeature {
+    public let resources: RenderResources
+
+    /// The meshes, and their pages.
+    public let scene: ClusterScene
+
+    public let materials: ClusterMaterials = ClusterMaterials()
+
+    /// What the materials are compiled with, as those of other objects are.
+    public let compiled: MaterialRenderFeature
+
+    // By slot. What was taken out leaves an empty one for the next.
+    var slots: ClusterSlot?[] = []
+    var free: Int[] = []
+
+    // Those the device has otherwise than they are, or as moving: in no order,
+    // and each once.
+    var changed: Int[] = []
+    var isChanged: Bool[] = []
+
+    // The stages for those that cast no shadows, and those that do.
+    var stages: RenderStageMask[] = [.empty, .empty]
+
+    // What draws each view, for the nodes of a frame that share it. The node that
+    // made one keeps it.
+    var drawings: ClusterDrawingLink[] = []
+
+    /// How many objects there are,
+    public private(set) var count: Int = 0
+
+    /// and how many of them wait for the pages every view needs.
+    public private(set) var waitingCount: Int = 0
+
+    /// `slotCount` is how many pages may be in memory at once.
+    public init(_ resources: RenderResources, slotCount: Int = 2048, pageSize: Int = MeshletPageSettings().pageSize, readsAtOnce: Bool = false) throws(GraphicsError) {
+        self.resources = resources
+        scene = try ClusterScene(resources.device, slotCount: slotCount, pageSize: pageSize, readsAtOnce: readsAtOnce)
+        compiled = MaterialRenderFeature(resources)
+        super.init("VirtualGeometry")
+        add(compiled)
+    }
+
+    /// Whether a device can draw it. For one that cannot, draw a mesh of ordinary
+    /// detail in its place.
+    public static fn isSupported(by device: any GraphicsDevice) -> Bool => device.features.hasCompute
+
+    // ---- What there is -----------------------------------------------------
+
+    /// Has an object drawn from the next frame on that its mesh is in memory for,
+    /// and gives its number.
+    @discardable
+    public fn add(_ object: ClusterObject) -> Int {
+        let slot: Int
+        if let freed = free.popLast() {
+            slot = freed
+        } else {
+            precondition(slots.count < ClusterScene.maxInstances, "more than \(ClusterScene.maxInstances) objects of virtual geometry")
+            slot = slots.count
+            slots.append(none)
+            isChanged.append(false)
+        }
+
+        // Clusters say theirs by number, and none may be missing.
+        let needed = object.mesh.materialCount.max(other: object.materials.count)
+        let numbers = (0..<needed).map { materials.claim(object.materials[$0.min(other: object.materials.count - 1)]) }
+        slots[slot] = ClusterSlot(object: object, numbers: numbers, range: scene.records.add(materials: numbers), place: object.place, shown: object.place)
+        count += 1
+        change(slot)
+        return slot
+    }
+
+    /// Draws it no more. Its number may be another's from now on.
+    public fn remove(_ slot: Int) {
+        guard let there = slots[slot] else {
+            preconditionFailure("there is no object \(slot)")
+        }
+
+        for number in there.numbers {
+            materials.release(number)
+        }
+
+        scene.records.remove(materials: there.range)
+        slots[slot] = none
+        change(slot)
+        free.append(slot)
+        count -= 1
+    }
+
+    /// Moves it, from where it was in the last frame.
+    public fn move(_ slot: Int, to place: ClusterPlace) {
+        guard slots[slot] != none else {
+            preconditionFailure("there is no object \(slot)")
+        }
+
+        if slots[slot]!.place != place {
+            slots[slot]!.place = place
+            change(slot)
+        }
+    }
+
+    public fn place(of slot: Int) -> ClusterPlace? => slots[slot]?.place
+
+    fn change(_ slot: Int) {
+        if !isChanged[slot] {
+            isChanged[slot] = true
+            changed.append(slot)
+        }
+    }
+
+    // ---- What the device has -----------------------------------------------
+
+    public override fn work(_ system: RenderSystem, _ commands: any CommandList) throws {
+        let now = [system.stages(for: .Opaque), system.stages(for: RenderObjectTraits.Opaque | .CastsShadow)]
+        if now != stages {
+            stages = now
+            for slot in 0..<slots.count where slots[slot] != none {
+                change(slot)
+            }
+        }
+
+        send()
+        try scene.update()
+        try scene.record(commands)
+    }
+
+    fn send() {
+        scene.begin(slots.count)
+        waitingCount = 0
+        let sending = changed
+        changed.removeAll(keepingCapacity: true)
+        for slot in sending {
+            isChanged[slot] = false
+            guard var one = slots[slot] else {
+                scene.set(slot, .empty)
+                continue
+            }
+
+            let mesh = one.object.mesh
+            if scene.isReady(mesh) {
+                let place = one.place
+                let instance = CullInstance(
+                    mesh, at: place.position, rotation: place.rotation, scale: place.scale, stages: stages[one.object.castsShadows ? 1 : 0], firstMaterial: one.range.lowerBound)
+                scene.set(slot, instance, previous: one.shown)
+                // It stands still in the next frame, unless it is moved again.
+                if one.shown != place {
+                    one.shown = place
+                    change(slot)
+                }
+            } else {
+                scene.set(slot, .empty)
+                one.shown = one.place
+                change(slot)
+                waitingCount += 1
+            }
+
+            slots[slot] = one
+        }
+    }
+
+    // ---- Who draws it ------------------------------------------------------
+
+    // What draws a view, made by the node that keeps it.
+    fn makeDrawing(of view: RenderView) -> ClusterDrawing {
+        let made = ClusterDrawing(self, view)
+        drawings = drawings.filter { $0.drawing != none }.toArray()
+        drawings.append(ClusterDrawingLink(drawing: made))
+        return made
+    }
+
+    fn drawing(of view: RenderView) -> ClusterDrawing? => drawings.compactMap { $0.drawing }.first(where: { $0.view === view })
+}
+
+// An object, and what is known of it.
+struct ClusterSlot {
+    let object: ClusterObject
+    let numbers: Int[]
+    let range: Range<Int>
+    var place: ClusterPlace
+
+    // Where it was in the last frame.
+    var shown: ClusterPlace
+}
+
+struct ClusterDrawingLink {
+    weak var drawing: ClusterDrawing?
+}

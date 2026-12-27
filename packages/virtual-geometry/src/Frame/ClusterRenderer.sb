@@ -1,0 +1,129 @@
+module VirtualGeometry.Frame
+
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Sable.Math.Geometry
+import VirtualGeometry.Raster
+import VirtualGeometry.Shading
+import VirtualGeometry.Traversal
+
+/// Draws the clusters of a view over what the main pass drew, and gives them
+/// their materials and their light. It is the node `virtual-geometry/Clusters`.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Rendering
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let asset = ClusterAsset(view: "Camera", color: "SceneHdr", depth: "SceneDepth", quality: .of(.High))
+/// assert(ClusterRenderer(resources, asset, RenderView("Camera")).degraded == none)
+/// ```
+public final class ClusterRenderer: SceneRenderer {
+    let resources: RenderResources
+    let asset: ClusterAsset
+    let view: RenderView
+    let detail: ClusterDetail
+    var drawing: ClusterDrawing? = none
+
+    // The three passes, named after this one.
+    let finding: SceneRenderer = SceneRenderer()
+    let shading: SceneRenderer = SceneRenderer()
+
+    public init(_ resources: RenderResources, _ asset: ClusterAsset, _ view: RenderView) {
+        precondition(asset.planes.isEmpty || asset.planes.count == 3, "a surface is split into albedo, normals and specular, not into \(asset.planes.count) planes")
+        self.resources = resources
+        self.asset = asset
+        self.view = view
+        detail = asset.quality.detail
+        super.init("Clusters")
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        guard let feature = compositor.system.feature(VirtualGeometryRenderFeature.self), feature.count > 0 else {
+            return
+        }
+
+        let drawing = drawing ?? feature.makeDrawing(of: view)
+        self.drawing = drawing
+        if !VirtualGeometryRenderFeature.isSupported(by: resources.device) {
+            degraded = "the device runs no compute, so that no virtual geometry was drawn"
+            return
+        }
+
+        do {
+            try drawing.collect()
+        } catch {
+            throw .Device(node: description(), reason: error.description())
+        }
+
+        finding.name = "\(description()).Find"
+        shading.name = "\(description()).Shade"
+        let size = try frame.textureSize(asset.depth, for: self)
+        try frame.make(asset.identities, size, ClusterRaster.format, for: self)
+        let detail = detail
+        try frame.addPass(for: finding, { pass in
+            pass.kind = .Compute
+            // What it writes is none of the graph's.
+            pass.sideEffect()
+        }, { graph in
+            if try !drawing.find(graph.commandList, detail, size) {
+                self.degraded = "there is nothing in memory yet, or a shader is not there"
+            }
+        })
+
+        try draw(drawing, frame)
+        try shade(drawing, compositor, frame, size)
+    }
+
+    fn draw(_ drawing: ClusterDrawing, _ frame: CompositorFrame) throws(FrameError) {
+        let identities = try frame.texture(asset.identities, for: self)
+        let depth = try frame.texture(asset.depth, for: self)
+        let format = try frame.describeTexture(asset.depth, for: self).format
+        try frame.addPass(for: self, { pass in
+            try pass.colorAttachment(identities, load: .Clear, clear: .zero)
+            try pass.depthAttachment(depth, load: .Load, clearDepth: 0, readOnly: false)
+        }, { graph in
+            if drawing.isDrawn {
+                try drawing.raster.draw(graph.commandList, depth: format)
+            }
+        })
+    }
+
+    fn shade(_ drawing: ClusterDrawing, _ compositor: GraphicsCompositor, _ frame: CompositorFrame, _ size: Int2) throws(FrameError) {
+        let identities = try frame.texture(asset.identities, for: self)
+        var targets = [try frame.texture(asset.color, for: self)]
+        for name in asset.planes {
+            targets.append(try frame.texture(name, for: self))
+        }
+
+        let scene = SceneReads(frame, except: targets)
+        let composition = compositor.system.composition
+        try frame.addPass(for: shading, { pass in
+            pass.kind = .Compute
+            try pass.reads(identities)
+            for target in targets {
+                try pass.writes(target)
+            }
+
+            try scene.declare(pass)
+        }, { graph in
+            if !drawing.isDrawn {
+                return
+            }
+
+            let views = targets.map { graph.view($0) }
+            let into = ResolveTargets(graph.view(identities), views[0], planes: views.count == 4 ? (albedo: views[1], normals: views[2], specular: views[3]) : none, size: size)
+            try drawing.resolve.record(graph.commandList, self.view, into, composition) { variant in
+                try scene.bind(graph, self.resources.scene, for: variant)
+            }
+
+            if let missing = drawing.resolve.unshaded.first {
+                self.degraded = "clusters were left without light: \(missing)"
+            }
+        })
+    }
+}

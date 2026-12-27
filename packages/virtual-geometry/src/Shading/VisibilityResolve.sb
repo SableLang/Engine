@@ -9,7 +9,7 @@ import VirtualGeometry.Traversal
 /// Shades the clusters of a visibility buffer, each material with a dispatch over
 /// the tiles it is in.
 ///
-/// Its materials are those of everything else, by numbers it gives them.
+/// Its materials are those of everything else.
 ///
 /// ```sable
 /// import Platform.Graphics
@@ -17,9 +17,9 @@ import VirtualGeometry.Traversal
 /// import Rendering.Materials
 /// import VirtualGeometry.Traversal
 ///
-/// fn give(_ rock: ClusterMesh, _ resolve: VisibilityResolve, _ stone: Material, _ scene: ClusterScene) -> CullInstance {
-///     let materials = scene.records.add(materials: [resolve.number(of: stone)])
-///     return CullInstance(rock, at: .zero, stages: .of(0), firstMaterial: materials.lowerBound)
+/// fn give(_ rock: ClusterMesh, _ materials: ClusterMaterials, _ stone: Material, _ scene: ClusterScene) -> CullInstance {
+///     let own = scene.records.add(materials: [materials.claim(stone)])
+///     return CullInstance(rock, at: .zero, stages: .of(0), firstMaterial: own.lowerBound)
 /// }
 /// ```
 public final class VisibilityResolve {
@@ -28,10 +28,14 @@ public final class VisibilityResolve {
     public let tiles: VisibilityTiles
     let traversal: ClusterTraversal
     let resources: RenderResources
-    let materials: MaterialRenderFeature
+    let feature: MaterialRenderFeature
+
+    /// Those it shades with, whose numbers `ClusterRecords.add(materials:)` takes.
+    public let materials: ClusterMaterials
     let name: String
-    var entries: ResolveEntry[] = []
-    var numbers: [ObjectIdentity: Int] = [:]
+
+    // By its number, what each material's dispatch is given.
+    var entries: ResolveEntry?[] = []
 
     // What the shader has of the pass and of no material.
     let given: ResourceParameters = ResourceParameters()
@@ -42,25 +46,15 @@ public final class VisibilityResolve {
     /// Those that could not be, and why: they leave holes in the picture.
     public private(set) var unshaded: String[] = []
 
-    public init(_ traversal: ClusterTraversal, _ materials: MaterialRenderFeature, name: String = "Clusters") {
+    /// `feature` compiles the materials as it does those of ordinary meshes.
+    public init(_ traversal: ClusterTraversal, _ feature: MaterialRenderFeature, _ materials: ClusterMaterials, name: String = "Clusters") {
         self.traversal = traversal
+        self.feature = feature
         self.materials = materials
         self.name = name
         resources = traversal.resources
         tiles = VisibilityTiles(traversal, name: name)
-        materials.register(VisibilityResolveKeys.splitOutputs.any, VisibilityResolveKeys.analyticGradients.any)
-    }
-
-    /// The number of a material, for `ClusterRecords.add(materials:)`. It keeps it.
-    public fn number(of material: Material) -> Int {
-        if let number = numbers[ObjectIdentity(material)] {
-            return number
-        }
-
-        precondition(entries.count < VisibilityTiles.maxMaterials, "more than \(VisibilityTiles.maxMaterials) materials of virtual geometry")
-        entries.append(ResolveEntry(material: material, constants: EffectConstants(resources.device, "\(name).Material")))
-        numbers[ObjectIdentity(material)] = entries.count - 1
-        return entries.count - 1
+        feature.register(VisibilityResolveKeys.splitOutputs.any, VisibilityResolveKeys.analyticGradients.any)
     }
 
     /// Records the shading, after the pass that drew the visibility buffer.
@@ -73,20 +67,30 @@ public final class VisibilityResolve {
     public fn record(_ commands: any CommandList, _ view: RenderView, _ targets: ResolveTargets, _ composition: ShaderComposition, scene: (Effect) throws -> Void) throws -> Bool {
         shadedCount = 0
         unshaded = []
-        if entries.isEmpty {
+        if materials.count == 0 {
             return false
         }
 
         // Found out before anything is recorded, so that what is there is drawn
         // as soon as it can be.
-        if try !tiles.record(commands, targets.identities, targets.size, materials: entries.count) {
+        if try !tiles.record(commands, targets.identities, targets.size, materials: materials.count) {
             return false
         }
 
         fill(targets)
         let permutations = targets.isSplit ? ["UseAnalyticGradients", "SplitOutputs"] : ["UseAnalyticGradients"]
-        for (index, entry) in entries.enumerated() {
-            let key = materials.key(of: entry.material, drawnBy: VisibilityResolve.shaderName, composition, permutations)
+        while entries.count < materials.count {
+            entries.append(none)
+        }
+
+        for index in 0..<materials.count {
+            guard let material = materials[index] else {
+                entries[index] = none
+                continue
+            }
+
+            let entry = entry(index, material)
+            let key = feature.key(of: entry.material, drawnBy: VisibilityResolve.shaderName, composition, permutations)
             guard let variant = resources.effects.resolve(key), !variant.isPlaceholder, let pipeline = try resources.computePipelines.getOrCreate(variant) else {
                 unshaded.append("'\(key)' is not there")
                 continue
@@ -95,7 +99,6 @@ public final class VisibilityResolve {
             entry.parameters.apply(entry.material.parameters)
             entry.parameters.set(VisibilityResolveKeys.material, U32(index))
             entry.parameters.set(VisibilityResolveKeys.tileCount, VisibilityTiles.count(for: targets.size))
-            entry.parameters.set(VisibilityResolveKeys.viewProjection, view.viewProjection)
             entry.parameters.set(VisibilityResolveKeys.pageSize, U32(traversal.scene.pool.pageSize))
             let constants = try entry.constants.update(variant, in: .PerMaterial, entry.parameters, writtenFor: entry.material.shaderName)
             let set = ResourceSet(variant, .PerMaterial, given, fallback: entry.material.resources, writtenFor: entry.material.shaderName, constants: constants)
@@ -122,6 +125,17 @@ public final class VisibilityResolve {
         }
 
         return shadedCount > 0
+    }
+
+    // A number may be another material's by now.
+    fn entry(_ index: Int, _ material: Material) -> ResolveEntry {
+        if let there = entries[index], there.material === material {
+            return there
+        }
+
+        let made = ResolveEntry(material: material, constants: EffectConstants(resources.device, "\(name).Material"))
+        entries[index] = made
+        return made
     }
 
     fn fill(_ targets: ResolveTargets) {
