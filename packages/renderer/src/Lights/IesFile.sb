@@ -1,0 +1,184 @@
+module Rendering.Lights
+
+import Sable.Math
+
+/// Reads an IES file (ANSI/IES LM-63), in which the makers of lamps say how bright each is in each direction.
+///
+/// The way the lamp shines is straight down in the file, and the first of its angles around is along the light's
+/// tangent.
+///
+/// ```sable
+/// let text = "IESNA:LM-63-1995\nTILT=NONE\n1 1000 2 3 1 1 2 0 0 0\n1 1 60\n0 45 90\n0\n300 150 0\n"
+/// let lamp = try! IesFile.read(text)
+/// assert(lamp.peak == 600)
+/// ```
+public enum IesFile {
+    /// The most angles of a kind. Files have up to a few hundred, and a damaged one may say anything.
+    public static const maximumAngles = 4096
+
+    public static fn read(_ text: String) throws(LightProfileError) -> LightProfile {
+        var isMeasured = false
+        var isTilted = false
+        var numbers: F32[] = []
+        for whole in text.split("\n") {
+            let line = whole.trimmed()
+            if !isMeasured {
+                // Before it are words, of which no version asks for the same.
+                if line.uppercased().hasPrefix("TILT=") {
+                    isMeasured = true
+                    isTilted = line.uppercased() == "TILT=INCLUDE"
+                }
+
+                continue
+            }
+
+            for word in line.split(where: { $0 == ' ' || $0 == '\t' || $0 == ',' }) where !word.isEmpty {
+                guard let number = try? F32.parse(word), number.isFinite else {
+                    throw .Malformed("'\(word)' is not a number")
+                }
+
+                numbers.append(number)
+            }
+        }
+
+        if !isMeasured {
+            throw .Malformed("there is no line TILT=, so this is no IES file")
+        }
+
+        var rest = Rest(numbers: numbers)
+        if isTilted {
+            // What becomes of the lamp as it leans: how it stands, and by angle how much is left.
+            _ = try rest.take()
+            _ = try rest.take(try rest.count("angles of tilt") * 2)
+        }
+
+        // How many lamps, and the lumens of each.
+        _ = try rest.take(2)
+        var scale = try rest.take()
+        let (down, turns) = (try rest.count("angles from below"), try rest.count("angles around"))
+        let kind = try rest.take()
+        if kind != 1 {
+            throw .Unsupported("the lamp was measured as one of type \(kind == 2 ? "B" : "A"), and what is read is type C")
+        }
+
+        // Its unit and its size, and what of its light the ballast leaves; then what it draws, in watts.
+        _ = try rest.take(4)
+        for factor in try rest.take(2) where factor > 0 {
+            scale *= factor
+        }
+
+        _ = try rest.take()
+        let measured = Measured(try rest.angles(down), try rest.angles(turns), try rest.take(down * turns).map { $0 * scale })
+        let highest = measured.around[turns - 1]
+        if measured.around[0] != 0 && measured.around[0] != 90 || highest > 360 || measured.across[0] < 0 || measured.across[down - 1] > 180 {
+            throw .Malformed("its angles go from \(measured.across[0]) to \(measured.across[down - 1]) and around from \(measured.around[0]) to \(highest)")
+        }
+
+        if !measured.candela.contains(where: { $0 > 0 }) {
+            throw .Malformed("the lamp shines nowhere")
+        }
+
+        let brightest = measured.candela.reduce(0 as F32) { $0.maximum($1) }
+        let profile = LightProfile(peak: brightest) { across, around in measured.candela(across * 180 / F32.pi, around * 180 / F32.pi) }
+        return profile
+    }
+}
+
+// The numbers that were not read yet.
+struct Rest {
+    let numbers: F32[]
+    var at: Int = 0
+
+    mutating fn take() throws(LightProfileError) -> F32 => try take(1)[0]
+
+    mutating fn take(_ count: Int) throws(LightProfileError) -> F32[] {
+        if count > numbers.count - at {
+            throw .Malformed("the file ends after \(numbers.count) numbers, and has more by what it says")
+        }
+
+        at += count
+        return numbers[at - count..<at].toArray()
+    }
+
+    mutating fn count(_ what: String) throws(LightProfileError) -> Int {
+        let number = try take()
+        if number < 1 || number > (IesFile.maximumAngles as F32) || number != number.rounded(.Down) {
+            throw .Malformed("a lamp has no \(number) \(what)")
+        }
+
+        return Int(number)
+    }
+
+    mutating fn angles(_ count: Int) throws(LightProfileError) -> F32[] {
+        let found = try take(count)
+        for i in 1..<found.count.max(other: 1) where found[i] <= found[i - 1] {
+            throw .Malformed("the angle \(found[i]) comes after \(found[i - 1])")
+        }
+
+        return found
+    }
+}
+
+// What a file has, in degrees.
+struct Measured {
+    let across: F32[]
+    let around: F32[]
+    let candela: F32[]
+
+    init(_ across: F32[], _ around: F32[], _ candela: F32[]) {
+        self.across = across
+        self.around = around
+        self.candela = candela
+    }
+
+    // Nothing is said of what is outside of the angles across, for there is nothing.
+    fn candela(_ down: F32, _ turn: F32) -> F32 {
+        let slack: F32 = 0.001
+        if down < across[0] - slack || down > across[across.count - 1] + slack {
+            return 0
+        }
+
+        let (row, column) = (Measured.place(folded(turn), in: around), Measured.place(down, in: across))
+        let of = { (index: Int) in
+            let start = index * across.count
+            return candela[start + column.low] + (candela[start + column.high] - candela[start + column.low]) * column.share
+        }
+
+        return of(row.low) + (of(row.high) - of(row.low)) * row.share
+    }
+
+    // The angle that was measured in place of one: a lamp that is the same on both sides was measured on one.
+    fn folded(_ turn: F32) -> F32 {
+        let (first, last) = (around[0], around[around.count - 1])
+        if last == 0 {
+            return 0
+        }
+
+        if first == 90 {
+            // The same to the left and to the right: from 90 to 270.
+            return turn < 90 ? 180 - turn : turn > 270 ? 540 - turn : turn
+        }
+
+        let half = turn > 180 ? 360 - turn : turn
+        return last == 90 ? (half > 90 ? 180 - half : half) : last == 180 ? half : turn
+    }
+
+    static fn place(_ angle: F32, in angles: F32[]) -> (low: Int, high: Int, share: F32) {
+        let last = angles.count - 1
+        if angle >= angles[last] {
+            // Some stop before the whole way around is done, and what comes next is the first.
+            if angles[0] == 0 && angles[last] > 180 && angles[last] < 360 {
+                return (low: last, high: 0, share: (angle - angles[last]) / (360 - angles[last]))
+            }
+
+            return (low: last, high: last, share: 0)
+        }
+
+        if angle <= angles[0] {
+            return (low: 0, high: 0, share: 0)
+        }
+
+        let high = angles.firstIndex(where: { $0 > angle })!
+        return (low: high - 1, high: high, share: (angle - angles[high - 1]) / (angles[high] - angles[high - 1]))
+    }
+}
