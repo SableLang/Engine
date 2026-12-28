@@ -1,0 +1,154 @@
+module DecalRendering
+
+import Content
+import Decals
+import Ecs
+import Engine
+import Platform.Graphics
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import WorldRendering
+
+@query
+struct PlacedDecals {
+    let entity: Entity
+    let decal: Decal
+    let place: WorldTransform
+}
+
+/// Has the decals of a world laid where their entities are, each once all its
+/// textures are there.
+///
+/// ```sable
+/// import Engine
+/// import WorldRendering
+///
+/// // The renderer was made with `DecalsPackage(scene)`.
+/// fn show(_ scene: DecalScene, _ renderer: WorldRenderer, in loop: inout EngineLoop) {
+///     loop.add(DecalExtractionSystem(renderer, scene))
+/// }
+/// ```
+@system(.PreRender, after: [TransformSystem.self, CameraExtractionSystem.self])
+public final class DecalExtractionSystem {
+    let renderer: WorldRenderer
+    let scene: DecalScene
+    var held: [AssetReference: HeldTexture] = [:]
+    var turn: Int = 0
+
+    /// Where the textures come from, for a world without assets; the
+    /// renderer's own otherwise.
+    public var textureSource: ((AssetReference) -> TextureViewHandle?)? = none
+
+    /// How many decals wait for their look or for a texture.
+    public private(set) var waitingCount: Int = 0
+
+    public init(_ renderer: WorldRenderer, _ scene: DecalScene) {
+        self.renderer = renderer
+        self.scene = scene
+    }
+
+    deinit {
+        for (_, one) in held {
+            renderer.resources.textures?.remove(one.view)
+        }
+    }
+
+    fn update(_ decals: Query<PlacedDecals>) {
+        turn += 1
+        waitingCount = 0
+        scene.decals.removeAll(keepingCapacity: true)
+        // Without it there is nothing they could be laid with.
+        guard renderer.resources.textures != none else {
+            return
+        }
+
+        decals.forEach { entity, decal, place in
+            if decal.opacity <= 0 {
+                return
+            }
+
+            guard let look = decal.look?.value else {
+                waitingCount += 1
+                return
+            }
+
+            var made = PlacedDecal(
+                RenderDecal(look, size: decal.size, at: place.matrix, opacity: decal.opacity, steepest: decal.steepest), order: decal.order, number: entity.id as U64, reach: decal.reach)
+            let width = self.width(of: made.bounds, look)
+            // All are asked for, whether or not one is missing.
+            let indices = [look.colorMap, look.normalMap, look.ormMap, look.emissionMap].map { $0.map { index(of: $0, width) } ?? 0 }
+            if indices.contains(HeldTexture.missing) {
+                waitingCount += 1
+                return
+            }
+
+            (made.decal.colorIndex, made.decal.normalIndex, made.decal.ormIndex, made.decal.emissionIndex) = (indices[0], indices[1], indices[2], indices[3])
+            scene.decals.append(made)
+        }
+
+        for (reference, one) in held where one.turn != turn {
+            renderer.resources.textures!.remove(one.view)
+            held.remove(reference)
+        }
+    }
+
+    // Where in the table a texture is now: it is another when it is read in a
+    // larger size.
+    fn index(of reference: AssetReference, _ width: Int) -> U32 {
+        if var there = held[reference], there.turn == turn && there.width >= width {
+            return there.index
+        }
+
+        let source = renderer.materialSource?.textures
+        source?.want(reference, width: width)
+        guard let view = textureSource?(reference) ?? source?.view(for: reference) else {
+            return HeldTexture.missing
+        }
+
+        let before = held[reference]
+        if let before, before.view == view {
+            held[reference] = HeldTexture(view: view, index: before.index, turn: turn, width: width)
+            return before.index
+        }
+
+        // A full table is a decal without its picture, so it waits.
+        guard let index = try? renderer.resources.textures!.add(view) else {
+            return HeldTexture.missing
+        }
+
+        if let before {
+            renderer.resources.textures!.remove(before.view)
+        }
+
+        held[reference] = HeldTexture(view: view, index: index, turn: turn, width: width)
+        return index
+    }
+
+    // How many texels its maps are to be wide, as `TextureDemand` has it for
+    // what is drawn: the next power of two.
+    fn width(of bounds: BoundingSphere, _ look: DecalLook) -> Int {
+        let view = renderer.view
+        let away = (bounds.center.distance(to: view.position) - bounds.radius).maximum(0.0001)
+        let seen = bounds.radius * view.screenHeightScale * (renderer.frameSize.y as F32) / away
+        // Of a sheet, the whole.
+        let whole = (seen / look.area.z.minimum(look.area.w).maximum(0.001)).minimum(16384)
+        var width = 1
+        while (width as F32) < whole {
+            width *= 2
+        }
+
+        return width
+    }
+}
+
+// A texture of decals that is in the table.
+struct HeldTexture {
+    let view: TextureViewHandle
+    let index: U32
+    let turn: Int
+    let width: Int
+
+    // In place of an index, for one that is not there yet.
+    static const missing = U32.max
+}

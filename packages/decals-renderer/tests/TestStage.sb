@@ -1,0 +1,154 @@
+module TestStage
+
+// A wall that faces the camera three meters off, so that a meter of it is 64
+// pixels, in a standard frame with decals and the shaders as they are.
+
+import Content
+import DecalRendering
+import Decals
+import Ecs
+import Engine
+import Platform.Graphics
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestShaders
+import Textures
+import WorldRendering
+
+public fn reference(_ number: U64) -> AssetReference => AssetReference(AssetId(UUID(high: 1, low: number)))
+
+public final class Stage {
+    public static const side = 256
+
+    /// How many pixels a meter of the wall is.
+    public static const meter: F32 = 64
+
+    public let device: any GraphicsDevice
+    public let renderer: WorldRenderer
+    public let scene: DecalScene = DecalScene()
+    public let decals: DecalExtractionSystem
+    public var loop: EngineLoop = EngineLoop(threads: 1)
+    public let wall: Entity
+    public let eye: Entity
+
+    /// The textures that are there, by their references.
+    public var views: [AssetReference: TextureViewHandle] = [:]
+
+    var sending: UploadedTexture[] = []
+    let target: TextureHandle
+    var nextLook: U64 = 1
+
+    public init(_ device: any GraphicsDevice, _ packages: (any RenderPackage)[] = [], quality: QualityTier = .Low) throws {
+        self.device = device
+        var all: (any RenderPackage)[] = [DecalsPackage(scene)]
+        all.append(contentsOf: packages)
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), all, vertexCapacity: 1 << 14, indexCapacity: 1 << 16, threads: 1)
+        loop.add(TransformSystem())
+        renderer.register(in: &loop)
+        decals = DecalExtractionSystem(renderer, scene)
+        loop.add(decals)
+        renderer.frameSize = Int2(repeating: I32(Stage.side))
+        wall = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 0, -0.5), scale: Vector3(20, 20, 1)), in: &loop.world)
+        loop.world.add(PrimitiveShape(.Cube), to: wall)
+        eye = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 0, 3)), in: &loop.world)
+        var camera = Camera()
+        camera.fieldOfView = 2 * F32.atan2(2, 3)
+        loop.world.add(camera, to: eye)
+        let sun = Hierarchy.createTransform(LocalTransform(rotation: Quaternion(axis: .unitY, angle: 0.5)), in: &loop.world)
+        var light = Light(.Directional)
+        light.intensity = 1.2
+        loop.world.add(light, to: sun)
+        let description = TextureDescription(
+            format: .Bgra8UNormSrgb, width: Stage.side, height: Stage.side, usage: TextureUsage.ColorTarget | .Sampled | .CopySource, name: "SceneColor")
+        target = try device.createTexture(description)
+        renderer.imports["SceneColor"] = ImportedTexture(texture: target, view: try device.createTextureView(target), description: description, exit: .CopySource)
+        decals.textureSource = [unowned self] { self.views[$0] }
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: \(quality) }"))
+    }
+
+    /// Lays one on the wall, or where `turn` has it look.
+    @discardable
+    public fn add(_ look: DecalLook, at position: Vector3 = .zero, size: Vector3 = .one, turn: Quaternion = .identity, _ change: (inout Decal) -> Void = { _ in }) -> Entity {
+        var decal = Decal(ContentReference(ObjectId(high: 7, low: nextLook), loaded: LoadedContent(look)), size: size)
+        nextLook += 1
+        change(&decal)
+        let made = Hierarchy.createTransform(LocalTransform(position: position, rotation: turn), in: &loop.world)
+        loop.world.add(decal, to: made)
+        return made
+    }
+
+    /// Puts a texture where a look finds it.
+    public fn add(_ reference: AssetReference, _ data: TextureData) throws {
+        let made = try UploadedTexture(device, data, "Map")
+        sending.append(made)
+        views[reference] = made.view
+    }
+
+    public fn frame() throws {
+        loop.frame(.milliseconds(16))
+        try submit { commands in
+            for texture in sending {
+                try texture.upload(commands)
+            }
+
+            try renderer.draw(commands)
+        }
+    }
+
+    /// Draws until all is there, and a little longer.
+    public fn settle() throws {
+        var settled = 0
+        while settled < 4 {
+            try frame()
+            settled = renderer.isLoading ? 0 : settled + 1
+        }
+
+        expect(renderer.compositor!.degradations.isEmpty, "\(renderer.compositor!.degradations)")
+    }
+
+    fn submit(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+    }
+
+    /// The picture, row by row, as red, green and blue.
+    public fn picture() throws -> Int3[] {
+        let bytes = Stage.side * Stage.side * 4
+        let buffer = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "Pixels"))
+        try submit { commands in
+            commands.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(Stage.side), I32(Stage.side), 1), to: buffer, destinationOffset: 0)
+        }
+
+        device.waitIdle()
+        var all = U8[](repeating: 0, count: bytes)
+        try device.read(buffer, offset: 0, into: &all[0...])
+        device.destroy(buffer)
+        return (0..<Stage.side * Stage.side).map { Int3(I32(all[$0 * 4 + 2]), I32(all[$0 * 4 + 1]), I32(all[$0 * 4])) }
+    }
+
+    /// Which pixel shows a point of the wall.
+    public static fn pixel(_ x: F32, _ y: F32) -> Int {
+        let half = (side as F32) * 0.5
+        return Int(half - y * meter) * side + Int(half + x * meter)
+    }
+}
+
+/// A texture of one color, or of what a function says of each texel.
+public fn painted(_ side: Int, _ color: (Int, Int) -> (U8, U8, U8, U8)) -> TextureData {
+    var data = TextureData(.Rgba8UNorm, width: side, height: side, levelCount: 1)
+    data.modify(level: 0) { bytes in
+        for i in 0..<side * side {
+            let at = bytes.startIndex + i * 4
+            (bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]) = color(i % side, i / side)
+        }
+    }
+
+    return data
+}

@@ -1,0 +1,173 @@
+module DecalRendering
+
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Lights
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+
+/// Chooses what each view sees of the decals, and has the device find which of
+/// them each cluster may touch. `DecalsPackage` adds it.
+///
+/// ```sable
+/// let sorter = DecalSorter(DecalScene())
+/// assert(sorter.scene.decals.isEmpty && DecalSorter.maximum == 1024)
+/// ```
+public final class DecalSorter: ClusterSorter {
+    /// The most decals in a view.
+    public static const maximum = ClusterGrid.maximumWords * 32
+
+    // The words before the first cluster's, as `DecalClusters` has them.
+    static const headerWords = 2
+
+    public let scene: DecalScene
+
+    // By the name of the clusters, what is kept of a view from frame to frame.
+    var views: [String: SortedView] = [:]
+    var nothing: BufferHandle = .null
+    var chosen: (size: F32, decal: PlacedDecal)[] = []
+
+    // Who made `nothing`.
+    var device: (any GraphicsDevice)? = none
+
+    public init(_ scene: DecalScene) {
+        self.scene = scene
+    }
+
+    deinit {
+        if nothing.isValid {
+            device?.destroy(nothing)
+        }
+    }
+
+    public fn sort(for view: RenderView, _ camera: RenderCamera, as name: String, _ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        let sorted = views[name] ?? SortedView(frame.resources, name)
+        views[name] = sorted
+        choose(for: view, camera)
+        let records = chosen.map { $0.decal.decal }
+        do {
+            if try records.isEmpty || !sorted.build(records, camera, compositor, frame) {
+                try leaveEmpty(sorted, frame)
+            }
+        } catch let error as FrameError {
+            throw error
+        } catch {
+            throw .Device(node: "the decals of '\(name)'", reason: "\(error)")
+        }
+    }
+
+    public fn publish(_ name: String, _ frame: CompositorFrame) {
+        if let sorted = views[name], let made = sorted.made {
+            frame.publish("DecalLayer.records", made.records)
+            frame.publish("DecalLayer.sorted", made.sorted)
+        }
+    }
+
+    // Those the view may see, the lowest first.
+    fn choose(for view: RenderView, _ camera: RenderCamera) {
+        chosen.removeAll(keepingCapacity: true)
+        scene.droppedCount = 0
+        let scale = 1 / F32.tan(camera.fieldOfView * 0.5)
+        for placed in scene.decals {
+            var one = placed
+            let away = one.bounds.center.distance(to: camera.position)
+            // Of half the picture's height, as the camera's angle is.
+            let size = one.bounds.radius * scale / away.maximum(0.0001) * 0.5
+            var share = (size / scene.leastSize.maximum(1e-6) - 1).clamped(to: 0...1)
+            if one.reach > 0 {
+                share *= ((one.reach - away) / (one.reach * 0.2)).clamped(to: 0...1)
+            }
+
+            one.decal.opacity *= share
+            if one.decal.opacity > 0 && view.frustum.intersects(one.bounds) {
+                chosen.append((size: size, decal: one))
+            }
+        }
+
+        if chosen.count > DecalSorter.maximum {
+            scene.droppedCount = chosen.count - DecalSorter.maximum
+            chosen.sort { $0.size > $1.size }
+            chosen.removeLast(scene.droppedCount)
+        }
+
+        chosen.sort { one, other in
+            one.decal.order != other.decal.order ? one.decal.order < other.decal.order : one.decal.number < other.decal.number
+        }
+
+        scene.seenCount = chosen.count
+    }
+
+    // A set is bound whole or not at all, so there is something where no decal is.
+    fn leaveEmpty(_ sorted: SortedView, _ frame: CompositorFrame) throws {
+        let described = BufferDescription(size: MemoryLayout<RenderDecal>.stride, usage: .Storage, access: .HostUpload, name: "NoDecals")
+        if !nothing.isValid {
+            device = frame.resources.device
+            nothing = try frame.resources.device.createBuffer(described)
+            try frame.resources.device.write(nothing, offset: 0, U8[](repeating: 0, count: described.size)[0...])
+        }
+
+        let empty = try frame.graph.importBuffer(nothing, described, entry: .ShaderRead, exit: .ShaderRead)
+        sorted.made = (records: empty, sorted: empty)
+    }
+}
+
+// What is kept of a view, and what this frame has of it.
+final class SortedView {
+    let name: String
+    let records: UploadBuffer<RenderDecal>
+    let sorting: ComputeRenderer
+    var made: (records: GraphBuffer, sorted: GraphBuffer)? = none
+
+    init(_ resources: RenderResources, _ name: String) {
+        self.name = name
+        records = UploadBuffer(resources.device, "\(name).Decals")
+        sorting = ComputeRenderer(resources, "DecalSorting")
+        sorting.name = "\(name).Decals"
+        sorting.groups = ClusterGrid.groups
+    }
+
+    // False while its shader is not there.
+    fn build(_ decals: RenderDecal[], _ camera: RenderCamera, _ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws -> Bool {
+        records.begin()
+        _ = records.add(decals[0...])
+        try records.upload()
+        // All of the ring is bound, as what is published has no place in a
+        // buffer; the shaders are told where in it this frame's are.
+        let (list, clusters) = ("\(name).DecalRecords", "\(name).DecalClusters")
+        let whole = BufferDescription(size: records.stride * records.slots, usage: .Storage, access: .HostUpload, name: list)
+        let given = try frame.graph.importBuffer(records.buffer, whole, entry: .ShaderRead, exit: .ShaderRead)
+        frame.add(list, given, whole)
+
+        let words = ClusterGrid.words(for: decals.count)
+        let described = BufferDescription(size: ClusterGrid.byteCount(words: words) + DecalSorter.headerWords * 4, usage: .Storage, name: clusters)
+        let sorted = try frame.graph.createBuffer(described)
+        frame.add(clusters, sorted, described)
+
+        sorting.bufferReads = [list]
+        sorting.bufferWrites = [clusters]
+        sorting.descriptors.bindings = [ResourceBinding("records", .Resource(name: list)), ResourceBinding("sorted", .Resource(name: clusters))]
+        sorting.parameters.set(DecalSortingKeys.view, camera.view)
+        sorting.parameters.set(DecalSortingKeys.tanHalfFov, ClusterGrid.tanHalfFov(of: camera))
+        sorting.parameters.set(DecalSortingKeys.nearPlane, camera.near)
+        sorting.parameters.set(DecalSortingKeys.farPlane, camera.far)
+        sorting.parameters.set(DecalSortingKeys.count, I32(decals.count))
+        sorting.parameters.set(DecalSortingKeys.words, I32(words))
+        sorting.parameters.set(DecalSortingKeys.first, I32(records.offset / MemoryLayout<RenderDecal>.stride))
+        try sorting.build(compositor, frame)
+        made = (records: given, sorted: sorted)
+        return sorting.degraded == none
+    }
+}
+
+// The numbers of DecalSorting.rvn.
+enum DecalSortingKeys {
+    static let view: ParameterKey<Matrix4x4> = ParameterKey("DecalSorting.view")
+    static let tanHalfFov: ParameterKey<Vector2> = ParameterKey("DecalSorting.tanHalfFov")
+    static let nearPlane: ParameterKey<F32> = ParameterKey("DecalSorting.nearPlane")
+    static let farPlane: ParameterKey<F32> = ParameterKey("DecalSorting.farPlane")
+    static let count: ParameterKey<I32> = ParameterKey("DecalSorting.count")
+    static let words: ParameterKey<I32> = ParameterKey("DecalSorting.words")
+    static let first: ParameterKey<I32> = ParameterKey("DecalSorting.first")
+}

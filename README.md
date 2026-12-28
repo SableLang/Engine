@@ -52,6 +52,7 @@ Jolt Physics, whose source is in the package, with the systems that have
 entities be them, and `audio-physics`, which has walls muffle sounds;
 `vfx`, particle effects compiled and simulated on the CPU, and `vfx-renderer`, which simulates
 them on the GPU as well and draws both, as quads, bands, meshes and lights;
+`decals`, marks that lie on surfaces, and `decals-renderer`, which lays them over all that is lit;
 `navigation`, paths over a mesh of tiles that Geometry baked, crowds that walk it
 round each other, and the systems that have entities be of one;
 `ai`, agents that decide by behavior trees, scores or plans, from code or from files, see, hear
@@ -128,6 +129,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `water-flow` | water that flows over the ground | `ecs`, `engine`, `water`, `terrain` | [#107](https://github.com/SableLang/Engine/issues/107) |
 | `ground` | marks in sand, snow and mud | `ecs`, `engine`, `content` | [#106](https://github.com/SableLang/Engine/issues/106) |
 | `vfx` | particle graphs on the CPU | `ecs`, `engine`, `content` | [#35](https://github.com/SableLang/Engine/issues/35) |
+| `decals` | marks on surfaces | `ecs`, `engine`, `content` | [#124](https://github.com/SableLang/Engine/issues/124) |
 | `video` | playback | `ecs`, `engine`, `content`, `audio`; Platform | [#40](https://github.com/SableLang/Engine/issues/40) |
 
 **What draws them**
@@ -139,6 +141,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `water-renderer` | draws `water` | `ecs`, `engine`, `shaders`, `renderer`, `world-renderer`, `water`, `terrain`; Platform | [#39](https://github.com/SableLang/Engine/issues/39) |
 | `ground-renderer` | draws `ground` on terrain | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `ground`, `terrain`, `terrain-renderer`; Platform | [#106](https://github.com/SableLang/Engine/issues/106) |
 | `vfx-renderer` | draws `vfx`, and runs it on the GPU | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `vfx`; Platform | [#35](https://github.com/SableLang/Engine/issues/35) |
+| `decals-renderer` | lays `decals` over what is lit | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `decals`; Platform | [#124](https://github.com/SableLang/Engine/issues/124) |
 | `video-renderer` | draws `video` | `ecs`, `engine`, `shaders`, `textures`, `renderer`, `world-renderer`, `video`; Platform | [#40](https://github.com/SableLang/Engine/issues/40) |
 
 **Features that only draw, and XR**
