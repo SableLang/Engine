@@ -42,6 +42,9 @@ public final class ClusterTraversal {
     static const argumentBytes = 28
     package static const dispatchOffset = 16
 
+    // Of a dispatch. `Cull.FoundBase` of `Culling.rvn`, in bytes.
+    static const foundBytes = 12
+
     public let scene: ClusterScene
     package let resources: RenderResources
     let views: UploadBuffer<CullView>
@@ -49,6 +52,10 @@ public final class ClusterTraversal {
     var list: DeviceBuffer
     var demand: DeviceBuffer
     var arguments: DeviceBuffer
+
+    // Which instances the view may see: the arguments of the dispatch that walks
+    // them, and their numbers.
+    var found: DeviceBuffer
 
     // A buffer for each frame that may be running, and how many pages it has
     // bits for; 0 for one that nothing was copied to.
@@ -88,6 +95,7 @@ public final class ClusterTraversal {
         list = DeviceBuffer(device, "\(name).List", BufferUsage.Storage | .CopySource | .CopyDestination | .Indirect)
         demand = DeviceBuffer(device, "\(name).Demand", BufferUsage.Storage | .CopySource | .CopyDestination)
         arguments = DeviceBuffer(device, "\(name).Arguments", BufferUsage.Storage | .Indirect)
+        found = DeviceBuffer(device, "\(name).Instances", BufferUsage.Storage | .CopyDestination | .Indirect)
         for _ in 0..<device.framesInFlight.max(other: 1) {
             answers.append((buffer: DeviceBuffer(device, "\(name).Answer", .CopyDestination, .HostReadback), pages: 0, record: 0))
         }
@@ -97,6 +105,7 @@ public final class ClusterTraversal {
         list.destroy()
         demand.destroy()
         arguments.destroy()
+        found.destroy()
         for index in 0..<answers.count {
             answers[index].buffer.destroy()
         }
@@ -166,7 +175,7 @@ public final class ClusterTraversal {
     // for another: the device does the same step of all of them at once.
     package static fn record(_ commands: any CommandList, _ all: (traversal: ClusterTraversal, view: CullView)[], _ occluders: HiZPyramid? = none, answers: Bool = true) throws -> Bool {
         guard let first = all.first?.traversal, first.hasSomething, let traversing = try first.traversing(isLate: false, occlusion: occluders != none),
-            let counting = try first.shader("ClusterArguments") else {
+            let counting = try first.shader("ClusterArguments"), let looking = try first.shader("ClusterInstances") else {
             return false
         }
 
@@ -176,7 +185,16 @@ public final class ClusterTraversal {
         for one in group {
             commands.clearBuffer(one.list.handle, offset: 0, size: ClusterTraversal.header * 4)
             commands.clearBuffer(one.demand.handle, offset: 0, size: one.demandBytes)
+            commands.clearBuffer(one.found.handle, offset: 0, size: foundBytes)
         }
+
+        commands.barrier(BarrierGroup(buffers: group.map { $0.found.barrier(.ShaderWrite) }))
+        commands.bindPipeline(looking.pipeline)
+        for one in group {
+            try one.look(commands, looking.variant)
+        }
+
+        commands.barrier(BarrierGroup(buffers: group.map { $0.found.barrier(ResourceState.IndirectArgument | .ShaderRead) }))
 
         try traverse(commands, traversing, group.map { (traversal: $0, views: $0.views) }, picture, picture)
         if answers {
@@ -194,10 +212,11 @@ public final class ClusterTraversal {
         hasSoftware = told.softwareThreshold > 0
         try reserve()
         try demand.reserve(demandBytes)
+        try found.reserve(foundSize)
         views.begin()
         _ = views.add(told)
         try views.upload()
-        return [list.barrier(.CopyDestination), demand.barrier(.CopyDestination)]
+        return [list.barrier(.CopyDestination), demand.barrier(.CopyDestination), found.barrier(.CopyDestination)]
     }
 
     /// Whether `recordRevealed` has its shaders.
@@ -206,8 +225,9 @@ public final class ClusterTraversal {
     /// Adds to the list what `record` left out in this frame and is in sight, once
     /// what it found is drawn. The rasters then draw that alone.
     ///
-    /// `view` was told of `occluders`, which is of this frame's depth. `before` and
-    /// `earlier` are what `record` was given.
+    /// `view` was told of `occluders`, which is of this frame's depth, and is else as
+    /// `before`: the instances that `record` found are gone over again. `before` and
+    /// `earlier` are what it was given.
     public fn recordRevealed(_ commands: any CommandList, _ view: CullView, occluders: HiZPyramid, before: CullView, earlier: HiZPyramid) throws -> Bool {
         guard let traversing = try traversing(isLate: true, occlusion: true), let counting = try shader("ClusterArguments"), let keeping = try shader("ClusterKeep") else {
             return false
@@ -230,6 +250,8 @@ public final class ClusterTraversal {
     private var hasSomething: Bool => scene.instances.count > 0 && scene.pool.residency.pageCount > 0 && resources.device.features.hasCompute
 
     private var demandBytes: Int => PageDemand.wordCount(for: scene.pool.residency.pageCount) * 4
+
+    private var foundSize: Int => ClusterTraversal.foundBytes + scene.instances.count * 4
 
     private fn shader(_ name: String) throws -> (variant: Effect, pipeline: PipelineHandle)? => try pipeline(EffectKey(name))
 
@@ -266,20 +288,34 @@ public final class ClusterTraversal {
         }
     }
 
+    // Finds the instances to walk, which costs far less than to have the walk
+    // leave them out.
+    private fn look(_ commands: any CommandList, _ variant: Effect) throws {
+        let instances = scene.instances
+        try DispatchBindings(variant, resources, [
+            "views": .storage(0, views.buffer, offset: views.offset, size: views.count * MemoryLayout<CullView>.stride),
+            "instances": .storage(0, instances.buffer, offset: instances.offset, size: instances.count * MemoryLayout<CullInstance>.stride),
+            "found": .storage(0, found.handle, offset: 0, size: foundSize),
+        ], constants: none, spare: found.handle).bind(commands)
+        commands.dispatch((instances.count + 63) / 64)
+    }
+
     private fn traverse(_ commands: any CommandList, _ variant: Effect, _ views: UploadBuffer<CullView>, _ occluders: TextureViewHandle, _ earlier: TextureViewHandle) throws {
         let (records, instances) = (scene.records, scene.instances)
         var given: [String: DescriptorWrite] = ["occluders": .texture(0, occluders), "earlier": .texture(0, earlier)]
         given["views"] = .storage(0, views.buffer, offset: views.offset, size: views.count * MemoryLayout<CullView>.stride)
         given["clusterRecords"] = .storage(0, records.cullClusters.buffer.handle)
         given["instances"] = .storage(0, instances.buffer, offset: instances.offset, size: instances.count * MemoryLayout<CullInstance>.stride)
+        given["found"] = .storage(0, found.handle, offset: 0, size: foundSize)
         given["children"] = .storage(0, records.childNumbers.buffer.handle)
         given["roots"] = .storage(0, records.rootNumbers.buffer.handle)
         given["visible"] = .storage(0, list.handle, offset: 0, size: size)
         given["demand"] = .storage(0, demand.handle, offset: 0, size: demandBytes)
         given["residency"] = .storage(0, scene.pool.tableBuffer, offset: scene.pool.tableOffset, size: scene.pool.residency.pageCount * 4)
         try DispatchBindings(variant, resources, given, constants: none, spare: records.rootNumbers.buffer.handle).bind(commands)
-        // A group for each instance, whose lanes share what is left to look at.
-        commands.dispatch(instances.count)
+        // A group for each instance that was found, whose lanes share what is left to
+        // look at.
+        commands.dispatchIndirect(found.handle)
     }
 
     // Has the host know what the frame came to, some frames later.
