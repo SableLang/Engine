@@ -1,0 +1,134 @@
+module LightPictureDeviceTests
+
+import Ecs
+import Engine
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering.Lights
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestContent
+import TestFloors
+import TestWorlds
+import Textures
+import Textures.Files
+import WorldRendering
+
+// Which channels each quarter of the picture has: red and green above, blue and yellow below.
+let quarters: Int3[] = [Int3(1, 0, 0), Int3(0, 1, 0), Int3(0, 0, 1), Int3(1, 1, 0)]
+
+fn painted() -> TestContent {
+    var picture = TextureData(.Rgba8UNorm, width: 64, height: 64)
+    picture.modify(level: 0) { bytes in
+        for texel in 0..<64 * 64 {
+            let color = quarters[(texel % 64) / 32 + texel / (64 * 32) * 2]
+            let at = bytes.startIndex + texel * 4
+            (bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]) = (U8(color.x * 255), U8(color.y * 255), U8(color.z * 255), 255)
+        }
+    }
+
+    MipChain.generate(&picture)
+    let content = TestContent()
+    content.add(bytes: try! Ktx2.write(picture), reference(2))
+    return content
+}
+
+// Hangs it over the floor, its right along +X, looking down.
+fn hang(_ kind: Light, at place: Vector3, in world: inout World) {
+    let lamp = Hierarchy.createTransform(LocalTransform(position: place, rotation: Quaternion(axis: .unitX, angle: -F32.pi / 2)), in: &world)
+    var light = kind
+    light.picture = reference(2)
+    light.castsShadows = false
+    world.add(light, to: lamp)
+}
+
+// Whether a pixel has a quarter's color. The curve mixes a little of each channel into the others.
+fn isPainted(_ pixel: Int3, _ quarter: Int) -> Bool {
+    let channels = quarters[quarter]
+    var (least, most) = (255 as I32, 0 as I32)
+    for (value, isOn) in [(pixel.x, channels.x), (pixel.y, channels.y), (pixel.z, channels.z)] {
+        if isOn == 1 {
+            least = least.min(other: value)
+        } else {
+            most = most.max(other: value)
+        }
+    }
+
+    return least > 30 && least > most * 3 / 2
+}
+
+// Holds the pixels to the quarter that each shows; none for those that are not looked at.
+fn hold(_ pixels: Int3[], _ quarter: (Vector3) -> Int?) {
+    var seen = [0, 0, 0, 0]
+    for pixel in 0..<side * side {
+        if let expected = quarter(floor(at: pixel)) {
+            seen[expected] += 1
+            expect(isPainted(pixels[pixel], expected), "\(pixels[pixel]) at \(pixel % side), \(pixel / side) is not \(quarters[expected])")
+        }
+    }
+
+    expect(seen.reduce(0) { $0 + $1 } > 50, "\(seen)")
+}
+
+@test(tags: ["nightly"])
+fn aSpotShinesThroughItsPictureAsAProjector() throws {
+    try VulkanTestDevice.run { device in
+        let place = Vector3(0.5, 2, -0.25)
+        var spot = Light(.Spot)
+        (spot.intensity, spot.innerAngle, spot.outerAngle) = (12, 0.65, 0.7)
+        hold(try drawnFloor(device, content: painted()) { renderer, world in hang(spot, at: place, in: &world) }) { floor in
+            let offset = floor - place
+            if offset.x.abs() < 0.2 || offset.z.abs() < 0.2 || Vector2(offset.x, offset.z).length > 1.3 {
+                return none
+            }
+
+            return (offset.x > 0 ? 1 : 0) + (offset.z > 0 ? 2 : 0)
+        }
+
+        device.waitIdle()
+    }
+}
+
+// What is below its horizon is the lower half of the panorama.
+@test(tags: ["nightly"])
+fn aPointHasItsPictureAllAround() throws {
+    try VulkanTestDevice.run { device in
+        let place = Vector3(0.5, 2, -0.25)
+        var lamp = Light(.Point)
+        lamp.intensity = 12
+        hold(try drawnFloor(device, content: painted()) { renderer, world in hang(lamp, at: place, in: &world) }) { floor in
+            let offset = floor - place
+            return offset.z.abs() < 0.3 || Vector2(offset.x, offset.z).length > 2 ? none : offset.z > 0 ? 3 : 2
+        }
+
+        device.waitIdle()
+    }
+}
+
+@test(tags: ["nightly"])
+fn aScreenIsMirroredAsItIsAndLightsWhatIsRoughWithAllOfIt() throws {
+    try VulkanTestDevice.run { device in
+        var screen = Light(.Rect)
+        (screen.intensity, screen.halfLength, screen.radius) = (3, 1.5, 1.5)
+        let mirrored = try drawnFloor(device, content: painted(), metalness: 1, roughness: 0.05) { renderer, world in hang(screen, at: Vector3(0, 2, 0), in: &world) }
+        // The camera is twice as high, so a place shows what is one and a half times as far from the middle.
+        // Seen from below, the screen's right is on the left.
+        hold(mirrored) { floor in
+            if floor.x.abs() < 0.2 || floor.z.abs() < 0.2 || floor.x.abs() > 0.8 || floor.z.abs() > 0.8 {
+                return none
+            }
+
+            return (floor.x < 0 ? 1 : 0) + (floor.z > 0 ? 2 : 0)
+        }
+
+        let rough = try drawnFloor(device, content: painted()) { renderer, world in hang(screen, at: Vector3(0, 2, 0), in: &world) }
+        for (x, y) in [(20, 20), (44, 20), (20, 44), (44, 44)] {
+            // Half of it is red, half green and a quarter blue.
+            let pixel = rough[y * side + x]
+            expect(pixel.x > 60 && (pixel.x - pixel.y).abs() <= 3 && pixel.z < pixel.x - 10 && pixel.z > pixel.x / 2, "\(pixel) at \(x), \(y)")
+        }
+
+        device.waitIdle()
+    }
+}

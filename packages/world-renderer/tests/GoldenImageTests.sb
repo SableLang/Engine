@@ -6,6 +6,7 @@ import Models
 import Platform.Graphics
 import Platform.Graphics.Vulkan.Testing
 import Rendering
+import Rendering.Lights
 import Rendering.Materials
 import Sable.Math
 import Sable.Math.Geometry
@@ -15,6 +16,8 @@ import TestContent
 import TestPictures
 import TestShaders
 import TestWorlds
+import Textures
+import Textures.Files
 import WorldRendering
 
 let side: Int = 192
@@ -47,39 +50,187 @@ fn build(_ world: inout World) {
     world.add(lamp, to: place)
 }
 
+// Draws the world until nothing changes any more.
+fn drawn(_ device: any GraphicsDevice, _ quality: QualityTier, _ content: TestContent, _ build: (inout World) -> Void) throws -> Int3[] {
+    let renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), vertexCapacity: 1 << 14, indexCapacity: 1 << 16, threads: 1)
+    var loop = EngineLoop(threads: 1)
+    loop.add(TransformSystem())
+    renderer.register(in: &loop)
+    renderer.frameSize = Int2(repeating: I32(side))
+    renderer.mount(content.open())
+    let description = TextureDescription(format: .Bgra8UNormSrgb, width: side, height: side, usage: TextureUsage.ColorTarget | .Sampled | .CopySource, name: "Window")
+    let texture = try device.createTexture(description)
+    renderer.imports["SceneColor"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+    try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: \(quality) }"))
+    build(&loop.world)
+    var settled = 0
+    while settled < 8 {
+        loop.frame(.milliseconds(16))
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        try renderer.draw(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        settled = renderer.isLoading ? 0 : settled + 1
+    }
+
+    expect(renderer.compositor!.degradations.isEmpty && renderer.materialSource!.failures.isEmpty, "\(renderer.compositor!.degradations)")
+    let pixels = try read(texture, device)
+    device.waitIdle()
+    return pixels
+}
+
 @test(arguments: [QualityTier.Low, .Medium, .High, .Epic], tags: ["nightly"])
 fn aSceneInEachQuality(_ quality: QualityTier) async throws {
     try VulkanTestDevice.run { device in
-        let renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), vertexCapacity: 1 << 14, indexCapacity: 1 << 16, threads: 1)
-        var loop = EngineLoop(threads: 1)
-        loop.add(TransformSystem())
-        renderer.register(in: &loop)
-        renderer.frameSize = Int2(repeating: I32(side))
         let content = TestContent()
         paint(1, Vector3(0.5, 0.5, 0.45), metallic: 0, roughness: 0.8, in: content)
         paint(2, Vector3(0.2, 0.5, 0.7), metallic: 0, roughness: 0.5, in: content)
         paint(3, Vector3(0.9, 0.7, 0.3), metallic: 1, roughness: 0.3, in: content)
-        renderer.mount(content.open())
-        let description = TextureDescription(format: .Bgra8UNormSrgb, width: side, height: side, usage: TextureUsage.ColorTarget | .Sampled | .CopySource, name: "Window")
-        let texture = try device.createTexture(description)
-        renderer.imports["SceneColor"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
-        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: \(quality) }"))
-        build(&loop.world)
-        var settled = 0
-        while settled < 8 {
-            loop.frame(.milliseconds(16))
-            device.beginFrame()
-            let commands = device.beginCommandList()
-            try renderer.draw(commands)
-            commands.finish()
-            device.graphicsQueue.submit([commands])
-            device.endFrame()
-            settled = renderer.isLoading ? 0 : settled + 1
+        expectPicture(picture(try drawn(device, quality, content, build), width: side), "frame-\(quality)")
+    }
+}
+
+// ---- What lamps can be ------------------------------------------------------------------------
+
+// A picture of 256 texels a side, by the place in it, from its corner at the top left.
+fn paint(_ number: U64, in content: TestContent, _ color: (F32, F32) -> Vector3) {
+    var made = TextureData(.Rgba8UNormSrgb, width: 256, height: 256)
+    made.modify(level: 0) { bytes in
+        for texel in 0..<256 * 256 {
+            let shade = color(((texel % 256) as F32 + 0.5) / 256, ((texel / 256) as F32 + 0.5) / 256)
+            let at = bytes.startIndex + texel * 4
+            for (channel, value) in [shade.x, shade.y, shade.z, 1].enumerated() {
+                bytes[at + channel] = U8(value.clamped(to: 0...1) * 255)
+            }
+        }
+    }
+
+    MipChain.generate(&made)
+    content.add(bytes: try! Ktx2.write(made), reference(number))
+}
+
+// A window of colored glass, held by lead.
+fn glass(_ x: F32, _ y: F32) -> Vector3 {
+    let (across, down) = (x * 2 - 1, y * 2 - 1)
+    let away = (across * across + down * down).squareRoot()
+    let petal = ((F32.atan2(down, across) / F32.pi + 1) * 4)
+    let isLead = away > 0.95 || (away - 0.32).abs() < 0.025 || (away > 0.32 && (petal - petal.rounded()).abs() * away < 0.05)
+    let panes = [Vector3(0.95, 0.15, 0.1), Vector3(1, 0.7, 0.1), Vector3(0.1, 0.45, 0.95), Vector3(0.1, 0.8, 0.35)]
+    return isLead ? .zero : away < 0.32 ? Vector3(1, 0.95, 0.8) : panes[Int(petal) % 4]
+}
+
+// The sun as it goes down, on a screen.
+fn sunset(_ x: F32, _ y: F32) -> Vector3 {
+    let (across, down) = (x - 0.5, y - 0.45)
+    if down > 0.2 {
+        return (y * 40).rounded(.Down) % 2 == 0 ? Vector3(0.1, 0.9, 1) : Vector3(0.05, 0.05, 0.35)
+    }
+
+    let isSun = across * across + down * down < 0.075 && (down < 0 || (down * 40).rounded(.Down) % 3 != 0)
+    return isSun ? Vector3(1, 0.85, 0.2) : Vector3(0.95, 0.1, 0.5) * (0.35 + y * 0.8)
+}
+
+fn room(_ floor: U64, _ wall: U64, _ world: inout World) {
+    fn slab(_ material: U64, _ position: Vector3, _ scale: Vector3) {
+        world.add(PrimitiveShape(.Cube, material: reference(material)), to: Hierarchy.createTransform(LocalTransform(position: position, scale: scale), in: &world))
+    }
+
+    slab(floor, Vector3(0, -0.5, 0), Vector3(20, 1, 20))
+    slab(wall, Vector3(0, 5, -3.5), Vector3(20, 12, 1))
+    let eye = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 1.7, 4.6), rotation: Quaternion(axis: .unitX, angle: -0.08)), in: &world)
+    world.add(Camera(), to: eye)
+}
+
+fn ball(_ material: U64, _ position: Vector3, _ size: F32, _ world: inout World) {
+    let made = Hierarchy.createTransform(LocalTransform(position: position, scale: Vector3(repeating: size)), in: &world)
+    world.add(PrimitiveShape(.Sphere, material: reference(material)), to: made)
+}
+
+// So that what no other lamp reaches is seen too.
+fn dim(_ world: inout World) {
+    let lamp = Hierarchy.createTransform(LocalTransform(position: Vector3(-2, 4, 4)), in: &world)
+    var light = Light(.Point)
+    (light.intensity, light.range) = (14, 20)
+    world.add(light, to: lamp)
+}
+
+fn paintRoom(_ content: TestContent) {
+    paint(1, Vector3(0.7, 0.68, 0.64), metallic: 0, roughness: 0.9, in: content)
+    paint(2, Vector3(0.25, 0.25, 0.28), metallic: 1, roughness: 0.12, in: content)
+}
+
+@test(tags: ["nightly"])
+fn aWindowIsThrownOnAWall() async throws {
+    try VulkanTestDevice.run { device in
+        let content = TestContent()
+        paintRoom(content)
+        paint(3, in: content, glass)
+        let pixels = try drawn(device, .High, content) { world in
+            room(1, 1, &world)
+            dim(&world)
+            ball(1, Vector3(-0.9, 0.5, -0.8), 1, &world)
+            let lamp = Hierarchy.createTransform(LocalTransform(position: Vector3(1.6, 3, 3.4), rotation: Quaternion(axis: .unitY, angle: 0.3) * Quaternion(axis: .unitX, angle: -0.3)), in: &world)
+            var light = Light(.Spot)
+            (light.intensity, light.range, light.innerAngle, light.outerAngle) = (260, 20, 0.33, 0.36)
+            light.picture = reference(3)
+            world.add(light, to: lamp)
         }
 
-        expect(renderer.compositor!.degradations.isEmpty && renderer.materialSource!.failures.isEmpty, "\(renderer.compositor!.degradations)")
-        expectPicture(picture(try read(texture, device), width: side), "frame-\(quality)")
-        device.waitIdle()
+        expectPicture(picture(pixels, width: side), "lamp-window")
+    }
+}
+
+@test(tags: ["nightly"])
+fn aScreenLightsTheRoom() async throws {
+    try VulkanTestDevice.run { device in
+        let content = TestContent()
+        paintRoom(content)
+        paint(3, in: content, sunset)
+        let pixels = try drawn(device, .High, content) { world in
+            room(2, 1, &world)
+            dim(&world)
+            ball(1, Vector3(-1.9, 0.45, -1.2), 0.9, &world)
+            ball(1, Vector3(1.9, 0.45, -1.2), 0.9, &world)
+            // It shines along its forward, which is to the camera.
+            let lamp = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 1.3, -2.8), rotation: Quaternion(axis: .unitY, angle: .pi)), in: &world)
+            var light = Light(.Rect)
+            (light.intensity, light.range, light.halfLength, light.radius) = (9, 20, 1.1, 1.1)
+            light.picture = reference(3)
+            world.add(light, to: lamp)
+        }
+
+        expectPicture(picture(pixels, width: side), "lamp-screen")
+    }
+}
+
+@test(tags: ["nightly"])
+fn measuredLampsWashAWall() async throws {
+    try VulkanTestDevice.run { device in
+        let content = TestContent()
+        paintRoom(content)
+        let narrow = LightProfile { across, around in F32.pow(F32.cos(across).maximum(0), 24) }
+        // Bright at the side of its beam, with a dark ring in it.
+        let batwing = LightProfile { across, around in across > 1.3 ? 0 : 0.15 + F32.pow(F32.sin(across * 2.4).maximum(0), 6) }
+        // Up and down, and nothing to its sides.
+        let both = LightProfile { across, around in F32.pow(F32.cos(across).abs(), 10) }
+        for (index, profile) in [narrow, batwing, both].enumerated() {
+            content.add(profile, reference(3 + U64(index)))
+        }
+
+        let pixels = try drawn(device, .High, content) { world in
+            room(1, 1, &world)
+            for index in 0..<3 {
+                let lamp = Hierarchy.createTransform(LocalTransform(position: Vector3(F32(index) * 2 - 2, index == 2 ? 1.7 : 3, -2.6), rotation: Quaternion(axis: .unitX, angle: -F32.pi / 2)), in: &world)
+                var light = Light(.Point)
+                (light.intensity, light.temperature, light.range) = (40, 3000, 12)
+                light.profile = reference(3 + U64(index))
+                world.add(light, to: lamp)
+            }
+        }
+
+        expectPicture(picture(pixels, width: side), "lamp-beams")
     }
 }
 
