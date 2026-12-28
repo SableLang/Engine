@@ -1,0 +1,316 @@
+module Textures.Files
+
+import Textures
+
+/// The blocks of an EXR file that are compressed as PIZ: the numbers there are get new
+/// ones with no gaps, each two are replaced by their middle and how far they are apart,
+/// again and again over larger squares, and what comes of it is written with fewer bits
+/// the more often it is there (Huffman).
+enum ExrPiz {
+    // How many numbers there are: of 16 bits, and one that says that the last is repeated.
+    static const symbols = 65537
+
+    static const longest = 58
+
+    // As many bits are looked up at once; longer codes are few.
+    static const quick = 12
+
+    /// The words of a block, a channel after another and each in rows. `parts` has how many
+    /// words one number of each channel is.
+    static fn words(_ bytes: U8[:], width: Int, height: Int, parts: Int[]) throws -> U16[] {
+        var reader = ByteReader(bytes)
+        let (low, high) = (try reader.readU16() as Int, try reader.readU16() as Int)
+        var there = U8[](repeating: 0, count: 8192)
+        if high >= there.count {
+            throw TextureError.Malformed("a PIZ block of the EXR file has numbers past the last")
+        }
+
+        if low <= high {
+            for (i, byte) in (try reader.readBytes(high - low + 1)).enumerated() {
+                there[low + i] = byte
+            }
+        }
+
+        // Which number each new one was. 0 is there also where nothing says so.
+        var numbers: U16[] = []
+        for i in 0..<65536 where i == 0 || ((there[i >> 3] >> U8(i & 7)) & 1) != 0 {
+            numbers.append(i as U16)
+        }
+
+        let last = numbers.count - 1
+        while numbers.count < 65536 {
+            numbers.append(0)
+        }
+
+        let size = try reader.readI32() as Int
+        if size < 0 {
+            throw TextureError.Malformed("a PIZ block of the EXR file is \(size) bytes")
+        }
+
+        var words = try decoded(try reader.readBytes(size), count: width * height * parts.reduce(0) { $0 + $1 })
+        var start = 0
+        for part in parts {
+            for word in 0..<part {
+                join(&words, start + word, (width, part), (height, width * part), isSmall: last < 1 << 14)
+            }
+
+            start += width * height * part
+        }
+
+        for i in words.indices {
+            words[i] = numbers[words[i] as Int]
+        }
+
+        return words
+    }
+
+    // ---- The codes ---------------------------------------------------------
+
+    static fn decoded(_ bytes: U8[:], count: Int) throws -> U16[] {
+        if bytes.isEmpty && count == 0 {
+            return []
+        }
+
+        var reader = ByteReader(bytes)
+        let (first, repeated) = (try reader.readU32() as Int, try reader.readU32() as Int)
+        try reader.skip(4)
+        let bitCount = try reader.readU32() as Int
+        try reader.skip(4)
+        guard first <= repeated, repeated < symbols else {
+            throw TextureError.Malformed("a PIZ block of the EXR file has codes from \(first) to \(repeated)")
+        }
+
+        var bits = Bits(bytes, at: 20)
+        let codes = try Codes(try lengths(&bits, first, repeated))
+        bits.toWholeByte()
+        let end = bits.at + bitCount
+        if end > bytes.count * 8 {
+            throw TextureError.Malformed("a PIZ block of the EXR file is cut short")
+        }
+
+        var words: U16[] = []
+        words.reserveCapacity(count)
+        while bits.at < end {
+            let symbol = try codes.next(&bits)
+            if symbol != repeated {
+                words.append(symbol as U16)
+            } else {
+                guard let word = words.last else {
+                    throw TextureError.Malformed("a PIZ block of the EXR file repeats what is not there")
+                }
+
+                for _ in 0..<(bits.next(8) as Int) {
+                    words.append(word)
+                }
+            }
+
+            if words.count > count {
+                break
+            }
+        }
+
+        if words.count != count || bits.at != end {
+            throw TextureError.Malformed("a PIZ block of the EXR file has \(words.count) numbers, not \(count)")
+        }
+
+        return words
+    }
+
+    // How many bits each symbol has: 6 bits for one, or how many have none.
+    static fn lengths(_ bits: inout Bits, _ first: Int, _ last: Int) throws -> U8[] {
+        var lengths = U8[](repeating: 0, count: symbols)
+        var symbol = first
+        while symbol <= last {
+            if bits.isOver {
+                throw TextureError.Malformed("a PIZ block of the EXR file is cut short")
+            }
+
+            let length = bits.next(6) as Int
+            if length <= longest {
+                lengths[symbol] = length as U8
+                symbol += 1
+            } else {
+                symbol += length == 63 ? bits.next(8) as Int + 6 : length - 57
+            }
+        }
+
+        if symbol != last + 1 {
+            throw TextureError.Malformed("a PIZ block of the EXR file has codes past the last")
+        }
+
+        return lengths
+    }
+
+    // From the first bit of a byte, its highest. Past the end all are 0.
+    struct Bits {
+        let bytes: U8[:]
+        var at: Int
+
+        init(_ bytes: U8[:], at byte: Int) {
+            (self.bytes, at) = (bytes, byte * 8)
+        }
+
+        var isOver: Bool => at >= bytes.count * 8
+
+        // The next, no more than 32 of them, which stay.
+        fn peek(_ count: Int) -> U64 {
+            var word: U64 = 0
+            let first = bytes.startIndex + at / 8
+            for i in first..<first + 5 {
+                word = word << 8 | (i < bytes.endIndex ? bytes[i] as U64 : 0)
+            }
+
+            return (word >> U64(40 - at % 8 - count)) & ((1 << U64(count)) - 1)
+        }
+
+        mutating fn next(_ count: Int) -> U64 {
+            let bits = peek(count)
+            at += count
+            return bits
+        }
+
+        mutating fn toWholeByte() {
+            at = (at + 7) / 8 * 8
+        }
+    }
+
+    // Those of a length follow each other in the order of their symbols, and a longer one
+    // is less than the beginning of a shorter one.
+    struct Codes {
+        // Of each length: the first code, how many there are, and where its symbols are.
+        var first: U64[]
+        var counts: Int[]
+        var starts: Int[]
+        var symbols: Int[]
+
+        // By the next bits: the symbol and how long its code is, or 0.
+        var table: (symbol: Int, length: Int)[]
+
+        init(_ lengths: U8[]) throws {
+            first = U64[](repeating: 0, count: ExrPiz.longest + 2)
+            counts = Int[](repeating: 0, count: ExrPiz.longest + 1)
+            starts = Int[](repeating: 0, count: ExrPiz.longest + 1)
+            for length in lengths where length > 0 {
+                counts[length as Int] += 1
+            }
+
+            var code: U64 = 0
+            for length in stride(from: ExrPiz.longest, to: 0, by: -1) {
+                first[length] = code
+                let past = code + (counts[length] as U64)
+                if past > 1 << U64(length) {
+                    throw TextureError.Malformed("a PIZ block of the EXR file has more codes than there can be")
+                }
+
+                code = past >> 1
+            }
+
+            for length in 1..<ExrPiz.longest {
+                starts[length + 1] = starts[length] + counts[length]
+            }
+
+            var places = starts
+            symbols = Int[](repeating: 0, count: counts.reduce(0) { $0 + $1 })
+            for (symbol, length) in lengths.enumerated() where length > 0 {
+                symbols[places[length as Int]] = symbol
+                places[length as Int] += 1
+            }
+
+            table = (symbol: Int, length: Int)[](repeating: (symbol: 0, length: 0), count: 1 << ExrPiz.quick)
+            for length in 1...ExrPiz.quick {
+                for i in 0..<counts[length] {
+                    let from = ((first[length] as Int) + i) << (ExrPiz.quick - length)
+                    for at in from..<from + (1 << (ExrPiz.quick - length)) {
+                        table[at] = (symbol: symbols[starts[length] + i], length: length)
+                    }
+                }
+            }
+        }
+
+        fn next(_ bits: inout Bits) throws -> Int {
+            let found = table[bits.peek(ExrPiz.quick) as Int]
+            if found.length > 0 {
+                bits.at += found.length
+                return found.symbol
+            }
+
+            var ahead = bits
+            var code = ahead.next(ExrPiz.quick)
+            for length in ExrPiz.quick + 1...ExrPiz.longest {
+                code = code << 1 | ahead.next(1)
+                if code >= first[length] && code - first[length] < (counts[length] as U64) {
+                    bits = ahead
+                    return symbols[starts[length] + ((code - first[length]) as Int)]
+                }
+            }
+
+            throw TextureError.Malformed("a PIZ block of the EXR file has a code that is none")
+        }
+    }
+
+    // ---- The middles -------------------------------------------------------
+
+    // Makes two of a middle and how far they are apart. With fewer than 2^14 numbers nothing
+    // overflows, and otherwise it goes round.
+    static fn apart(_ middle: U16, _ far: U16, _ isSmall: Bool) -> (U16, U16) {
+        if isSmall {
+            let (low, high) = ((middle unchecked as I16) as I32, (far unchecked as I16) as I32)
+            let one = low + (high & 1) + (high >> 1)
+            return (one unchecked as U16, (one - high) unchecked as U16)
+        }
+
+        let (low, high) = (middle as I32, far as I32)
+        let other = (low - (high >> 1)) & 0xFFFF
+        return ((high + other - 0x8000) unchecked as U16, other unchecked as U16)
+    }
+
+    // `across` and `down` have how many there are, and how many words on the next one is.
+    static fn join(_ words: inout U16[], _ start: Int, _ across: (Int, Int), _ down: (Int, Int), isSmall: Bool) {
+        let ((width, right), (height, below)) = (across, down)
+        var step = 1
+        while step * 2 <= width.min(other: height) {
+            step *= 2
+        }
+
+        // From the largest squares to those of two by two.
+        while step > 1 {
+            let half = step / 2
+            fn two(_ a: Int, _ b: Int) {
+                (words[a], words[b]) = apart(words[a], words[b], isSmall)
+            }
+
+            var y = 0
+            while y + step <= height {
+                var at = start + y * below
+                var x = 0
+                while x + step <= width {
+                    let (beside, under) = (at + half * right, at + half * below)
+                    two(at, under)
+                    two(beside, under + half * right)
+                    two(at, beside)
+                    two(under, under + half * right)
+                    at += step * right
+                    x += step
+                }
+
+                if (width & half) != 0 {
+                    two(at, at + half * below)
+                }
+
+                y += step
+            }
+
+            if (height & half) != 0 {
+                var at = start + y * below
+                var x = 0
+                while x + step <= width {
+                    two(at, at + half * right)
+                    at += step * right
+                    x += step
+                }
+            }
+
+            step = half
+        }
+    }
+}

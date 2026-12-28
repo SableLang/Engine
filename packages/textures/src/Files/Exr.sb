@@ -4,8 +4,8 @@ import Sable.Concurrency
 import Sable.IO.Compression
 import Textures
 
-/// OpenEXR files of one part in rows, not compressed or with ZIP, and with
-/// one channel, three or four.
+/// OpenEXR files of one part in rows, with one channel, three or four. They are written with
+/// ZIP, and read with any compression but DWAA, DWAB and those that came after.
 ///
 /// ```sable
 /// import Textures
@@ -168,21 +168,107 @@ public enum Exr {
 
             let here = head.rows.min(other: head.height - first)
             let packed = try block.readBytes(size)
-            let plain = size < here * row ? try unpacked(packed, here * row) : packed.toArray()
+            let plain = size < here * row ? try unpacked(packed, head, here) : packed.toArray()
             try unpack(plain, head, &image, first, here)
         }
 
         return image
     }
 
-    static fn unpacked(_ bytes: U8[:], _ count: Int) throws -> U8[] {
+    // The bytes of so many rows as they are where nothing is compressed.
+    static fn unpacked(_ bytes: U8[:], _ head: ExrHead, _ height: Int) throws -> U8[] {
+        let parts = head.channels.map { $0.number.size / 2 }
+        let count = head.width * height * parts.reduce(0) { $0 + $1 } * 2
+        return match head.compression {
+            case .Rle        => together(try repeated(bytes, count))
+            case .Piz        => rowed(try ExrPiz.words(bytes, width: head.width, height: height, parts: parts), head.width, height, parts)
+            case .B44, .B44A => rowed(try ExrB44.words(bytes, width: head.width, height: height, parts: parts), head.width, height, parts)
+            case .Pxr24      => try rounded(bytes, head, height)
+            case _           => together(try inflated(bytes, count))
+        }
+    }
+
+    static fn inflated(_ bytes: U8[:], _ count: Int) throws -> U8[] {
         var limits = DecompressionLimits()
         limits.maximumLength = count
-        var moved = try Zlib.decompress(bytes, limits: limits)
-        if moved.count != count {
-            throw TextureError.Malformed("a block of the EXR file has \(moved.count) bytes, not \(count)")
+        let plain = try Zlib.decompress(bytes, limits: limits)
+        if plain.count != count {
+            throw TextureError.Malformed("a block of the EXR file has \(plain.count) bytes, not \(count)")
         }
 
+        return plain
+    }
+
+    // A number below 0 says how many bytes follow, and another how often one more is there.
+    static fn repeated(_ bytes: U8[:], _ count: Int) throws -> U8[] {
+        var reader = ByteReader(bytes)
+        var plain: U8[] = []
+        plain.reserveCapacity(count)
+        while reader.remaining > 0 && plain.count <= count {
+            let next = try reader.readI8() as Int
+            if next < 0 {
+                plain.append(contentsOf: try reader.readBytes(-next))
+            } else {
+                plain.append(contentsOf: U8[](repeating: try reader.readU8(), count: next + 1))
+            }
+        }
+
+        if plain.count != count {
+            throw TextureError.Malformed("a block of the EXR file does not have \(count) bytes")
+        }
+
+        return plain
+    }
+
+    // PXR24: a float has lost its last byte. Of each row of a channel there are the highest
+    // bytes, then those below, of how much more each number is than the one before.
+    static fn rounded(_ bytes: U8[:], _ head: ExrHead, _ height: Int) throws -> U8[] {
+        let width = head.width
+        let packed = try inflated(bytes, width * height * head.channels.reduce(0) { $0 + ($1.number == .Half ? 2 : 3) })
+        var plain = ByteBuffer()
+        var at = 0
+        for _ in 0..<height {
+            for (number, _) in head.channels {
+                var sum: U32 = 0
+                for x in at..<at + width {
+                    let two = (packed[x] as U32) << 8 | (packed[x + width] as U32)
+                    if number == .Half {
+                        sum = (sum + two) & 0xFFFF
+                        plain.writeU16(sum as U16)
+                    } else {
+                        sum = sum &+ (two << 16) &+ ((packed[x + 2 * width] as U32) << 8)
+                        plain.writeU32(sum)
+                    }
+                }
+
+                at += width * (number == .Half ? 2 : 3)
+            }
+        }
+
+        return plain.bytes
+    }
+
+    // From a channel after another to a row after another.
+    static fn rowed(_ words: U16[], _ width: Int, _ height: Int, _ parts: Int[]) -> U8[] {
+        var plain = ByteBuffer()
+        for y in 0..<height {
+            var start = 0
+            for part in parts {
+                for word in words[start + y * width * part..<start + (y + 1) * width * part] {
+                    plain.writeU16(word)
+                }
+
+                start += width * height * part
+            }
+        }
+
+        return plain.bytes
+    }
+
+    // What `packed` took apart.
+    static fn together(_ bytes: U8[]) -> U8[] {
+        var moved = bytes
+        let count = moved.count
         for i in 1..<count {
             moved[i] = moved[i] &+ moved[i - 1] &- 128
         }
@@ -214,6 +300,8 @@ struct ExrHead {
     let height: Int
     let top: Int
 
+    let compression: ExrCompression
+
     // How many rows a block has.
     let rows: Int
 
@@ -221,8 +309,8 @@ struct ExrHead {
     let channels: (number: ExrNumber, lane: Int)[]
 
     init(_ reader: inout ByteReader) throws {
-        var found: (name: String, number: ExrNumber)[] = []
-        var compression = -1
+        var found: (name: String, number: ExrNumber, isEven: Bool)[] = []
+        var way = -1
         var window: Int[] = []
         while reader.peekU8() != 0 {
             let name = try ExrHead.text(&reader)
@@ -235,7 +323,7 @@ struct ExrHead {
             var value = ByteReader(try reader.readBytes(size))
             match name {
                 case "channels"    => found = try ExrHead.list(&value)
-                case "compression" => compression = try value.readU8() as Int
+                case "compression" => way = try value.readU8() as Int
                 case "dataWindow" => {
                     window = []
                     for _ in 0..<4 {
@@ -247,12 +335,16 @@ struct ExrHead {
         }
 
         try reader.skip(1)
-        rows = match compression {
-            // None, and ZIP of one row.
-            case 0, 2 => 1
-            case 3    => Exr.rows
-            case _    => throw TextureError.Unsupported("the EXR file's compression, \(compression), is not read")
+        guard let known = ExrCompression.cases().first(where: { ($0 as Int) == way }) else {
+            throw TextureError.Unsupported("the EXR file's compression, \(way), is not read")
         }
+
+        if !known.isRead {
+            throw TextureError.Unsupported("an EXR file compressed as \("\(known)".asciiUppercased()) is not read")
+        }
+
+        compression = known
+        rows = known.rows
 
         guard window.count == 4 else {
             throw TextureError.Malformed("the EXR file does not say how large it is")
@@ -274,6 +366,10 @@ struct ExrHead {
 
         var lanes: (number: ExrNumber, lane: Int)[] = []
         for channel in found {
+            if channel.isEven && channel.number == .Half && (known == .B44 || known == .B44A) {
+                throw TextureError.Unsupported("the EXR file's channel '\(channel.name)' is of logarithms, and is not read")
+            }
+
             guard let lane = wanted.firstIndex(of: channel.name) else {
                 throw TextureError.Unsupported("the EXR file's channel '\(channel.name)' is not read")
             }
@@ -303,17 +399,19 @@ struct ExrHead {
 
     static fn number(_ type: Int) -> ExrNumber? => type == 1 ? .Half : type == 2 ? .Float : none
 
-    static fn list(_ reader: inout ByteReader) throws -> (name: String, number: ExrNumber)[] {
-        var found: (name: String, number: ExrNumber)[] = []
+    // `isEven` is of those that B44 keeps as their logarithms.
+    static fn list(_ reader: inout ByteReader) throws -> (name: String, number: ExrNumber, isEven: Bool)[] {
+        var found: (name: String, number: ExrNumber, isEven: Bool)[] = []
         while reader.peekU8() != 0 {
             let name = try text(&reader)
             let type = try reader.readI32() as Int
-            try reader.skip(4)
+            let isEven = try reader.readU8() != 0
+            try reader.skip(3)
             guard let number = number(type), try reader.readI32() == 1, try reader.readI32() == 1 else {
                 throw TextureError.Unsupported("the EXR file's channel '\(name)' is of whole numbers, or has fewer texels than others")
             }
 
-            found.append((name: name, number: number))
+            found.append((name: name, number: number, isEven: isEven))
         }
 
         return found
