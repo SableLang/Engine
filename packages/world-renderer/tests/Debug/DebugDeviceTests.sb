@@ -103,11 +103,11 @@ fn shapesAreSolidOutlinedAndHideWhatIsBehindThem() throws {
         // One flat red, and around it three pixels of green, behind it.
         let instances = [MeshInstance(.identity, red, style: Vector4(0, 0, 1, 0)), MeshInstance(.identity, green, style: Vector4(3, 4, 1, 0))]
         let lines = LineRenderer(canvas.resources)
-        try lines.upload([LineVertex(Vector3(-1.9, 0.01, -1), blue), LineVertex(Vector3(1.9, 0.01, -1), blue)])
+        try lines.upload([LineSegment(Vector3(-1.9, 0.01, -1), Vector3(1.9, 0.01, -1), blue)])
         try shapes.upload(instances[0...], [MeshInstanceBatch(ball, first: 0, count: 2)])
         let pixels = try canvas.draw({ commands in shapes.flush(commands) }, { commands in
             try shapes.record(commands, view, output)
-            try lines.record(commands, camera.viewProjection, output)
+            try lines.record(commands, camera.viewProjection, output, size: Vector2(side as F32, side as F32))
         })
 
         require(shapes.degraded == none && lines.degraded == none, "\(shapes.degraded ?? "") \(lines.degraded ?? "")")
@@ -155,11 +155,89 @@ fn whatIsRecordedIsWhereItWasSaidToBe() throws {
         draw.screenLine(Vector2(4.5, 16.5), Vector2(40.5, 16.5), blue)
         let renderer = DebugDrawRenderer(canvas.resources)
         try renderer.upload(draw, camera.view, viewport: Vector2(side as F32, side as F32))
-        let pixels = try canvas.draw({ _ in }, { commands in try renderer.record(commands, camera.viewProjection, output) })
+        let pixels = try canvas.draw({ _ in }, { commands in try renderer.record(commands, camera.viewProjection, output, surfaces: .null) })
         require(renderer.degraded == none, renderer.degraded ?? "")
         expect(pixels.at(10, 16) == [0, 0, 255] && pixels.at(10, 47) == [0, 0, 0] && pixels.at(50, 16) == [0, 0, 0])
         let reds = pixels.count { $0 == [255, 0, 0] }
         expect(reds > 40 && reds < 52, "\(reds)")
         expect(renderer.drawCount == 2)
+    }
+}
+
+// A depth texture a quarter as large as the picture, whose left half has a surface at a distance of 1, and
+// whose right half has none.
+fn half(_ canvas: Canvas) throws -> TextureViewHandle {
+    let description = TextureDescription(format: .Depth32Float, width: side / 4, height: side / 4, usage: TextureUsage.DepthStencilTarget | .Sampled, name: "Surfaces")
+    let texture = try canvas.device.createTexture(description)
+    let view = try canvas.device.createTextureView(texture)
+    let color = try canvas.device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side / 4, height: side / 4, usage: .ColorTarget, name: "Unseen"))
+    canvas.device.beginFrame()
+    try canvas.resources.beginFrame()
+    let commands = canvas.device.beginCommandList()
+    commands.barrier(BarrierGroup(textures: [
+        TextureBarrier(texture: texture, before: .Undefined, after: .DepthStencilWrite), TextureBarrier(texture: color, before: .Undefined, after: .ColorTarget),
+    ]))
+    commands.beginRenderPass(RenderPassDescription(
+        colorAttachments: [ColorAttachment(view: try canvas.device.createTextureView(color))],
+        depthStencil: DepthStencilAttachment(view: view, depthLoad: .Clear, clearDepth: 0), name: "Surfaces"))
+    commands.setViewport(Viewport(width: F32(side / 4), height: F32(side / 4)))
+    commands.setScissor(PixelRect(x: 0, y: 0, width: side / 4, height: side / 4))
+    let meshes = MeshRenderer(canvas.resources)
+    let camera = camera()
+    try meshes.upload([Vector3(-3, -3, 1), Vector3(0, -3, 1), Vector3(0, 3, 1), Vector3(-3, 3, 1)].map { MeshVertex($0, .unitZ, red) }[0...], [0, 1, 2, 0, 2, 3])
+    try meshes.record(commands, camera.viewProjection, output)
+    require(meshes.degraded == none, meshes.degraded ?? "")
+    commands.endRenderPass()
+    commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .DepthStencilWrite, after: .ShaderRead)]))
+    commands.finish()
+    canvas.device.graphicsQueue.submit([commands])
+    canvas.device.endFrame()
+    return view
+}
+
+@test(tags: ["nightly"])
+fn whatIsBehindASurfaceIsSeenHiddenOrFaded() throws {
+    try run { canvas in
+        let surfaces = try half(canvas)
+        let camera = camera()
+        let draw = DebugDraw()
+        // Three across the whole picture, each four pixels wide, and a solid one below.
+        for (height, depth) in [(1.5, DebugDepth.OnTop), (1.0, .Hidden), (0.5, .Faded)] {
+            draw.line(Vector3(-1.9, height as F32, 0), Vector3(1.9, height as F32, 0), green, DebugStyle(width: 4, depth: depth))
+        }
+
+        draw.solidBox(BoundingBox(Vector3(-1.5, -1.5, -0.5), Vector3(1.5, -0.5, 0)), blue, DebugStyle(depth: .Hidden))
+        let renderer = DebugDrawRenderer(canvas.resources)
+        try renderer.upload(draw, camera.view, viewport: Vector2(side as F32, side as F32))
+        let pixels = try canvas.draw({ _ in }, { commands in try renderer.record(commands, camera.viewProjection, output, surfaces: surfaces) })
+        require(renderer.degraded == none, renderer.degraded ?? "")
+        let (left, right) = (16, 48)
+        expect(pixels.at(left, 8) == [0, 255, 0] && pixels.at(right, 8) == [0, 255, 0])
+        expect(pixels.at(left, 16) == [0, 0, 0] && pixels.at(right, 16) == [0, 255, 0])
+        let faded = pixels.at(left, 24)
+        expect(faded[1] > 40 && faded[1] < 65 && pixels.at(right, 24) == [0, 255, 0], "\(faded)")
+        expect(pixels.at(left, 48) == [0, 0, 0] && pixels.at(right, 48)[2] > 100, "\(pixels.at(right, 48))")
+        // Four high, and not five.
+        expect((0..<side).filter { pixels.at(right, $0) == [0, 255, 0] }.count == 12)
+    }
+}
+
+@test(tags: ["nightly"])
+fn aLineFromBehindTheEyeAndGrayAreAsSaid() throws {
+    try run { canvas in
+        let camera = camera()
+        let draw = DebugDraw()
+        // From behind the eye to before it: up from the lower edge to the middle.
+        draw.line(Vector3(0, -1, 4), Vector3(0, 0, -20), red, DebugStyle(width: 2))
+        draw.line(Vector3(-5, 0, 4), Vector3(5, 0, 3), green, DebugStyle(width: 9))
+        // Half as much light is 188 of 255 on a screen.
+        draw.screenFill(Vector2(0, 0), Vector2(10, 10), Vector4(0.5, 0.5, 0.5, 1))
+        let renderer = DebugDrawRenderer(canvas.resources)
+        try renderer.upload(draw, camera.view, viewport: Vector2(side as F32, side as F32))
+        let pixels = try canvas.draw({ _ in }, { commands in try renderer.record(commands, camera.viewProjection, output, surfaces: .null) })
+        expect(pixels.at(5, 5).allSatisfy { ($0 - 188).abs() <= 1 }, "\(pixels.at(5, 5))")
+        let reds = (0..<side).filter { pixels.at(side / 2, $0)[0] == 255 }
+        expect(reds.count > 20 && reds.allSatisfy { $0 >= side / 2 - 1 }, "\(reds)")
+        expect(pixels.count { $0[1] > 200 && $0[0] < 100 } == 0)
     }
 }
