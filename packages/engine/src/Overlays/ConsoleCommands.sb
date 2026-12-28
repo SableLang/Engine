@@ -1,7 +1,7 @@
 module Engine.Overlays
 
 /// What can be typed into the console, what was, and what it answered. It has
-/// `help`, `find`, `clear`, `echo`, `variables` and `reset` from the start.
+/// `help`, `find`, `clear`, `echo`, `variables`, `reset`, `alias` and `unalias` from the start.
 ///
 /// ```sable
 /// let commands = ConsoleCommands()
@@ -14,7 +14,7 @@ module Engine.Overlays
 /// ```
 ///
 /// A line may have several commands with `;` between them, and `~shadows` turns the variable `shadows`
-/// from on to off and back. Of a name with dots the last part is enough, where only one ends so.
+/// from on to off and back; `+shadows` turns it on, and `-shadows` off. Of a name with dots the last part is enough, where only one ends so.
 ///
 /// What is like a console of Valve's is after the one of Chernobyl Simulator.
 public final class ConsoleCommands {
@@ -29,17 +29,35 @@ public final class ConsoleCommands {
     struct Entry {
         let name: String
         let words: () -> String
-        let isCheat: Bool
+        let traits: ConsoleTraits
         let source: () -> ConsoleSource
         let setting: () -> String?
         let read: (String, ConsoleSource) throws(ConsoleRefusal) -> Void
+        let hold: (Bool, ConsoleSource) throws(ConsoleRefusal) -> Void
         let toggle: (ConsoleSource) throws(ConsoleRefusal) -> Void
         let reset: () throws(ConsoleRefusal) -> Void
+        let lend: (Bool) -> Void
     }
 
     // By name, in lower case, and what was said of those there are not yet.
     var variables: [String: Entry] = [:]
     var waiting: [String: (text: String, source: ConsoleSource)] = [:]
+
+    // Lines by their other name, in lower case, and how deep in them it is.
+    var aliases: [String: (name: String, line: String)] = [:]
+    var depth: Int = 0
+    static const maximumDepth = 16
+
+    // Who gave the line that is being run, where that is not who is here.
+    struct Caller {
+        let level: ConsoleLevel
+        let reply: (String) -> Void
+    }
+
+    var caller: Caller? = none
+
+    // Whether nobody waits for an answer: a key was pressed, or a file is read.
+    var isQuiet: Bool = false
 
     /// The lines there are, what was typed among them after a `>`.
     public private(set) var output: String[] = []
@@ -52,18 +70,36 @@ public final class ConsoleCommands {
     public var allowsCheats: Bool = true {
         didSet {
             if !allowsCheats {
-                for (_, entry) in variables where entry.isCheat && entry.source() != .Code {
+                for (_, entry) in variables where (entry.traits & .Cheat) != .None && entry.source() != .Code {
                     try? entry.reset()
                 }
             }
         }
     }
 
+    /// Whether what is `ConsoleTraits.Server` is this machine's to say: not while it plays on another's server.
+    /// The variables are then as they were at first, until the game sets them as that server has them, and
+    /// are what they were here once this is so again.
+    public var hasAuthority: Bool = true {
+        didSet {
+            for (_, entry) in variables where (entry.traits & .Server) != .None {
+                entry.lend(!hasAuthority)
+            }
+        }
+    }
+
     public init() {
-        register("find", "Lists the commands with a word in their name or help: find <word>") { entry in entry.commands.find(entry) }
-        register("help", "Lists the commands, or explains one: help [command]") { entry in entry.commands.explain(entry) }
+        register("alias", "Gives a line a name, or says what one is for: alias [name] [line]", traits: .Owner) { entry in try entry.commands.name(entry) }
+        register("unalias", "Takes such a name away: unalias <name>", traits: .Owner) { entry in
+            if entry.commands.aliases.remove((entry[0] ?? "").lowercased()) == none {
+                throw ConsoleRefusal(reason: "There is no alias called '\(entry[0] ?? "")'.")
+            }
+        }
+
+        register("find", "Lists the commands with a word in their name or help: find <word>", traits: .Moderator) { entry in entry.commands.find(entry) }
+        register("help", "Lists the commands, or explains one: help [command]", traits: .Moderator) { entry in entry.commands.explain(entry) }
         register("clear", "Empties the console") { entry in entry.commands.clear() }
-        register("echo", "Writes what it is given") { entry in entry.write(entry.arguments.joined(separator: " ")) }
+        register("echo", "Writes what it is given", traits: .Moderator) { entry in entry.write(entry.arguments.joined(separator: " ")) }
         register("variables", "Lists what has been set, or all that begin so: variables [beginning]") { entry in entry.commands.list(entry) }
         register("reset", "Gives a variable the value it had at first: reset <variable>") { entry in try entry.commands.reset(entry) }
     }
@@ -73,9 +109,9 @@ public final class ConsoleCommands {
 
     /// Adds a command, in place of one of the same name. What it throws is
     /// written to the console.
-    public fn register(_ name: String, _ help: String, _ run: @escaping (ConsoleContext) throws -> Void) {
+    public fn register(_ name: String, _ help: String, traits: ConsoleTraits = .None, _ run: @escaping (ConsoleContext) throws -> Void) {
         precondition(!name.isEmpty && !name.contains(' '), "a command's name is one word, not '\(name)'")
-        commands[name.lowercased()] = ConsoleCommand(name: name, help: help, run: run)
+        commands[name.lowercased()] = ConsoleCommand(name: name, help: help, traits: traits, run: run)
     }
 
     /// Takes a command away, or a variable, which whoever has it still reads.
@@ -117,15 +153,17 @@ public final class ConsoleCommands {
     public fn reading(_ name: String, _ help: String, _ value: @escaping () -> String) {
         let refusal = ConsoleRefusal(reason: "\(name) is only to be read.")
         add(Entry(
-            name: name, words: { "\(name) = \(value())" }, isCheat: false, source: { .Default }, setting: { none },
+            name: name, words: { "\(name) = \(value())" }, traits: .None, source: { .Default }, setting: { none },
             read: { (_, _) throws(ConsoleRefusal) in
+                throw refusal
+            }, hold: { (_, _) throws(ConsoleRefusal) in
                 throw refusal
             }, toggle: { (_) throws(ConsoleRefusal) in
                 throw refusal
             },
             reset: { () throws(ConsoleRefusal) in
                 throw refusal
-            }), help)
+            }, lend: { _ in }), help)
     }
 
     /// Sets a variable from what is written, and says whether it did; why not is written to the console.
@@ -163,43 +201,71 @@ public final class ConsoleCommands {
 
     fn add<Value: ConsoleValue>(_ variable: ConsoleVariable<Value>) -> ConsoleVariable<Value> {
         add(Entry(
-            name: variable.name, words: { variable.words }, isCheat: (variable.traits & .Cheat) != .None, source: { variable.source }, setting: { variable.setting },
-            read: { (text, source) throws(ConsoleRefusal) in try variable.read(text, from: source) }, toggle: { (source) throws(ConsoleRefusal) in try variable.toggle(from: source) },
-            reset: { () throws(ConsoleRefusal) in variable.reset() }), "\(variable.help): \(variable.name) [\(variable.kind)]")
+            name: variable.name, words: { variable.words }, traits: variable.traits, source: { variable.source }, setting: { variable.setting },
+            read: { (text, source) throws(ConsoleRefusal) in try variable.read(text, from: source) },
+            hold: { (isHeld, source) throws(ConsoleRefusal) in try variable.hold(isHeld, from: source) }, toggle: { (source) throws(ConsoleRefusal) in try variable.toggle(from: source) },
+            reset: { () throws(ConsoleRefusal) in variable.reset() }, lend: { variable.lend($0) }), "\(variable.help): \(variable.name) [\(variable.kind)]")
         return variable
     }
 
     fn add(_ added: Entry, _ help: String) {
         let name = added.name
-        register(name, help) { entry in
+        register(name, help, traits: added.traits) { entry in
             // More words than one are a text with spaces.
             if !entry.arguments.isEmpty {
                 try entry.commands.change(added, entry.source) { () throws(ConsoleRefusal) in try added.read(entry.arguments.joined(separator: " "), entry.source) }
             }
 
-            if entry.arguments.isEmpty || entry.source == .Console {
-                entry.write(added.words())
+            if entry.arguments.isEmpty || entry.commands.isAnswering(entry.source) {
+                entry.write(entry.commands.words(of: added))
             }
         }
 
         variables[name.lowercased()] = added
-        if let said = waiting.remove(name.lowercased()) {
+        let said = waiting.remove(name.lowercased())
+        if !hasAuthority && (added.traits & .Server) != .None {
+            // It is for when it is here again.
+            if let said {
+                try? added.read(said.text, said.source)
+            }
+
+            added.lend(true)
+        } else if let said {
             set(name, to: said.text, from: said.source)
         }
     }
 
     fn change(_ entry: Entry, _ source: ConsoleSource, _ change: () throws(ConsoleRefusal) -> Void) throws(ConsoleRefusal) {
-        if entry.isCheat && !allowsCheats && source != .Code {
-            throw ConsoleRefusal(reason: "\(entry.name) is a cheat, and there are none here.")
-        }
-
+        try check(entry.name, entry.traits, source)
         try change()
     }
+
+    fn check(_ name: String, _ traits: ConsoleTraits, _ source: ConsoleSource) throws(ConsoleRefusal) {
+        if source == .Code {
+            return
+        }
+
+        if (traits & .Cheat) != .None && !allowsCheats {
+            throw ConsoleRefusal(reason: "\(name) is a cheat, and there are none here.")
+        }
+
+        if (traits & .Server) != .None && !hasAuthority {
+            throw ConsoleRefusal(reason: "\(name) is the server's to say.")
+        }
+    }
+
+    // What a variable is, as whoever asks may know it.
+    fn words(of entry: Entry) -> String => caller != none && (entry.traits & .Protected) != .None ? "\(entry.name) = ***" : entry.words()
+
+    // Whether whoever gave a line is there to be told what it did.
+    fn isAnswering(_ source: ConsoleSource) -> Bool => source == .Console && !isQuiet
 
     /// The names that begin so, in any case, or whose last part does.
     public fn completions(of prefix: String) -> String[] {
         let wanted = prefix.lowercased()
-        let names = registered.map { $0.name }
+        var names = registered.map { $0.name }
+        names.append(contentsOf: aliases.map { $0.1.name })
+        names.sort()
         let begin = names.filter { $0.lowercased().hasPrefix(wanted) }
         return begin.isEmpty ? names.filter { ConsoleCommands.lastPart($0).hasPrefix(wanted) } : begin
     }
@@ -224,6 +290,89 @@ public final class ConsoleCommands {
         return isDone
     }
 
+    /// Runs a line of someone who is not at this machine, as an admin of a server is, and says whether
+    /// it did. The answers go to them, and neither they nor the line are seen here. A command they are not
+    /// enough for is refused.
+    ///
+    /// ```sable
+    /// let commands = ConsoleCommands()
+    /// _ = commands.variable("server.password", "hush", "What opens the door", traits: .Protected)
+    /// var answers: String[] = []
+    /// assert(commands.execute("server.password", for: .Admin) { answers.append($0) })
+    /// assert(!commands.execute("server.password", for: .Moderator) { answers.append($0) })
+    /// assert(answers == ["server.password = ***", "server.password is for an admin."])
+    /// ```
+    @discardable
+    public fn execute(_ line: String, for level: ConsoleLevel, reply: @escaping (String) -> Void) -> Bool {
+        let (before, wasQuiet) = (caller, isQuiet)
+        (caller, isQuiet) = (Caller(level: level, reply: reply), false)
+        defer {
+            (caller, isQuiet) = (before, wasQuiet)
+        }
+
+        let statements = ConsoleLine.statements(of: line)
+        var isDone = !statements.isEmpty
+        for statement in statements {
+            isDone = run(statement: statement, from: .Console) && isDone
+        }
+
+        return isDone
+    }
+
+    /// Gives a line a name of its own, which is run with what is written behind it. A command of the same
+    /// name goes before it.
+    ///
+    /// ```sable
+    /// let commands = ConsoleCommands()
+    /// let volume = commands.variable("audio.volume", 1 as F32, "How loud it is")
+    /// commands.addAlias("quiet", for: "audio.volume 0.1; echo hush")
+    /// commands.execute("quiet")
+    /// assert(volume.value == 0.1 && commands.output.last == "hush")
+    /// ```
+    public fn addAlias(_ name: String, for line: String) {
+        precondition(!name.isEmpty && !name.contains(' '), "an alias is one word, not '\(name)'")
+        aliases[name.lowercased()] = (name: name, line: line)
+    }
+
+    /// Runs a line that a key is bound to, as the key goes down. It says nothing of what it set, nor of
+    /// a variable to hold or turn over that is not there now.
+    public fn press(_ line: String) {
+        quietly {
+            for statement in ConsoleLine.statements(of: line) {
+                _ = run(statement: statement, from: .Console)
+            }
+        }
+    }
+
+    /// Ends what `press` began with the line: each `+name` is a `-name`, and each `+name value` has that
+    /// value again. What a line that is `heldStill` has too goes on.
+    public fn release(_ line: String, heldStill: String[] = []) {
+        let others = heldStill.flatMap { ConsoleLine.statements(of: $0) }.toArray()
+        quietly {
+            for statement in ConsoleLine.statements(of: line) where statement.hasPrefix("+") && !others.contains(statement) {
+                let bare = statement.dropFirst(1)
+                _ = run(statement: ConsoleLine.words(of: bare).count > 1 ? "+\(bare)" : "-\(bare)", from: .Console)
+            }
+        }
+    }
+
+    // Whether a line has a command that is run whatever has the keys.
+    fn isUnblocked(_ line: String) -> Bool {
+        return ConsoleLine.statements(of: line).contains(where: { statement in
+            let name = statement.prefix(while: { !$0.isWhitespace })
+            let bare = name.hasPrefix("+") || name.hasPrefix("~") ? name.dropFirst(1) : name
+            let command = commands[name.lowercased()] ?? (try? found(bare)).flatMap { $0 }
+            return command.map { ($0.traits & .Unblocked) != .None } ?? false
+        })
+    }
+
+    fn quietly(_ body: () -> Void) {
+        let before = isQuiet
+        isQuiet = true
+        body()
+        isQuiet = before
+    }
+
     /// Runs the lines of a file, of which what is behind `//` is a comment. One that fails is written to
     /// the console, and does not keep the others from running: it says whether none did. A variable
     /// there is not yet has its value once it is registered.
@@ -237,9 +386,11 @@ public final class ConsoleCommands {
     @discardable
     public fn run(_ script: String, from source: ConsoleSource) -> Bool {
         var isDone = true
-        for line in script.split("\n") {
-            for statement in ConsoleLine.statements(of: ConsoleLine.withoutComment(String(line))) {
-                isDone = run(statement: statement, from: source) && isDone
+        quietly {
+            for line in script.split("\n") {
+                for statement in ConsoleLine.statements(of: ConsoleLine.withoutComment(String(line))) {
+                    isDone = run(statement: statement, from: source) && isDone
+                }
             }
         }
 
@@ -248,32 +399,58 @@ public final class ConsoleCommands {
 
     fn run(statement: String, from source: ConsoleSource) -> Bool {
         let first = statement.prefix(while: { !$0.isWhitespace })
-        let isTurned = first.hasPrefix("~")
+        // `+attack` and `-attack` may be commands, or aliases, and are what they are called then.
+        let isNamed = commands[first.lowercased()] != none || aliases[first.lowercased()] != none
+        let isTurned = !isNamed && (first.hasPrefix("~") || first.hasPrefix("+") || first.hasPrefix("-"))
         let name = isTurned ? first.dropFirst(1) : first
+        let rest = statement.dropFirst(first.count)
         do {
+            if commands[name.lowercased()] == none, let known = aliases[name.lowercased()] {
+                return try run(known.line, with: rest, turned: isTurned ? first.prefix(1) : "", from: source)
+            }
+
             guard let command = try found(name) else {
-                let rest = ConsoleLine.words(of: statement.dropFirst(first.count))
-                if source != .Console && !isTurned && !rest.isEmpty {
-                    return set(name, to: rest.joined(separator: " "), from: source)
+                let words = ConsoleLine.words(of: rest)
+                if source != .Console && !isTurned && !words.isEmpty {
+                    return set(name, to: words.joined(separator: " "), from: source)
+                }
+
+                // A key is pressed whether or not what it holds is there.
+                if isTurned && isQuiet {
+                    return false
                 }
 
                 throw ConsoleRefusal(reason: "There is no command called '\(name)'. Try 'help'.")
             }
 
+            try checkCaller(command)
             if isTurned {
                 guard let entry = variables[command.name.lowercased()] else {
                     throw ConsoleRefusal(reason: "\(command.name) is a command, and not on or off.")
                 }
 
-                try change(entry, source) { () throws(ConsoleRefusal) in try entry.toggle(source) }
-                if source == .Console {
-                    write(entry.words())
+                try change(entry, source) { () throws(ConsoleRefusal) in
+                    if first.hasPrefix("~") {
+                        try entry.toggle(source)
+                    } else if first.hasPrefix("+") && !rest.trimmed().isEmpty {
+                        try entry.read(ConsoleLine.words(of: rest).joined(separator: " "), source)
+                    } else {
+                        try entry.hold(first.hasPrefix("+"), source)
+                    }
+                }
+
+                if isAnswering(source) {
+                    write(words(of: entry))
                 }
 
                 return true
             }
 
-            try command.run(ConsoleContext(self, statement, statement.dropFirst(first.count), from: source))
+            if variables[command.name.lowercased()] == none {
+                try check(command.name, command.traits, source)
+            }
+
+            try command.run(ConsoleContext(self, statement, rest, from: source))
             return true
         } catch let refusal as ConsoleRefusal {
             write(refusal.reason)
@@ -281,6 +458,37 @@ public final class ConsoleCommands {
         } catch {
             write("\(name) failed: \(error)")
             return false
+        }
+    }
+
+    // An alias: what is behind it goes behind its last command, and a sign before it before its first.
+    fn run(_ line: String, with rest: String, turned sign: String, from source: ConsoleSource) throws(ConsoleRefusal) -> Bool {
+        if depth >= ConsoleCommands.maximumDepth {
+            throw ConsoleRefusal(reason: "The aliases lead to one another without an end.")
+        }
+
+        depth += 1
+        defer {
+            depth -= 1
+        }
+
+        var isDone = true
+        for statement in ConsoleLine.statements(of: "\(sign)\(line)\(rest)") {
+            isDone = run(statement: statement, from: source) && isDone
+        }
+
+        return isDone
+    }
+
+    // Whether who is not here may use it.
+    fn checkCaller(_ command: ConsoleCommand) throws(ConsoleRefusal) {
+        guard let caller else {
+            return
+        }
+
+        let needed: ConsoleLevel = (command.traits & .Owner) != .None ? .Owner : (command.traits & .Moderator) != .None ? .Moderator : .Admin
+        if caller.level < needed {
+            throw ConsoleRefusal(reason: "\(command.name) is for \(needed == .Owner ? "the owner" : needed == .Admin ? "an admin" : "a moderator").")
         }
     }
 
@@ -298,8 +506,13 @@ public final class ConsoleCommands {
         return ending.first
     }
 
-    /// Adds a line to the output.
+    /// Adds a line to the output, or answers with it who gave the line that is being run from afar.
     public fn write(_ text: String) {
+        if let caller {
+            caller.reply(text)
+            return
+        }
+
         output.append(text)
         if output.count > ConsoleCommands.maximumOutput {
             output.remove(at: 0)
@@ -326,7 +539,7 @@ public final class ConsoleCommands {
         let beginning = entry[0]?.lowercased()
         var count = 0
         for (name, variable) in variables.sorted(by: { $0.0 < $1.0 }) where beginning == none ? variable.source() != .Default : name.hasPrefix(beginning!) {
-            write(variable.words())
+            write(words(of: variable))
             count += 1
         }
 
@@ -346,8 +559,30 @@ public final class ConsoleCommands {
             return
         }
 
-        try variable.reset()
-        write(variable.words())
+        try change(variable, entry.source) { () throws(ConsoleRefusal) in try variable.reset() }
+        write(words(of: variable))
+    }
+
+    fn name(_ entry: ConsoleContext) throws(ConsoleRefusal) {
+        guard let name = entry[0] else {
+            for (_, known) in aliases.sorted(by: { $0.0 < $1.0 }) {
+                write("\(known.name) = \(ConsoleLine.quoted(known.line))")
+            }
+
+            return
+        }
+
+        if entry.arguments.count > 1 {
+            if name.contains(' ') || commands[name.lowercased()] != none {
+                throw ConsoleRefusal(reason: "'\(name)' is no name for an alias, or is a command's.")
+            }
+
+            addAlias(name, for: entry.arguments.dropFirst(1).joined(separator: " "))
+        } else if let known = aliases[name.lowercased()] {
+            write("\(known.name) = \(ConsoleLine.quoted(known.line))")
+        } else {
+            throw ConsoleRefusal(reason: "There is no alias called '\(name)'.")
+        }
     }
 
     fn find(_ entry: ConsoleContext) {

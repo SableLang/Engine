@@ -1,0 +1,184 @@
+module Engine.Overlays
+
+import Sable.Collections
+
+/// The lines that the console runs as keys are pressed. A key is a name, in any case, and knows nothing of
+/// a keyboard: whoever has the keys says when one goes down and up.
+///
+/// A line has commands as they are typed. `+forward` turns a variable on for as long as the key is held,
+/// or runs the commands `+forward` and `-forward` where there are such; `~light` turns it over. Several
+/// keys may hold the same, which ends with the last of them.
+///
+/// `[leftctrl+1]` is a key with others held. It goes before the key alone, and the one with the most of
+/// them before all.
+///
+/// ```sable
+/// let commands = ConsoleCommands()
+/// let forward = commands.variable("move.forward", false, "Walks on", traits: .Transient)
+/// let binds = ConsoleBinds(commands)
+/// commands.execute("bind w +move.forward")
+/// binds.press("w")
+/// assert(forward.value)
+/// binds.release("w")
+/// assert(!forward.value)
+/// ```
+public final class ConsoleBinds {
+    let commands: ConsoleCommands
+
+    struct Bind {
+        let key: String
+        let others: String[]
+        let line: String
+
+        var name: String => others.isEmpty ? key : "[\(others.joined(separator: "+"))+\(key)]"
+    }
+
+    // Those with the most others first.
+    var binds: Bind[] = []
+    var down: Set<String> = Set()
+
+    // What each key that is down has run, which is what ends with it, whatever it is bound to by then.
+    var held: (key: String, line: String)[] = []
+
+    /// Called when a key is bound to something else.
+    public var changed: (() -> Void)? = none
+
+    /// Whether there is a key of the name. One there is not is not bound.
+    public var isKey: (String) -> Bool = { _ in true }
+
+    /// Has the commands `bind`, `unbind`, `unbindall` and `binds` in the console.
+    public init(_ commands: ConsoleCommands) {
+        self.commands = commands
+        commands.register("bind", "Has a key run a line, or says what it runs: bind <key or [key+key]> [line]", traits: .Owner, [weak self] { entry in try self?.bind(entry) })
+        commands.register("unbind", "Has a key run nothing: unbind <key>", traits: .Owner, [weak self] { entry in try self?.unbind(entry) })
+        commands.register("unbindall", "Has no key run anything", traits: .Owner, [weak self] { _ in self?.unbindAll() })
+        commands.register("binds", "Lists what the keys run", [weak self] { entry in
+            for line in self?.lines ?? [] {
+                entry.write(line)
+            }
+        })
+    }
+
+    /// Binds a key, in place of what it was bound to, and says whether there is such a key.
+    @discardable
+    public fn bind(_ key: String, to line: String) -> Bool {
+        guard let (main, others) = read(key) else {
+            return false
+        }
+
+        binds = binds.filter { $0.key != main || $0.others != others }
+        let place = binds.firstIndex { $0.others.count < others.count } ?? binds.count
+        binds.insert(Bind(key: main, others: others, line: line), at: place)
+        changed?()
+        return true
+    }
+
+    /// Says whether it was bound.
+    @discardable
+    public fn unbind(_ key: String) -> Bool {
+        let before = binds.count
+        guard let (main, others) = read(key) else {
+            return false
+        }
+
+        binds = binds.filter { $0.key != main || $0.others != others }
+        if binds.count == before {
+            return false
+        }
+
+        changed?()
+        return true
+    }
+
+    public fn unbindAll() {
+        binds.removeAll()
+        changed?()
+    }
+
+    /// What a key runs, if anything.
+    public fn line(of key: String) -> String? {
+        guard let (main, others) = read(key) else {
+            return none
+        }
+
+        return binds.first(where: { $0.key == main && $0.others == others })?.line
+    }
+
+    /// A key that runs the line, for a menu to show.
+    public fn key(for line: String) -> String? => binds.first(where: { $0.line.lowercased() == line.lowercased() })?.name
+
+    /// The commands that bind all keys as they are, for a file.
+    public var lines: String[] => binds.map { "bind \($0.name) \(ConsoleLine.quoted($0.line))" }.sorted()
+
+    /// A key goes down. Where the keys are for something else, as a field that is typed into, it `isBlocked`,
+    /// and runs only a line that has a command that is `ConsoleTraits.Unblocked`.
+    public fn press(_ key: String, isBlocked: Bool = false) {
+        let name = key.lowercased()
+        if !down.insert(name) {
+            return
+        }
+
+        guard let bind = binds.first(where: { bind in
+            bind.key == name && bind.others.allSatisfy { down.contains($0) }
+        }) else {
+            return
+        }
+
+        if isBlocked && !commands.isUnblocked(bind.line) {
+            return
+        }
+
+        held.append((key: name, line: bind.line))
+        commands.press(bind.line)
+    }
+
+    /// A key goes up, whatever has the keys by now.
+    public fn release(_ key: String) {
+        let name = key.lowercased()
+        down.remove(name)
+        guard let index = held.firstIndex(where: { $0.key == name }) else {
+            return
+        }
+
+        let line = held.remove(at: index).line
+        commands.release(line, heldStill: held.map { $0.line })
+    }
+
+    /// All keys go up, as they do unseen while another window has them.
+    public fn releaseAll() {
+        for key in down.toArray() {
+            release(key)
+        }
+    }
+
+    fn bind(_ entry: ConsoleContext) throws(ConsoleRefusal) {
+        guard let key = entry[0] else {
+            entry.write("bind <key> [line]")
+            return
+        }
+
+        if entry.arguments.count == 1 {
+            entry.write(line(of: key).map { "\(key) = \(ConsoleLine.quoted($0))" } ?? "'\(key)' is not bound.")
+        } else if !bind(key, to: entry.arguments.dropFirst(1).joined(separator: " ")) {
+            throw ConsoleRefusal(reason: "There is no key called '\(key)'.")
+        }
+    }
+
+    fn unbind(_ entry: ConsoleContext) throws(ConsoleRefusal) {
+        if !unbind(entry[0] ?? "") {
+            throw ConsoleRefusal(reason: "'\(entry[0] ?? "")' is not bound.")
+        }
+    }
+
+    // The key itself and those held with it, in an order of their own.
+    fn read(_ text: String) -> (String, String[])? {
+        let hasOthers = text.hasPrefix("[") && text.hasSuffix("]") && text.count > 2
+        let inner = hasOthers ? text.dropFirst(1).dropLast(1) : text
+        var names = hasOthers ? inner.split("+").map { String($0).trimmed().toString().lowercased() }.toArray() : [inner.lowercased()]
+        guard let main = names.popLast(), !main.isEmpty, isKey(main), names.allSatisfy({ !$0.isEmpty && isKey($0) }) else {
+            return none
+        }
+
+        return (main, names.sorted())
+    }
+}
