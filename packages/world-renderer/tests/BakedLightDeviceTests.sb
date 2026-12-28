@@ -1,0 +1,146 @@
+module BakedLightDeviceTests
+
+import Ecs
+import Engine
+import Models
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestContent
+import TestShaders
+import TestWorlds
+import Textures.Environment
+import WorldRendering
+
+let side: Int = 64
+
+// What has the light be joined after the main pass.
+struct Splitting: RenderPackage {
+    var name: String => "splitting"
+
+    fn register(in setup: RenderSetup) throws(FrameError) {
+        setup.part(at: .Lit) { frame in _ = frame.needs(.Normals) }
+    }
+}
+
+// Light of one brightness from all sides.
+fn even(_ light: Vector3) -> SphericalHarmonicsL2 {
+    var made = SphericalHarmonicsL2()
+    made.coefficients[0] = light / 0.282095
+    return made
+}
+
+// A white floor seen from above, whose left is at -4 and whose right at 4, lit by nothing but probes and a
+// green sky.
+fn drawn(_ device: any GraphicsDevice, split: Bool, _ baked: LightProbe[], reach: F32) throws -> Int3[] {
+    let packages: (any RenderPackage)[] = split ? [BakedLightPackage(), Splitting()] : [BakedLightPackage()]
+    let renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), packages, vertexCapacity: 1 << 12, indexCapacity: 1 << 13, threads: 1)
+    var loop = EngineLoop(threads: 1)
+    loop.add(TransformSystem())
+    renderer.register(in: &loop)
+    renderer.frameSize = Int2(repeating: I32(side))
+    let content = TestContent()
+    content.add(MaterialContent(features: [try MaterialFeatureKinds.record(MetalRoughnessFeature(baseColor: .one, metalness: 0, roughness: 1))]), reference(1))
+    renderer.mount(content.open())
+    let black = try EnvironmentLight(device, CubeImage(size: 4, .zero), levelCount: 1, samples: 1)
+    renderer.lighting.environment = EnvironmentLight(even(Vector3(0, 0.4, 0)), black.reflections)
+    renderer.lighting.baked = try BakedLight(device, LightProbeAsset(baked, reach: reach))
+    let description = TextureDescription(format: .Bgra8UNormSrgb, width: side, height: side, usage: TextureUsage.ColorTarget | .Sampled | .CopySource, name: "Window")
+    let texture = try device.createTexture(description)
+    renderer.imports["SceneColor"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+    try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: Low }"))
+    let floor = Hierarchy.createTransform(LocalTransform(position: Vector3(0, -0.5, 0), scale: Vector3(40, 1, 40)), in: &loop.world)
+    loop.world.add(PrimitiveShape(.Cube, material: reference(1)), to: floor)
+    // Four meters up, and as wide.
+    let eye = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 4, 0), rotation: Quaternion(axis: .unitX, angle: -F32.pi / 2)), in: &loop.world)
+    loop.world.add(Camera(focalLength: Camera.filmHeight / 2), to: eye)
+    var settled = 0
+    while settled < 6 {
+        loop.frame(.milliseconds(16))
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        try renderer.draw(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        settled = renderer.isLoading ? 0 : settled + 1
+    }
+
+    expect(renderer.compositor!.degradations.isEmpty, "\(renderer.compositor!.degradations)")
+    let pixels = try read(texture, device)
+    device.waitIdle()
+    return pixels
+}
+
+fn read(_ texture: TextureHandle, _ device: any GraphicsDevice) throws -> Int3[] {
+    let buffer = try device.createBuffer(BufferDescription(size: side * side * 4, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+    device.beginFrame()
+    let commands = device.beginCommandList()
+    commands.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(I32(side), I32(side), 1), to: buffer, destinationOffset: 0)
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    device.endFrame()
+    device.waitIdle()
+    let bytes = U8[](repeating: 0, count: side * side * 4)
+    var all = bytes[0...]
+    try device.read(buffer, offset: 0, into: &all)
+    device.destroy(buffer)
+    return (0..<side * side).map { Int3(I32(all[$0 * 4 + 2]), I32(all[$0 * 4 + 1]), I32(all[$0 * 4])) }
+}
+
+@test(tags: ["nightly"])
+fn aFloorHasTheLightOfTheProbesAndBeyondThemTheSkys() throws {
+    try VulkanTestDevice.run { device in
+        // Red on the left and blue on the right, 3 m apart, and gone 2 m beyond.
+        let probes = [(-1.5 as F32, Vector3(0.4, 0, 0)), (1.5, Vector3(0, 0, 0.4))].flatMap { (x, light) in
+            ([-5, 5] as F32[]).map { LightProbe(at: Vector3(x, 0.5, $0), even(light)) }
+        }.toArray()
+
+        let (forward, split) = (try drawn(device, split: false, probes, reach: 2), try drawn(device, split: true, probes, reach: 2))
+        for (index, (one, other)) in zip(forward, split).enumerated() {
+            let apart = one - other
+            expect(apart.x.abs() <= 2 && apart.y.abs() <= 2 && apart.z.abs() <= 2, "\(index % side), \(index / side): \(one) and \(other)")
+        }
+
+        for y in [4, 32, 60] {
+            let row = (0..<side).map { forward[y * side + $0] }
+            // Each picks its own of the curve's colors, which mixes in a little of the others.
+            let (left, middle, right, beyond) = (row[20], row[32], row[43], row[0])
+            expect(left.x > 100 && left.x > left.z * 2 && left.x > left.y * 2, "\(left)")
+            expect(right.z > 100 && right.z > right.x * 2 && right.z > right.y * 2, "\(right)")
+            expect((middle.x - middle.z).abs() < 12 && middle.x > 80 && middle.x < left.x, "\(middle)")
+            expect(beyond.y > 100 && beyond.y > beyond.x * 2 && beyond.y > beyond.z * 2, "\(beyond)")
+        }
+
+        device.waitIdle()
+    }
+}
+
+// What faces the light has more of it than what looks away.
+@test(tags: ["nightly"])
+fn theWayTheLightComesFromCounts() throws {
+    try VulkanTestDevice.run { device in
+        let (above, below) = (probe(from: .unitY), probe(from: Vector3(0, -1, 0)))
+        let (lit, dark) = (try drawn(device, split: false, [above], reach: 100), try drawn(device, split: false, [below], reach: 100))
+        let at = 32 * side + 32
+        expect(lit[at].x > 100 && dark[at].x < lit[at].x / 3, "\(lit[at]) and \(dark[at])")
+        device.waitIdle()
+    }
+}
+
+fn probe(from way: Vector3) -> LightProbe {
+    var light = SphericalHarmonicsL1()
+    light.add(.one, from: way)
+    var wide = SphericalHarmonicsL2()
+    for i in 0..<4 {
+        wide.coefficients[i] = light.coefficients[i]
+    }
+
+    return LightProbe(at: .zero, wide)
+}

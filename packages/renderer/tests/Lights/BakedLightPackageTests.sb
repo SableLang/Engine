@@ -1,0 +1,73 @@
+module BakedLightPackageTests
+
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestFrames
+import TestShaders
+import Textures.Environment
+
+// What has the light be joined after the main pass.
+struct Splitting: RenderPackage {
+    var name: String => "splitting"
+
+    fn register(in setup: RenderSetup) throws(FrameError) {
+        setup.part(at: .Lit) { frame in _ = frame.needs(.Normals) }
+    }
+}
+
+fn frame(split: Bool, _ lighting: SceneLighting = SceneLighting()) throws -> TestFrame => try TestFrame(split ? [LightsPackage(lighting), BakedLightPackage(), Splitting()] : [LightsPackage(lighting), BakedLightPackage()])
+
+fn expanded(_ frame: TestFrame) throws -> GraphicsCompositorAsset => try frame.builder.expand(try GraphicsCompositorAsset.parse("game: {kind: StandardFrame, name: Frame, quality: Low}"))
+
+@test
+fn aFrameReadsItAsItDrawsOrInANodeOfItsOwn() throws {
+    for split in [false, true] {
+        let document = try expanded(try frame(split: split))
+        let opaque = require(document.stages.first(where: { $0.name == "Opaque" }))
+        expect(opaque.permutations == [split ? "SplitOutputs" : "UseIrradianceField"])
+        expect(require(document.stages.first(where: { $0.name == "Transparent" })).permutations == ["UseIrradianceField"])
+        expect(document.game!.children.contains(where: { $0.name == "BakedLight" }) == split)
+        // Whoever joins the light late decides that the early ones too are drawn so.
+        expect(document.game!.children.contains(where: { $0.name == "Combine" }) == split)
+    }
+}
+
+@test(arguments: [false, true])
+fn allThatTheShadersReadIsThereWithAndWithoutProbes(_ split: Bool) throws {
+    let lighting = SceneLighting()
+    let frame = try frame(split: split, lighting)
+    frame.resources.effects.add(ShaderSources())
+    frame.view.camera = RenderCamera(position: Vector3(0, 2, -5), forward: Vector3(0, 0, 1))
+    let meshes = frame.system.add(MeshRenderFeature(frame.resources))
+    let (transforms, materials) = (TransformRenderFeature(frame.resources), MaterialRenderFeature(frame.resources))
+    meshes.add(transforms)
+    meshes.add(materials)
+    transforms.enableRecords(PermutationKey("ForwardPlus.UseTransformRecords", default: false), materials)
+    let compositor = try frame.builder.build(try expanded(frame))
+    compositor.frameSize = Int2(64, 64)
+    compositor.imports["SceneColor"] = try frame.imported("SceneColor", .Bgra8UNormSrgb, size: 64)
+    let id = frame.system.objects.add(RenderObject(BoundingSphere(.zero, 1), stages: frame.system.stages(for: .Opaque), featureIndex: meshes.index))
+    let buffer = try frame.device.createBuffer(BufferDescription(size: 4096, usage: .Vertex))
+    meshes.draws[id.index] = MeshDraw(vertexBuffer: buffer, count: 36)
+    transforms.world[id.index] = .identity
+    materials.assign(id, MaterialCompiler.compile(MaterialDescriptor(), indexesTextures: false).material!)
+    for hasProbes in [false, true] {
+        if hasProbes {
+            lighting.baked = try BakedLight(frame.device, LightProbeVolume([LightProbe(at: .zero, SphericalHarmonicsL2())]))
+        }
+
+        for _ in 0..<4 {
+            try frame.draw(compositor)
+            frame.resources.effects.pump()
+        }
+
+        expect(compositor.degradations.isEmpty && meshes.degraded == none, "\(compositor.degradations.map { $0.reason }) \(meshes.degraded ?? "")")
+        expect(frame.resources.scene.missing.isEmpty && frame.resources.effects.misses.isEmpty, "\(frame.resources.scene.missing)")
+    }
+}

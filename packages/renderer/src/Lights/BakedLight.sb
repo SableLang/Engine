@@ -1,0 +1,100 @@
+module Rendering.Lights
+
+import Platform.Graphics
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Textures
+import Textures.Environment
+
+/// The light of a `LightProbeVolume` as shaders read it, for each pixel: a grid over the probes' box, in three
+/// textures. `BakedLightPackage` has the shaders read it, once it is `SceneLighting.baked`.
+///
+/// It takes a while to make where it is large, as a level is loaded: a place is looked up for each point of
+/// the grid.
+///
+/// ```sable
+/// import Platform.Graphics.Null
+/// import Sable.Math.Geometry
+/// import Textures.Environment
+///
+/// let gray = SphericalHarmonicsL2(CubeImage(size: 2, .one))
+/// let volume = LightProbeVolume([LightProbe(at: .zero, gray), LightProbe(at: Vector3(10, 4, 6), gray)])
+/// let baked = try! BakedLight(NullDevice(), volume, spacing: 2)
+/// assert(baked.resolution == Int3(6, 3, 4))
+/// ```
+public final class BakedLight {
+    /// The box the probes are in.
+    public let bounds: BoundingBox
+
+    /// How many points the grid has along each axis.
+    public let resolution: Int3
+
+    /// How far from the box the light goes on, in meters: it is whole for half of that, and then gives way
+    /// to the sky's. A few probes over a floor light what stands on it by this.
+    public let reach: F32
+
+    // Of a color each: that of all directions, and along y, z and x.
+    let colors: UploadedTexture[]
+
+    /// The most points along an axis. A longer box has them further apart.
+    public static const maximumResolution = 64
+
+    /// `spacing` is how far the points are apart, in meters.
+    public init(_ device: any GraphicsDevice, _ volume: LightProbeVolume, spacing: F32 = 1, reach: F32 = 4) throws(GraphicsError) {
+        precondition(!volume.probes.isEmpty, "there is no light without probes")
+        precondition(spacing > 0 && reach > 0, "a grid has points \(spacing) m apart, and reaches \(reach) m")
+        let bounds = BoundingBox(containing: volume.probes.map { $0.position }[0...])
+        let size = bounds.maximum - bounds.minimum
+        // Two at least: a texture of one layer has no depth.
+        let along = { (length: F32) in Int((length / spacing).rounded(.Up)).min(other: BakedLight.maximumResolution - 1).max(other: 1) + 1 }
+        let (width, height, depth) = (along(size.x), along(size.y), along(size.z))
+        var colors = (0..<3).map { _ in TextureData(.Rgba16Float, width: width, height: height, depth: depth, levelCount: 1) }.toArray()
+        let step = Vector3(size.x / F32(width - 1), size.y / F32(height - 1), size.z / F32(depth - 1))
+        var lights: SphericalHarmonicsL1[] = []
+        lights.reserveCapacity(width * height * depth)
+        var cell = 0
+        for z in 0..<depth {
+            for y in 0..<height {
+                for x in 0..<width {
+                    lights.append(SphericalHarmonicsL1(volume.sample(bounds.minimum + Vector3(F32(x), F32(y), F32(z)) * step, near: &cell)))
+                }
+            }
+        }
+
+        for channel in 0..<3 {
+            colors[channel].modify(level: 0) { bytes in
+                for (index, light) in lights.enumerated() {
+                    for part in 0..<4 {
+                        // No more than half a float has.
+                        let value = light.coefficients[part][channel].minimum(65504).maximum(-65504)
+                        bytes.writeF16(value as F16, at: (index * 4 + part) * 2, endian: .Little)
+                    }
+                }
+            }
+        }
+
+        self.bounds = bounds
+        self.reach = reach
+        resolution = Int3(I32(width), I32(height), I32(depth))
+        self.colors = try colors.map { data throws(GraphicsError) in try UploadedTexture(device, data, "BakedLight") }
+    }
+
+    /// Of a level's probes as they are kept.
+    public convenience init(_ device: any GraphicsDevice, _ kept: LightProbeAsset) throws(GraphicsError) {
+        try self.init(device, LightProbeVolume(kept.probes), spacing: kept.spacing, reach: kept.reach)
+    }
+
+    // What brings a place to the textures' coordinates: the first point is the middle of the first texel.
+    var scale: Vector3 {
+        get {
+            let size = bounds.maximum - bounds.minimum
+            let (points, across) = (Vector3(F32(resolution.x), F32(resolution.y), F32(resolution.z)), Vector3(repeating: 1))
+            let whole = (points - across) / points
+            // Flat, all of it is one.
+            return Vector3(size.x > 0 ? whole.x / size.x : 0, size.y > 0 ? whole.y / size.y : 0, size.z > 0 ? whole.z / size.z : 0)
+        }
+    }
+
+    var offset: Vector3 => Vector3(0.5 / F32(resolution.x), 0.5 / F32(resolution.y), 0.5 / F32(resolution.z)) - bounds.minimum * scale
+}
