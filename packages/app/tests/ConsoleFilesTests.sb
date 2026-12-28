@@ -1,0 +1,164 @@
+module ConsoleFilesTests
+
+import App
+import Content
+import Engine.Overlays
+import Platform
+import Sable.IO
+import Sable.Testing
+import Sable.Time
+import TestGame
+
+@suite
+struct ConsoleFilesTests {
+    let machine: TestMachine = TestMachine()
+    let game: TestGame = TestGame()
+
+    init() {
+        game.onConfigure = { config in config.keys = "bind w +move.forward\nbind f1 console.toggle" }
+    }
+
+    fn write(_ name: String, _ text: String) {
+        try! machine.files.write(ConsoleFiles.folder / name, text)
+    }
+
+    fn read(_ name: String, of machine: TestMachine? = none) -> String? => try? (machine ?? self.machine).files.read(ConsoleFiles.folder / name)
+
+    // The same files, as the game is started again: a platform is for one run.
+    fn again(_ before: TestMachine) -> TestMachine {
+        let next = TestMachine()
+        for path in try! before.files.files(in: ConsoleFiles.folder) {
+            try! next.files.write(path, try! before.files.read(path))
+        }
+
+        return next
+    }
+
+    fn press(_ key: Platform.Key, _ kind: PlatformEventKind = .KeyDown) {
+        machine.platform.post(.keyboard(kind, windowId: machine.window.id, at: .origin, key: key, modifiers: .None))
+    }
+
+    @test
+    fn theGamesKeysAreThereUntilThePlayersAre() {
+        let app = machine.build(game)
+        expect(app.binds.line(of: "w") == "+move.forward")
+        try! app.frame()
+        // Nothing was bound but by the game.
+        expect(read("keys.cfg") == none)
+        app.commands.execute("bind e use; unbind w")
+        try! app.frame()
+        expect(read("keys.cfg") == "bind e \"use\"\nbind f1 \"console.toggle\"\n")
+        app.shutdown()
+
+        let after = again(machine)
+        let next = after.build(game)
+        expect(next.binds.line(of: "w") == none && next.binds.line(of: "e") == "use")
+        next.commands.execute("config.reset_binds")
+        next.shutdown()
+        expect(read("keys.cfg", of: after) == "bind f1 \"console.toggle\"\nbind w \"+move.forward\"\n")
+    }
+
+    @test
+    fn variablesAreWrittenWhenAskedAndReadBefore() {
+        let app = machine.build(game)
+        let volume = app.commands.variable("volume", 1 as F32, "")
+        app.commands.execute("volume 0.5")
+        try! app.frame()
+        expect(volume.value == 0.5 && read("client.cfg") == none)
+        app.commands.execute("config.writecfg; config.writecfg mine; config.writebinds keys2")
+        expect(read("client.cfg") == "volume 0.5\n" && read("mine.cfg") == read("client.cfg") && read("keys2.cfg")!.contains("bind w"))
+        app.shutdown()
+
+        // It is there before the variable is, and the player's own goes after it.
+        let next = again(machine).build(game)
+        expect(next.commands.variable("volume", 1 as F32, "").value == 0.5)
+        next.shutdown()
+        write("autoexec.cfg", "// mine\nvolume 0.25\nbind q quit")
+        let after = again(machine)
+        let last = after.build(game)
+        expect(last.commands.variable("volume", 1 as F32, "").value == 0.25 && last.binds.line(of: "q") == "quit")
+        last.shutdown()
+        expect(read("keys.cfg", of: after) == none)
+        // But not after the command line.
+        let said = again(machine).build(game, ["--engine-set", "volume=0.75"])
+        expect(said.commands.variable("volume", 1 as F32, "").value == 0.75)
+        said.shutdown()
+    }
+
+    @test
+    fn aFileThatIsAskedForIsAsIfItWereTyped() {
+        let app = machine.build(game)
+        let volume = app.commands.variable("volume", 1 as F32, "")
+        write("low.cfg", "volume 0.1")
+        write("round.cfg", "config.exec round")
+        app.commands.execute("volume 0.5; exec low")
+        expect(volume.value == 0.1)
+        app.commands.execute("exec round")
+        expect(app.commands.output.last!.contains("without an end"))
+        app.commands.execute("exec nothing")
+        expect(app.commands.output.last == "There is no /data/cfg/nothing.cfg.")
+        for name in ["../secret", "/app/x", ".hidden", "\"\"", "a\\b"] {
+            expect(!app.commands.execute("exec \(name)") && !app.commands.execute("config.writecfg \(name)"), "\(name)")
+        }
+
+        app.shutdown()
+    }
+
+    @test
+    fn aServerHasAFileOfItsOwnAndNoKeys() {
+        write("server.cfg", "slots 4")
+        write("client.cfg", "slots 2")
+        let app = machine.build(game, ["--engine-variant", "server"])
+        expect(app.commands.variable("slots", 8, "").value == 4 && app.binds.lines.isEmpty)
+        app.commands.execute("bind x help")
+        app.shutdown()
+        expect(read("keys.cfg") == none)
+    }
+
+    @test
+    fn aRunForAPictureHasTheGamesKeysOnly() {
+        write("client.cfg", "volume 0.5")
+        write("keys.cfg", "")
+        let app = machine.build(game, ["--engine-capture", "/nowhere"])
+        expect(app.commands.variable("volume", 1 as F32, "").value == 1 && app.binds.line(of: "w") != none)
+        app.commands.execute("unbindall")
+        app.shutdown()
+        expect(read("keys.cfg") == "")
+    }
+
+    @test
+    fn whatCannotBeWrittenIsSaid() {
+        let files = VirtualFileSystem()
+        files.mount(InMemoryFileSystem(), at: MountPoints.data, isReadOnly: true)
+        let commands = ConsoleCommands()
+        let config = ConsoleFiles(commands, ConsoleBinds(commands), files, isServer: false, keys: "")
+        config.load()
+        commands.execute("bind x help")
+        config.save()
+        expect(commands.output.last!.hasPrefix("The keys are not written"))
+        expect(!commands.execute("config.writecfg"))
+    }
+
+    @test
+    fn aKeyReachesTheGameThroughTheConsoleAndOpensIt() {
+        let app = machine.build(game, ["--engine-overlays"])
+        let forward = app.commands.variable("move.forward", false, "", traits: .Transient)
+        try! app.start()
+        press(.W)
+        try! app.frame()
+        expect(forward.value)
+        press(.F1)
+        try! app.frame()
+        // Let go of while the console is open, it is let go of all the same.
+        press(.F1, .KeyUp)
+        press(.W, .KeyUp)
+        press(.W)
+        try! app.frame()
+        let console = app.overlays!.registered.first(where: { $0.name == "console" })!
+        expect(console.isEnabled && !forward.value)
+        press(.F1)
+        try! app.frame()
+        expect(!console.isEnabled)
+        app.shutdown()
+    }
+}
