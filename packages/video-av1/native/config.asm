@@ -1,0 +1,10 @@
+; What dav1d's assembler for x86-64 asks, as config.h has it for the rest.
+%define private_prefix dav1d
+%define ARCH_X86_64 1
+%define ARCH_X86_32 0
+%define PIC 1
+%define STACK_ALIGNMENT 16
+%define FORCE_VEX_ENCODING 0
+%ifidn __OUTPUT_FORMAT__,macho64
+%define PREFIX 1
+%endif

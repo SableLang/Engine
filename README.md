@@ -44,7 +44,7 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting, inverse kinematics, move sets and constraints, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer;
 `app`, which starts a game and runs its frames, with or without anything that draws them, so a server is this and a platform without windows;
 `audio`, which so far has voices, buses, effects, spatial sound, streaming, events, music, their records, an ECS system and a mix that a tool can turn;
-`video`, which reads WebM and Matroska files and plays their pictures in step with their sound, so far only pictures that aren't compressed, and `video-renderer`, which shows them over the screen or in a material;
+`video`, which reads WebM and Matroska files and plays their pictures in step with their sound, of themselves only those that aren't compressed, `video-av1`, which decodes AV1 for it by dav1d, and `video-renderer`, which shows them over the screen or in a material;
 `xr`, which draws the world for each eye of a headset, has entities follow the head and hands, and
 makes its controllers input devices;
 `physics`, bodies, shapes, constraints, queries and characters, simulated by
@@ -132,6 +132,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `vfx` | particle graphs on the CPU | `ecs`, `engine`, `content` | [#35](https://github.com/SableLang/Engine/issues/35) |
 | `decals` | marks on surfaces | `ecs`, `engine`, `content` | [#124](https://github.com/SableLang/Engine/issues/124) |
 | `video` | playback | `ecs`, `engine`, `content`, `audio`; Platform | [#40](https://github.com/SableLang/Engine/issues/40) |
+| `video-av1` | decodes AV1 for `video`, by dav1d | `video` | [#114](https://github.com/SableLang/Engine/issues/114) |
 
 **What draws them**
 

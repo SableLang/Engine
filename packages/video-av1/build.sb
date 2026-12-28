@@ -1,0 +1,174 @@
+module Build
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+// Compiles dav1d and the C functions over it (native/) into one static library,
+// which whatever links this package links too: dav1d's own build is Meson's,
+// which nobody has to have here.
+//
+// Its assembler, which makes it several times faster, is compiled by Clang for
+// arm64 and by NASM for x86-64. Without NASM it is C alone, and a warning says
+// so.
+//
+// Not 'async', as a script's 'async' main is not run (#90). The code is the same
+// in every profile: a video that is not optimized does not keep up.
+
+// How many compilers are at work at a time.
+let most = 8
+
+fn main() {
+    let made = Environment.variable("OUT_DIR")!
+    let system = Environment.variable("SABLE_TARGET_OS")!
+    let architecture = Environment.variable("SABLE_TARGET_ARCH")!
+    let isIntel = architecture == "x86_64"
+    let compiler = chosen(["clang", "cc"])
+    let assembler = isIntel && isThere("nasm")
+    if isIntel && !assembler {
+        print("sable:warning=there is no 'nasm', so AV1 is decoded without dav1d's assembler, several times slower")
+    }
+
+    let arguments = flags(system, architecture, isFast: assembler || !isIntel)
+    let own = "native/dav1d/src"
+    var work: Task[] = [Task(compiler, arguments, "native/Binding.c", "binding")]
+    for name in named(own, ".c") {
+        if name.hasSuffix("_tmpl.c") {
+            // Once for eight bits, and once for more.
+            for bits in ["8", "16"] {
+                work.append(Task(compiler, [arguments, ["-DBITDEPTH=\(bits)"]].joined().toArray(), "\(own)/\(name)", "\(name)\(bits)"))
+            }
+        } else {
+            work.append(Task(compiler, arguments, "\(own)/\(name)", name))
+        }
+    }
+
+    if system == "windows" {
+        work.append(Task(compiler, arguments, "\(own)/win32/thread.c", "win32"))
+    }
+
+    if assembler {
+        let format = match system {
+            case "windows" => "win64"
+            case "macos"   => "macho64"
+            default        => "elf64"
+        }
+
+        work.append(Task(compiler, arguments, "\(own)/x86/cpu.c", "x86"))
+        for name in named("\(own)/x86", ".asm") where !name.hasSuffix("_common.asm") {
+            work.append(Task("nasm", ["-f", format, "-Inative/", "-I\(own)/"], "\(own)/x86/\(name)", name))
+        }
+    } else if !isIntel {
+        work.append(Task(compiler, arguments, "\(own)/arm/cpu.c", "arm"))
+        for name in named("\(own)/arm/64", ".S") where !name.hasSuffix("_tmpl.S") && name != "util.S" {
+            work.append(Task(compiler, arguments, "\(own)/arm/64/\(name)", name))
+        }
+    }
+
+    let objects = compile(work, made)
+    let windows = system == "windows"
+    let library = Path.join(made, windows ? "engine-av1.lib" : "libengine-av1.a")
+    let archived = try! Process.run(windows ? "llvm-ar" : "ar", [["rcs", library], objects].joined().toArray())
+    if !archived.succeeded {
+        fatalError("dav1d could not be made a library: \(archived.errors)")
+    }
+
+    for name in ["Binding.c", "config.h", "config.asm", "vcs_version.h", "README.md"] {
+        print("sable:rerun-if-changed=native/\(name)")
+    }
+
+    print("sable:link-search=\(made)")
+    print("sable:link-lib=engine-av1")
+}
+
+// A file to compile, and what its object is called.
+struct Task {
+    let program: String
+    let arguments: String[]
+    let source: String
+    let name: String
+
+    init(_ program: String, _ arguments: String[], _ source: String, _ name: String) {
+        (self.program, self.arguments, self.source, self.name) = (program, arguments, source, name)
+    }
+}
+
+fn flags(_ system: String, _ architecture: String, isFast: Bool) -> String[] {
+    var found = [
+        "-std=c11", "-O3", "-DNDEBUG", "-DHAVE_ASM=\(isFast ? 1 : 0)", "-fomit-frame-pointer", "-ffast-math", "-w",
+        "-Inative", "-Inative/dav1d", "-Inative/dav1d/include",
+    ]
+    match system {
+        case "macos"   => found.append("--target=\(architecture == "x86_64" ? "x86_64" : "arm64")-apple-macosx13.0")
+        case "linux"   => found.append(contentsOf: ["-fPIC", "-D_GNU_SOURCE", "-pthread", "-fvisibility=hidden"])
+        case "windows" => found.append(contentsOf: ["-fms-runtime-lib=static", "-D_CRT_SECURE_NO_WARNINGS"])
+        default        => fatalError("the video-av1 package is not made for \(system) yet: Linux, macOS and Windows")
+    }
+
+    return found
+}
+
+// Compiles them all, a few at a time, and gives their objects.
+fn compile(_ work: Task[], _ made: String) -> String[] {
+    var (objects, running): (String[], (String, Child)[]) = ([], [])
+    for task in work {
+        while running.count >= most {
+            running = left(running)
+        }
+
+        let object = Path.join(made, "\(task.name).o")
+        objects.append(object)
+        let isC = task.program != "nasm"
+        let command = Command(task.program).arguments(task.arguments).arguments(isC ? ["-c", task.source, "-o", object] : [task.source, "-o", object])
+        running.append((task.source, try! command.spawn()))
+    }
+
+    while !running.isEmpty {
+        running = left(running)
+    }
+
+    return objects
+}
+
+// Those that are still at work, after a moment if all are.
+fn left(_ running: (String, Child)[]) -> (String, Child)[] {
+    var still: (String, Child)[] = []
+    for (source, child) in running {
+        if let status = child.tryWait() {
+            if !status.success {
+                fatalError("\(source) does not compile")
+            }
+        } else {
+            still.append((source, child))
+        }
+    }
+
+    if still.count == running.count {
+        Thread.sleep(.milliseconds(5))
+    }
+
+    return still
+}
+
+fn named(_ folder: String, _ ending: String) -> String[] {
+    var found = (try! Directory.list(folder)).filter { $0.hasSuffix(ending) }
+    found.sort()
+    return found
+}
+
+fn isThere(_ program: String) -> Bool {
+    if let answer = try? Process.run(program, ["--version"]), answer.succeeded {
+        return true
+    }
+
+    return false
+}
+
+// The first of some programs that is there.
+fn chosen(_ programs: String[]) -> String {
+    for program in programs where isThere(program) {
+        return program
+    }
+
+    fatalError("the video-av1 package needs a C compiler, to compile dav1d: \(programs.joined(separator: " or "))")
+}

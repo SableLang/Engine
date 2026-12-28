@@ -16,6 +16,7 @@
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests`, in the folder mirroring the type's under `src/` |
 | `packages/<package>/shaders/<Shader>.rvn` | its shaders, in the Raven package named after it (`PostEffects` for `post-effects`); a subfolder is a Raven package of its own (`Renderer.Material`) |
 | `packages/physics/native/` | Jolt Physics, unchanged, and the C functions over it. Its `README.md` says how to take a newer one |
+| `packages/video-av1/native/` | dav1d, unchanged, how it is configured, and the C functions over it. Its `README.md` says how to take a newer one |
 | `packages/<package>/benches/<name>/<name>.sb` | a benchmark, run by `sable bench -p <package> --counters` |
 | `tools/compare-vixen.py` | runs the benchmarks that both have, and `sample-stress`, here and in a clone of Vixen, and prints time and memory side by side: `python3 -I tools/compare-vixen.py <Vixen>` |
 | `tools/check.py` | `sable check`, failing on any warning in this repository's files |
@@ -31,8 +32,8 @@
 ## The commands
 
 `physics`, and what depends on it, needs a C++ compiler: `clang++` or `c++`.
-Until Sable links what a build script makes into tests, theirs don't run
-([#90](https://github.com/SableLang/Engine/issues/90)).
+`video-av1` needs `clang`, and on x86-64 it wants `nasm` too: without it, it is
+built with a warning and decodes several times slower.
 
 ```bash
 python3 -I tools/check.py

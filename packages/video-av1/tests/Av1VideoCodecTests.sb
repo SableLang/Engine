@@ -1,0 +1,228 @@
+module Av1VideoCodecTests
+
+import Sable.IO
+import Sable.Testing
+import Sable.Time
+import Video
+import Video.Av1
+import Video.Codecs
+import Video.Containers
+import Video.Playback
+
+// Two films of the same 24 pictures, which `brightness` and `error` work out, made by ffmpeg
+// with SVT-AV1: film.webm has eight bits, as television has them, and deep.webm
+// ten, all numbers of them used. `tests/data/README.md` says how.
+let width = 160
+let height = 90
+let count = 24
+
+fn data(_ name: String) throws -> U8[] => try File.readBytes("packages/video-av1/tests/data/\(name).webm")
+
+fn codecs(_ settings: Av1Settings = Av1Settings()) -> VideoCodecs {
+    var codecs = VideoCodecs()
+    codecs.add("AV1") { track in try Av1VideoCodec.make(track, settings) }
+    return codecs
+}
+
+fn brightness(_ x: Int, _ y: Int, _ picture: Int) -> Int {
+    let (across, down) = (x - 5 * picture, y - 45)
+    return 40 + x * 150 / width + y * 40 / height + (across * across + down * down < 200 ? 20 : 0)
+}
+
+// How far its samples are from what was filmed, on average.
+fn error(_ frame: VideoFrame, _ picture: Int) -> F64 {
+    var sum = 0
+    let (brightnesses, first, second) = (frame.plane(0), frame.plane(1), frame.plane(2))
+    for y in 0..<height {
+        for x in 0..<width {
+            sum += (brightnesses[y * width + x] as Int - brightness(x, y, picture)).abs()
+        }
+    }
+
+    for y in 0..<height / 2 {
+        for x in 0..<width / 2 {
+            let place = y * width / 2 + x
+            sum += (first[place] as Int - (100 + x * 50 / (width / 2))).abs()
+            sum += (second[place] as Int - (110 + y * 30 / (height / 2) + picture)).abs()
+        }
+    }
+
+    return F64(sum) / F64(frame.bytes.count)
+}
+
+// FNV-1a, of 32 bits.
+fn hash(_ bytes: U8[:]) -> U32 {
+    var found: U32 = 0x811c9dc5
+    for byte in bytes {
+        found = (found ^ (byte as U32)) &* 0x01000193
+    }
+
+    return found
+}
+
+// All pictures of a film: when each is shown, and its hash.
+fn pictures(_ bytes: U8[], _ settings: Av1Settings = Av1Settings()) throws -> (Duration, U32)[] {
+    let file = try MatroskaFile(bytes)
+    let track = file.tracks[0]
+    let codec = try codecs(settings).make(track)
+    var packets = try file.packets(of: track)
+    let frame = VideoFrame()
+    var found: (Duration, U32)[] = []
+    while let packet = try packets.next() {
+        try codec.send(packet)
+        while try codec.receive(into: frame) {
+            found.append((frame.time, hash(frame.bytes)))
+        }
+    }
+
+    codec.finish()
+    while try codec.receive(into: frame) {
+        found.append((frame.time, hash(frame.bytes)))
+    }
+
+    return found
+}
+
+@test(arguments: ["film", "deep"])
+fn aFilmPlaysAsItWasFilmed(_ name: String) throws {
+    let player = try VideoPlayer(try VideoClip(try data(name)), codecs(), sound: none, inBackground: false)
+    player.play()
+    player.update(.zero)
+    for picture in 0..<count {
+        let frame = require(player.frame)
+        let format = require(frame.format)
+        let isDeep = name == "deep"
+        expect(format == VideoFormat(width, height, .Yuv420, range: isDeep ? .Full : .Limited, matrix: isDeep ? .Bt601 : .Bt709))
+        expect(frame.time == .milliseconds(40 * picture))
+        expect(error(frame, picture) < 1)
+        player.update(.milliseconds(40))
+    }
+
+    expect(player.state == .Ended && player.shown == count && player.dropped == 0 && player.error == none)
+}
+
+// A decoder of AV1 has no choice: each gives the same bits. These are of
+// ffmpeg's, and of its ten bits rounded to eight.
+@test(arguments: [("film", 0xf28eee49, 0x3b1c260b, 0xba1c0913), ("deep", 0x8628c8e1, 0xf0a0e5cb, 0xd1952b58)])
+fn itGivesTheBitsThatOthersGive(_ name: String, _ first: U32, _ sixth: U32, _ last: U32) throws {
+    let found = try pictures(try data(name))
+    expect(found.count == count)
+    expect(found[0].1 == first && found[5].1 == sixth && found[23].1 == last)
+}
+
+@test(arguments: [(1, 1), (1, 0), (2, 2), (8, 0), (0, 0)])
+fn threadsChangeNothing(_ threads: Int, _ delay: Int) throws {
+    var settings = Av1Settings()
+    (settings.threads, settings.delay) = (threads, delay)
+    let found = try pictures(try data("film"), settings)
+    let hashes = found.map { $0.1 }
+    expect(found.map { $0.0 } == (0..<count).map { .milliseconds(40 * $0) })
+    expect(hashes == (try pictures(try data("film"))).map { $0.1 })
+}
+
+@test
+fn itGoesElsewhere() throws {
+    let player = try VideoPlayer(try VideoClip(try data("film")), codecs(), sound: none, inBackground: false)
+    for picture in [20, 3, 13, 0] {
+        player.seek(to: .milliseconds(40 * picture))
+        player.update(.zero)
+        expect(error(require(player.frame), picture) < 1)
+    }
+}
+
+// Whatever is in a packet, there is an error, or a picture that is wrong.
+@test
+fn aDamagedFilmIsNoCrash() throws {
+    let whole = try data("film")
+    var errors = 0
+    for turn in 0..<300 {
+        var bytes = whole
+        // The first 300 bytes are the file's header.
+        for part in 0..<1 + turn % 4 {
+            let place = 300 + (turn * 7919 + part * 104729) % (bytes.count - 300)
+            bytes[place] = bytes[place] ^ (1 + (turn * 31 + part * 17) % 255) as U8
+        }
+
+        do {
+            _ = try pictures(bytes)
+        } catch {
+            errors += 1
+        }
+    }
+
+    expect(errors > 100)
+}
+
+@test
+fn aPacketOfNothingKnownIsDamaged() throws {
+    let file = try MatroskaFile(try data("film"))
+    let codec = require(try Av1VideoCodec.make(file.tracks[0]))
+    let frame = VideoFrame()
+    var packets = try file.packets(of: file.tracks[0])
+    _ = try packets.next()
+
+    // The second is nothing without the first.
+    try codec.send(require(try packets.next()))
+    expectThrows(VideoError.Damaged("a packet of AV1 cannot be decoded")) {
+        _ = try codec.receive(into: frame)
+    }
+
+    // It goes on where it can.
+    codec.reset()
+    packets = try file.packets(of: file.tracks[0])
+    try codec.send(require(try packets.next()))
+    codec.finish()
+    expect(try codec.receive(into: frame))
+}
+
+@test
+fn aPictureMayBeTooLarge() throws {
+    var settings = Av1Settings()
+    settings.largestPicture = width * height - 1
+    expectThrows(VideoError.Unsupported("AV1 with pictures of this size or kind")) {
+        _ = try pictures(try data("film"), settings)
+    }
+
+    settings.largestPicture += 1
+    expect((try pictures(try data("film"), settings)).count == count)
+}
+
+// Pictures of gray, whose header says what the numbers stand for.
+@test(arguments: [("pq", "AV1 of a high dynamic range"), ("hlg", "AV1 of a high dynamic range"), ("wide", "AV1 with colors of kind 9")])
+fn colorsThatWouldLookWrongAreRefused(_ name: String, _ what: String) {
+    expectThrows(VideoError.Unsupported(what)) {
+        _ = try pictures(try data(name))
+    }
+}
+
+@test(arguments: ["early", "silent"])
+fn otherColorsAreThoseOfHighDefinition(_ name: String) throws {
+    let player = try VideoPlayer(try VideoClip(try data(name)), codecs(), sound: none, inBackground: false)
+    player.update(.zero)
+    let frame = require(player.frame)
+    expect(frame.format == VideoFormat(64, 64, .Yuv420))
+    expect((frame.plane(0)[0] as Int - 126).abs() < 3)
+}
+
+// The film with some of its bytes others, where they are found.
+fn changed(_ from: U8[], _ to: U8[]) throws -> MatroskaTrack {
+    var bytes = try data("film")
+    let place = require((0..<bytes.count - from.count).first { bytes[$0..<$0 + from.count].toArray() == from })
+    for index in 0..<to.count {
+        bytes[place + index] = to[index]
+    }
+
+    return try MatroskaFile(bytes).tracks[0]
+}
+
+@test
+fn onlyAv1OfTheKindThatIsKnownIsTaken() throws {
+    expect(try Av1VideoCodec.make(changed("V_AV1".utf8.toArray(), "V_AV2".utf8.toArray())) == none)
+
+    // What is said before the first packet begins with 0x81.
+    let track = try changed("V_AV1".utf8.toArray(), "V_AV1".utf8.toArray())
+    let other = try changed(track.setup, [0x82])
+    expectThrows(VideoError.Unsupported("AV1 with a header of kind 130")) {
+        _ = try Av1VideoCodec.make(other)
+    }
+}

@@ -1,0 +1,130 @@
+module Video.Av1
+
+import Sable.Time
+import Video
+import Video.Av1.Native
+import Video.Codecs
+import Video.Containers
+
+/// Decodes AV1, "V_AV1" in a WebM or Matroska file.
+///
+/// ```sable
+/// import Video.Codecs
+///
+/// var codecs = VideoCodecs.standard
+/// codecs.add("AV1") { track in try Av1VideoCodec.make(track) }
+/// assert(codecs.names == ["AV1", "uncompressed"])
+/// ```
+public final class Av1VideoCodec: VideoCodec {
+    let native: RawPtr<U8>
+
+    // Of a file whose pictures don't say theirs.
+    let matrix: VideoColorMatrix
+
+    init(_ native: RawPtr<U8>, _ matrix: VideoColorMatrix) {
+        (self.native, self.matrix) = (native, matrix)
+    }
+
+    deinit {
+        unsafe {
+            dav1dClose(native)
+        }
+    }
+
+    /// One for a track, or none if its video is not AV1.
+    public static fn make(_ track: MatroskaTrack, _ settings: Av1Settings = Av1Settings()) throws(VideoError) -> Av1VideoCodec? {
+        if track.codec != "V_AV1" {
+            return none
+        }
+
+        precondition(settings.threads >= 0 && settings.threads <= 256, "Av1Settings: \(settings.threads) threads")
+        precondition(settings.delay >= 0 && settings.delay <= 256, "Av1Settings: \(settings.delay) pictures at the same time")
+        precondition(settings.largestPicture > 0 && settings.largestPicture <= 1 << 31, "Av1Settings: pictures of \(settings.largestPicture) samples")
+
+        // A marker and the version of what follows, which has been 1 so far.
+        if let first = track.setup.first, first != 0x81 {
+            throw .Unsupported("AV1 with a header of kind \(first)")
+        }
+
+        let native = dav1dOpen(settings.threads as I32, settings.delay as I32, settings.largestPicture as U32)
+        if native.isNull {
+            throw .Unsupported("AV1 with no memory or threads left")
+        }
+
+        return Av1VideoCodec(native, track.matrix)
+    }
+
+    public fn send(_ packet: MatroskaPacket) throws(VideoError) {
+        if packet.bytes.isEmpty {
+            throw .Damaged("a packet of AV1 is empty")
+        }
+
+        let isTaken = packet.bytes.withPointer { bytes in
+            unsafe {
+                return dav1dSend(native, bytes, packet.bytes.count, packet.time.totalNanoseconds, packet.duration.totalNanoseconds)
+            }
+        }
+
+        if isTaken == 0 {
+            throw .Unsupported("a packet of \(packet.bytes.count) bytes, with no memory left,")
+        }
+    }
+
+    public fn finish() {
+        unsafe {
+            dav1dFinish(native)
+        }
+    }
+
+    public fn receive(into frame: VideoFrame) throws(VideoError) -> Bool {
+        var picture = Av1Picture()
+        let result = Memory.withPointer(to: &picture) { into in
+            unsafe {
+                return dav1dReceive(native, into)
+            }
+        }
+
+        match result {
+            case 1  => ()
+            case 0  => return false
+            case -1 => throw .Damaged("a packet of AV1 cannot be decoded")
+            case -2 => throw .Unsupported("AV1 with pictures of this size or kind")
+            default => throw .Unsupported("AV1 with no memory left")
+        }
+
+        frame.reset(try format(of: picture))
+        frame.withMutablePointer { into in
+            unsafe {
+                dav1dCopy(native, into)
+            }
+        }
+
+        (frame.time, frame.duration) = (.nanoseconds(picture.time), .nanoseconds(picture.duration))
+        return true
+    }
+
+    public fn reset() {
+        unsafe {
+            dav1dReset(native)
+        }
+    }
+
+    fn format(of picture: Av1Picture) throws(VideoError) -> VideoFormat {
+        // Perceptual quantization, and hybrid log-gamma.
+        if picture.transfer == 16 || picture.transfer == 18 {
+            throw .Unsupported("AV1 of a high dynamic range")
+        }
+
+        let layouts: VideoLayout[] = [.Gray, .Yuv420, .Yuv422, .Yuv444]
+        let matrix: VideoColorMatrix = match picture.matrix {
+            case 1         => .Bt709
+            case 2         => self.matrix
+            case 4 | 5 | 6 => .Bt601
+            // Of television before BT.709, and nearest to that.
+            case 7  => .Bt709
+            default => throw .Unsupported("AV1 with colors of kind \(picture.matrix)")
+        }
+
+        return VideoFormat(picture.width as Int, picture.height as Int, layouts[picture.layout as Int], range: picture.full == 0 ? .Limited : .Full, matrix: matrix)
+    }
+}
