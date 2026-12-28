@@ -12,6 +12,30 @@ struct Showable {
 }
 
 @query
+struct Rigged {
+    let entity: Entity
+    let states: CameraStates
+    let targets: CameraTargets
+    var shot: CameraShot
+}
+
+@query
+struct Nested {
+    let nested: CameraStateShot
+    let parent: Parent
+}
+
+@query
+struct Cueing {
+    let cue: CameraCue
+}
+
+@query
+struct Layering {
+    var layer: CameraLayer
+}
+
+@query
 struct Swung {
     var body: OrbitBody
     var shot: CameraShot
@@ -36,6 +60,9 @@ struct Directing {
 /// enabled last. When that becomes another it blends from one to the other,
 /// both still moving; and if it becomes another again before that is done, from
 /// where the camera is by then.
+///
+/// A shot with `CameraStates` is one of its own by then, and `liveShot(of:)` and
+/// the others answer of it as of a director. `CameraLayer`s are over all of them.
 ///
 /// While there is no shot for it a camera stays where it is, and any system may
 /// move it.
@@ -70,21 +97,41 @@ public final class CameraDirectorSystem {
     var states: [Entity: DirectorState] = [:]
     var activations: [Entity: ShotActivation] = [:]
     var best: [I32: ShotCandidate] = [:]
+    var bestOf: [Entity: NestedCandidate] = [:]
+    var layers: [I32: LayerSum] = [:]
+    var rigs: Entity[] = []
     var stale: Entity[] = []
     var enabledSoFar: Int = 0
     var frame: Int = 0
 
     public init() { }
 
-    fn update(_ shots: Query<Showable>, _ directing: Query<Directing>, _ swung: Query<Swung>, _ swiveled: Query<Swiveled>, _ standing: Query<Standing>, _ hung: Query<Hung>, _ placed: Query<Placed>, _ time: GameTime) {
+    fn update(_ shots: Query<Showable>, _ directing: Query<Directing>, _ rigged: Query<Rigged>, _ nested: Query<Nested>, _ cueing: Query<Cueing>, _ layering: Query<Layering>, _ swung: Query<Swung>, _ swiveled: Query<Swiveled>, _ standing: Query<Standing>, _ hung: Query<Hung>, _ placed: Query<Placed>, _ time: GameTime) {
         frame += 1
-        nominate(shots)
+        nominate(shots, rigged, nested, cueing)
+        layers.removeAll(keepingCapacity: true)
+        layering.forEach { layer in
+            layer.advance(by: time.deltaSeconds)
+            if layer.come > 0 {
+                layers.modify(layer.channel, default: LayerSum()) { $0.add(layer) }
+            }
+        }
+
+        // Apart, as a shot can't be written while they are gone through.
+        rigs.removeAll(keepingCapacity: true)
+        rigged.forEach { rig, _, _, _ in rigs.append(rig) }
+        for rig in rigs {
+            settle(rig, shots, rigged, swung, swiveled, time.deltaSeconds)
+        }
+
         let places = WorldPlaces(standing: standing, hung: hung, placed: placed)
         directing.forEach { entity, director, camera, local in
             states[entity]?.frame = frame
-            guard let pose = drive(entity, director, shots, swung, swiveled, time.deltaSeconds) else {
+            guard let chosen = best[director.channel]?.entity, let shown = drive(entity, chosen, director.blend, shots, swung, swiveled, time.deltaSeconds) else {
                 return
             }
+
+            let pose = layers[director.channel]?.over(shown) ?? shown
 
             CameraDirectorSystem.place(&local, pose, under: places.parent(of: entity), places)
             if director.writesLens {
@@ -97,7 +144,7 @@ public final class CameraDirectorSystem {
 
     /// Moves them all, for what has a world and no frame loop.
     public fn direct(in world: inout World, at time: GameTime) {
-        update(world.query(Showable.self), world.query(Directing.self), world.query(Swung.self), world.query(Swiveled.self), world.query(Standing.self), world.query(Hung.self), world.query(Placed.self), time)
+        update(world.query(Showable.self), world.query(Directing.self), world.query(Rigged.self), world.query(Nested.self), world.query(Cueing.self), world.query(Layering.self), world.query(Swung.self), world.query(Swiveled.self), world.query(Standing.self), world.query(Hung.self), world.query(Placed.self), time)
         _ = world.advanceVersion()
     }
 
@@ -137,8 +184,9 @@ public final class CameraDirectorSystem {
 
     // ---- Choosing ---------------------------------------------------------
 
-    fn nominate(_ shots: Query<Showable>) {
+    fn nominate(_ shots: Query<Showable>, _ rigged: Query<Rigged>, _ nested: Query<Nested>, _ cueing: Query<Cueing>) {
         best.removeAll(keepingCapacity: true)
+        bestOf.removeAll(keepingCapacity: true)
         shots.forEach { entity, camera, _ in
             var known = activations[entity] ?? ShotActivation(isEnabled: false, order: 0, frame: 0)
             if camera.isEnabled && !known.isEnabled {
@@ -154,6 +202,19 @@ public final class CameraDirectorSystem {
             }
 
             let candidate = ShotCandidate(entity: entity, priority: camera.priority, order: known.order)
+            if let place = nested.place(of: entity) {
+                let rig = nested.read(Parent.self, at: place).entity
+                if let above = rigged.place(of: rig) {
+                    let isFor = nested.read(CameraStateShot.self, at: place).state
+                    let next = NestedCandidate(shot: candidate, isExact: isFor.isSome)
+                    if (isFor == .empty || isFor == CameraDirectorSystem.state(above, rigged, cueing)) && (bestOf[rig].map({ next.beats($0) }) ?? true) {
+                        bestOf[rig] = next
+                    }
+                }
+
+                return
+            }
+
             if best[camera.channel].map({ candidate.beats($0) }) ?? true {
                 best[camera.channel] = candidate
             }
@@ -175,15 +236,54 @@ public final class CameraDirectorSystem {
 
     // ---- Moving -----------------------------------------------------------
 
+    // What a shot with states is to go by.
+    static fn state(_ rig: QueryPlace, _ rigged: Query<Rigged>, _ cueing: Query<Cueing>) -> Symbol {
+        guard let cue = cueing.place(of: rigged.read(CameraTargets.self, at: rig).follow) else {
+            return rigged.read(CameraStates.self, at: rig).state
+        }
+
+        return cueing.read(CameraCue.self, at: cue).state
+    }
+
+    // Has a shot with states be where its own are, those with states among them
+    // first.
+    fn settle(_ rig: Entity, _ shots: Query<Showable>, _ rigged: Query<Rigged>, _ swung: Query<Swung>, _ swiveled: Query<Swiveled>, _ seconds: F32) {
+        guard let place = rigged.place(of: rig), states[rig]?.frame != frame else {
+            return
+        }
+
+        let known = states[rig]
+        guard let chosen = bestOf[rig]?.shot.entity ?? known?.live else {
+            return
+        }
+
+        settle(chosen, shots, rigged, swung, swiveled, seconds)
+        if let known, known.isBlending || known.live != chosen {
+            settle(known.live, shots, rigged, swung, swiveled, seconds)
+            settle(known.from, shots, rigged, swung, swiveled, seconds)
+        }
+
+        guard let pose = drive(rig, chosen, rigged.read(CameraStates.self, at: place).blend, shots, swung, swiveled, seconds) else {
+            return
+        }
+
+        // Its roll is in how it is turned.
+        var shot = rigged.read(CameraShot.self, at: place)
+        (shot.position, shot.rotation, shot.lens, shot.target) = (pose.position, pose.rotation, pose.lens, pose.target)
+        shot.lens.dutch = 0
+        rigged.write(shot, at: place)
+    }
+
     // Where a director's camera is to be, or none while there is nothing to
     // show.
-    fn drive(_ entity: Entity, _ director: CameraDirector, _ shots: Query<Showable>, _ swung: Query<Swung>, _ swiveled: Query<Swiveled>, _ seconds: F32) -> CameraPose? {
-        guard var chosen = best[director.channel]?.entity, var target = CameraDirectorSystem.pose(of: chosen, shots) else {
+    fn drive(_ entity: Entity, _ wanted: Entity, _ blend: CameraBlend, _ shots: Query<Showable>, _ swung: Query<Swung>, _ swiveled: Query<Swiveled>, _ seconds: F32) -> CameraPose? {
+        var chosen = wanted
+        guard var target = CameraDirectorSystem.pose(of: chosen, shots) else {
             return none
         }
 
         var state = states[entity] ?? DirectorState(target)
-        if chosen != state.live && chosen != state.turned && !state.live.isNull && CameraDirectorSystem.turn(chosen, to: state.shown, swung, swiveled) {
+        if chosen != state.live && chosen != state.turned && !state.live.isNull && turn(chosen, to: state.shown, swung, swiveled) {
             // It is where that has it from the next frame on, and until then the
             // one before is shown.
             state.turned = chosen
@@ -194,7 +294,7 @@ public final class CameraDirectorSystem {
         }
 
         if state.live != chosen {
-            state.go(to: chosen, blends.blend(from: state.live, to: chosen, else: director.blend))
+            state.go(to: chosen, blends.blend(from: state.live, to: chosen, else: blend))
         }
 
         var pose = target
@@ -216,8 +316,14 @@ public final class CameraDirectorSystem {
     }
 
     // Has a shot that keeps the view look as another does; false if it keeps none.
-    static fn turn(_ shot: Entity, to shown: CameraPose, _ swung: Query<Swung>, _ swiveled: Query<Swiveled>) -> Bool {
+    fn turn(_ chosen: Entity, to shown: CameraPose, _ swung: Query<Swung>, _ swiveled: Query<Swiveled>) -> Bool {
         let way = shown.rotation.transform(.forward)
+        // Of one with states it is the one that is shown.
+        var shot = chosen
+        while let inner = states[shot]?.live {
+            shot = inner
+        }
+
         var keeps = false
         _ = swung.visit(shot) { body, shot in
             if body.keepsView {
@@ -304,6 +410,14 @@ struct DirectorState {
         isBlending = !next.isCut && !live.isNull
         live = shot
     }
+}
+
+// One of a shot's own, where one for the very state is before one for any.
+struct NestedCandidate {
+    let shot: ShotCandidate
+    let isExact: Bool
+
+    fn beats(_ other: NestedCandidate) -> Bool => isExact != other.isExact ? isExact : shot.beats(other.shot)
 }
 
 struct ShotActivation {
