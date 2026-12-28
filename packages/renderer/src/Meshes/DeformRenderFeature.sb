@@ -11,9 +11,10 @@ import Shaders
 /// vertices of its own, and every pass draws those as it would the mesh's. What
 /// Unreal calls a skin cache.
 ///
-/// `record` does it, after what the geometry buffer waits to copy is copied
-/// and before the frame's passes. An object whose pose did not change costs
-/// nothing.
+/// `prepare` finds what is to be moved, as the frame is made and what it sees is
+/// known, and `record` moves it, after what the geometry buffer waits to copy is
+/// copied and before the frame's passes. An object whose pose did not change, or
+/// that neither a view nor a shadow sees, costs nothing.
 ///
 /// There are two buffers, and an object that moves is written to the one it was
 /// not drawn from: where its vertices were in the last frame is still in the
@@ -62,6 +63,14 @@ public final class DeformRenderFeature: SubRenderFeature {
     // Those that had another pose in the frame before the last.
     var moving: RenderObjectId[] = []
     var checked: Effect[] = []
+
+    // Those with another pose that nothing saw, in this frame.
+    var unseen: RenderObjectId[] = []
+    var frame: Int = 0
+
+    // What moves those that are to be moved.
+    var shapes: DeformStep? = none
+    var joints: DeformStep? = none
 
     /// How many vertices the objects may have in all.
     public let vertexCapacity: Int
@@ -295,12 +304,49 @@ public final class DeformRenderFeature: SubRenderFeature {
 
     // ---- A frame -----------------------------------------------------------
 
-    /// Moves the vertices of every object whose pose changed. At most once a
-    /// frame, and in no render pass.
-    public fn record(_ commands: any CommandList) throws {
-        (dispatchCount, skinnedCount, copyCount) = (0, 0, 0)
+    /// Finds which objects have another pose and are seen, by a view or a shadow, and
+    /// has those drawn from where `record` is to put it. One that is not seen waits.
+    public override fn prepare(_ system: RenderSystem) throws {
+        try choose(isSameFrame: system.isSameFrame) { id in
+            system.views.contains(where: { system.visibility.isVisible(id, in: $0.index) })
+        }
+    }
+
+    package fn choose(isSameFrame: Bool, _ isSeen: (RenderObjectId) -> Bool) throws {
+        if !isSameFrame {
+            standStill()
+        }
+
         degraded = none
-        // What moved in the last frame stands still, unless it moves again.
+        changed.removeAll(keepingCapacity: true)
+        for (id, one) in objects where one.isChanged {
+            if isSeen(id) {
+                changed.append(id)
+            } else {
+                unseen.append(id)
+            }
+        }
+
+        // In one order, whatever the dictionary's is.
+        changed.sort { $0.index < $1.index }
+        (shapes, joints) = (none, none)
+        if onDevice {
+            shapes = changed.contains(where: { objects[$0]!.weights.contains(where: { $0 != 0 }) }) ? try step(MorphConstants.self) : none
+            joints = changed.contains(where: { !objects[$0]!.bones.isEmpty }) ? try step(SkinConstants.self) : none
+        }
+
+        if degraded != none {
+            // One that was never drawn is drawn at rest, and any other as it was.
+            changed.removeAll(where: { objects[$0]!.isWritten })
+        }
+
+        for id in changed {
+            turn(id)
+        }
+    }
+
+    // What moved in the last frame stands still, unless it moves again.
+    fn standStill() {
         for id in moving {
             if let one = objects[id], one.isMoving {
                 one.isMoving = false
@@ -309,15 +355,23 @@ public final class DeformRenderFeature: SubRenderFeature {
         }
 
         moving.removeAll(keepingCapacity: true)
-        changed.removeAll(keepingCapacity: true)
-        for (id, one) in objects where one.isChanged {
-            changed.append(id)
+        for id in unseen {
+            if let one = objects[id], one.turnedAt != frame {
+                one.isOld = true
+            }
         }
 
-        // In one order, whatever the dictionary's is.
-        changed.sort { $0.index < $1.index }
+        unseen.removeAll(keepingCapacity: true)
+        frame += 1
+    }
+
+    /// Moves the vertices of those that `prepare` found. Once after it, before the
+    /// frame's passes and in no render pass.
+    public fn record(_ commands: any CommandList) throws {
+        (dispatchCount, skinnedCount, copyCount) = (0, 0, 0)
         if !onDevice {
             try moveOnHost(commands)
+            changed.removeAll(keepingCapacity: true)
             return
         }
 
@@ -327,20 +381,8 @@ public final class DeformRenderFeature: SubRenderFeature {
             transition(commands, entries, &entryState, .ShaderRead)
         }
 
-        let shapes = changed.contains(where: { objects[$0]!.weights.contains(where: { $0 != 0 }) }) ? try step(MorphConstants.self) : none
-        let joints = changed.contains(where: { !objects[$0]!.bones.isEmpty }) ? try step(SkinConstants.self) : none
-        let isReady = degraded == none
-        if !isReady {
-            // One that was never drawn is drawn at rest, and any other as it was.
-            changed.removeAll(where: { objects[$0]!.isWritten })
-        }
-
         if changed.isEmpty {
             return
-        }
-
-        for id in changed {
-            turn(id)
         }
 
         source.transition(commands, to: .CopySource)
@@ -354,7 +396,7 @@ public final class DeformRenderFeature: SubRenderFeature {
         }
 
         source.transition(commands, to: .VertexInput)
-        if isReady {
+        if degraded == none {
             try move(commands, shapes, joints)
             for id in changed {
                 objects[id]!.isChanged = false
@@ -362,6 +404,7 @@ public final class DeformRenderFeature: SubRenderFeature {
         }
 
         ready(commands, .VertexInput)
+        changed.removeAll(keepingCapacity: true)
     }
 
     // Has an object written where it is not drawn from, and then drawn from there.
@@ -369,11 +412,15 @@ public final class DeformRenderFeature: SubRenderFeature {
         let one = objects[id]!
         if one.isWritten {
             one.side = 1 - one.side
-            one.isMoving = true
+            // Of one that was not seen, the other buffer has an older pose than that
+            // of the last frame, and so no motion.
+            one.isMoving = !one.isOld
             moving.append(id)
         }
 
         one.isWritten = true
+        one.isOld = false
+        one.turnedAt = frame
         one.revision &+= 1
         show(id, one)
     }
@@ -531,7 +578,6 @@ public final class DeformRenderFeature: SubRenderFeature {
         let size = DeformRenderFeature.vertexSize
         _ = try staged.reserve(changed.map { objects[$0]!.rest.vertexCount * size }.reduce(0) { $0 + $1 })
         for id in changed {
-            turn(id)
             let one = objects[id]!
             var moved = one.mesh.vertices
             MorphKernel.apply(one.mesh.shapes, one.weights, to: &moved)
