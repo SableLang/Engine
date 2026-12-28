@@ -1,7 +1,7 @@
 module Engine.Overlays
 
 /// What can be typed into the console, what was, and what it answered. It has
-/// `help`, `clear` and `echo` from the start.
+/// `help`, `find`, `clear`, `echo`, `variables` and `reset` from the start.
 ///
 /// ```sable
 /// let commands = ConsoleCommands()
@@ -12,6 +12,11 @@ module Engine.Overlays
 /// assert(commands.execute("teleport home"))
 /// assert(commands.output == ["> teleport home", "to home"])
 /// ```
+///
+/// A line may have several commands with `;` between them, and `~shadows` turns the variable `shadows`
+/// from on to off and back. Of a name with dots the last part is enough, where only one ends so.
+///
+/// What is like a console of Valve's is after the one of Chernobyl Simulator.
 public final class ConsoleCommands {
     /// How many lines of output, and how many typed ones, are kept.
     public static const maximumOutput = 256
@@ -20,16 +25,47 @@ public final class ConsoleCommands {
     // By name, in lower case.
     var commands: [String: ConsoleCommand] = [:]
 
+    // What a variable is without its type. One that is only read has nothing but its words.
+    struct Entry {
+        let name: String
+        let words: () -> String
+        let isCheat: Bool
+        let source: () -> ConsoleSource
+        let setting: () -> String?
+        let read: (String, ConsoleSource) throws(ConsoleRefusal) -> Void
+        let toggle: (ConsoleSource) throws(ConsoleRefusal) -> Void
+        let reset: () throws(ConsoleRefusal) -> Void
+    }
+
+    // By name, in lower case, and what was said of those there are not yet.
+    var variables: [String: Entry] = [:]
+    var waiting: [String: (text: String, source: ConsoleSource)] = [:]
+
     /// The lines there are, what was typed among them after a `>`.
     public private(set) var output: String[] = []
 
     /// What was typed, the last at the end. The same again is not kept twice.
     public private(set) var history: String[] = []
 
+    /// Whether variables that are cheats may be set by any but the game. Where that ends, they are as they
+    /// were at first again.
+    public var allowsCheats: Bool = true {
+        didSet {
+            if !allowsCheats {
+                for (_, entry) in variables where entry.isCheat && entry.source() != .Code {
+                    try? entry.reset()
+                }
+            }
+        }
+    }
+
     public init() {
+        register("find", "Lists the commands with a word in their name or help: find <word>") { entry in entry.commands.find(entry) }
         register("help", "Lists the commands, or explains one: help [command]") { entry in entry.commands.explain(entry) }
         register("clear", "Empties the console") { entry in entry.commands.clear() }
         register("echo", "Writes what it is given") { entry in entry.write(entry.arguments.joined(separator: " ")) }
+        register("variables", "Lists what has been set, or all that begin so: variables [beginning]") { entry in entry.commands.list(entry) }
+        register("reset", "Gives a variable the value it had at first: reset <variable>") { entry in try entry.commands.reset(entry) }
     }
 
     /// All of them, by name.
@@ -42,39 +78,224 @@ public final class ConsoleCommands {
         commands[name.lowercased()] = ConsoleCommand(name: name, help: help, run: run)
     }
 
+    /// Takes a command away, or a variable, which whoever has it still reads.
     @discardable
-    public fn remove(_ name: String) -> Bool => commands.remove(name.lowercased()) != none
-
-    /// The names that begin so, in any case.
-    public fn completions(of prefix: String) -> String[] {
-        let wanted = prefix.lowercased()
-        return registered.map { $0.name }.filter { $0.lowercased().hasPrefix(wanted) }
+    public fn remove(_ name: String) -> Bool {
+        variables.remove(name.lowercased())
+        return commands.remove(name.lowercased()) != none
     }
 
-    /// Runs a line, and says whether there was such a command and it threw
-    /// nothing.
+    /// Adds a variable, in place of a command or variable of the same name. It has the value it is
+    /// given here, or what was `set` for it before.
+    ///
+    /// ```sable
+    /// let commands = ConsoleCommands()
+    /// commands.set("shadows", to: "off", from: .CommandLine)
+    /// let shadows = commands.variable("shadows", true, "Whether lamps cast any")
+    /// assert(!shadows.value && shadows.source == .CommandLine)
+    /// ```
+    public fn variable<Value: ConsoleValue>(_ name: String, _ standard: Value, _ help: String, traits: ConsoleTraits = .None) -> ConsoleVariable<Value> {
+        return add(ConsoleVariable(name, standard, help, traits, kind: Value.consoleKind, allows: { _ in true }))
+    }
+
+    /// The same, of numbers in a range.
+    public fn variable<Value: ConsoleValue & Comparable>(_ name: String, _ standard: Value, _ help: String, in range: ClosedRange<Value>, traits: ConsoleTraits = .None) -> ConsoleVariable<Value> {
+        precondition(range.contains(standard), "\(name) is \(standard.consoleText) at first, which its range has not")
+        let kind = "\(Value.consoleKind) from \(range.lowerBound.consoleText) to \(range.upperBound.consoleText)"
+        return add(ConsoleVariable(name, standard, help, traits, kind: kind, allows: { range.contains($0) }))
+    }
+
+    /// Adds what can be seen in the console and not set: how many there are of something, or how
+    /// warm it is.
+    ///
+    /// ```sable
+    /// let commands = ConsoleCommands()
+    /// commands.reading("crowd.size", "How many walk about") { "12" }
+    /// commands.execute("crowd.size")
+    /// assert(commands.output.last == "crowd.size = 12")
+    /// ```
+    public fn reading(_ name: String, _ help: String, _ value: @escaping () -> String) {
+        let refusal = ConsoleRefusal(reason: "\(name) is only to be read.")
+        add(Entry(
+            name: name, words: { "\(name) = \(value())" }, isCheat: false, source: { .Default }, setting: { none },
+            read: { (_, _) throws(ConsoleRefusal) in
+                throw refusal
+            }, toggle: { (_) throws(ConsoleRefusal) in
+                throw refusal
+            },
+            reset: { () throws(ConsoleRefusal) in
+                throw refusal
+            }), help)
+    }
+
+    /// Sets a variable from what is written, and says whether it did; why not is written to the console.
+    /// One there is not yet has it once it is registered.
+    @discardable
+    public fn set(_ name: String, to text: String, from source: ConsoleSource) -> Bool {
+        guard let entry = variables[name.lowercased()] else {
+            if let before = waiting[name.lowercased()], before.source > source {
+                return false
+            }
+
+            waiting[name.lowercased()] = (text: text, source: source)
+            return true
+        }
+
+        do {
+            try change(entry, source) { () throws(ConsoleRefusal) in try entry.read(text, source) }
+            return true
+        } catch {
+            write(error.reason)
+            return false
+        }
+    }
+
+    /// The lines that give the variables what they have now, for a file that is `run` the next
+    /// time: those that are not as they were at first. What the command line said is not among them.
+    ///
+    /// ```sable
+    /// let commands = ConsoleCommands()
+    /// _ = commands.variable("volume", 1 as F32, "How loud it is")
+    /// commands.execute("volume 0.5")
+    /// assert(commands.settings == ["volume 0.5"])
+    /// ```
+    public var settings: String[] => variables.compactMap { $0.1.setting() }.sorted()
+
+    fn add<Value: ConsoleValue>(_ variable: ConsoleVariable<Value>) -> ConsoleVariable<Value> {
+        add(Entry(
+            name: variable.name, words: { variable.words }, isCheat: (variable.traits & .Cheat) != .None, source: { variable.source }, setting: { variable.setting },
+            read: { (text, source) throws(ConsoleRefusal) in try variable.read(text, from: source) }, toggle: { (source) throws(ConsoleRefusal) in try variable.toggle(from: source) },
+            reset: { () throws(ConsoleRefusal) in variable.reset() }), "\(variable.help): \(variable.name) [\(variable.kind)]")
+        return variable
+    }
+
+    fn add(_ added: Entry, _ help: String) {
+        let name = added.name
+        register(name, help) { entry in
+            // More words than one are a text with spaces.
+            if !entry.arguments.isEmpty {
+                try entry.commands.change(added, entry.source) { () throws(ConsoleRefusal) in try added.read(entry.arguments.joined(separator: " "), entry.source) }
+            }
+
+            if entry.arguments.isEmpty || entry.source == .Console {
+                entry.write(added.words())
+            }
+        }
+
+        variables[name.lowercased()] = added
+        if let said = waiting.remove(name.lowercased()) {
+            set(name, to: said.text, from: said.source)
+        }
+    }
+
+    fn change(_ entry: Entry, _ source: ConsoleSource, _ change: () throws(ConsoleRefusal) -> Void) throws(ConsoleRefusal) {
+        if entry.isCheat && !allowsCheats && source != .Code {
+            throw ConsoleRefusal(reason: "\(entry.name) is a cheat, and there are none here.")
+        }
+
+        try change()
+    }
+
+    /// The names that begin so, in any case, or whose last part does.
+    public fn completions(of prefix: String) -> String[] {
+        let wanted = prefix.lowercased()
+        let names = registered.map { $0.name }
+        let begin = names.filter { $0.lowercased().hasPrefix(wanted) }
+        return begin.isEmpty ? names.filter { ConsoleCommands.lastPart($0).hasPrefix(wanted) } : begin
+    }
+
+    static fn lastPart(_ name: String) -> String => String(name.lowercased().split(".").last ?? "")
+
+    /// Runs what was typed, and says whether there were such commands and they threw nothing.
     @discardable
     public fn execute(_ line: String) -> Bool {
-        let trimmed = line.trimmed().toString()
-        if trimmed.isEmpty {
+        let statements = ConsoleLine.statements(of: line)
+        if statements.isEmpty {
             return false
         }
 
         remember(line)
         write("> \(line)")
-        let name = trimmed.prefix(while: { !$0.isWhitespace })
-        guard let command = commands[name.lowercased()] else {
-            write("There is no command called '\(name)'. Try 'help'.")
-            return false
+        var isDone = true
+        for statement in statements {
+            isDone = run(statement: statement, from: .Console) && isDone
         }
 
+        return isDone
+    }
+
+    /// Runs the lines of a file, of which what is behind `//` is a comment. One that fails is written to
+    /// the console, and does not keep the others from running: it says whether none did. A variable
+    /// there is not yet has its value once it is registered.
+    ///
+    /// ```sable
+    /// let commands = ConsoleCommands()
+    /// let volume = commands.variable("volume", 1 as F32, "How loud it is")
+    /// assert(commands.run("volume 0.5 // not so loud", from: .File))
+    /// assert(volume.value == 0.5 && commands.output.isEmpty)
+    /// ```
+    @discardable
+    public fn run(_ script: String, from source: ConsoleSource) -> Bool {
+        var isDone = true
+        for line in script.split("\n") {
+            for statement in ConsoleLine.statements(of: ConsoleLine.withoutComment(String(line))) {
+                isDone = run(statement: statement, from: source) && isDone
+            }
+        }
+
+        return isDone
+    }
+
+    fn run(statement: String, from source: ConsoleSource) -> Bool {
+        let first = statement.prefix(while: { !$0.isWhitespace })
+        let isTurned = first.hasPrefix("~")
+        let name = isTurned ? first.dropFirst(1) : first
         do {
-            try command.run(ConsoleContext(self, line, trimmed.dropFirst(name.count)))
+            guard let command = try found(name) else {
+                let rest = ConsoleLine.words(of: statement.dropFirst(first.count))
+                if source != .Console && !isTurned && !rest.isEmpty {
+                    return set(name, to: rest.joined(separator: " "), from: source)
+                }
+
+                throw ConsoleRefusal(reason: "There is no command called '\(name)'. Try 'help'.")
+            }
+
+            if isTurned {
+                guard let entry = variables[command.name.lowercased()] else {
+                    throw ConsoleRefusal(reason: "\(command.name) is a command, and not on or off.")
+                }
+
+                try change(entry, source) { () throws(ConsoleRefusal) in try entry.toggle(source) }
+                if source == .Console {
+                    write(entry.words())
+                }
+
+                return true
+            }
+
+            try command.run(ConsoleContext(self, statement, statement.dropFirst(first.count), from: source))
             return true
+        } catch let refusal as ConsoleRefusal {
+            write(refusal.reason)
+            return false
         } catch {
-            write("\(command.name) failed: \(error)")
+            write("\(name) failed: \(error)")
             return false
         }
+    }
+
+    // One of the name, or the only one whose last part it is.
+    fn found(_ name: String) throws(ConsoleRefusal) -> ConsoleCommand? {
+        if let command = commands[name.lowercased()] {
+            return command
+        }
+
+        let ending = registered.filter { ConsoleCommands.lastPart($0.name) == name.lowercased() }
+        if ending.count > 1 {
+            throw ConsoleRefusal(reason: "'\(name)' may be \(ending.map { $0.name }.joined(separator: " or ")).")
+        }
+
+        return ending.first
     }
 
     /// Adds a line to the output.
@@ -98,6 +319,46 @@ public final class ConsoleCommands {
         history.append(line)
         if history.count > ConsoleCommands.maximumHistory {
             history.remove(at: 0)
+        }
+    }
+
+    fn list(_ entry: ConsoleContext) {
+        let beginning = entry[0]?.lowercased()
+        var count = 0
+        for (name, variable) in variables.sorted(by: { $0.0 < $1.0 }) where beginning == none ? variable.source() != .Default : name.hasPrefix(beginning!) {
+            write(variable.words())
+            count += 1
+        }
+
+        if count == 0 {
+            write(beginning == none ? "None of \(variables.count) variables was set." : "No variable begins so.")
+        }
+    }
+
+    fn reset(_ entry: ConsoleContext) throws(ConsoleRefusal) {
+        guard let name = entry[0] else {
+            write("reset <variable>")
+            return
+        }
+
+        guard let variable = variables[(try found(name))?.name.lowercased() ?? ""] else {
+            write("There is no variable called '\(name)'.")
+            return
+        }
+
+        try variable.reset()
+        write(variable.words())
+    }
+
+    fn find(_ entry: ConsoleContext) {
+        let wanted = entry.arguments.joined(separator: " ").lowercased()
+        let matches = registered.filter { $0.name.lowercased().contains(wanted) || $0.help.lowercased().contains(wanted) }
+        for command in matches {
+            write("\(command.name.paddedEnd(toWidth: 16)) \(command.help)")
+        }
+
+        if matches.isEmpty {
+            write("Nothing says '\(wanted)'.")
         }
     }
 
