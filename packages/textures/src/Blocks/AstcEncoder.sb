@@ -1,0 +1,467 @@
+module Textures.Blocks
+
+/// Writes blocks of ASTC, of colors with alpha or without.
+///
+/// A block is a line of colors, or two or three in parts of it, and a weight for each texel that
+/// says where on its line it is. The weights are a grid that may be coarser than the texels. What the
+/// weights and the colors have room for is shared between them, in some hundred ways: each is
+/// guessed at, and the best of them are tried.
+struct AstcEncoder: Sendable {
+    alias Color = SIMD<F32, 4>
+    alias Weights = F32[64]
+
+    let side: Int
+    let quality: BlockQuality
+
+    init(side: Int, _ quality: BlockQuality) {
+        self.side = side
+        self.quality = quality
+    }
+
+    fn encode(_ texels: AstcTexels) -> BlockBits {
+        var (isFlat, isOpaque) = (true, true)
+        for texel in 0..<texels.count {
+            isFlat = isFlat && texels.colors[texel] == texels.colors[0]
+            isOpaque = isOpaque && texels.colors[texel][3] == 255
+        }
+
+        if isFlat {
+            return AstcEncoder.flat(texels.colors[0])
+        }
+
+        var candidates = Candidates(room: quality == .Fast ? 3 : quality == .Balanced ? 8 : 32)
+        let whole = AstcSplit(texels)
+        guess(texels, whole, hasAlpha: !isOpaque, &candidates)
+        // A channel that goes its own way: alpha, or the one without which the others are nearest to a line.
+        if !isOpaque {
+            guess(texels, AstcSplit(texels, second: 3), hasAlpha: true, &candidates)
+        }
+
+        // Where one line is near enough, no more is worth its time.
+        if whole.error > (quality == .Fast ? 4 * (texels.count as F32) : 0) {
+            var doubles = (0..<3).map { AstcSplit(texels, second: $0) }
+            doubles.sort { $0.error < $1.error }
+            for split in doubles.prefix(quality == .Best ? 3 : 1) {
+                guess(texels, split, hasAlpha: !isOpaque, &candidates)
+            }
+
+            let (tried, kept) = quality == .Fast ? (4, 1) : quality == .Balanced ? (12, 2) : (48, 6)
+            let seeds = side == 4 ? AstcSeeds.small : AstcSeeds.large
+            for count in 2...(isOpaque ? 3 : 2) {
+                for split in seeds[count - 2].best(texels, tried: tried, kept: kept) {
+                    guess(texels, split, hasAlpha: !isOpaque, &candidates)
+                }
+            }
+        }
+
+        var best = Fit()
+        for candidate in candidates.found {
+            fit(texels, candidate, &best)
+        }
+
+        return best.bits()
+    }
+
+    static fn flat(_ color: Color) -> BlockBits {
+        var bits = BlockBits(low: 0xFFFF_FFFF_FFFF_FDFC)
+        var place = 64
+        for channel in 0..<4 {
+            // As 16 bits, whose upper 8 are the byte.
+            bits.write(color[channel] as Int * 257, 16, at: &place)
+        }
+
+        return bits
+    }
+
+    // MARK: Guessing
+
+    struct Candidate {
+        let setup: AstcSetup
+        let split: AstcSplit
+        let hasAlpha: Bool
+        let error: F32
+    }
+
+    // The best so far, the best of them first.
+    struct Candidates {
+        let room: Int
+        var found: Candidate[] = []
+
+        init(room: Int) {
+            self.room = room
+        }
+
+        fn takes(_ error: F32) -> Bool => found.count < room || error < found[found.count - 1].error
+
+        mutating fn add(_ candidate: Candidate) {
+            if found.count == room {
+                found.removeLast()
+            }
+
+            var place = found.count
+            while place > 0 && found[place - 1].error > candidate.error {
+                place -= 1
+            }
+
+            found.insert(candidate, at: place)
+        }
+    }
+
+    fn guess(_ texels: AstcTexels, _ split: AstcSplit, hasAlpha: Bool, _ candidates: inout Candidates) {
+        let isDouble = split.second < 4
+        let target = Target(texels, split, split.low, split.high)
+        var (grid, ofGrid) = (-1, 0 as F32)
+        var guesses = [Target.Guess(), Target.Guess()]
+        let setups = side == 4 ? AstcSetup.small : AstcSetup.large
+        for setup in setups[(isDouble ? 6 : 0) + (hasAlpha ? 3 : 0) + split.count - 1] {
+            if setup.grid != grid {
+                grid = setup.grid
+                ofGrid = split.error
+                for plane in 0..<(isDouble ? 2 : 1) {
+                    guesses[plane] = target.guess(plane, Astc.grid(setup.mode, side: side), rounds: quality == .Fast ? 1 : 2)
+                    ofGrid += guesses[plane].error
+                }
+            }
+
+            // How far the weights are from what they may be.
+            let scale = AstcScale.weights[setup.mode.range]
+            var ofWeights: F32 = 0
+            for plane in 0..<(isDouble ? 2 : 1) {
+                for place in 0..<setup.mode.width * setup.mode.height {
+                    let weight = guesses[plane].weights[place]
+                    let off = scale.values[scale.nearest(to: weight)] - weight
+                    ofWeights += off * off * guesses[plane].worths[place]
+                }
+            }
+
+            let ofColor = 255 / ((AstcRange.all[setup.colors].count - 1) as F32)
+            let ofColors = ofColor * ofColor / 18 * ((texels.count * (hasAlpha ? 4 : 3)) as F32)
+            let error = ofGrid + ofWeights + ofColors
+            if candidates.takes(error) {
+                candidates.add(Candidate(setup: setup, split: split, hasAlpha: hasAlpha, error: error))
+            }
+        }
+    }
+
+    // How far a texel is off by its weight, which between two colors that are given is a square, a
+    // slope and what is there at 0. For each of the two weights a texel may have.
+    struct Target {
+        var square: Weights[2] = [Weights(repeating: 0), Weights(repeating: 0)]
+        var slope: Weights[2] = [Weights(repeating: 0), Weights(repeating: 0)]
+        var base: F32 = 0
+        let count: Int
+
+        init(_ texels: AstcTexels, _ split: AstcSplit, _ low: Color[4], _ high: Color[4]) {
+            count = texels.count
+            for texel in 0..<texels.count {
+                let part = split.parts[texel] as Int
+                let way = (high[part] - low[part]) / 64
+                let off = low[part] - texels.colors[texel]
+                let (squares, slopes) = (way * way, way * off)
+                base += (off * off).reduceAdd()
+                square[0][texel] = squares.reduceAdd()
+                slope[0][texel] = slopes.reduceAdd() * 2
+                if split.second < 4 {
+                    square[1][texel] = squares[split.second]
+                    slope[1][texel] = slopes[split.second] * 2
+                    square[0][texel] -= square[1][texel]
+                    slope[0][texel] -= slope[1][texel]
+                }
+            }
+        }
+
+        // The weight a texel is best with, from 0 to 64.
+        fn wanted(_ plane: Int, _ texel: Int) -> F32 {
+            let square = square[plane][texel]
+            return square <= 0 ? 0 : (-slope[plane][texel] / (2 * square)).clamped(to: 0...64)
+        }
+
+        // The weights of a grid whose texels are nearest to what they want.
+        fn weights(_ plane: Int, _ grid: AstcGrid, rounds: Int) -> Weights {
+            var weights = Weights(repeating: 0)
+            if grid.count == count {
+                for texel in 0..<count {
+                    weights[texel] = wanted(plane, texel)
+                }
+
+                return weights
+            }
+
+            var (wants, worths) = (Weights(repeating: 0), Weights(repeating: 0))
+            for texel in 0..<count {
+                wants[texel] = wanted(plane, texel)
+                worths[texel] = square[plane][texel] + 1e-9
+            }
+
+            var shares = Weights(repeating: 0)
+            for texel in 0..<count {
+                for corner in 0..<4 where grid.shares[texel][corner] > 0 {
+                    shares[grid.place(texel, corner)] += (grid.shares[texel][corner] as F32) * worths[texel]
+                }
+            }
+
+            for _ in 0...rounds {
+                var more = Weights(repeating: 0)
+                for texel in 0..<count {
+                    let off = (wants[texel] - AstcEncoder.spread(weights, grid, texel) / 16) * worths[texel]
+                    for corner in 0..<4 where grid.shares[texel][corner] > 0 {
+                        more[grid.place(texel, corner)] += (grid.shares[texel][corner] as F32) * off
+                    }
+                }
+
+                for place in 0..<grid.count where shares[place] > 0 {
+                    weights[place] = (weights[place] + more[place] / shares[place]).clamped(to: 0...64)
+                }
+            }
+
+            return weights
+        }
+
+        // The weights of a grid, how far the texels are off by its being coarser than they are, and
+        // how much further by a step of each weight, squared.
+        struct Guess {
+            var weights: Weights = Weights(repeating: 0)
+            var worths: Weights = Weights(repeating: 0)
+            var error: F32 = 0
+        }
+
+        fn guess(_ plane: Int, _ grid: AstcGrid, rounds: Int) -> Guess {
+            var guess = Guess()
+            guess.weights = weights(plane, grid, rounds: rounds)
+            if grid.count == count {
+                guess.worths = square[plane]
+                return guess
+            }
+
+            for texel in 0..<count {
+                let worth = square[plane][texel]
+                let off = AstcEncoder.spread(guess.weights, grid, texel) / 16 - wanted(plane, texel)
+                guess.error += off * off * worth
+                for corner in 0..<4 where grid.shares[texel][corner] > 0 {
+                    let share = (grid.shares[texel][corner] as F32) / 16
+                    guess.worths[grid.place(texel, corner)] += share * share * worth
+                }
+            }
+
+            return guess
+        }
+    }
+
+    // What a texel has of the weights, in 16ths.
+    static fn spread(_ weights: Weights, _ grid: AstcGrid, _ texel: Int) -> F32 {
+        var sum: F32 = 0
+        for corner in 0..<4 where grid.shares[texel][corner] > 0 {
+            sum += weights[grid.place(texel, corner)] * (grid.shares[texel][corner] as F32)
+        }
+
+        return sum
+    }
+
+    // MARK: Fitting
+
+    /// A block as it is written.
+    struct Fit {
+        var error: F32 = .infinity
+        var candidate: Candidate? = none
+
+        // Numbers of the ranges, not values.
+        var low: Int[4][4] = Int[4][4](repeating: [0, 0, 0, 0])
+        var high: Int[4][4] = Int[4][4](repeating: [0, 0, 0, 0])
+        var weights: U8[64][2] = [U8[64](repeating: 0), U8[64](repeating: 0)]
+
+        fn bits() -> BlockBits {
+            let candidate = candidate!
+            let (setup, split) = (candidate.setup, candidate.split)
+            var bits = BlockBits()
+            var place = 0
+            bits.write(setup.mode.bits, 11, at: &place)
+            bits.write(split.count - 1, 2, at: &place)
+            if split.count > 1 {
+                bits.write(split.seed, 10, at: &place)
+                // All of them are of one kind.
+                bits.write(0, 2, at: &place)
+            }
+
+            bits.write(candidate.hasAlpha ? AstcEnds.colorsWithAlpha : AstcEnds.colors, 4, at: &place)
+            var numbers: Int[] = []
+            for part in 0..<split.count {
+                for channel in 0..<(candidate.hasAlpha ? 4 : 3) {
+                    numbers.append(low[part][channel])
+                    numbers.append(high[part][channel])
+                }
+            }
+
+            AstcRange.all[setup.colors].write(numbers[0...], &bits, at: place)
+            if setup.mode.isDouble {
+                place = 126 - setup.mode.size
+                bits.write(split.second, 2, at: &place)
+            }
+
+            // The weights begin at the last bit and go back.
+            var written: Int[] = []
+            for weight in 0..<setup.mode.width * setup.mode.height {
+                written.append(weights[0][weight] as Int)
+                if setup.mode.isDouble {
+                    written.append(weights[1][weight] as Int)
+                }
+            }
+
+            var back = BlockBits()
+            AstcRange.all[setup.mode.range].write(written[0...], &back, at: 0)
+            bits.low |= back.high.bitReversed
+            bits.high |= back.low.bitReversed
+            return bits
+        }
+    }
+
+    fn fit(_ texels: AstcTexels, _ candidate: Candidate, _ best: inout Fit) {
+        let (setup, split) = (candidate.setup, candidate.split)
+        let grid = Astc.grid(setup.mode, side: side)
+        let (ofColors, ofWeights) = (AstcScale.colors[setup.colors], AstcScale.weights[setup.mode.range])
+        let planes = setup.mode.isDouble ? 2 : 1
+        var made = Fit()
+        made.candidate = candidate
+        for part in 0..<split.count {
+            for channel in 0..<4 {
+                made.low[part][channel] = ofColors.nearest(to: split.low[part][channel])
+                made.high[part][channel] = ofColors.nearest(to: split.high[part][channel])
+            }
+        }
+
+        var before = F32.infinity
+        for _ in 0..<(quality == .Fast ? 2 : quality == .Balanced ? 3 : 6) {
+            // The colors, the one with the larger sum last: the other way round it says another kind.
+            var (low, high) = (Color[4](repeating: Color(repeating: 255)), Color[4](repeating: Color(repeating: 255)))
+            for part in 0..<split.count {
+                for channel in 0..<(candidate.hasAlpha ? 4 : 3) {
+                    low[part][channel] = ofColors.values[made.low[part][channel]]
+                    high[part][channel] = ofColors.values[made.high[part][channel]]
+                }
+
+                if low[part][0] + low[part][1] + low[part][2] > high[part][0] + high[part][1] + high[part][2] {
+                    (low[part], high[part]) = (high[part], low[part])
+                    (made.low[part], made.high[part]) = (made.high[part], made.low[part])
+                }
+            }
+
+            let target = Target(texels, split, low, high)
+            made.error = target.base
+            var sums: Weights[2] = [Weights(repeating: 0), Weights(repeating: 0)]
+            for plane in 0..<planes {
+                let wanted = target.weights(plane, grid, rounds: 3)
+                var values = Weights(repeating: 0)
+                for place in 0..<grid.count {
+                    let number = ofWeights.nearest(to: wanted[place])
+                    made.weights[plane][place] = number as U8
+                    values[place] = ofWeights.values[number]
+                }
+
+                for texel in 0..<texels.count {
+                    sums[plane][texel] = AstcEncoder.spread(values, grid, texel)
+                }
+
+                if quality != .Fast && grid.count < texels.count {
+                    settle(target, plane, grid, ofWeights, &made.weights[plane], &sums[plane], passes: quality == .Best ? 3 : 1)
+                }
+
+                for texel in 0..<texels.count {
+                    let weight = ((sums[plane][texel] + 8) / 16).rounded(.Down)
+                    sums[plane][texel] = weight
+                    made.error += (target.square[plane][texel] * weight + target.slope[plane][texel]) * weight
+                }
+            }
+
+            if made.error < best.error {
+                best = made
+            }
+
+            if made.error >= before {
+                break
+            }
+
+            before = made.error
+            suit(texels, split, sums, ofColors, hasAlpha: candidate.hasAlpha, &made)
+        }
+    }
+
+    // Each weight a step up or down, where the texels it reaches are nearer by it.
+    fn settle(_ target: Target, _ plane: Int, _ grid: AstcGrid, _ scale: AstcScale, _ weights: inout U8[64], _ sums: inout Weights, passes: Int) {
+        for _ in 0..<passes {
+            var isSettled = true
+            for place in 0..<grid.count {
+                let now = weights[place] as Int
+                var (best, by, chosen) = (-0.001 as F32, 0 as F32, now)
+                for next in [scale.up[now] as Int, scale.down[now] as Int] where next != now {
+                    let step = scale.values[next] - scale.values[now]
+                    var more: F32 = 0
+                    for (texel, share) in grid.reach[place] {
+                        let (old, new) = (sums[texel] / 16, (sums[texel] + step * share) / 16)
+                        more += (target.square[plane][texel] * (new + old) + target.slope[plane][texel]) * (new - old)
+                    }
+
+                    if more < best {
+                        (best, by, chosen) = (more, step, next)
+                    }
+                }
+
+                if chosen != now {
+                    isSettled = false
+                    weights[place] = chosen as U8
+                    for (texel, share) in grid.reach[place] {
+                        sums[texel] += by * share
+                    }
+                }
+            }
+
+            if isSettled {
+                break
+            }
+        }
+    }
+
+    // The colors that suit the texels best with the weights they have.
+    fn suit(_ texels: AstcTexels, _ split: AstcSplit, _ weights: Weights[2], _ scale: AstcScale, hasAlpha: Bool, _ made: inout Fit) {
+        for part in 0..<split.count {
+            var (lows, both, highs) = (Color(), Color(), Color())
+            var (toLow, toHigh) = (Color(), Color())
+            for texel in 0..<texels.count where split.parts[texel] as Int == part {
+                var high = Color(repeating: weights[0][texel] / 64)
+                if split.second < 4 {
+                    high[split.second] = weights[1][texel] / 64
+                }
+
+                let low = Color(repeating: 1) - high
+                lows += low * low
+                both += low * high
+                highs += high * high
+                toLow += texels.colors[texel] * low
+                toHigh += texels.colors[texel] * high
+            }
+
+            for channel in 0..<(hasAlpha ? 4 : 3) {
+                let (a, b, c) = (lows[channel], both[channel], highs[channel])
+                let determinant = a * c - b * b
+                if determinant < 1e-3 {
+                    continue
+                }
+
+                let low = ((toLow[channel] * c - toHigh[channel] * b) / determinant).clamped(to: 0...255)
+                let high = ((toHigh[channel] * a - toLow[channel] * b) / determinant).clamped(to: 0...255)
+                let (nearLow, nearHigh) = (scale.nearest(to: low), scale.nearest(to: high))
+                // Two that are each the nearest are not always the nearest pair.
+                var least = F32.infinity
+                for first in [nearLow, scale.up[nearLow] as Int, scale.down[nearLow] as Int] {
+                    for second in [nearHigh, scale.up[nearHigh] as Int, scale.down[nearHigh] as Int] {
+                        let (x, y) = (scale.values[first] - low, scale.values[second] - high)
+                        let error = a * x * x + 2 * b * x * y + c * y * y
+                        if error < least {
+                            least = error
+                            made.low[part][channel] = first
+                            made.high[part][channel] = second
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

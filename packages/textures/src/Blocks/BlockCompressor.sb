@@ -18,8 +18,8 @@ import Textures
 /// ```
 public enum BlockCompressor {
     public static fn canEncode(to format: PixelFormat) -> Bool => match format.toLinear {
-        case .Bc1RgbaUNorm, .Bc3RgbaUNorm, .Bc4RUNorm, .Bc5RgUNorm, .Bc6HRgbUFloat, .Bc6HRgbSFloat, .Bc7RgbaUNorm, .Etc2Rgb8A1UNorm, .Etc2Rgba8UNorm => true
-        case _                                                                                                                                       => false
+        case .Bc1RgbaUNorm, .Bc3RgbaUNorm, .Bc4RUNorm, .Bc5RgUNorm, .Bc6HRgbUFloat, .Bc6HRgbSFloat, .Bc7RgbaUNorm, .Etc2Rgb8A1UNorm, .Etc2Rgba8UNorm, .Astc4X4UNorm, .Astc8X8UNorm => true
+        case _                                                                                                                                                                     => false
     }
 
     /// Whether a format is of light, which may be more than 1.
@@ -54,7 +54,7 @@ public enum BlockCompressor {
     /// }
     /// ```
     public static fn encode<E: Error>(_ source: TextureData, to format: PixelFormat, quality: BlockQuality = .Balanced, isInCurve: Bool = false, progress: @Sendable (BlockProgress) throws(E) -> Void) throws(E) -> TextureData {
-        precondition(canEncode(to: format), "\(format) is not made here: BC1, BC3, BC4, BC5, BC6H, BC7 and ETC2 are")
+        precondition(canEncode(to: format), "\(format) is not made here: BC1, BC3, BC4, BC5, BC6H, BC7, ETC2 and ASTC are")
         precondition(source.format.isSrgb == format.isSrgb || (isInCurve && format.isSrgb), "\(source.format) is not compressed to \(format): one of them is sRGB, and the other is not")
         guard let kind = SampleKind.of(source.format), !isLight(format) || kind.number != .Byte else {
             preconditionFailure("\(source.format) is not compressed to \(format)")
@@ -64,18 +64,28 @@ public enum BlockCompressor {
             format, width: source.width, height: source.height, depth: source.depth, levelCount: source.levelCount, layerCount: source.layerCount, faceCount: source.faceCount)
         let coder = BlockCoder(format, quality)
         let size = format.blockSize
+        let side = format.blockExtent.width
         let gate = Mutex(BlockProgress(done: 0, total: target.pixels.count / size))
         for level in 0..<source.levelCount {
             let extent = source.levels[level]
-            let across = (extent.width + 3) / 4
-            let down = (extent.height + 3) / 4
+            let across = (extent.width + side - 1) / side
+            let down = (extent.height + side - 1) / side
             let pictures = source.level(level)
             let reader = BlockReader(source.format, kind, extent)
             try target.modifyInParallel(level: level, of: across * size) { (chunk) throws(E) in
                 let row = chunk.startIndex / (across * size)
                 for column in 0..<across {
-                    let texels = reader.read(pictures, x: column * 4, y: row % down * 4, picture: row / down, isLight: isLight(format), isSigned: format == .Bc6HRgbSFloat)
-                    BlockCompressor.store(coder.encode(texels), chunk, column * size, size)
+                    fn read(_ x: Int, _ y: Int) -> BlockTexels {
+                        return reader.read(pictures, x: column * side + x, y: row % down * side + y, picture: row / down, isLight: isLight(format), isSigned: format == .Bc6HRgbSFloat)
+                    }
+
+                    let block = if let astc = coder.astc {
+                        astc.encode(AstcTexels(side == 4 ? [read(0, 0)] : [read(0, 0), read(4, 0), read(0, 4), read(4, 4)]))
+                    } else {
+                        coder.encode(read(0, 0))
+                    }
+
+                    BlockCompressor.store(block, chunk, column * size, size)
                 }
 
                 try gate.withLock { (state) throws(E) in
@@ -100,26 +110,27 @@ public enum BlockCompressor {
     /// format has not is 0, and the alpha 1.
     public static fn decode(_ source: TextureData) -> TextureData {
         let format = source.format
-        precondition(canEncode(to: format), "\(format) is not read here: BC1, BC3, BC4, BC5, BC6H, BC7 and ETC2 are")
+        precondition(canEncode(to: format), "\(format) is not read here: BC1, BC3, BC4, BC5, BC6H, BC7, ETC2 and ASTC are")
         let made: PixelFormat = isLight(format) ? .Rgba16Float : format.isSrgb ? .Rgba8UNormSrgb : .Rgba8UNorm
         var target = TextureData(
             made, width: source.width, height: source.height, depth: source.depth, levelCount: source.levelCount, layerCount: source.layerCount, faceCount: source.faceCount)
         let size = format.blockSize
+        let side = format.blockExtent.width
         for level in 0..<source.levelCount {
             let extent = source.levels[level]
-            let across = (extent.width + 3) / 4
-            let down = (extent.height + 3) / 4
+            let across = (extent.width + side - 1) / side
+            let down = (extent.height + side - 1) / side
             let blocks = source.level(level)
-            // A row of texels each, so a row of blocks is read four times: this
+            // A row of texels each, so a row of blocks is read as often as it has them: this
             // is for tools and tests, and a device reads blocks itself.
             target.modifyInParallel(level: level, of: extent.width * made.blockSize) { chunk in
                 let row = chunk.startIndex / (extent.width * made.blockSize)
                 let (picture, y) = (row / extent.height, row % extent.height)
                 for column in 0..<across {
-                    let at = ((picture * down + y / 4) * across + column) * size
-                    let texels = decodeBlock(blocks[at..<at + size], format)
-                    for x in 0..<(extent.width - column * 4).min(other: 4) {
-                        BlockCompressor.store(texels[y % 4 * 4 + x], chunk, (column * 4 + x) * made.blockSize, isLight: isLight(format))
+                    let at = ((picture * down + y / side) * across + column) * size
+                    let texels = texels(blocks[at..<at + size], format)
+                    for x in 0..<(extent.width - column * side).min(other: side) {
+                        BlockCompressor.store(texels.colors[y % side * side + x], chunk, (column * side + x) * made.blockSize, isLight: isLight(format))
                     }
                 }
             }
@@ -142,6 +153,15 @@ public enum BlockCompressor {
 
     // The bits of a half, from what they are as a number.
     static fn halfBits(_ number: F32) -> U16 => number < 0 ? 0x8000 | (-number) as U16 : number as U16
+
+    static fn texels(_ bytes: U8[:], _ format: PixelFormat) -> AstcTexels {
+        if BlockCoder.isAstc(format) {
+            let bits = BlockBits(low: bytes.readU64(at: 0, endian: .Little), high: bytes.readU64(at: 8, endian: .Little))
+            return Astc.decode(bits, side: format.blockExtent.width, isSrgb: format.isSrgb)
+        }
+
+        return AstcTexels([decodeBlock(bytes, format)])
+    }
 
     package static fn decodeBlock(_ bytes: U8[:], _ format: PixelFormat) -> BlockTexels {
         let bits = BlockBits(low: bytes.readU64(at: 0, endian: .Little), high: bytes.count > 8 ? bytes.readU64(at: 8, endian: .Little) : 0)

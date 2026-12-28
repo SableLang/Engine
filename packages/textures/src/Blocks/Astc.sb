@@ -1,0 +1,133 @@
+module Textures.Blocks
+
+/// Reads the blocks of ASTC that have no light, of any shape their 16 bytes may be.
+package enum Astc {
+    alias Color = SIMD<F32, 4>
+
+    /// What a block that says nothing is.
+    static fn broken(_ side: Int) -> AstcTexels => AstcTexels(side: side, magenta)
+
+    static let magenta: Color = AstcEnds.color(255, 0, 255, 255)
+
+    static let grids4: AstcGrid[] = grids(4)
+    static let grids8: AstcGrid[] = grids(8)
+
+    // Of each size from 2 to the block's own.
+    static fn grids(_ side: Int) -> AstcGrid[] {
+        var grids: AstcGrid[] = []
+        for height in 2...side {
+            for width in 2...side {
+                grids.append(AstcGrid(width: width, height: height, side: side))
+            }
+        }
+
+        return grids
+    }
+
+    static fn grid(_ mode: AstcMode, side: Int) -> AstcGrid {
+        let place = (mode.height - 2) * (side - 1) + mode.width - 2
+        return side == 4 ? grids4[place] : grids8[place]
+    }
+
+    package static fn decode(_ bits: BlockBits, side: Int, isSrgb: Bool) -> AstcTexels {
+        fn part(_ low: Int, _ count: Int) -> Int {
+            var place = low
+            return bits.read(count, at: &place)
+        }
+
+        if part(0, 9) == 0x1FC {
+            // One color, of 16 bits a channel, and where in the picture it is so.
+            let (left, right, top, bottom) = (part(12, 13), part(25, 13), part(38, 13), part(51, 13))
+            let isAnywhere = (left & right & top & bottom) == 0x1FFF
+            if part(9, 1) == 1 || part(10, 2) != 3 || (!isAnywhere && (left >= right || top >= bottom)) {
+                return broken(side)
+            }
+
+            fn byte(_ channel: Int) -> Int => part(72 + channel * 16, 8)
+            return AstcTexels(side: side, AstcEnds.color(byte(0), byte(1), byte(2), byte(3)))
+        }
+
+        let parts = part(11, 2) + 1
+        guard let mode = AstcMode.of(part(0, 11), side: side), !(mode.isDouble && parts == 4) else {
+            return broken(side)
+        }
+
+        // The kinds of the parts' colors: one for all, or for each one of two classes that are next
+        // to each other, the last of which is below the weights.
+        var kinds: Int[4] = [part(13, 4), 0, 0, 0]
+        var (start, end) = (17, 128 - mode.size)
+        if parts > 1 {
+            start = 29
+            let same = part(23, 2)
+            let rest = same == 0 ? 0 : 3 * parts - 4
+            end -= rest
+            let more = part(25, 4) | part(end, rest) << 4
+            for at in 0..<parts {
+                kinds[at] = same == 0 ? more : (same - 1 + ((more >> at) & 1)) << 2 | ((more >> (parts + at * 2)) & 3)
+            }
+        }
+
+        var second = 4
+        if mode.isDouble {
+            end -= 2
+            second = part(end, 2)
+        }
+
+        var numbers = 0
+        for at in 0..<parts {
+            numbers += AstcEnds.count(kinds[at])
+        }
+
+        let range = AstcRange.largest(numbers, in: end - start)
+        if numbers > 18 || range < AstcRange.firstOfColors {
+            return broken(side)
+        }
+
+        let values = AstcRange.all[range].read(numbers, bits, at: start).map { AstcRange.all[range].color($0) }
+        var (low, high) = (Color[4](repeating: magenta), Color[4](repeating: magenta))
+        var at = 0
+        for part in 0..<parts {
+            let count = AstcEnds.count(kinds[part])
+            if let ends = AstcEnds.read(kinds[part], values[at..<at + count]) {
+                low[part] = ends.low
+                high[part] = ends.high
+            }
+
+            at += count
+        }
+
+        // The weights begin at the last bit and go back.
+        let back = BlockBits(low: bits.high.bitReversed, high: bits.low.bitReversed)
+        let weights = AstcRange.all[mode.range].read(mode.count, back, at: 0).map { AstcRange.all[mode.range].weight($0) }
+        let grid = grid(mode, side: side)
+        let of = AstcPartition.parts(part(13, 10), parts, side: side)
+        var texels = AstcTexels(side: side)
+        for texel in 0..<texels.count {
+            let (from, to) = (low[of[texel] as Int], high[of[texel] as Int])
+            let first = spread(weights, grid, texel, 0, mode.isDouble)
+            let other = mode.isDouble ? spread(weights, grid, texel, 1, true) : first
+            for channel in 0..<4 {
+                let weight = channel == second ? other : first
+                let isCurved = isSrgb && channel < 3
+                let (a, b) = (wide(from[channel] as Int, isCurved), wide(to[channel] as Int, isCurved))
+                texels.colors[texel][channel] = ((a * (64 - weight) + b * weight + 32) >> 14) as F32
+            }
+        }
+
+        return texels
+    }
+
+    static fn spread(_ weights: Int[], _ grid: AstcGrid, _ texel: Int, _ plane: Int, _ isDouble: Bool) -> Int {
+        var sum = 8
+        for corner in 0..<4 where grid.shares[texel][corner] > 0 {
+            let place = grid.place(texel, corner)
+            sum += grid.shares[texel][corner] * weights[isDouble ? place * 2 + plane : place]
+        }
+
+        return sum >> 4
+    }
+
+    // What a byte is in 16 bits. In the curve of a screen it is half a step up, for the higher 8 of a
+    // color are what is kept. Alpha is never in it.
+    static fn wide(_ byte: Int, _ isCurved: Bool) -> Int => isCurved ? byte << 8 | 0x80 : byte * 257
+}
