@@ -1,0 +1,299 @@
+module Textures.Blocks
+
+/// ETC2: colors in 8 bytes. The block is cut in two, and each half has a color and how much
+/// lighter or darker its texels are; or it has two colors anywhere (`EtcPair`), or is a slope
+/// (`EtcPlanar`). Which it is, is said by a color out of its range.
+///
+/// A block is a number whose highest byte comes first, and its texels go down before they go to
+/// the right.
+struct Etc2: Sendable {
+    alias Lanes = SIMD<F32, 16>
+    alias Color = SIMD<F32, 4>
+
+    /// What has less alpha than this is a hole.
+    static const cutoff: F32 = 128
+
+    static let small: F32[8] = [2, 5, 9, 13, 18, 24, 33, 47]
+    static let large: F32[8] = [8, 17, 29, 42, 60, 80, 106, 183]
+
+    /// In a palette where a block has holes: nothing is near to it.
+    static let hole = Color(repeating: 100_000)
+
+    let quality: BlockQuality
+
+    init(_ quality: BlockQuality) {
+        self.quality = quality
+    }
+
+    // MARK: Bits
+
+    static fn at(_ low: Int, _ value: Int) -> U64 => (value as U64) << (low as U64)
+
+    static fn part(_ word: U64, _ low: Int, _ count: Int) -> Int => ((word >> (low as U64)) & ((1 << (count as U64)) - 1)) as Int
+
+    // A channel has a color of 5 bits, and below it in 3 what another is more: `low` is the lowest
+    // bit of the 3. Where only the lowest two of either are used, the rest make the sum leave the range.
+    static fn leaving(_ word: U64, _ low: Int) -> U64 {
+        let isAbove = part(word, low + 3, 2) + part(word, low, 2) >= 4
+        return word | (isAbove ? at(low + 5, 7) : at(low + 2, 1))
+    }
+
+    // And where only the highest is free, it keeps the sum in the range.
+    static fn staying(_ word: U64, _ low: Int) -> U64 => word | at(low + 7, part(word, low + 2, 1))
+
+    static fn indexBits(_ indices: SIMD<U8, 16>, _ members: Lanes) -> U64 {
+        var bits: U64 = 0
+        for texel in 0..<16 {
+            let place = texel % 4 * 4 + texel / 4
+            // What is no member is a hole.
+            let index = members[texel] > 0 ? indices[texel] as Int : 2
+            bits |= at(16 + place, index >> 1) | at(place, index & 1)
+        }
+
+        return bits
+    }
+
+    // MARK: Colors
+
+    static fn moved(_ color: Color, _ by: F32) -> Color {
+        var made = (color + Color(repeating: by)).clamped(lower: Color(), upper: Color(repeating: 255))
+        made[3] = 255
+        return made
+    }
+
+    static fn mean(_ texels: BlockTexels, _ members: Lanes) -> Color? {
+        let count = members.reduceAdd()
+        if count == 0 {
+            return none
+        }
+
+        var mean = Color(repeating: 255)
+        for channel in 0..<3 {
+            mean[channel] = (texels.channels[channel] * members).reduceAdd() / count
+        }
+
+        return mean
+    }
+
+    static fn scaled(_ value: Int, bits: Int) -> F32 => (bits == 4 ? value * 17 : value << 3 | value >> 2) as F32
+
+    static fn palette(_ base: Int[3], bits: Int, _ table: Int, isHoled: Bool) -> BlockPalette {
+        var color = Color(repeating: 255)
+        for channel in 0..<3 {
+            color[channel] = scaled(base[channel], bits: bits)
+        }
+
+        var palette = BlockPalette(count: 4)
+        palette.entries[0] = moved(color, isHoled ? 0 : small[table])
+        palette.entries[1] = moved(color, large[table])
+        palette.entries[2] = isHoled ? hole : moved(color, -small[table])
+        palette.entries[3] = moved(color, -large[table])
+        return palette
+    }
+
+    // MARK: Writing
+
+    /// With `hasHoles` a texel of little alpha is one, and the block is for the format that has them.
+    fn encode(_ texels: BlockTexels, hasHoles: Bool) -> U64 {
+        let isThere = texels.channels[3].lanesGreaterOrEqual(to: Lanes(repeating: Etc2.cutoff))
+        let isHoled = hasHoles && !isThere.allTrue
+        if isHoled && !isThere.anyTrue {
+            return (0xFFFF_0000 as U64).byteSwapped
+        }
+
+        let members = isHoled ? .select(isThere, Lanes(repeating: 1), Lanes()) : Lanes(repeating: 1)
+        var colors = texels
+        colors.channels[3] = Lanes(repeating: 255)
+        var best = EtcFit.worst
+        for isFlipped in [false, true] {
+            best.take(halves(colors, members, isFlipped, hasHoles: hasHoles, isHoled: isHoled))
+        }
+
+        if !isHoled && best.error > 0 {
+            best.take(EtcPlanar.encode(colors, quality))
+        }
+
+        if quality != .Fast && best.error > 0 {
+            best.take(EtcPair.encode(colors, members, isHoled: isHoled, quality))
+        }
+
+        return best.word.byteSwapped
+    }
+
+    // One of the two of a block.
+    struct Half {
+        var error: F32
+        var base: Int[3]
+        var table: Int
+        var indices: SIMD<U8, 16>
+    }
+
+    // Where the first of two halves is: at the left, or above.
+    static let left = Lanes(([1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0] as F32[])[0...])
+    static let above = Lanes(([1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0] as F32[])[0...])
+
+    fn halves(_ texels: BlockTexels, _ members: Lanes, _ isFlipped: Bool, hasHoles: Bool, isHoled: Bool) -> EtcFit {
+        let inFirst = isFlipped ? Etc2.above : Etc2.left
+        let (ofFirst, ofSecond) = (members * inFirst, members * (Lanes(repeating: 1) - inFirst))
+        let (all, most) = ([0, 0, 0] as Int[3], [31, 31, 31] as Int[3])
+        var best = EtcFit.worst
+
+        fn take(_ first: Half, _ second: Half, bits: Int) {
+            let indices = SIMD.select(inFirst.lanesGreater(than: Lanes()), first.indices, second.indices)
+            var word = Etc2.at(37, first.table) | Etc2.at(34, second.table) | Etc2.at(32, isFlipped ? 1 : 0)
+            for channel in 0..<3 {
+                let place = 56 - channel * 8
+                if bits == 4 {
+                    word |= Etc2.at(place + 4, first.base[channel]) | Etc2.at(place, second.base[channel])
+                } else {
+                    word |= Etc2.at(place + 3, first.base[channel]) | Etc2.at(place, (second.base[channel] - first.base[channel]) & 7)
+                }
+            }
+
+            if bits == 5 && !isHoled {
+                word |= Etc2.at(33, 1)
+            }
+
+            best.take(EtcFit(error: first.error + second.error, word: word | Etc2.indexBits(indices, members)))
+        }
+
+        // The second is at most 4 less than the first and 3 more.
+        let first = half(texels, ofFirst, bits: 5, isHoled: isHoled, all, most)
+        let second = half(texels, ofSecond, bits: 5, isHoled: isHoled, all, most)
+        var isNear = true
+        for channel in 0..<3 {
+            isNear = isNear && (-4...3).contains(second.base[channel] - first.base[channel])
+        }
+
+        if isNear {
+            take(first, second, bits: 5)
+        } else if hasHoles || quality != .Fast {
+            fn around(_ base: Int[3], _ by: Int) -> Int[3] {
+                return [(base[0] + by).clamped(to: 0...31), (base[1] + by).clamped(to: 0...31), (base[2] + by).clamped(to: 0...31)]
+            }
+
+            take(first, half(texels, ofSecond, bits: 5, isHoled: isHoled, around(first.base, -4), around(first.base, 3)), bits: 5)
+            take(half(texels, ofFirst, bits: 5, isHoled: isHoled, around(second.base, -3), around(second.base, 4)), second, bits: 5)
+        }
+
+        // The format with holes has no halves of 4 bits: the bit that says so says there are holes.
+        if !hasHoles && (!isNear || quality != .Fast) {
+            let sixteen: Int[3] = [15, 15, 15]
+            take(half(texels, ofFirst, bits: 4, isHoled: false, all, sixteen), half(texels, ofSecond, bits: 4, isHoled: false, all, sixteen), bits: 4)
+        }
+
+        return best
+    }
+
+    // The color between `low` and `high` and the table that suit a half best.
+    fn half(_ texels: BlockTexels, _ members: Lanes, bits: Int, isHoled: Bool, _ low: Int[3], _ high: Int[3]) -> Half {
+        var best = Half(error: .infinity, base: low, table: 0, indices: SIMD())
+        guard let mean = Etc2.mean(texels, members) else {
+            best.error = 0
+            return best
+        }
+
+        fn rounded(_ color: Color) -> Int[3] {
+            let scale: F32 = (bits == 4 ? 15 : 31) / 255
+            fn part(_ channel: Int) -> Int => ((color[channel] * scale + 0.5).max(other: 0) as Int).clamped(to: low[channel]...high[channel])
+            return [part(0), part(1), part(2)]
+        }
+
+        fn tried(_ base: Int[3], _ table: Int) -> SIMD<U8, 16> {
+            let (error, indices) = texels.nearest(Etc2.palette(base, bits: bits, table, isHoled: isHoled), members)
+            if error < best.error {
+                best = Half(error: error, base: base, table: table, indices: indices)
+            }
+
+            return indices
+        }
+
+        for table in 0..<8 {
+            let offsets: F32[4] = [isHoled ? 0 : Etc2.small[table], Etc2.large[table], isHoled ? 0 : -Etc2.small[table], -Etc2.large[table]]
+            var base = rounded(mean)
+            for _ in 0..<(quality == .Fast ? 1 : quality == .Balanced ? 2 : 4) {
+                let indices = tried(base, table)
+                var by: F32 = 0
+                for texel in 0..<16 {
+                    by += offsets[indices[texel] as Int] * members[texel]
+                }
+
+                let next = rounded(mean - Color(repeating: by / members.reduceAdd()))
+                if next == base {
+                    break
+                }
+
+                base = next
+            }
+        }
+
+        // A step in each channel, or in all, for as long as it helps.
+        for _ in 0..<(quality == .Fast ? 0 : quality == .Balanced ? 1 : 8) {
+            let before = best
+            for step in 0..<8 {
+                var base = before.base
+                for channel in 0..<3 where step / 2 == 3 || step / 2 == channel {
+                    base[channel] = (base[channel] + (step % 2 == 0 ? 1 : -1)).clamped(to: low[channel]...high[channel])
+                }
+
+                let reach = quality == .Best ? 1 : 0
+                for table in (before.table - reach).max(other: 0)...(before.table + reach).min(other: 7) {
+                    _ = tried(base, table)
+                }
+            }
+
+            if best.error == before.error {
+                break
+            }
+        }
+
+        return best
+    }
+
+    // MARK: Reading
+
+    static fn decode(_ bits: U64, hasHoles: Bool) -> BlockTexels {
+        let word = bits.byteSwapped
+        let isMarked = part(word, 33, 1) == 1
+        let isHoled = hasHoles && !isMarked
+        let isNear = hasHoles || isMarked
+        var (first, second): (Int[3], Int[3]) = ([0, 0, 0], [0, 0, 0])
+        for channel in 0..<3 {
+            let place = 56 - channel * 8
+            if !isNear {
+                first[channel] = part(word, place + 4, 4)
+                second[channel] = part(word, place, 4)
+                continue
+            }
+
+            let more = part(word, place, 3)
+            first[channel] = part(word, place + 3, 5)
+            second[channel] = first[channel] + (more >= 4 ? more - 8 : more)
+            if !(0...31).contains(second[channel]) {
+                if channel == 2 {
+                    return EtcPlanar.decode(word)
+                }
+
+                let palette = EtcPair.read(word, isT: channel == 0).palette(isHoled: isHoled)
+                return painted(word, palette, palette, isFlipped: false)
+            }
+        }
+
+        let size = isNear ? 5 : 4
+        return painted(
+            word, palette(first, bits: size, part(word, 37, 3), isHoled: isHoled), palette(second, bits: size, part(word, 34, 3), isHoled: isHoled),
+            isFlipped: part(word, 32, 1) == 1)
+    }
+
+    static fn painted(_ word: U64, _ first: BlockPalette, _ second: BlockPalette, isFlipped: Bool) -> BlockTexels {
+        var texels = BlockTexels()
+        for texel in 0..<16 {
+            let (x, y) = (texel % 4, texel / 4)
+            let index = part(word, 16 + x * 4 + y, 1) << 1 | part(word, x * 4 + y, 1)
+            let color = ((isFlipped ? y : x) < 2 ? first : second).entries[index]
+            texels[texel] = color == hole ? Color() : color
+        }
+
+        return texels
+    }
+}

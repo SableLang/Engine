@@ -1,0 +1,97 @@
+module Textures.Blocks
+
+/// A block of ETC2 that is a slope: a color at the first texel, one four to the right and one
+/// four below, which the block itself does not reach. Such a block has no holes.
+enum EtcPlanar {
+    alias Lanes = SIMD<I32, 16>
+
+    /// Of a channel, at the first texel, to the right and below.
+    alias Corners = Int[3]
+
+    static let across = Lanes(([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3] as I32[])[0...])
+    static let down = Lanes(([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3] as I32[])[0...])
+
+    static fn largest(_ channel: Int) -> Int => channel == 1 ? 127 : 63
+
+    static fn scaled(_ value: Int, _ channel: Int) -> Int => channel == 1 ? value << 1 | value >> 6 : value << 2 | value >> 4
+
+    static fn values(_ corners: Corners, _ channel: Int) -> Lanes {
+        let (first, right, below) = (scaled(corners[0], channel), scaled(corners[1], channel), scaled(corners[2], channel))
+        let sum = across * Lanes(repeating: (right - first) as I32) + down * Lanes(repeating: (below - first) as I32) + Lanes(repeating: (4 * first + 2) as I32)
+        return (sum >> Lanes(repeating: 2)).clamped(lower: Lanes(), upper: Lanes(repeating: 255))
+    }
+
+    static fn encode(_ texels: BlockTexels, _ quality: BlockQuality) -> EtcFit {
+        var error: F32 = 0
+        var corners: Corners[3] = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+        for channel in 0..<3 {
+            let found = fitted(texels.channels[channel], channel, quality)
+            error += found.error
+            corners[channel] = found.corners
+        }
+
+        return EtcFit(error: error, word: word(corners))
+    }
+
+    // The slope that suits a channel best, and what is around it.
+    static fn fitted(_ values: SIMD<F32, 16>, _ channel: Int, _ quality: BlockQuality) -> (error: F32, corners: Corners) {
+        let (x, y) = (SIMD<F32, 16>.converting(across), SIMD<F32, 16>.converting(down))
+        let half = SIMD<F32, 16>(repeating: 1.5)
+        let (right, below) = ((values * (x - half)).reduceAdd() / 20, (values * (y - half)).reduceAdd() / 20)
+        let first = values.reduceAdd() / 16 - 1.5 * (right + below)
+        let most = largest(channel)
+        fn rounded(_ value: F32) -> Int => ((value * (most as F32) / 255 + 0.5).clamped(to: 0...(most as F32))) as Int
+
+        var best = (error: F32.infinity, corners: [rounded(first), rounded(first + 4 * right), rounded(first + 4 * below)] as Corners)
+        best.error = off(values, best.corners, channel)
+        for _ in 0..<(quality == .Fast ? 0 : quality == .Balanced ? 1 : 4) {
+            let before = best
+            for at in 1..<27 {
+                var corners = before.corners
+                for (corner, step) in [at % 3, at / 3 % 3, at / 9].enumerated() {
+                    corners[corner] = (corners[corner] + (step == 2 ? -1 : step)).clamped(to: 0...most)
+                }
+
+                let error = off(values, corners, channel)
+                if error < best.error {
+                    best = (error: error, corners: corners)
+                }
+            }
+
+            if best.error == before.error {
+                break
+            }
+        }
+
+        return best
+    }
+
+    static fn off(_ wanted: SIMD<F32, 16>, _ corners: Corners, _ channel: Int) -> F32 {
+        let off = wanted - SIMD.converting(values(corners, channel))
+        return (off * off).reduceAdd()
+    }
+
+    static fn word(_ corners: Corners[3]) -> U64 {
+        let (red, green, blue) = (corners[0], corners[1], corners[2])
+        var word = Etc2.at(57, red[0]) | Etc2.at(56, green[0] >> 6) | Etc2.at(49, green[0] & 63)
+        word |= Etc2.at(48, blue[0] >> 5) | Etc2.at(43, (blue[0] >> 3) & 3) | Etc2.at(39, blue[0] & 7)
+        word |= Etc2.at(34, red[1] >> 1) | Etc2.at(33, 1) | Etc2.at(32, red[1] & 1) | Etc2.at(25, green[1]) | Etc2.at(19, blue[1])
+        word |= Etc2.at(13, red[2]) | Etc2.at(6, green[2]) | Etc2.at(0, blue[2])
+        // Red and green stay in range, and blue leaves it: that says it is a slope.
+        return Etc2.leaving(Etc2.staying(Etc2.staying(word, 56), 48), 40)
+    }
+
+    static fn decode(_ word: U64) -> BlockTexels {
+        fn part(_ low: Int, _ count: Int) -> Int => Etc2.part(word, low, count)
+        let corners: Corners[3] = [
+            [part(57, 6), part(34, 5) << 1 | part(32, 1), part(13, 6)], [part(56, 1) << 6 | part(49, 6), part(25, 7), part(6, 7)],
+            [part(48, 1) << 5 | part(43, 2) << 3 | part(39, 3), part(19, 6), part(0, 6)],
+        ]
+        var texels = BlockTexels()
+        for channel in 0..<3 {
+            texels.channels[channel] = .converting(values(corners[channel], channel))
+        }
+
+        return texels
+    }
+}

@@ -1,0 +1,93 @@
+module Textures.Blocks
+
+/// EAC: the alpha of ETC2 in 8 bytes. A value, and how much more or less each texel has: one of eight
+/// steps of a table, so many times.
+struct Eac: Sendable {
+    alias Lanes = SIMD<F32, 16>
+
+    /// The steps up of each table. Those down are as far, and one more.
+    static let steps: Int[4][16] = [
+        [2, 5, 8, 14], [2, 6, 9, 12], [1, 4, 7, 12], [1, 3, 5, 12], [2, 5, 7, 11], [2, 6, 8, 10], [3, 6, 7, 10], [2, 4, 7, 10],
+        [1, 5, 7, 9], [1, 4, 7, 9], [1, 3, 7, 9], [1, 4, 6, 9], [2, 3, 6, 9], [0, 1, 2, 9], [3, 5, 7, 8], [2, 4, 6, 8],
+    ]
+
+    let quality: BlockQuality
+
+    init(_ quality: BlockQuality) {
+        self.quality = quality
+    }
+
+    static fn step(_ table: Int, _ index: Int) -> Int => index < 4 ? -steps[table][index] - 1 : steps[table][index - 4]
+
+    static fn palette(_ base: Int, _ times: Int, _ table: Int) -> F32[8] {
+        fn value(_ index: Int) -> F32 => (base + times * step(table, index)).clamped(to: 0...255) as F32
+        return [value(0), value(1), value(2), value(3), value(4), value(5), value(6), value(7)]
+    }
+
+    static fn decode(_ bits: U64) -> Lanes {
+        let word = bits.byteSwapped
+        let palette = palette(Etc2.part(word, 56, 8), Etc2.part(word, 52, 4), Etc2.part(word, 48, 4))
+        var values = Lanes()
+        for texel in 0..<16 {
+            values[texel] = palette[Etc2.part(word, 45 - (texel % 4 * 4 + texel / 4) * 3, 3)]
+        }
+
+        return values
+    }
+
+    fn encode(_ values: Lanes) -> U64 {
+        let (lowest, highest) = (values.reduceMin() as Int, values.reduceMax() as Int)
+        var best = EtcFit.worst
+        for table in 0..<16 {
+            let (down, up) = (Eac.step(table, 3), Eac.step(table, 7))
+            let times = (highest - lowest + (up - down) / 2) / (up - down)
+            let reach = quality == .Fast ? 0 : 1
+            for times in (times - reach).clamped(to: 1...15)...(times + reach).clamped(to: 1...15) {
+                var base = ((lowest + highest - times * (up + down)) / 2).clamped(to: 0...255)
+                for _ in 0..<(quality == .Fast ? 1 : 3) {
+                    let (fit, more) = Eac.fitted(values, base, times, table)
+                    best.take(fit)
+                    let next = (base + ((more + 0.5).rounded(.Down) as Int)).clamped(to: 0...255)
+                    if next == base {
+                        break
+                    }
+
+                    base = next
+                }
+
+                if quality == .Best {
+                    for near in (base - 3).max(other: 0)...(base + 3).min(other: 255) {
+                        best.take(Eac.fitted(values, near, times, table).fit)
+                    }
+                }
+
+                if best.error == 0 {
+                    return best.word.byteSwapped
+                }
+            }
+        }
+
+        return best.word.byteSwapped
+    }
+
+    // The block, and how much more the texels have than it, in the middle.
+    static fn fitted(_ values: Lanes, _ base: Int, _ times: Int, _ table: Int) -> (fit: EtcFit, more: F32) {
+        let palette = palette(base, times, table)
+        var best = Lanes(repeating: .infinity)
+        var (indices, off) = (Lanes(), Lanes())
+        for entry in 0..<8 {
+            let more = values - Lanes(repeating: palette[entry])
+            let isNearer = (more * more).lanesLess(than: best)
+            best = .select(isNearer, more * more, best)
+            off = .select(isNearer, more, off)
+            indices = .select(isNearer, Lanes(repeating: entry as F32), indices)
+        }
+
+        var word = Etc2.at(56, base) | Etc2.at(52, times) | Etc2.at(48, table)
+        for texel in 0..<16 {
+            word |= Etc2.at(45 - (texel % 4 * 4 + texel / 4) * 3, indices[texel] as Int)
+        }
+
+        return (fit: EtcFit(error: best.reduceAdd(), word: word), more: off.reduceAdd() / 16)
+    }
+}

@@ -1,0 +1,209 @@
+module Textures.Blocks
+
+/// A block of ETC2 of two colors of 4 bits a channel, anywhere in it. Of kind T one is as it is and
+/// the other also lighter and darker; of kind H each is lighter or darker, and never as it is.
+struct EtcPair {
+    alias Lanes = SIMD<F32, 16>
+    alias Color = SIMD<F32, 4>
+
+    static let distances: F32[8] = [3, 6, 11, 16, 23, 32, 41, 64]
+
+    let isT: Bool
+    var first: Int[3]
+    var second: Int[3]
+    let distance: Int
+
+    static fn color(_ parts: Int[3]) -> Color {
+        var color = Color(repeating: 255)
+        for channel in 0..<3 {
+            color[channel] = Etc2.scaled(parts[channel], bits: 4)
+        }
+
+        return color
+    }
+
+    static fn rounded(_ color: Color) -> Int[3] {
+        fn part(_ value: F32) -> Int => ((value / 17 + 0.5).clamped(to: 0...15)) as Int
+        return [part(color[0]), part(color[1]), part(color[2])]
+    }
+
+    // The lowest bit of the distance of an H is not kept: which color is the larger says it.
+    var isSaid: Bool => isT || (EtcPair.number(first) >= EtcPair.number(second)) == (distance % 2 == 1)
+
+    static fn number(_ parts: Int[3]) -> Int => parts[0] << 8 | parts[1] << 4 | parts[2]
+
+    // How much lighter each of the four is than the color it is of.
+    var offsets: F32[4] {
+        get {
+            let by = EtcPair.distances[distance]
+            return isT ? [0, by, 0, -by] : [by, -by, by, -by]
+        }
+    }
+
+    fn isOfSecond(_ entry: Int) -> Bool => entry >= (isT ? 1 : 2)
+
+    fn palette(isHoled: Bool) -> BlockPalette {
+        var palette = BlockPalette(count: 4)
+        let (low, high) = (EtcPair.color(first), EtcPair.color(second))
+        let offsets = offsets
+        for entry in 0..<4 {
+            palette.entries[entry] = Etc2.moved(isOfSecond(entry) ? high : low, offsets[entry])
+        }
+
+        if isHoled {
+            palette.entries[2] = Etc2.hole
+        }
+
+        return palette
+    }
+
+    static fn encode(_ texels: BlockTexels, _ members: Lanes, isHoled: Bool, _ quality: BlockQuality) -> EtcFit {
+        var best = EtcFit.worst
+        var bestPair: EtcPair? = none
+        for (a, b) in splits(texels, members, quality) {
+            for (isT, first, second) in [(true, a, b), (true, b, a), (false, a, b)] {
+                for distance in 0..<8 {
+                    var pair = EtcPair(isT: isT, first: rounded(first), second: rounded(second), distance: distance)
+                    for _ in 0..<(quality == .Best ? 3 : 2) {
+                        let found = pair.fitted(texels, members, isHoled: isHoled)
+                        if found.fit.error < best.error {
+                            best = found.fit
+                            bestPair = pair
+                        }
+
+                        let next = pair.suited(to: texels, members, found.indices)
+                        if next.first == pair.first && next.second == pair.second {
+                            break
+                        }
+
+                        pair = next
+                    }
+                }
+            }
+        }
+
+        // A step in each channel of each color, for as long as it helps.
+        while quality == .Best, let before = bestPair {
+            for step in 0..<12 {
+                var pair = before
+                let by = step % 2 == 0 ? 1 : -1
+                if step < 6 {
+                    pair.first[step / 2] = (pair.first[step / 2] + by).clamped(to: 0...15)
+                } else {
+                    pair.second[step / 2 - 3] = (pair.second[step / 2 - 3] + by).clamped(to: 0...15)
+                }
+
+                let found = pair.fitted(texels, members, isHoled: isHoled).fit
+                if found.error < best.error {
+                    best = found
+                    bestPair = pair
+                }
+            }
+
+            if bestPair!.first == before.first && bestPair!.second == before.second {
+                break
+            }
+        }
+
+        return best
+    }
+
+    // Two groups of the texels, by the color in the middle of each.
+    static fn splits(_ texels: BlockTexels, _ members: Lanes, _ quality: BlockQuality) -> (Color, Color)[] {
+        let line = texels.line(members)
+        var (a, b) = (line.low, line.high)
+        for _ in 0..<4 {
+            let isFirst = texels.distance(a).lanesLess(than: texels.distance(b))
+            a = Etc2.mean(texels, .select(isFirst, members, Lanes())) ?? a
+            b = Etc2.mean(texels, .select(isFirst, Lanes(), members)) ?? b
+        }
+
+        var splits = [(a, b)]
+        if quality == .Best {
+            // At each place along the line.
+            let way = line.high - line.low
+            var along = Lanes()
+            for channel in 0..<3 {
+                along += texels.channels[channel] * Lanes(repeating: way[channel])
+            }
+
+            for texel in 0..<16 where members[texel] > 0 {
+                let isFirst = along.lanesLess(than: Lanes(repeating: along[texel]))
+                if let low = Etc2.mean(texels, .select(isFirst, members, Lanes())), let high = Etc2.mean(texels, .select(isFirst, Lanes(), members)) {
+                    splits.append((low, high))
+                }
+            }
+        }
+
+        return splits
+    }
+
+    // The block of it, with the colors the other way round where only that can be said.
+    fn fitted(_ texels: BlockTexels, _ members: Lanes, isHoled: Bool) -> (fit: EtcFit, indices: SIMD<U8, 16>) {
+        let pair = isSaid ? self : EtcPair(isT: isT, first: second, second: first, distance: distance)
+        let (error, indices) = texels.nearest(pair.palette(isHoled: isHoled), members)
+        // Of two that are the same an even distance cannot be said.
+        let fit = pair.isSaid ? EtcFit(error: error, word: pair.word(isHoled: isHoled) | Etc2.indexBits(indices, members)) : .worst
+        return (fit: fit, indices: indices)
+    }
+
+    // The two colors that suit the texels best, each being the one of the four it is.
+    fn suited(to texels: BlockTexels, _ members: Lanes, _ indices: SIMD<U8, 16>) -> EtcPair {
+        // What `fitted` turned round is measured from there.
+        var pair = isSaid ? self : EtcPair(isT: isT, first: second, second: first, distance: distance)
+        let offsets = offsets
+        var moved = texels
+        var (ofFirst, ofSecond) = (Lanes(), Lanes())
+        for texel in 0..<16 {
+            let entry = indices[texel] as Int
+            for channel in 0..<3 {
+                moved.channels[channel][texel] -= offsets[entry]
+            }
+
+            if isOfSecond(entry) {
+                ofSecond[texel] = members[texel]
+            } else {
+                ofFirst[texel] = members[texel]
+            }
+        }
+
+        if let mean = Etc2.mean(moved, ofFirst) {
+            pair.first = EtcPair.rounded(mean)
+        }
+
+        if let mean = Etc2.mean(moved, ofSecond) {
+            pair.second = EtcPair.rounded(mean)
+        }
+
+        return pair
+    }
+
+    fn word(isHoled: Bool) -> U64 {
+        let (a, b, by) = (first, second, distance)
+        let isWhole = Etc2.at(33, isHoled ? 0 : 1)
+        if isT {
+            var word = Etc2.at(59, a[0] >> 2) | Etc2.at(56, a[0] & 3) | Etc2.at(52, a[1]) | Etc2.at(48, a[2])
+            word |= Etc2.at(44, b[0]) | Etc2.at(40, b[1]) | Etc2.at(36, b[2]) | Etc2.at(34, by >> 1) | isWhole | Etc2.at(32, by & 1)
+            // Red leaves its range: that says it is a T.
+            return Etc2.leaving(word, 56)
+        }
+
+        var word = Etc2.at(59, a[0]) | Etc2.at(56, a[1] >> 1) | Etc2.at(52, a[1] & 1) | Etc2.at(51, a[2] >> 3) | Etc2.at(47, a[2] & 7)
+        word |= Etc2.at(43, b[0]) | Etc2.at(39, b[1]) | Etc2.at(35, b[2]) | Etc2.at(34, by >> 2) | isWhole | Etc2.at(32, (by >> 1) & 1)
+        return Etc2.leaving(Etc2.staying(word, 56), 48)
+    }
+
+    static fn read(_ word: U64, isT: Bool) -> EtcPair {
+        fn part(_ low: Int, _ count: Int) -> Int => Etc2.part(word, low, count)
+        if isT {
+            return EtcPair(
+                isT: true, first: [part(59, 2) << 2 | part(56, 2), part(52, 4), part(48, 4)], second: [part(44, 4), part(40, 4), part(36, 4)],
+                distance: part(34, 2) << 1 | part(32, 1))
+        }
+
+        let first: Int[3] = [part(59, 4), part(56, 3) << 1 | part(52, 1), part(51, 1) << 3 | part(47, 3)]
+        let second: Int[3] = [part(43, 4), part(39, 4), part(35, 4)]
+        let isLarger = number(first) >= number(second)
+        return EtcPair(isT: false, first: first, second: second, distance: part(34, 1) << 2 | part(32, 1) << 1 | (isLarger ? 1 : 0))
+    }
+}
