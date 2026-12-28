@@ -159,30 +159,45 @@ public final class ClusterTraversal {
     /// last frame. What it hides may be in sight by now: `recordRevealed` finds
     /// that, and is to follow where `looksAgain` says so.
     public fn record(_ commands: any CommandList, _ view: CullView, occluders: HiZPyramid? = none, looksAgain: Bool = false) throws -> Bool {
-        guard hasSomething, let (variant, pipeline) = try traversing(isLate: false, occlusion: occluders != none), let counting = try shader("ClusterArguments") else {
+        return try ClusterTraversal.record(commands, [(traversal: self, view: view)], occluders, answers: !looksAgain)
+    }
+
+    // Records some of one scene, each of which has a view of its own. None waits
+    // for another: the device does the same step of all of them at once.
+    package static fn record(_ commands: any CommandList, _ all: (traversal: ClusterTraversal, view: CullView)[], _ occluders: HiZPyramid? = none, answers: Bool = true) throws -> Bool {
+        guard let first = all.first?.traversal, first.hasSomething, let traversing = try first.traversing(isLate: false, occlusion: occluders != none),
+            let counting = try first.shader("ClusterArguments") else {
             return false
         }
 
+        let picture = occluders?.view ?? try first.nothingHidden(commands)
+        let group = all.map { $0.traversal }
+        try commands.barrier(BarrierGroup(buffers: all.flatMap { one in try one.traversal.open(one.view) }))
+        for one in group {
+            commands.clearBuffer(one.list.handle, offset: 0, size: ClusterTraversal.header * 4)
+            commands.clearBuffer(one.demand.handle, offset: 0, size: one.demandBytes)
+        }
+
+        try traverse(commands, traversing, group.map { (traversal: $0, views: $0.views) }, picture, picture)
+        if answers {
+            try answer(commands, group)
+        }
+
+        try count(commands, counting, group)
+        return true
+    }
+
+    // Has room for what it finds of a view, and says what clearing it waits for.
+    private fn open(_ view: CullView) throws -> BufferBarrier[] {
         recordCount += 1
         let told = supported(view)
         hasSoftware = told.softwareThreshold > 0
-        let demandBytes = demandBytes
         try reserve()
         try demand.reserve(demandBytes)
         views.begin()
         _ = views.add(told)
         try views.upload()
-        commands.barrier(BarrierGroup(buffers: [list.barrier(.CopyDestination), demand.barrier(.CopyDestination)]))
-        commands.clearBuffer(list.handle, offset: 0, size: ClusterTraversal.header * 4)
-        commands.clearBuffer(demand.handle, offset: 0, size: demandBytes)
-        let picture = occluders?.view ?? try nothingHidden(commands)
-        try traverse(commands, variant, pipeline, views, ["occluders": .texture(0, picture), "earlier": .texture(0, picture)])
-        if !looksAgain {
-            try answer(commands)
-        }
-
-        try count(commands, counting)
-        return true
+        return [list.barrier(.CopyDestination), demand.barrier(.CopyDestination)]
     }
 
     /// Whether `recordRevealed` has its shaders.
@@ -194,7 +209,7 @@ public final class ClusterTraversal {
     /// `view` was told of `occluders`, which is of this frame's depth. `before` and
     /// `earlier` are what `record` was given.
     public fn recordRevealed(_ commands: any CommandList, _ view: CullView, occluders: HiZPyramid, before: CullView, earlier: HiZPyramid) throws -> Bool {
-        guard let (variant, pipeline) = try traversing(isLate: true, occlusion: true), let counting = try shader("ClusterArguments"), let keeping = try shader("ClusterKeep") else {
+        guard let traversing = try traversing(isLate: true, occlusion: true), let counting = try shader("ClusterArguments"), let keeping = try shader("ClusterKeep") else {
             return false
         }
 
@@ -206,9 +221,9 @@ public final class ClusterTraversal {
         commands.bindPipeline(keeping.pipeline)
         try DispatchBindings(keeping.variant, resources, ["visible": .storage(0, list.handle, offset: 0, size: size)], constants: none, spare: list.handle).bind(commands)
         commands.dispatch(1)
-        try traverse(commands, variant, pipeline, bothViews, ["occluders": .texture(0, occluders.view), "earlier": .texture(0, earlier.view)])
-        try answer(commands)
-        try count(commands, counting)
+        try ClusterTraversal.traverse(commands, traversing, [(traversal: self, views: bothViews)], occluders.view, earlier.view)
+        try ClusterTraversal.answer(commands, [self])
+        try ClusterTraversal.count(commands, counting, [self])
         return true
     }
 
@@ -241,9 +256,19 @@ public final class ClusterTraversal {
         return told
     }
 
-    private fn traverse(_ commands: any CommandList, _ variant: Effect, _ pipeline: PipelineHandle, _ views: UploadBuffer<CullView>, _ pictures: [String: DescriptorWrite]) throws {
+    private static fn traverse(
+        _ commands: any CommandList, _ shader: (variant: Effect, pipeline: PipelineHandle), _ all: (traversal: ClusterTraversal, views: UploadBuffer<CullView>)[], _ occluders: TextureViewHandle, _ earlier: TextureViewHandle
+    ) throws {
+        commands.barrier(BarrierGroup(buffers: all.flatMap { [$0.traversal.list.barrier(.ShaderWrite), $0.traversal.demand.barrier(.ShaderWrite)] }))
+        commands.bindPipeline(shader.pipeline)
+        for one in all {
+            try one.traversal.traverse(commands, shader.variant, one.views, occluders, earlier)
+        }
+    }
+
+    private fn traverse(_ commands: any CommandList, _ variant: Effect, _ views: UploadBuffer<CullView>, _ occluders: TextureViewHandle, _ earlier: TextureViewHandle) throws {
         let (records, instances) = (scene.records, scene.instances)
-        var given = pictures
+        var given: [String: DescriptorWrite] = ["occluders": .texture(0, occluders), "earlier": .texture(0, earlier)]
         given["views"] = .storage(0, views.buffer, offset: views.offset, size: views.count * MemoryLayout<CullView>.stride)
         given["clusterRecords"] = .storage(0, records.cullClusters.buffer.handle)
         given["instances"] = .storage(0, instances.buffer, offset: instances.offset, size: instances.count * MemoryLayout<CullInstance>.stride)
@@ -252,16 +277,20 @@ public final class ClusterTraversal {
         given["visible"] = .storage(0, list.handle, offset: 0, size: size)
         given["demand"] = .storage(0, demand.handle, offset: 0, size: demandBytes)
         given["residency"] = .storage(0, scene.pool.tableBuffer, offset: scene.pool.tableOffset, size: scene.pool.residency.pageCount * 4)
-        commands.barrier(BarrierGroup(buffers: [list.barrier(.ShaderWrite), demand.barrier(.ShaderWrite)]))
-        commands.bindPipeline(pipeline)
         try DispatchBindings(variant, resources, given, constants: none, spare: records.rootNumbers.buffer.handle).bind(commands)
         // A group for each instance, whose lanes share what is left to look at.
         commands.dispatch(instances.count)
     }
 
     // Has the host know what the frame came to, some frames later.
+    private static fn answer(_ commands: any CommandList, _ all: ClusterTraversal[]) throws(GraphicsError) {
+        commands.barrier(BarrierGroup(buffers: all.flatMap { [$0.list.barrier(.CopySource), $0.demand.barrier(.CopySource)] }))
+        for one in all {
+            try one.answer(commands)
+        }
+    }
+
     private fn answer(_ commands: any CommandList) throws(GraphicsError) {
-        commands.barrier(BarrierGroup(buffers: [list.barrier(.CopySource), demand.barrier(.CopySource)]))
         try answers[answer].buffer.reserve(ClusterTraversal.header * 4 + demandBytes)
         answers[answer].pages = scene.pool.residency.pageCount
         answers[answer].record = recordCount
@@ -271,15 +300,18 @@ public final class ClusterTraversal {
     }
 
     // Makes the arguments of the rasters of what the list has.
-    private fn count(_ commands: any CommandList, _ counting: (variant: Effect, pipeline: PipelineHandle)) throws {
-        commands.barrier(BarrierGroup(buffers: [list.barrier(.ShaderRead), arguments.barrier(.ShaderWrite)]))
+    private static fn count(_ commands: any CommandList, _ counting: (variant: Effect, pipeline: PipelineHandle), _ all: ClusterTraversal[]) throws {
+        commands.barrier(BarrierGroup(buffers: all.flatMap { [$0.list.barrier(.ShaderRead), $0.arguments.barrier(.ShaderWrite)] }))
         commands.bindPipeline(counting.pipeline)
-        try DispatchBindings(counting.variant, resources, [
-            "visible": .storage(0, list.handle, offset: 0, size: size),
-            "arguments": .storage(0, arguments.handle),
-        ], constants: none, spare: list.handle).bind(commands)
-        commands.dispatch(1)
-        commands.barrier(BarrierGroup(buffers: [arguments.barrier(.IndirectArgument)]))
+        for one in all {
+            try DispatchBindings(counting.variant, one.resources, [
+                "visible": .storage(0, one.list.handle, offset: 0, size: one.size),
+                "arguments": .storage(0, one.arguments.handle),
+            ], constants: none, spare: one.list.handle).bind(commands)
+            commands.dispatch(1)
+        }
+
+        commands.barrier(BarrierGroup(buffers: all.map { $0.arguments.barrier(.IndirectArgument) }))
     }
 
     // What the shaders that draw and shade the clusters read, by its names there.
