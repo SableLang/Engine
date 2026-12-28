@@ -1,6 +1,7 @@
 module VirtualShadows
 
 import Platform.Graphics
+import Platform.Graphics.RenderGraph
 import Rendering
 import Rendering.Lights
 import Rendering.Materials
@@ -56,6 +57,12 @@ public final class VirtualShadowRenderer: SceneRenderer {
     /// How many pages the last frame drew.
     public private(set) var drawnCount: Int = 0
 
+    /// Of how many of these it drew what stands still, and to how many it copied
+    /// that from where it is kept: the first time that only what moves is another,
+    /// it does both.
+    public private(set) var stillCount: Int = 0
+    public private(set) var copiedCount: Int = 0
+
     /// How many levels are elsewhere than in the frame before, and how many
     /// pages were lost by it.
     public private(set) var refitCount: Int = 0
@@ -75,6 +82,9 @@ public final class VirtualShadowRenderer: SceneRenderer {
     // view projection each page was drawn with.
     var turns: Int[] = []
     var drawnWith: [Int: Matrix4x4] = [:]
+
+    // The same of what stands still in it, where that is kept.
+    var keptWith: [Int: Matrix4x4] = [:]
 
     // The pages with something in them whose shader was not there yet, and how
     // many shaders there were.
@@ -104,6 +114,8 @@ public final class VirtualShadowRenderer: SceneRenderer {
     public override fn collect(_ compositor: GraphicsCompositor) {
         degraded = none
         drawnCount = 0
+        stillCount = 0
+        copiedCount = 0
         refitCount = 0
         lostCount = 0
         changedCasterCount = 0
@@ -203,11 +215,11 @@ public final class VirtualShadowRenderer: SceneRenderer {
 
     // Has the pages drawn again that something else casts a shadow into now.
     fn refresh(_ system: RenderSystem, _ levels: VirtualShadowLevel[]) {
-        watch.look(system, casters.still.mask | casters.moving.mask) { was, now in
+        watch.look(system, casters.still.mask | casters.moving.mask) { was, now, stages in
             self.changedCasterCount += 1
             for bounds in [was, now] {
                 if let bounds {
-                    self.refresh(under: bounds, levels)
+                    self.refresh(under: bounds, levels, stands: !stages.intersects(self.casters.still.mask))
                 }
             }
         }
@@ -251,11 +263,15 @@ public final class VirtualShadowRenderer: SceneRenderer {
         let mask = casters.still.mask | casters.moving.mask
         for one in changes.moved where one.stages.intersects(mask) {
             changedCasterCount += 1
-            refresh(under: one.bounds, levels)
+            refresh(under: one.bounds, levels, stands: !one.stages.intersects(casters.still.mask))
         }
 
         if !changes.completed.isEmpty {
             for (page, matrix) in drawnWith where changes.completed.contains(matrix) {
+                refresh(page)
+            }
+
+            for (page, matrix) in keptWith where changes.completed.contains(matrix) {
                 refresh(page)
             }
         }
@@ -267,7 +283,8 @@ public final class VirtualShadowRenderer: SceneRenderer {
         }
     }
 
-    fn refresh(under bounds: BoundingSphere, _ levels: VirtualShadowLevel[]) {
+    // `stands` is true where only what moves is another.
+    fn refresh(under bounds: BoundingSphere, _ levels: VirtualShadowLevel[], stands: Bool) {
         for level in levels {
             guard let span = VirtualShadowMap.pages(of: level, under: bounds) else {
                 continue
@@ -275,18 +292,18 @@ public final class VirtualShadowRenderer: SceneRenderer {
 
             for y in span.first.y...span.last.y {
                 for x in span.first.x...span.last.x {
-                    refresh(VirtualShadowMap.index(level.first, VirtualShadowMap.address(of: Int2(x, y), origin: level.origin)))
+                    refresh(VirtualShadowMap.index(level.first, VirtualShadowMap.address(of: Int2(x, y), origin: level.origin)), stands: stands)
                 }
             }
         }
     }
 
-    fn refresh(_ page: Int) {
+    fn refresh(_ page: Int, stands: Bool = false) {
         if atlas.pages.slot(of: page) != none && !atlas.pages.isStale(page) {
             refreshedCount += 1
         }
 
-        atlas.pages.refresh(page)
+        atlas.pages.refresh(page, stands: stands)
     }
 
     // ---- Drawing ---------------------------------------------------------
@@ -304,53 +321,111 @@ public final class VirtualShadowRenderer: SceneRenderer {
             return
         }
 
-        let target = try atlas.imported(frame, for: self)
-        if !drawing.isEmpty || !atlas.isReady {
-            let stages = [casters.still, casters.moving]
-            if !drawing.isEmpty && !compositor.system.selfCulled.isEmpty {
-                // Apart, so that what it costs is told apart.
-                try frame.addPass(for: self, part: "Find", { pass in pass.sideEffect() }, { graph in
-                    let texels = Int2(repeating: I32(VirtualShadowMap.pageTexels))
-                    try compositor.system.find((0..<self.drawing.count).map { SelfCulledView(self.pageViews[$0], stages, texels) }.toArray(), graph.commandList)
-                })
-            }
-
-            try frame.addPass(for: self, { pass in
-                try pass.writes(target, state: .DepthStencilWrite)
-                pass.sideEffect()
-            }, { graph in
-                for (i, page) in self.drawing.enumerated() {
-                    try self.record(compositor.system, graph.commandList, graph.view(target), self.pageViews[i], page, stages)
-                }
-
-                self.atlas.isReady = true
-            })
+        let plane = try atlas.shown(self)
+        let target = try plane.imported(frame, .ShaderRead, for: self)
+        if !drawing.isEmpty || !plane.isReady {
+            try add(compositor.system, frame, plane, target)
         }
 
         frame.publish("VirtualShadowLookup.shadowPages", target)
     }
 
-    // A page in a pass of its own, which clears no other.
-    fn record(_ system: RenderSystem, _ commands: any CommandList, _ target: TextureViewHandle, _ view: RenderView, _ page: Int, _ stages: RenderStage[]) throws {
+    // Adds what draws the pages of this frame. Where only what moves is another,
+    // what stands still is kept by itself, copied from there, and drawn over.
+    fn add(_ system: RenderSystem, _ frame: CompositorFrame, _ plane: DepthPlane, _ target: GraphTexture) throws(FrameError) {
+        let keeps = atlas.resources.device.features.hasPartialDepthCopy
+        let copied = (0..<drawing.count).filter { keeps && (self.atlas.pages.hasStood(self.drawing[$0]) || self.atlas.pages.isKept(self.drawing[$0])) }.toArray()
+        let refreshed = copied.filter { !self.atlas.pages.isKept(self.drawing[$0]) }.toArray()
+        let (still, moving) = (casters.still, casters.moving)
+        let stages = (0..<drawing.count).map { copied.contains($0) ? [moving] : [still, moving] }.toArray()
+        copiedCount = copied.count
+        stillCount = drawing.count - copied.count + refreshed.count
+        if !drawing.isEmpty && !system.selfCulled.isEmpty {
+            // Apart, so that what it costs is told apart.
+            try frame.addPass(for: self, part: "Find", { pass in pass.sideEffect() }, { graph in
+                let texels = Int2(repeating: I32(VirtualShadowMap.pageTexels))
+                var wanted = refreshed.map { SelfCulledView(self.pageViews[$0], [still], texels) }.toArray()
+                wanted.append(contentsOf: (0..<stages.count).map { SelfCulledView(self.pageViews[$0], stages[$0], texels) })
+                try system.find(wanted, graph.commandList)
+            })
+        }
+
+        if !copied.isEmpty {
+            try copy(system, frame, refreshed, copied, target)
+        }
+
+        try frame.addPass(for: self, { pass in
+            try pass.writes(target, state: .DepthStencilWrite)
+            pass.sideEffect()
+        }, { graph in
+            for (i, page) in self.drawing.enumerated() {
+                try self.record(system, graph.commandList, graph.view(target), i, stages[i], self.description(), clears: stages[i].count > 1)
+                self.atlas.pages.drawn(page)
+                self.drawnWith[page] = self.pageViews[i].viewProjection
+                self.drawnCount += 1
+            }
+
+            plane.isReady = true
+        })
+    }
+
+    // Draws what stands still in some pages where it is kept, and copies some
+    // from there.
+    fn copy(_ system: RenderSystem, _ frame: CompositorFrame, _ refreshed: Int[], _ copied: Int[], _ target: GraphTexture) throws(FrameError) {
+        let plane = try atlas.still(self)
+        let source = try plane.imported(frame, .CopySource, for: self)
+        if !refreshed.isEmpty {
+            try frame.addPass(for: self, part: "Still", { pass in
+                try pass.writes(source, state: .DepthStencilWrite)
+                pass.sideEffect()
+            }, { graph in
+                for i in refreshed {
+                    try self.record(system, graph.commandList, graph.view(source), i, [self.casters.still], "\(self.description()).Still", clears: true)
+                    self.atlas.pages.keep(self.drawing[i])
+                    self.keptWith[self.drawing[i]] = self.pageViews[i].viewProjection
+                }
+
+                plane.isReady = true
+            })
+        }
+
+        try frame.addPass(for: self, part: "Copy", { pass in
+            try pass.reads(source, state: .CopySource)
+            try pass.writes(target, state: .CopyDestination)
+            pass.sideEffect()
+        }, { graph in
+            for i in copied {
+                let area = self.area(self.drawing[i])
+                let corner = Int3(I32(area.x), I32(area.y), 0)
+                graph.commandList.copyTexture(
+                    TextureRegion(texture: graph.texture(source), origin: corner), to: TextureRegion(texture: graph.texture(target), origin: corner), size: Int3(I32(area.width), I32(area.height), 1))
+            }
+        })
+    }
+
+    // Where a page is in the atlas.
+    fn area(_ page: Int) -> PixelRect {
         let corner = atlas.pages.corner(of: atlas.pages.allocation(of: page)!)
-        let size = VirtualShadowMap.pageTexels
-        let area = PixelRect(x: Int(corner.x), y: Int(corner.y), width: size, height: size)
-        commands.beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: target), name: description(), renderArea: area))
+        return PixelRect(x: Int(corner.x), y: Int(corner.y), width: VirtualShadowMap.pageTexels, height: VirtualShadowMap.pageTexels)
+    }
+
+    // A page of this frame in a pass of its own, which clears no other.
+    fn record(_ system: RenderSystem, _ commands: any CommandList, _ target: TextureViewHandle, _ i: Int, _ stages: RenderStage[], _ name: String, clears: Bool) throws {
+        let view = pageViews[i]
+        let area = area(drawing[i])
+        let depth = DepthStencilAttachment(view: target, depthLoad: clears ? .Clear : .Load)
+        commands.beginRenderPass(RenderPassDescription(depthStencil: depth, name: name, renderArea: area))
         let context = RenderDrawContext(commands, atlas.resources)
         context.output = RenderOutput([], depth: VirtualShadowAtlas.format)
-        context.viewport = Viewport(x: corner.x as F32, y: corner.y as F32, width: size as F32, height: size as F32)
-        commands.setViewport(context.viewport)
-        commands.setScissor(area)
+        context.viewport = Viewport(x: area.x as F32, y: area.y as F32, width: area.width as F32, height: area.height as F32)
+        commands.setWhole(context.viewport)
         for stage in stages {
             try system.record(view, stage, context)
         }
 
         commands.endRenderPass()
-        atlas.pages.drawn(page)
-        drawnWith[page] = view.viewProjection
-        drawnCount += 1
         if stages.contains(where: { system.leavesOut(view, $0) }) {
-            unsure.append(page)
+            unsure.append(drawing[i])
         }
     }
 
