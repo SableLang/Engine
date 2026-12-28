@@ -1,0 +1,236 @@
+module DeformDeviceTests
+
+import Ecs
+import Engine
+import Models
+import Platform.Graphics
+import Platform.Graphics.Vulkan.Testing
+import Rendering
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestShaders
+import TestWorlds
+import WorldRendering
+
+let side: Int = 192
+let kinds: String[] = ["joints", "shapes", "both", "neither"]
+
+// Has the frame keep how far each pixel moved, and its depth.
+struct Needs: RenderPackage {
+    var name: String => "needs"
+
+    fn register(in setup: RenderSetup) throws(FrameError) {
+        setup.part(at: .Post) { frame in
+            frame.needs(.Motion)
+            frame.needs(.Depth)
+        }
+    }
+}
+
+// A ball whose top the second of two joints has, with a shape that widens it.
+fn ball() -> MeshData {
+    var mesh = MeshPrimitives.make(.Sphere)
+    for position in mesh.positions {
+        let share = (position.y + 0.5).maximum(0).minimum(1)
+        mesh.boneIndices.append(contentsOf: [0, 1, 0, 0])
+        mesh.boneWeights.append(contentsOf: [1 - share, share, 0, 0])
+    }
+
+    let wide = mesh.positions.map { Vector3($0.x * 0.8, 0, 0) }
+    mesh.morphTargets = [try! MorphTargetData.sparsify("wide", positions: wide, normals: wide.map { $0 * -0.4 }, threshold: 0.001)]
+    return mesh
+}
+
+struct Pose {
+    let bones: Matrix4x4[]
+    let weights: F32[]
+
+    // So far into its movement.
+    init(_ kind: String, _ step: F32) {
+        let hasJoints = kind == "joints" || kind == "both"
+        bones = hasJoints ? [.identity, Matrix4x4(rotation: Quaternion(axis: .unitZ, angle: 0.08 * step)) * Matrix4x4(translation: Vector3(0, 0.04 * step, 0))] : []
+        weights = kind == "shapes" || kind == "both" ? [0.1 * step] : [0]
+    }
+
+    // The mesh as the host moves it.
+    fn moved(_ mesh: MeshData) -> MeshData {
+        var vertices = SurfaceGeometry.packed(mesh)
+        MorphKernel.apply(mesh.morphTargets, weights, to: &vertices)
+        if !bones.isEmpty {
+            SkinKernel.apply(SkinKernel.pack(mesh)[0...], bones, to: &vertices)
+        }
+
+        var made = MeshData()
+        made.name = "moved"
+        made.positions = vertices.map { $0.position }
+        made.normals = vertices.map { $0.normal }
+        made.tangents = vertices.map { $0.tangent }
+        made.texCoords = mesh.texCoords
+        made.indices = mesh.indices
+        return made
+    }
+}
+
+// The ball over a floor in the sun, in a standard frame.
+final class Stage {
+    let device: any GraphicsDevice
+    let renderer: WorldRenderer
+    let assets: TestAssets = TestAssets()
+    var loop: EngineLoop = EngineLoop(threads: 1)
+    let ball: Entity
+    var kept: [String: TextureHandle] = [:]
+
+    init(_ device: any GraphicsDevice, _ mesh: MeshData) throws {
+        self.device = device
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), [Needs()], vertexCapacity: 1 << 14, indexCapacity: 1 << 16, threads: 1)
+        loop.add(TransformSystem())
+        renderer.register(in: &loop)
+        renderer.frameSize = Int2(repeating: I32(side))
+        assets.meshes[reference(1)] = mesh
+        renderer.extraction.meshSource = assets
+        let floor = Hierarchy.createTransform(LocalTransform(position: Vector3(0, -1.1, 0), scale: Vector3(20, 1, 20)), in: &loop.world)
+        loop.world.add(PrimitiveShape(.Cube), to: floor)
+        ball = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 0.2, 0)), in: &loop.world)
+        loop.world.add(MeshRenderable(reference(1)), to: ball)
+        let eye = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 0.7, 1.8), rotation: Quaternion(axis: .unitX, angle: -0.3)), in: &loop.world)
+        loop.world.add(Camera(), to: eye)
+        let sun = Hierarchy.createTransform(LocalTransform(rotation: Quaternion(axis: .unitY, angle: 0.7) * Quaternion(axis: .unitX, angle: -0.9)), in: &loop.world)
+        var light = Light(.Directional)
+        light.intensity = 3
+        loop.world.add(light, to: sun)
+        try keep("SceneColor", .Bgra8UNormSrgb, TextureUsage.ColorTarget | .Sampled | .CopySource)
+        try keep(FramePlane.Motion.texture, .Rg16Float, TextureUsage.ColorTarget | .Sampled | .Storage | .CopySource)
+        try keep(FramePlane.Depth.texture, .Depth32Float, TextureUsage.DepthStencilTarget | .Sampled | .CopySource)
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: High }"))
+    }
+
+    fn keep(_ name: String, _ format: PixelFormat, _ usage: TextureUsage) throws {
+        let description = TextureDescription(format: format, width: side, height: side, usage: usage, name: name)
+        let texture = try device.createTexture(description)
+        kept[name] = texture
+        renderer.imports[name] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+    }
+
+    fn frame(_ pose: Pose? = none) throws {
+        loop.frame(.milliseconds(16))
+        if let pose, let id = renderer.extraction.drawn.object(of: ball) {
+            renderer.deforms.setBones(id, pose.bones[0...])
+            renderer.deforms.setWeights(id, pose.weights[0...])
+            renderer.extraction.fit(ball)
+        }
+
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        try renderer.draw(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+    }
+
+    fn settle(_ pose: Pose? = none) throws {
+        var settled = 0
+        while settled < 12 {
+            try frame(pose)
+            settled = renderer.isLoading ? 0 : settled + 1
+        }
+
+        expect(renderer.compositor!.degradations.isEmpty && renderer.deforms.degraded == none, "\(renderer.compositor!.degradations)")
+    }
+
+    fn read(_ name: String) throws -> U8[] {
+        let buffer = try device.createBuffer(BufferDescription(size: side * side * 4, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        commands.copyTextureToBuffer(TextureRegion(texture: kept[name]!), size: Int3(I32(side), I32(side), 1), to: buffer, destinationOffset: 0)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+        let bytes = U8[](repeating: 0, count: side * side * 4)
+        var all = bytes[0...]
+        try device.read(buffer, offset: 0, into: &all)
+        device.destroy(buffer)
+        return all.toArray()
+    }
+}
+
+// How many pixels of two pictures are more than a little apart.
+fn apart(_ one: U8[], _ other: U8[]) -> Int {
+    return (0..<side * side).count(where: { pixel in
+        (0..<3).contains(where: { ((one[pixel * 4 + $0] as Int) - (other[pixel * 4 + $0] as Int)).abs() > 6 })
+    })
+}
+
+// By every pass: its color, its shadow on the floor, what the floor has of it.
+@test(arguments: kinds, tags: ["nightly"])
+fn aPosedMeshIsDrawnAsOneMovedOnTheHost(_ kind: String) throws {
+    try VulkanTestDevice.run { device in
+        let pose = Pose(kind, 6)
+        let posed = try Stage(device, ball())
+        try posed.settle(pose)
+        let picture = try posed.read("SceneColor")
+        let host = try Stage(device, pose.moved(ball()))
+        try host.settle()
+        let expected = try host.read("SceneColor")
+        let far = apart(picture, expected)
+        expect(far < 40, "\(far) pixels are apart")
+        // And it is not as at rest.
+        try posed.settle(Pose("neither", 0))
+        let rest = apart(picture, try posed.read("SceneColor"))
+        expect(kind == "neither" ? rest < 40 : rest > 1000, "\(rest) pixels are apart from it at rest")
+        device.waitIdle()
+    }
+}
+
+// Where a point is in the picture, in pixels, and its depth.
+fn seen(_ point: Vector3, _ view: Matrix4x4) -> (at: Vector2, depth: F32) {
+    let clip = Vector4(point, 1) * view
+    return (at: Vector2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5) * (side as F32), depth: clip.z / clip.w)
+}
+
+// Held to the vertices themselves: where each that is seen is, and was a frame ago.
+@test(arguments: kinds, tags: ["nightly"])
+fn itsMotionIsThatOfItsVertices(_ kind: String) throws {
+    try VulkanTestDevice.run { device in
+        let mesh = ball()
+        let stage = try Stage(device, mesh)
+        try stage.settle(Pose(kind, 0))
+        for step in 1...6 {
+            try stage.frame(Pose(kind, F32(step)))
+        }
+
+        let place = Matrix4x4(translation: Vector3(0, 0.2, 0))
+        let points = ([6, 5] as F32[]).map { step in
+            Pose(kind, step).moved(mesh).positions.map { place.transformPosition($0) }
+        }
+
+        let view = stage.renderer.view.viewProjection
+        let (motion, depths) = (try stage.read(FramePlane.Motion.texture), try stage.read(FramePlane.Depth.texture))
+        var (looked, far, fastest) = (0, 0, 0 as F32)
+        for vertex in 0..<mesh.vertexCount {
+            // The camera stands still, and its jitter is no motion.
+            let (here, there) = (seen(points[0][vertex], view), seen(points[1][vertex], view))
+            let pixel = Int(here.at.y) * side + Int(here.at.x)
+            if (F32.read(from: depths[0...], at: pixel * 4) / here.depth - 1).abs() > 0.004 {
+                continue
+            }
+
+            let drawn = Vector2(motion.readF16(at: pixel * 4, endian: .Little) as F32, motion.readF16(at: pixel * 4 + 2, endian: .Little) as F32) * (side as F32)
+            let expected = there.at - here.at
+            looked += 1
+            fastest = fastest.maximum(expected.length)
+            far += (drawn - expected).length > 0.3 ? 1 : 0
+        }
+
+        expect(looked > 80 && (kind == "neither" || fastest > 3) && far * 50 < looked, "\(far) of \(looked) vertices, which move by \(fastest) at most, move otherwise")
+        // It stands still a frame later.
+        try stage.frame(Pose(kind, 6))
+        let still = try stage.read(FramePlane.Motion.texture)
+        let moving = (0..<side * side).count(where: { (still.readF16(at: $0 * 4, endian: .Little) as F32).abs() * (side as F32) > 0.05 })
+        expect(moving == 0, "\(moving) pixels still move")
+        device.waitIdle()
+    }
+}
