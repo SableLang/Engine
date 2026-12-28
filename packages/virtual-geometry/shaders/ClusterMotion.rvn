@@ -8,31 +8,34 @@ import Shaders.Geometry
 import Renderer.Screen
 import GpuCulling
 
-/// Where an instance was in the last frame.
-struct ClusterPlace {
+/// Where an instance was in the last frame, and how its joints and shapes had it.
+struct InstanceBefore {
     var position: float3
     var scale: float
     var rotation: float4
+
+    /// Its first matrix and its first weight then, as `CullInstance` has this frame's.
+    var firstBone: uint
+    var firstWeight: uint
+    var rest: uint2
 }
 
 /// Where what each pixel of a cluster shows was in the last frame, as `MotionVectors` says it of everything
 /// else: over the whole target, after it.
 ///
-/// An instance is moved as one, so that the depth of a pixel and the two places of its instance say all, and
-/// no triangle is looked at.
-shader ClusterMotion {
+/// Most instances are moved as one, so that the depth of a pixel and the two places of its instance say all,
+/// and no triangle is looked at. Of one that its joints or shapes move, the corners of the pixel's triangle
+/// are placed as they are and as they were.
+shader ClusterMotion : ClusterPages {
 
     var identities: Texture2D<uint4>
 
     var depth: DepthTexture2D
 
-    var visible: Buffer<uint>
+    var previousInstances: Buffer<InstanceBefore>
 
-    var instances: Buffer<CullInstance>
-
-    var previousPlaces: Buffer<ClusterPlace>
-
-    /// From clip space back to the world.
+    /// From the world to clip space, as the raster had it, and back.
+    var viewProjection: mat4
     var inverseViewProjection: mat4
 
     /// From the world to clip space, as it was in the last frame.
@@ -58,21 +61,64 @@ shader ClusterMotion {
             discard
         }
 
-        val number = int(Cull.VisibleInstance(visible[entry]))
-        val instance = instances[number]
-        val before = previousPlaces[number]
+        val packed = visible[entry]
+        val instance = Instance(packed)
+        val before = previousInstances[int(Cull.VisibleInstance(packed))]
         val size = identities.GetDimensions(0)
         val ndc = Transform.UvToNdc(position.xy / float2(float(size.x), float(size.y)))
         val current = float4(ndc.x, ndc.y, depth.Load(pixel), 1f)
-        val back = inverseViewProjection * current
-        val here = back.xyz / back.w
+        var there = float3(0f)
+        var isPlaced = false
 
-        // Out of the place it has now, and into the one it had.
-        val turned = float4(-instance.rotation.x, -instance.rotation.y, -instance.rotation.z, instance.rotation.w)
-        val local = Instancing.RotateByQuaternion(turned, here - instance.position) / max(instance.scale, Const.Epsilon)
-        val there = Instancing.RotateByQuaternion(before.rotation, local * before.scale) + before.position
+        if (instance.firstBone != before.firstBone || instance.firstWeight != before.firstWeight) {
+            val cluster = Cluster(packed, instance)
+            val triangle = Raster.Triangle(identity)
+
+            if (cluster.resident && triangle < cluster.record.triangleCount) {
+                there = Posed(cluster, before, triangle, ndc, size)
+                isPlaced = true
+            }
+        }
+
+        if (!isPlaced) {
+            // Out of the place it has now, and into the one it had.
+            val back = inverseViewProjection * current
+            val here = back.xyz / back.w
+            val turned = float4(-instance.rotation.x, -instance.rotation.y, -instance.rotation.z, instance.rotation.w)
+            val local = Instancing.RotateByQuaternion(turned, here - instance.position) / max(instance.scale, Const.Epsilon)
+            there = Instancing.RotateByQuaternion(before.rotation, local * before.scale) + before.position
+        }
+
         val motion = Transform.Motion(current, previousViewProjection * float4(there, 1f))
 
         return float4(motion.x, motion.y, 0f, 1f)
+    }
+
+    /// Where the point of a triangle that a pixel shows was in the last frame.
+    func Posed(cluster: PageCluster, before: InstanceBefore, triangle: uint, ndc: float2, size: int2): float3 {
+        var was = cluster
+        was.instance.position = before.position
+        was.instance.scale = before.scale
+        was.instance.rotation = before.rotation
+        was.instance.firstBone = before.firstBone
+        was.instance.firstWeight = before.firstWeight
+
+        val first = CornerOf(cluster, triangle, 0u)
+        val second = CornerOf(cluster, triangle, 1u)
+        val third = CornerOf(cluster, triangle, 2u)
+        val b = Barycentric.Solve(
+            ndc,
+            Transform.ObjectToClip(viewProjection, Decode(cluster, first, false).position),
+            Transform.ObjectToClip(viewProjection, Decode(cluster, second, false).position),
+            Transform.ObjectToClip(viewProjection, Decode(cluster, third, false).position),
+            float2(2f / float(size.x), 2f / float(size.y))
+        )
+
+        return Barycentric.Lerp3(
+            b,
+            Decode(was, first, false).position,
+            Decode(was, second, false).position,
+            Decode(was, third, false).position
+        )
     }
 }
