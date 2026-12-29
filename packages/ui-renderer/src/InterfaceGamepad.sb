@@ -1,0 +1,202 @@
+module InterfaceRendering
+
+import Anbu
+import Anbu.Controls
+import Anbu.Input
+import Platform
+import Sable.Collections
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Time
+
+// What a gamepad does in a menu: the directions move the focus, the lower button presses
+// what has it, the right one is Escape, and the shoulders go round as Tab does.
+final class InterfaceGamepad {
+    // How far a stick is out to be a direction, and how far in to be none again, so
+    // that one held at the edge is not many.
+    static const outer: F32 = 0.5
+    static const inner: F32 = 0.35
+
+    // How long a direction is held until it is one again, and from then on.
+    static let patience: Duration = .milliseconds(400)
+    static let pace: Duration = .milliseconds(110)
+
+    // Those that went down in an interface, and are not up yet.
+    var buttons: Set<GamepadButton> = Set()
+    var stick: Vector2 = .zero
+
+    // The direction that is held, by whether the stick is what holds it, and when it is one again.
+    var held: (direction: GamepadButton, isStick: Bool, next: Duration)? = none
+
+    // Whether the event was the menu's, which is none where the game is played.
+    fn handle(_ event: PlatformEvent, _ menu: Document?, at now: Duration) -> Bool {
+        match event.kind {
+            case .GamepadButtonDown => {
+                guard let menu else {
+                    return false
+                }
+
+                buttons.insert(event.gamepadButton)
+                press(event.gamepadButton, menu, at: now)
+                return true
+            }
+            case .GamepadButtonUp => {
+                // The game has the end of what it had the beginning of.
+                if !buttons.remove(event.gamepadButton) {
+                    return false
+                }
+
+                if let now = held, now.direction == event.gamepadButton && !now.isStick {
+                    held = none
+                }
+
+                if event.gamepadButton == .South {
+                    menu?.dispatch(KeyEvent(key: .Space, phase: .Up))
+                }
+
+                return true
+            }
+            case .GamepadAxisMoved => {
+                turn(event, menu, at: now)
+                // It has a stick or a trigger come to rest too, which it may know as held.
+                return menu != none && event.value.abs() > InterfaceGamepad.inner
+            }
+            case .GamepadDisconnected => {
+                letGo()
+                return false
+            }
+            case _ => return false
+        }
+    }
+
+    fn letGo() {
+        buttons.removeAll()
+        (stick, held) = (.zero, none)
+    }
+
+    // Has a direction that is held be one again.
+    fn go(on menu: Document?, at now: Duration) {
+        guard let menu else {
+            held = none
+            return
+        }
+
+        if let direction = held, now >= direction.next {
+            held = (direction: direction.direction, isStick: direction.isStick, next: now + InterfaceGamepad.pace)
+            InterfaceGamepad.move(direction.direction, in: menu)
+        }
+    }
+
+    fn press(_ button: GamepadButton, _ menu: Document, at now: Duration) {
+        match button {
+            case .DPadUp, .DPadDown, .DPadLeft, .DPadRight => hold(button, isStick: false, menu, at: now)
+            case .South                                    => menu.dispatch(KeyEvent(key: .Space, phase: .Down))
+            case .LeftShoulder                             => menu.dispatch(KeyEvent(key: .Tab, phase: .Down, modifiers: .Shift))
+            case .RightShoulder                            => menu.dispatch(KeyEvent(key: .Tab, phase: .Down))
+            case .East => {
+                menu.dispatch(KeyEvent(key: .Escape, phase: .Down))
+                menu.dispatch(KeyEvent(key: .Escape, phase: .Up))
+            }
+            case _ => { }
+        }
+    }
+
+    fn hold(_ direction: GamepadButton, isStick: Bool, _ menu: Document, at now: Duration) {
+        held = (direction: direction, isStick: isStick, next: now + InterfaceGamepad.patience)
+        InterfaceGamepad.move(direction, in: menu)
+    }
+
+    fn turn(_ event: PlatformEvent, _ menu: Document?, at now: Duration) {
+        match event.gamepadAxis {
+            case .LeftStickX => { stick.x = event.value }
+            case .LeftStickY => { stick.y = event.value }
+            case _           => { return }
+        }
+
+        let (across, down) = (stick.x.abs(), stick.y.abs())
+        let isHeld = held != none && held!.isStick
+        if across.maximum(down) < (isHeld ? InterfaceGamepad.inner : InterfaceGamepad.outer) {
+            if isHeld {
+                held = none
+            }
+
+            return
+        }
+
+        let direction: GamepadButton = across > down ? (stick.x < 0 ? .DPadLeft : .DPadRight) : (stick.y < 0 ? .DPadUp : .DPadDown)
+        if let menu, !isHeld || held!.direction != direction {
+            hold(direction, isStick: true, menu, at: now)
+        }
+    }
+
+    // ---- The focus ---------------------------------------------------------
+
+    static fn move(_ direction: GamepadButton, in menu: Document) {
+        let key: KeyCode = direction == .DPadUp ? .Up : direction == .DPadDown ? .Down : direction == .DPadLeft ? .Left : .Right
+        let isAcross = key == .Left || key == .Right
+        if let focused = menu.focused {
+            if takes(focused, isAcross: isAcross) {
+                let routed = menu.dispatch(KeyEvent(key: key, phase: .Down))
+                menu.dispatch(KeyEvent(key: key, phase: .Up))
+                // What scrolls has it only as nothing else did, and is to show what the focus goes to.
+                if routed.handled && !(routed.current is ScrollView) {
+                    return
+                }
+            } else {
+                // No key of any meaning, after which the focus is shown.
+                menu.dispatch(KeyEvent(key: .Unknown, phase: .Down))
+            }
+
+            if let next = nearest(to: focused, key, in: menu) {
+                menu.focus(next)
+            }
+        } else {
+            menu.moveFocus(.Next)
+        }
+    }
+
+    // Whether what has the focus is asked first whether it has a use for a direction. A text
+    // field is not, as nobody could leave it, and a slider only along itself.
+    static fn takes(_ element: Element, isAcross: Bool) -> Bool {
+        if element is any TextInputTarget {
+            return false
+        }
+
+        return element.accessibleRole != .Slider || isAcross == (element.bounds.width >= element.bounds.height)
+    }
+
+    // What can have the focus and is nearest that way.
+    static fn nearest(to element: Element, _ key: KeyCode, in menu: Document) -> Element? {
+        let from = span(element.bounds, key)
+        var best: (element: Element, distance: F32)? = none
+        for other in menu.tabOrder() where other !== element && !other.contains(element) && !element.contains(other) {
+            let to = span(other.bounds, key)
+            // It begins after the middle of this one, and ends after its end.
+            if to.start < (from.start + from.end) / 2 || to.end <= from.end {
+                continue
+            }
+
+            // What is beside the way counts more than what is far along it, and to the left and
+            // the right what is in the same row comes before all that is not.
+            let gap = (to.low - from.high).maximum(from.low - to.high)
+            let aside = gap.maximum(0) + (gap >= 0 && (key == .Left || key == .Right) ? 100000 : 0)
+            let distance = (to.start - from.end).maximum(0) + aside * 3 + ((to.low + to.high) - (from.low + from.high)).abs() * 0.05
+            if best == none || distance < best!.distance {
+                best = (element: other, distance: distance)
+            }
+        }
+
+        return best?.element
+    }
+
+    // Where a box begins and ends along a direction, and across it.
+    static fn span(_ box: RectF, _ key: KeyCode) -> (start: F32, end: F32, low: F32, high: F32) {
+        let (right, bottom) = (box.x + box.width, box.y + box.height)
+        return match key {
+            case .Right => (start: box.x, end: right, low: box.y, high: bottom)
+            case .Left  => (start: -right, end: -box.x, low: box.y, high: bottom)
+            case .Down  => (start: box.y, end: bottom, low: box.x, high: right)
+            case _      => (start: -bottom, end: -box.y, low: box.x, high: right)
+        }
+    }
+}
