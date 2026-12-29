@@ -16,6 +16,7 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
     static let choice: String = "LampChoice"
     static let history: String = "LampHistory"
     static let smoothing: String = "LampFilter"
+    static let laying: String = "LampUpsample"
 
     let resources: RenderResources
 
@@ -26,6 +27,9 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
     let choose: ComputeRenderer
     let join: ComputeRenderer
     let filters: ComputeRenderer[]
+
+    // Where the light is of fewer pixels than the picture has.
+    let lay: ComputeRenderer?
 
     // All of them, in their order.
     package let steps: ComputeRenderer[]
@@ -52,7 +56,8 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
         choose.parameters.set(LampLightKeys.tracesTriangles, resources.device.features.hasRayTracing)
         join = ComputeRenderer(resources, LampLightRenderer.history)
         filters = (0..<asset.filterSteps).map { _ in ComputeRenderer(resources, LampLightRenderer.smoothing) }.toArray()
-        steps = [[tile, choose, join], filters].flatMap { $0 }.toArray()
+        lay = asset.reduction == 1 ? none : ComputeRenderer(resources, LampLightRenderer.laying)
+        steps = [[tile, choose, join], filters, lay.map { [$0] } ?? []].flatMap { $0 }.toArray()
         light = HistoryTextures(resources.device)
         mirrors = HistoryTextures(resources.device)
         surfaces = HistoryTextures(resources.device)
@@ -90,13 +95,14 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
             return
         }
 
-        let size = try frame.textureSize(asset.depth, for: self)
+        let fullSize = try frame.textureSize(asset.depth, for: self)
+        let size = (fullSize + Int2(repeating: I32(asset.reduction - 1))) / I32(asset.reduction)
         try makeTextures(frame, size)
         if choose.name.isEmpty {
             nameSteps()
         }
 
-        set(camera, inverse, size)
+        set(camera, inverse, size, fullSize)
         for step in steps {
             try step.build(compositor, frame)
             degraded = degraded ?? step.degraded
@@ -136,7 +142,7 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
         for (history, name, extent) in [(light, "Light", size), (mirrors, "Mirrors", size), (surfaces, "Surfaces", size), (found, "Found", size), (hidden, "Hidden", words)] {
             let wanted = TextureDescription(format: .Rgba16Float, width: Int(extent.x), height: Int(extent.y), usage: usage | .CopySource, name: own(name))
             // Unfiltered, what is joined is what the frame has.
-            let output = !filters.isEmpty ? own(name) : name == "Light" ? asset.light : name == "Mirrors" ? asset.mirrors : own(name)
+            let output = !filters.isEmpty || lay != none ? own(name) : name == "Light" ? asset.light : name == "Mirrors" ? asset.mirrors : own(name)
             try history.begin(frame, wanted, output: output, history: own("\(name).Before"), for: self)
         }
     }
@@ -148,19 +154,24 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
         choose.name = own("Choice")
         bind(choose, [("albedo", asset.albedo), ("candidates", own("Tiles"))], [("light", own("Chosen")), ("mirrors", own("ChosenMirrors")), ("found", own("Found"))])
         join.name = own("History")
-        var (from, fromMirrors) = filters.isEmpty ? (asset.light, asset.mirrors) : (own("Light"), own("Mirrors"))
+        var (from, fromMirrors) = filters.isEmpty && lay == none ? (asset.light, asset.mirrors) : (own("Light"), own("Mirrors"))
         bind(join, [
             ("light", own("Chosen")), ("mirrors", own("ChosenMirrors")), ("motion", asset.motion),
             ("lightBefore", own("Light.Before")), ("mirrorsBefore", own("Mirrors.Before")), ("surfacesBefore", own("Surfaces.Before")),
         ], [("lightNow", from), ("mirrorsNow", fromMirrors), ("surfaces", own("Surfaces"))])
         for (index, filter) in filters.enumerated() {
             filter.name = own("Filter\(index)")
-            let next = index + 1 == filters.count ? "" : index % 2 == 0 ? "Between" : "Again"
+            let next = index + 1 == filters.count && lay == none ? "" : index % 2 == 0 ? "Between" : "Again"
             let (to, toMirrors) = next.isEmpty ? (asset.light, asset.mirrors) : (own(next), own("\(next)Mirrors"))
             bind(filter, planes: [("normals", asset.normals)], [("light", from), ("mirrors", fromMirrors), ("surfaces", own("Surfaces"))], [("lightOut", to), ("mirrorsOut", toMirrors)])
             filter.parameters.set(LampLightKeys.reach, I32(1 << index))
             filter.parameters.set(LampLightKeys.isFirst, index == 0 ? 1 : 0)
             (from, fromMirrors) = (to, toMirrors)
+        }
+
+        if let lay {
+            lay.name = own("Upsample")
+            bind(lay, [("light", from), ("mirrors", fromMirrors), ("surfaces", own("Surfaces"))], [("lightOut", asset.light), ("mirrorsOut", asset.mirrors)])
         }
     }
 
@@ -175,11 +186,13 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
         step.descriptors.bindings = bound.map { ResourceBinding($0.0, .Resource(name: $0.1)) }
     }
 
-    fn set(_ camera: RenderCamera, _ inverse: Matrix4x4, _ size: Int2) {
+    fn set(_ camera: RenderCamera, _ inverse: Matrix4x4, _ size: Int2, _ fullSize: Int2) {
         let across = (size + Int2(7, 7)) / 8
         for step in steps {
             step.groups = Int3(across.x, across.y, 1)
             step.parameters.set(LampLightKeys.size(step.shaderName), size)
+            step.parameters.set(LampLightKeys.fullSize(step.shaderName), fullSize)
+            step.parameters.set(LampLightKeys.reduction(step.shaderName), I32(asset.reduction))
         }
 
         for step in [tile, choose, join] {
@@ -197,21 +210,38 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
             step.parameters.set(LampLightKeys.offset(step.shaderName), LampLightRenderer.offset(turn))
         }
 
-        choose.parameters.set(LampLightKeys.eye, camera.position)
+        choose.parameters.set(LampLightKeys.eye(choose.shaderName), camera.position)
         choose.parameters.set(LampLightKeys.samples, I32(asset.samples))
         choose.parameters.set(LampLightKeys.bias, asset.bias)
         choose.parameters.set(LampLightKeys.clearance, asset.clearance)
         join.parameters.set(LampLightKeys.previousViewProjection, before)
         join.parameters.set(LampLightKeys.maxFrames, light.hasHistory ? F32(asset.maxFrames) : 1)
 
-        // They are as far apart from one pixel to the next everywhere, so that three say all.
-        let first = LampLightRenderer.ray(camera, inverse, Vector2(0.5 / F32(size.x), 0.5 / F32(size.y)))
-        let right = LampLightRenderer.ray(camera, inverse, Vector2(1 + 0.5 / F32(size.x), 0.5 / F32(size.y)))
-        let down = LampLightRenderer.ray(camera, inverse, Vector2(0.5 / F32(size.x), 1 + 0.5 / F32(size.y)))
-        for filter in filters {
-            filter.parameters.set(LampLightKeys.ray, first)
-            filter.parameters.set(LampLightKeys.rayAcross, (right - first) / F32(size.x))
-            filter.parameters.set(LampLightKeys.rayDown, (down - first) / F32(size.y))
+        setRays(camera, inverse, fullSize)
+        if let lay {
+            lay.groups = Int3((fullSize.x + 7) / 8, (fullSize.y + 7) / 8, 1)
+            lay.parameters.set(LampLightKeys.inverse(lay.shaderName), inverse)
+            lay.parameters.set(LampLightKeys.eye(lay.shaderName), camera.position)
         }
+    }
+
+    // They are as far apart from one pixel to the next everywhere, so that three say all.
+    fn setRays(_ camera: RenderCamera, _ inverse: Matrix4x4, _ size: Int2) {
+        let (across, down) = (F32(size.x), F32(size.y))
+        let half = Vector2(0.5 / across, 0.5 / down)
+        let first = LampLightRenderer.ray(camera, inverse, half)
+        let toRight = (LampLightRenderer.ray(camera, inverse, half + .unitX) - first) / across
+        let toBelow = (LampLightRenderer.ray(camera, inverse, half + .unitY) - first) / down
+        // A filter's next pixel is as many further.
+        let further = F32(asset.reduction)
+        for filter in filters {
+            filter.parameters.set(LampLightKeys.ray(filter.shaderName), first)
+            filter.parameters.set(LampLightKeys.rayAcross(filter.shaderName), toRight * further)
+            filter.parameters.set(LampLightKeys.rayDown(filter.shaderName), toBelow * further)
+        }
+
+        lay?.parameters.set(LampLightKeys.ray(LampLightRenderer.laying), first)
+        lay?.parameters.set(LampLightKeys.rayAcross(LampLightRenderer.laying), toRight)
+        lay?.parameters.set(LampLightKeys.rayDown(LampLightRenderer.laying), toBelow)
     }
 }
