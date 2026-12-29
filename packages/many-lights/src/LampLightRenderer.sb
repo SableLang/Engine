@@ -1,0 +1,163 @@
+module ManyLights
+
+import Platform.Graphics
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+
+/// Lights what the main pass drew by the lamps of the frame
+/// (`LampLightAsset`): a few chosen for each pixel, a ray to each, and what
+/// comes of that joined with the frames before and the pixels about.
+///
+/// It goes after the clusters of lights and the lamps' shadows, after the main
+/// pass and after what says how surfaces moved.
+public final class LampLightRenderer: SceneRenderer, ResizeTarget {
+    static let choice: String = "LampChoice"
+    static let history: String = "LampHistory"
+    static let smoothing: String = "LampFilter"
+
+    let resources: RenderResources
+
+    public let asset: LampLightAsset
+    public let view: RenderView
+
+    let choose: ComputeRenderer
+    let join: ComputeRenderer
+    let filters: ComputeRenderer[]
+
+    // All of them, in their order.
+    package let steps: ComputeRenderer[]
+
+    let light: HistoryTextures
+    let mirrors: HistoryTextures
+    let surfaces: HistoryTextures
+
+    // What the camera was in the last frame, and how many there were.
+    var before: Matrix4x4 = .identity
+    var turn: Int = 0
+
+    public init(_ resources: RenderResources, _ asset: LampLightAsset, _ view: RenderView) {
+        self.resources = resources
+        self.asset = asset
+        self.view = view
+        choose = ComputeRenderer(resources, LampLightRenderer.choice)
+        choose.seesScene = true
+        choose.permutationKeys = [LampLightKeys.tracesTriangles.any]
+        choose.parameters.set(LampLightKeys.tracesTriangles, resources.device.features.hasRayTracing)
+        join = ComputeRenderer(resources, LampLightRenderer.history)
+        filters = (0..<asset.filterSteps).map { _ in ComputeRenderer(resources, LampLightRenderer.smoothing) }.toArray()
+        steps = [[choose, join], filters].flatMap { $0 }.toArray()
+        light = HistoryTextures(resources.device)
+        mirrors = HistoryTextures(resources.device)
+        surfaces = HistoryTextures(resources.device)
+        super.init()
+    }
+
+    public override fn unnamed() -> String => "The light of lamps"
+
+    /// Whether the last frame left something for this one.
+    public var hasHistory: Bool => light.hasHistory
+
+    /// Forgets the frames before, and begins with the first one's choices: what is
+    /// drawn after it is the same each time.
+    public fn reset() {
+        light.reset()
+        mirrors.reset()
+        surfaces.reset()
+        turn = 0
+    }
+
+    fn own(_ name: String) -> String => "\(description()).\(name)"
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        guard let camera = view.camera, let inverse = view.viewProjection.inverted() else {
+            throw .BadNode(node: description(), kind: "Lamps", reason: "the view '\(view.name)' has no camera")
+        }
+
+        if !resources.device.features.hasCompute {
+            degraded = "the device runs no compute, so that no lamp lights anything"
+            return
+        }
+
+        let size = try frame.textureSize(asset.depth, for: self)
+        try makeTextures(frame, size)
+        if choose.name.isEmpty {
+            nameSteps()
+        }
+
+        set(camera, inverse, size)
+        for step in steps {
+            try step.build(compositor, frame)
+            degraded = degraded ?? step.degraded
+        }
+
+        light.hasHistory = degraded == none
+        before = view.viewProjection
+        turn = (turn + 1) % 65536
+    }
+
+    fn makeTextures(_ frame: CompositorFrame, _ size: Int2) throws(FrameError) {
+        let usage = TextureUsage.Storage | .Sampled
+        for name in ["Chosen", "ChosenMirrors", "Between", "BetweenMirrors", "Again", "AgainMirrors"] {
+            try frame.make(own(name), size, .Rgba16Float, usage, for: self)
+        }
+
+        for (history, name) in [(light, "Light"), (mirrors, "Mirrors"), (surfaces, "Surfaces")] {
+            let wanted = TextureDescription(format: .Rgba16Float, width: Int(size.x), height: Int(size.y), usage: usage | .CopySource, name: own(name))
+            // Unfiltered, what is joined is what the frame has.
+            let output = filters.isEmpty && name != "Surfaces" ? (name == "Light" ? asset.light : asset.mirrors) : own(name)
+            try history.begin(frame, wanted, output: output, history: own("\(name).Before"), for: self)
+        }
+    }
+
+    // The steps are named after this one, which has its name by now.
+    fn nameSteps() {
+        choose.name = own("Choice")
+        bind(choose, [("albedo", asset.albedo)], [("light", own("Chosen")), ("mirrors", own("ChosenMirrors"))])
+        join.name = own("History")
+        var (from, fromMirrors) = filters.isEmpty ? (asset.light, asset.mirrors) : (own("Light"), own("Mirrors"))
+        bind(join, [
+            ("light", own("Chosen")), ("mirrors", own("ChosenMirrors")), ("motion", asset.motion),
+            ("lightBefore", own("Light.Before")), ("mirrorsBefore", own("Mirrors.Before")), ("surfacesBefore", own("Surfaces.Before")),
+        ], [("lightNow", from), ("mirrorsNow", fromMirrors), ("surfaces", own("Surfaces"))])
+        for (index, filter) in filters.enumerated() {
+            filter.name = own("Filter\(index)")
+            let next = index + 1 == filters.count ? "" : index % 2 == 0 ? "Between" : "Again"
+            let (to, toMirrors) = next.isEmpty ? (asset.light, asset.mirrors) : (own(next), own("\(next)Mirrors"))
+            bind(filter, [("light", from), ("mirrors", fromMirrors), ("surfaces", own("Surfaces"))], [("lightOut", to), ("mirrorsOut", toMirrors)])
+            filter.parameters.set(LampLightKeys.reach, I32(1 << index))
+            filter.parameters.set(LampLightKeys.isFirst, index == 0 ? 1 : 0)
+            (from, fromMirrors) = (to, toMirrors)
+        }
+    }
+
+    // What it reads and writes of its own, and the planes that say what a pixel shows.
+    fn bind(_ step: ComputeRenderer, _ reads: (String, String)[], _ writes: (String, String)[]) {
+        var bound = [("depthBuffer", asset.depth), ("normals", asset.normals), ("reflectance", asset.specular)]
+        bound.append(contentsOf: reads)
+        step.reads = bound.map { $0.1 }
+        step.writes = writes.map { $0.1 }
+        bound.append(contentsOf: writes)
+        step.descriptors.bindings = bound.map { ResourceBinding($0.0, .Resource(name: $0.1)) }
+    }
+
+    fn set(_ camera: RenderCamera, _ inverse: Matrix4x4, _ size: Int2) {
+        let across = (size + Int2(7, 7)) / 8
+        for step in steps {
+            step.groups = Int3(across.x, across.y, 1)
+            step.parameters.set(LampLightKeys.size(step.shaderName), size)
+            step.parameters.set(LampLightKeys.inverse(step.shaderName), inverse)
+        }
+
+        choose.parameters.set(LampLightKeys.view, camera.view)
+        choose.parameters.set(LampLightKeys.eye, camera.position)
+        choose.parameters.set(LampLightKeys.samples, I32(asset.samples))
+        choose.parameters.set(LampLightKeys.candidates, I32(asset.candidates))
+        choose.parameters.set(LampLightKeys.turn, I32(turn))
+        choose.parameters.set(LampLightKeys.bias, asset.bias)
+        choose.parameters.set(LampLightKeys.clearance, asset.clearance)
+        join.parameters.set(LampLightKeys.previousViewProjection, before)
+        join.parameters.set(LampLightKeys.maxFrames, light.hasHistory ? F32(asset.maxFrames) : 1)
+    }
+}

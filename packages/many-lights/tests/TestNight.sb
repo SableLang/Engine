@@ -1,0 +1,162 @@
+module TestNight
+
+// A night in a yard: a floor, a wall behind it and some boxes, seen from a little
+// above, with lamps and nothing else to light it. It is drawn as a standard frame,
+// with the lamps lit each way there is.
+
+import Ecs
+import Engine
+import ManyLights
+import Platform.Graphics
+import RayTracing
+import RayTracing.Frame
+import Rendering
+import Rendering.Lights
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestShaders
+import WorldRendering
+
+public final class Night {
+    public static const side = 128
+
+    public let device: any GraphicsDevice
+    public let renderer: WorldRenderer
+    public var loop: EngineLoop = EngineLoop(threads: 1)
+
+    let scene: RayTracingScene = RayTracingScene()
+    let cube: RayTracingMesh = Night.cube()
+    let target: TextureHandle
+    let eye: Entity
+
+    /// `samples` for how many lamps are looked at from each pixel, and none for the lamps as the
+    /// renderer lights them by itself. `tiles` is how many places a side of the shadow atlas has.
+    public init(_ device: any GraphicsDevice, samples: Int?, candidates: Int = 48, tiles: Int = 0, frames: Int = 64, filters: Int = 0) throws {
+        self.device = device
+        let lighting = SceneLighting()
+        var packages: (any RenderPackage)[] = []
+        var settings = "lights: {lampTilesPerSide: \(tiles), lampResolution: 512, cascadeCount: 0, sky: false}"
+        if let samples {
+            packages = device.features.hasRayTracing ? [RayTracingPackage(scene), ManyLightsPackage()] : [ManyLightsPackage()]
+            settings += ", many-lights: {samples: \(samples), candidates: \(candidates), maxFrames: \(frames), filterSteps: \(filters)}"
+        }
+
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), packages, lighting: lighting, vertexCapacity: 1 << 14, indexCapacity: 1 << 16, threads: 1)
+        loop.add(TransformSystem())
+        renderer.register(in: &loop)
+        renderer.frameSize = Int2(repeating: I32(Night.side))
+        let description = TextureDescription(
+            format: .Bgra8UNormSrgb, width: Night.side, height: Night.side, usage: TextureUsage.ColorTarget | .Sampled | .CopySource, name: "SceneColor")
+        target = try device.createTexture(description)
+        renderer.imports["SceneColor"] = ImportedTexture(texture: target, view: try device.createTextureView(target), description: description, exit: .CopySource)
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: Low, settings: {\(settings)} }"))
+
+        eye = Hierarchy.createTransform(Night.view(from: Vector3(0, 3, 7)), in: &loop.world)
+        loop.world.add(Camera(), to: eye)
+        box(Vector3(0, -0.5, 0), Vector3(20, 1, 20))
+        box(Vector3(0, 2, -4), Vector3(20, 5, 0.4))
+        box(Vector3(-1.5, 0.75, 0), Vector3(1, 1.5, 1), turn: 0.4)
+        box(Vector3(1.6, 0.5, 1), Vector3(1, 1, 1), turn: -0.3)
+    }
+
+    static fn view(from position: Vector3) -> LocalTransform => LocalTransform(position: position, rotation: Quaternion(axis: .unitX, angle: -0.3))
+
+    /// Puts the camera elsewhere.
+    public fn look(from position: Vector3) {
+        loop.world.set(Night.view(from: position), on: eye)
+    }
+
+    /// A box, for what draws and for what traces.
+    public fn box(_ position: Vector3, _ size: Vector3, turn: F32 = 0) {
+        let place = LocalTransform(position: position, rotation: Quaternion(axis: .unitY, angle: turn), scale: size)
+        let made = Hierarchy.createTransform(place, in: &loop.world)
+        loop.world.add(PrimitiveShape(.Cube), to: made)
+        _ = scene.add(RayTracingInstance(cube, Matrix4x4(scale: size, rotation: place.rotation, translation: position)))
+    }
+
+    static fn cube() -> RayTracingMesh {
+        let corners = (0..<8).map { Vector3(F32($0 % 2) - 0.5, F32($0 / 2 % 2) - 0.5, F32($0 / 4) - 0.5) }.toArray()
+        let sides: U32[][] = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+        return RayTracingMesh(corners, sides.flatMap { [$0[0], $0[1], $0[2], $0[0], $0[2], $0[3]] }.toArray(), isTwoSided: true, name: "Cube")
+    }
+
+    @discardable
+    public fn lamp(_ kind: LightKind, at position: Vector3, _ color: Vector3, intensity: F32 = 6, casts: Bool = true, turn: Quaternion = .identity, _ change: (inout Light) -> Void = { _ in }) -> Entity {
+        var light = Light(kind)
+        (light.color, light.intensity, light.castsShadows) = (color, intensity, casts)
+        light.range = 12
+        change(&light)
+        let made = Hierarchy.createTransform(LocalTransform(position: position, rotation: turn), in: &loop.world)
+        loop.world.add(light, to: made)
+        return made
+    }
+
+    /// Draws until all is there, and then so many frames.
+    public fn draw(_ frames: Int) throws {
+        var settled = 0
+        while settled < frames {
+            loop.frame(.milliseconds(16))
+            try submit { commands in try renderer.draw(commands) }
+            settled = renderer.isLoading ? 0 : settled + 1
+        }
+
+        expect(renderer.compositor!.degradations.isEmpty, "\(renderer.compositor!.degradations)")
+    }
+
+    /// Eight pictures as one, with 64 frames before each. What a history has of more frames than that is too dark:
+    /// a half float does not hold the little that one of them adds.
+    public fn average() throws -> Int3[] {
+        var sums = Int3[](repeating: .zero, count: Night.side * Night.side)
+        for _ in 0..<8 {
+            try draw(64)
+            let one = try picture()
+            for i in 0..<sums.count {
+                sums[i] += one[i]
+            }
+        }
+
+        return sums.map { ($0 + Int3(repeating: 4)) / 8 }.toArray()
+    }
+
+    fn submit(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+    }
+
+    /// The picture, row by row, as red, green and blue from 0 to 255.
+    public fn picture() throws -> Int3[] {
+        let bytes = Night.side * Night.side * 4
+        let buffer = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "Pixels"))
+        try submit { commands in
+            commands.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(Night.side), I32(Night.side), 1), to: buffer, destinationOffset: 0)
+        }
+
+        device.waitIdle()
+        var all = U8[](repeating: 0, count: bytes)
+        try device.read(buffer, offset: 0, into: &all[0...])
+        device.destroy(buffer)
+        return (0..<Night.side * Night.side).map { Int3(I32(all[$0 * 4 + 2]), I32(all[$0 * 4 + 1]), I32(all[$0 * 4])) }
+    }
+}
+
+/// How far two pictures are apart: on average, and at the most over tiles of
+/// eight by eight pixels, in which grain is evened out.
+public fn difference(_ a: Int3[], _ b: Int3[]) -> (mean: F32, tile: F32) {
+    let tiles = Night.side / 8
+    var sums = Vector3[](repeating: .zero, count: tiles * tiles)
+    var total: F32 = 0
+    for i in 0..<a.count {
+        let off = a[i] - b[i]
+        let apart = Vector3(F32(off.x), F32(off.y), F32(off.z))
+        sums[i / Night.side / 8 * tiles + i % Night.side / 8] += apart / 64
+        total += (apart.x.abs() + apart.y.abs() + apart.z.abs()) / 3
+    }
+
+    return (mean: total / F32(a.count), tile: sums.map { $0.abs().maxComponent }.max() ?? 0)
+}

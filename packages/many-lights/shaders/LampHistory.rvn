@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package ManyLights
+
+import Shaders.Core
+import Shaders.Geometry
+
+// What the last frames had of the lamps' light on the same surfaces, joined with what this one has.
+//
+// A pixel is followed by its motion to where its surface was. What was there then is of another surface if it was
+// not as far away or looked another way, and is not used. A surface that was not seen begins anew.
+//
+// Beside the light there is how much it varies, for `LampFilter`: in the alpha the root of the mean of the
+// squares of its length as a vector, which a half float holds where the square itself would not fit. Of the
+// color and not of the brightness: lamps are chosen by how bright they are, so that one is as bright as another
+// and the grain is of colors.
+
+shader LampHistory {
+    /// This frame's: `LampChoice`.
+    var light: Texture2D
+    var mirrors: Texture2D
+
+    var motion: Texture2D
+    var depthBuffer: DepthTexture2D
+    var normals: Texture2D
+    var reflectance: Texture2D
+    var inverseViewProjection: mat4
+    var previousViewProjection: mat4
+
+    var lightBefore: Texture2D
+    var mirrorsBefore: Texture2D
+
+    /// The way a surface looked, as an octahedron has it, how far away it was, and for how many frames it had
+    /// been seen; none of them for no surface.
+    var surfacesBefore: Texture2D
+
+    [Format("rgba16f")] var lightNow: RWTexture2D<float4>
+    [Format("rgba16f")] var mirrorsNow: RWTexture2D<float4>
+    [Format("rgba16f")] var surfaces: RWTexture2D<float4>
+
+    /// In pixels.
+    var size: int2
+
+    /// How many frames count, and one where there is none before this.
+    var maxFrames: float = 16f
+
+    /// How much farther away or nearer the same surface may be, as a share of how far.
+    var tolerance: float = 0.02f
+
+    /// How far from this frame's light about the pixel what was before may be, in deviations of that: what is
+    /// further is of a lamp that went out, or of a shadow that moved.
+    var leeway: float = 2.5f
+
+    [ComputeShader(8, 8, 1)]
+    func Main([Semantic("SV_DispatchThreadID")] thread: uint3) {
+        val pixel = int2(int(thread.x), int(thread.y))
+
+        if (!LampSurface.Contains(size, pixel)) {
+            return
+        }
+
+        val surface = LampSurface.At(depthBuffer, normals, reflectance, inverseViewProjection, size, pixel)
+
+        if (!surface.isThere) {
+            lightNow.Store(pixel, float4(0f, 0f, 0f, 0f))
+            mirrorsNow.Store(pixel, float4(0f, 0f, 0f, 0f))
+            surfaces.Store(pixel, float4(0f, 0f, 0f, 0f))
+            return
+        }
+
+        val at = int3(pixel.x, pixel.y, 0)
+        val before = maxFrames > 1f ? Before(pixel, surface) : NoLampPast()
+        val frames = min(before.frames + 1f, maxFrames)
+
+        val about = frames > 1f ? About(pixel, surface) : NoLampsAbout()
+        val lit = Joined(light.Load(at).rgb, about.light / about.count, about.lightSquares / about.count, before.light, frames)
+        val mirrored = Joined(mirrors.Load(at).rgb, about.mirrors / about.count, about.mirrorSquares / about.count, before.mirrors, frames)
+
+        lightNow.Store(pixel, lit.light)
+        mirrorsNow.Store(pixel, mirrored.light)
+        val way = Math.EncodeOctahedral(surface.normal)
+        surfaces.Store(pixel, float4(way.x, way.y, surface.depth, min(lit.frames, mirrored.frames)))
+    }
+
+    func NoLampPast(): LampPast => LampPast(float4(0f, 0f, 0f, 0f), float4(0f, 0f, 0f, 0f), 0f)
+
+    /// Of the four pixels about where the surface was, those that showed it.
+    func Before(pixel: int2, surface: LampSurface): LampPast {
+        var past = NoLampPast()
+        val uv = (float2(float(pixel.x), float(pixel.y)) + 0.5f) / float2(float(size.x), float(size.y))
+        val moved = motion.Load(int3(pixel.x, pixel.y, 0)).xy
+        val place = (uv + moved) * float2(float(size.x), float(size.y)) - 0.5f
+        val corner = floor(place)
+        val inside = place - corner
+        val away = (previousViewProjection * float4(surface.position, 1f)).w
+        var total = 0f
+
+        for (tap in 0 .. 3) {
+            val x = tap % 2
+            val y = tap / 2
+            val there = int2(int(corner.x) + x, int(corner.y) + y)
+
+            if (LampSurface.Contains(size, there)) {
+                val load = int3(there.x, there.y, 0)
+                val was = surfacesBefore.Load(load)
+                val share = (x == 1 ? inside.x : 1f - inside.x) * (y == 1 ? inside.y : 1f - inside.y)
+                val isSame = was.a > 0f && abs(was.z - away) < tolerance * away && dot(Math.DecodeOctahedral(was.xy), surface.normal) > 0.9f
+
+                if (isSame && share > 0.001f) {
+                    past.light += lightBefore.Load(load) * share
+                    past.mirrors += mirrorsBefore.Load(load) * share
+                    past.frames += was.a * share
+                    total += share
+                }
+            }
+        }
+
+        if (total <= 0.01f) {
+            return NoLampPast()
+        }
+
+        past.light = past.light / total
+        past.mirrors = past.mirrors / total
+        past.frames = past.frames / total
+        return past
+    }
+
+    func NoLampsAbout(): LampsAbout {
+        val none = float3(0f, 0f, 0f)
+        return LampsAbout(none, none, none, none, 1f)
+    }
+
+    /// What this frame has about a pixel: of what is on the same surface, for at an edge another would allow
+    /// whatever it is lit by itself.
+    func About(pixel: int2, surface: LampSurface): LampsAbout {
+        var about = NoLampsAbout()
+        about.count = 0f
+
+        for (y in -2 .. 2) {
+            for (x in -2 .. 2) {
+                val there = int2(pixel.x + x, pixel.y + y)
+
+                if (LampSurface.Contains(size, there) && IsBeside(surface, there)) {
+                    val load = int3(there.x, there.y, 0)
+                    val lit = light.Load(load).rgb
+                    val mirrored = mirrors.Load(load).rgb
+                    about.light += lit
+                    about.lightSquares += lit * lit
+                    about.mirrors += mirrored
+                    about.mirrorSquares += mirrored * mirrored
+                    about.count += 1f
+                }
+            }
+        }
+
+        // The pixel itself is always there, but for how numbers are rounded.
+        about.count = max(about.count, 1f)
+        return about
+    }
+
+    /// This frame's with what was before, as far as the light about the pixel allows that. The more that was
+    /// before is off, the fewer frames it counts for.
+    func Joined(now: float3, mean: float3, squares: float3, before: float4, frames: float): LampJoined {
+        val long = length(now)
+
+        if (frames <= 1f) {
+            return LampJoined(float4(now, long), 1f)
+        }
+
+        val deviation = sqrt(max(squares - mean * mean, float3(0f, 0f, 0f))) * leeway
+        val kept = clamp(before.rgb, mean - deviation, mean + deviation)
+        val off = length(before.rgb - kept) / max(length(before.rgb), 1e-6f)
+        val counted = max(frames * (1f - off), 1f)
+        val share = 1f / counted
+        val square = lerp(before.a * before.a, long * long, share)
+
+        return LampJoined(float4(lerp(kept, now, share), sqrt(square)), counted)
+    }
+
+    /// Whether a pixel shows the surface of another: as far away, but for how steep it is seen, and the same way.
+    func IsBeside(surface: LampSurface, pixel: int2): bool {
+        val other = LampSurface.At(depthBuffer, normals, reflectance, inverseViewProjection, size, pixel)
+        val off = abs(dot(other.position - surface.position, surface.normal))
+
+        return other.isThere && off < tolerance * surface.depth && dot(other.normal, surface.normal) > 0.9f
+    }
+}
+
+/// The sums of what is about a pixel, and of its squares, over so many.
+struct LampsAbout {
+    var light: float3
+    var lightSquares: float3
+    var mirrors: float3
+    var mirrorSquares: float3
+    var count: float
+}
+
+/// A plane of light with this frame in it, and for how many it counts.
+struct LampJoined {
+    var light: float4
+    var frames: float
+}
+
+/// What the last frame had there.
+struct LampPast {
+    var light: float4
+    var mirrors: float4
+    var frames: float
+}

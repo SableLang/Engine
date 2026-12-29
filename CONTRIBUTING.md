@@ -100,7 +100,7 @@ Platform's CI does, or the layer's warning of an extension it does not know
 fails every one:
 
 ```bash
-sable test -p gpu-culling -p virtual-shadows -p post-effects -p distance-fields -p global-illumination -p ray-tracing -p vfx-renderer -p decals-renderer -p terrain-renderer -p foliage-renderer -p ground-renderer -p water-renderer -p video-renderer -p ui-renderer -p world-renderer -p xr --filter 'tag:nightly'
+sable test -p gpu-culling -p virtual-shadows -p post-effects -p distance-fields -p global-illumination -p ray-tracing -p many-lights -p vfx-renderer -p decals-renderer -p terrain-renderer -p foliage-renderer -p ground-renderer -p water-renderer -p video-renderer -p ui-renderer -p world-renderer -p xr --filter 'tag:nightly'
 ```
 
 MoltenVK traces no rays, so there `ray-tracing`'s are skipped; lavapipe does. On
