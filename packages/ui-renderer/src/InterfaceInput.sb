@@ -1,0 +1,275 @@
+module InterfaceRendering
+
+import Anbu
+import Platform
+import Platform.Ui
+import Sable.Collections
+import Sable.Drawing
+import Sable.Math.Geometry
+
+/// What the player does, given to the interfaces of a renderer before the game
+/// has it: a `Game` returns what `handle` says from its own `handle`, and calls
+/// `apply` once a frame.
+///
+/// **The pointer** is that of the highest interface with something under it. What
+/// is a document's root alone is seen through, and so is `pointer-events: none`.
+/// Whoever a button or a finger went down on has it until it is let go of, the
+/// game too: neither is left with one that never comes up.
+///
+/// **The keyboard** is the game's, though a button of an interface was clicked.
+/// It is an interface's while what has the focus takes text, or while it is
+/// modal (`InterfaceLayer.isModal`), as a menu is.
+///
+/// Nothing is under a pointer that turns the camera (`CursorMode.Relative`).
+/// Gamepads are the game's.
+///
+/// ```sable
+/// import Platform
+///
+/// // In a Game's own 'handle': true keeps the event from the game.
+/// fn handle(_ event: PlatformEvent, _ window: any Platform.Window, _ input: InterfaceInput) -> Bool {
+///     return input.handle(event, window)
+/// }
+/// ```
+public final class InterfaceInput {
+    let feature: InterfaceRenderFeature
+
+    // Who each button and finger that is down went down on: none for the game.
+    var presses: (id: Int, layer: InterfaceLayer?)[] = []
+
+    // The keys that went down in an interface, and are not up yet.
+    var keys: Set<Key> = Set()
+    var hovered: InterfaceLayer? = none
+
+    // Whether this turned the window's text input on, and what for.
+    var isTyping: Bool = false
+    var caret: RectF = .zero
+
+    // Whether the cursor has a shape of an interface's.
+    var isShaped: Bool = false
+
+    public init(_ feature: InterfaceRenderFeature) {
+        self.feature = feature
+    }
+
+    /// Whether the pointer is over an interface, or went down on one.
+    public var hasPointer: Bool => hovered != none
+
+    /// Whether an interface has the keyboard.
+    public var hasKeyboard: Bool => typed() != none
+
+    /// Gives an event to the interface it is for, and says whether there was one.
+    /// The window is the one that the interfaces are drawn in.
+    public fn handle(_ event: PlatformEvent, _ window: any Platform.Window) -> Bool {
+        if event.windowId != window.id {
+            return false
+        }
+
+        match event.kind {
+            case .MouseMoved => {
+                let held = press { $0 < InterfaceInput.fingers }
+                let found = held != none ? held!.layer : under(event, window)
+                hover(found, event)
+                return send(event, window, to: found)
+            }
+            case .MouseButtonDown                  => return press(event.mouseButton as U8 as Int, event, window)
+            case .MouseButtonUp                    => return release(event.mouseButton as U8 as Int, event, window)
+            case .TouchDown                        => return press(InterfaceInput.fingers + event.finger, event, window)
+            case .TouchUp                          => return release(InterfaceInput.fingers + event.finger, event, window)
+            case .TouchMoved                       => return send(event, window, to: press { $0 == InterfaceInput.fingers + event.finger }?.layer)
+            case .MouseWheel, .DropFile, .DropText => return send(event, window, to: under(event, window))
+            case .KeyDown => {
+                guard let layer = typed() else {
+                    return false
+                }
+
+                keys.insert(event.key)
+                PlatformInput.dispatch(event, to: layer.document)
+                return true
+            }
+            case .KeyUp => {
+                // The game has the end of what it had the beginning of.
+                if !keys.remove(event.key) {
+                    return false
+                }
+
+                if let layer = typed() {
+                    PlatformInput.dispatch(event, to: layer.document)
+                }
+
+                return true
+            }
+            case .TextInput, .TextEditing => {
+                guard let layer = typed() else {
+                    return false
+                }
+
+                PlatformInput.dispatch(event, to: layer.document)
+                return true
+            }
+            case .WindowMouseLeft => {
+                hover(none, event)
+                return false
+            }
+            case .WindowFocusGained, .WindowFocusLost => {
+                // Nobody is told of what is let go of elsewhere.
+                presses = []
+                keys.removeAll()
+                for layer in feature.layers {
+                    PlatformInput.dispatch(event, to: layer.document)
+                }
+
+                return false
+            }
+            case _ => return false
+        }
+    }
+
+    /// Has the window's cursor look as what is under it says, and its text input
+    /// on while a field has the focus. Once a frame, after the events.
+    public fn apply(_ window: any Platform.Window, _ textInput: (any TextInput)?) {
+        shape(window)
+        guard let textInput else {
+            return
+        }
+
+        guard let layer = typed(), let field = PlatformTextInput.target(in: layer.document), window.isFocused else {
+            // It may be on for something else.
+            if isTyping {
+                isTyping = false
+                textInput.deactivate()
+            }
+
+            return
+        }
+
+        if !isTyping {
+            isTyping = true
+            caret = .zero
+            textInput.activate(window)
+        }
+
+        let area = field.caretArea
+        let from = place(PointF(x: area.x, y: area.y), of: layer, window)
+        let to = place(PointF(x: area.x + area.width, y: area.y + area.height), of: layer, window)
+        let now = RectF(x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y)
+        if now != caret {
+            caret = now
+            textInput.setCandidateArea(now, in: window)
+        }
+    }
+
+    fn shape(_ shown: any Platform.Window) {
+        var window = shown
+        if let layer = hovered, let element = layer.document.hovered, window.cursorMode == .Normal {
+            window.cursorShape = PlatformCursor.shape(for: layer.document.styleText(of: element, "cursor") ?? "auto")
+            isShaped = true
+        } else if isShaped {
+            window.cursorShape = .Arrow
+            isShaped = false
+        }
+    }
+
+    // ---- Who has what ------------------------------------------------------
+
+    // Fingers are numbered from here, and the mouse's buttons below.
+    static const fingers: Int = 1000
+
+    // The first button or finger that is down, of those asked for.
+    fn press(_ isOne: (Int) -> Bool) -> (id: Int, layer: InterfaceLayer?)? => presses.first(where: { isOne($0.id) })
+
+    // The highest that the keyboard is given to.
+    fn typed() -> InterfaceLayer? => feature.visible.reversed().first(where: { $0.isModal || PlatformTextInput.target(in: $0.document) != none })
+
+    // The highest that has something where an event is.
+    fn under(_ event: PlatformEvent, _ window: any Platform.Window) -> InterfaceLayer? {
+        if window.cursorMode == .Relative || feature.screen == .zero {
+            return none
+        }
+
+        for layer in feature.visible.reversed() {
+            let point = place(event.position, in: layer, window)
+            if layer.isModal {
+                return layer
+            }
+
+            if let found = layer.document.hitTest(at: PointF(x: point.x, y: point.y)), found !== layer.document.root {
+                return layer
+            }
+        }
+
+        return none
+    }
+
+    fn press(_ id: Int, _ event: PlatformEvent, _ window: any Platform.Window) -> Bool {
+        // A second button is of who has the first.
+        let isMouse = id < InterfaceInput.fingers
+        let held = press { isMouse && $0 < InterfaceInput.fingers }
+        let found = held != none ? held!.layer : under(event, window)
+        presses.removeAll { $0.id == id }
+        presses.append((id: id, layer: found))
+        // Whoever else was typed in is not any more.
+        for layer in feature.layers where layer !== found && layer.document.focused != none {
+            layer.document.focus(none)
+        }
+
+        return send(event, window, to: found)
+    }
+
+    fn release(_ id: Int, _ event: PlatformEvent, _ window: any Platform.Window) -> Bool {
+        let held = press { $0 == id }
+        presses.removeAll { $0.id == id }
+        return send(event, window, to: held?.layer)
+    }
+
+    fn hover(_ layer: InterfaceLayer?, _ event: PlatformEvent) {
+        if let before = hovered, before !== layer {
+            PlatformInput.dispatch(.window(.WindowMouseLeft, windowId: event.windowId, at: event.timestamp), to: before.document)
+        }
+
+        hovered = layer
+    }
+
+    // ---- Giving it ---------------------------------------------------------
+
+    fn send(_ event: PlatformEvent, _ window: any Platform.Window, to layer: InterfaceLayer?) -> Bool {
+        guard let layer else {
+            return false
+        }
+
+        PlatformInput.dispatch(InterfaceInput.moved(event, to: place(event.position, in: layer, window)), to: layer.document)
+        return true
+    }
+
+    // How many pixels of the screen are as wide as one of the window's units.
+    fn unit(_ window: any Platform.Window) -> Vector2 {
+        let size = window.size
+        return Vector2(feature.screen.x as F32 / size.x.max(other: 1) as F32, feature.screen.y as F32 / size.y.max(other: 1) as F32)
+    }
+
+    // Where a point of the window is in a layer's document, and the other way.
+    fn place(_ point: Vector2, in layer: InterfaceLayer, _ window: any Platform.Window) -> Vector2 {
+        let corner = layer.area(on: feature.screen).corner
+        return (point * unit(window) - Vector2(corner.x as F32, corner.y as F32)) / layer.scale
+    }
+
+    fn place(_ point: PointF, of layer: InterfaceLayer, _ window: any Platform.Window) -> Vector2 {
+        let corner = layer.area(on: feature.screen).corner
+        return (Vector2(point.x, point.y) * layer.scale + Vector2(corner.x as F32, corner.y as F32)) / unit(window)
+    }
+
+    // The same event at another place.
+    static fn moved(_ event: PlatformEvent, to place: Vector2) -> PlatformEvent {
+        let (window, when) = (event.windowId, event.timestamp)
+        return match event.kind {
+            case .MouseMoved                      => .mouseMoved(windowId: window, at: when, position: place, delta: event.delta, modifiers: event.modifiers)
+            case .MouseButtonDown, .MouseButtonUp => .mouseButton(event.kind, windowId: window, at: when, button: event.mouseButton, position: place, clickCount: event.clickCount, modifiers: event.modifiers)
+            case .MouseWheel                      => .mouseWheel(windowId: window, at: when, position: place, delta: event.delta, modifiers: event.modifiers, isNotched: event.isNotched)
+            case .TouchDown, .TouchUp             => .touch(event.kind, windowId: window, at: when, finger: event.finger, position: place, pressure: event.pressure, isCanceled: event.isCanceled)
+            case .TouchMoved                      => .touch(event.kind, windowId: window, at: when, finger: event.finger, position: place, delta: event.delta, pressure: event.pressure)
+            case .DropFile                        => .drop(file: event.path, windowId: window, at: when, position: place)
+            case .DropText                        => .drop(.DropText, windowId: window, at: when, text: event.text, position: place)
+            case _                                => event
+        }
+    }
+}
