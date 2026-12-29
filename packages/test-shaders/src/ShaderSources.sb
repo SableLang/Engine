@@ -7,6 +7,7 @@ import Raven.IR
 import Raven.Lowering
 import Raven.Parsing
 import Raven.Reflection
+import Raven.Transpile
 import Sable.Collections
 import Sable.Concurrency
 import Sable.IO
@@ -64,13 +65,23 @@ let made: Mutex<[String: EffectData]> = Mutex([:])
 /// assert(forward.shaderName == "ForwardPlus")
 /// ```
 public fn compiledShader(_ name: String, in package: String, defines: String[] = [], composes: String[] = shadingSlots) -> EffectData {
-    return made.withLock { made in
-        let id = "\(package).\(name) \(defines) \(composes)"
+    do {
+        return try compiledShader(name, in: package, defines: defines, composes: composes, target: "spirv")
+    } catch {
+        fatalError(error.description())
+    }
+}
+
+/// The same for another target, which may have no room for it: Metal has none for
+/// some that SPIR-V has.
+public fn compiledShader(_ name: String, in package: String, defines: String[] = [], composes: String[] = shadingSlots, target: String) throws(EffectError) -> EffectData {
+    return try made.withLock { made throws(EffectError) in
+        let id = "\(target) \(package).\(name) \(defines) \(composes)"
         if let found = made[id] {
             return found
         }
 
-        let compiled = compile(name, in: package, defines, composes)
+        let compiled = try compile(name, in: package, defines, composes, target)
         made[id] = compiled
         return compiled
     }
@@ -84,14 +95,23 @@ public fn compiledShader(_ name: String, in package: String, defines: String[] =
 /// assert(data.stages.count == 1)
 /// ```
 public fn compiledShader(_ name: String, from text: String) -> EffectData {
-    return made.withLock { made in
-        let id = "\(name) \(text)"
+    do {
+        return try compiledShader(name, from: text, target: "spirv")
+    } catch {
+        fatalError(error.description())
+    }
+}
+
+/// The same for another target.
+public fn compiledShader(_ name: String, from text: String, target: String) throws(EffectError) -> EffectData {
+    return try made.withLock { made throws(EffectError) in
+        let id = "\(target) \(name) \(text)"
         if let found = made[id] {
             return found
         }
 
         let own = Source(text)
-        let compiled = compile(name, in: own.package, [], shadingSlots, and: own)
+        let compiled = try compile(name, in: own.package, [], shadingSlots, target, and: own)
         made[id] = compiled
         return compiled
     }
@@ -128,13 +148,21 @@ public struct ShaderSources: EffectSource {
         return none
     }
 
+    /// The names of those there are, with those that only others derive from or are
+    /// composed of, in the order of their files.
+    public static fn names() -> String[] {
+        return (try! sources()).flatMap { source in
+            source.text.split("\n").filter { $0.hasPrefix("shader ") }.map { $0.split(" ")[1].trimmingSuffix(":").toString() }
+        }
+    }
+
     /// Which shaders there are now, as a name for what was made of them: another once any text is.
     public static fn digest() -> String {
         let all = (try! sources()).map { $0.text }.joined(separator: "\n")
         return "\(XxHash64.hash(all.utf8Slice()))"
     }
 
-    public fn data(for key: EffectKey) throws(EffectError) -> EffectData? {
+    public fn data(for key: EffectKey, target: String) throws(EffectError) -> EffectData? {
         let found = (try! sources()).first(where: { $0.text.contains("\nshader \(key.shaderName) ") })?.package
         guard let package = found else {
             return none
@@ -150,7 +178,7 @@ public struct ShaderSources: EffectSource {
         // one this derives from, or by nothing: the shader drawn is not a name it
         // knows, and it says nothing of that.
         let defines = key.values.map { $0.description().trimmingPrefix("\(key.shaderName).").toString() }
-        var data = compiledShader(key.shaderName, in: package, defines: defines, composes: composes)
+        var data = try compiledShader(key.shaderName, in: package, defines: defines, composes: composes, target: target)
         data.permutations = key.values.map { one in
             let isSwitch = one.value == "true" || one.value == "false"
             return EffectPermutation(name: one.name, value: one.value, kind: isSwitch ? .Bool : .Int, defaultValue: isSwitch ? "false" : "0")
@@ -161,7 +189,18 @@ public struct ShaderSources: EffectSource {
     }
 }
 
-fn compile(_ name: String, in package: String, _ defines: String[], _ composes: String[], and own: Source? = none) -> EffectData {
+fn compile(_ name: String, in package: String, _ defines: String[], _ composes: String[], _ target: String, and own: Source? = none) throws(EffectError) -> EffectData {
+    // Those are not in the table by themselves.
+    MetalBackend.register()
+    EsslBackend.register()
+    guard let backend = TargetBackends.create(target) else {
+        throw .NotCompiled(variant: name, messages: ["Raven has no target '\(target)'"])
+    }
+
+    if target != "spirv", let reason = SpirvCrossTranspiler.tryLoad().reason {
+        throw .NotCompiled(variant: name, messages: [reason])
+    }
+
     var all = try! sources()
     if let own {
         all.append(own)
@@ -193,11 +232,15 @@ fn compile(_ name: String, in package: String, _ defines: String[], _ composes: 
     let shader = lowered.shaders.first(where: { $0.name == name })!
     // Those of the package's other shaders are made too; a unit is named after
     // its own.
-    let units = TargetBackends.create("spirv")!.generate(lowered, bag).filter { $0.name.hasPrefix("\(name).") }
+    let units = backend.generate(lowered, bag).filter { $0.name.hasPrefix("\(name).") }
+    // The package's other shaders may be refused where this one is not.
     let failures = bag.toArray().filter { $0.isError }
-    precondition(failures.isEmpty, "\(name) with \(defines), \(composes): \(failures)")
+    if !failures.isEmpty && target == "spirv" || failures.contains(where: { "\($0)".contains("'\(name).") }) {
+        throw .NotCompiled(variant: "\(name) with \(defines), \(composes)", messages: failures.map { "\($0)" })
+    }
+
     let reflection = ReflectionBuilder.describe(shader, compilation.usedPermutationKeys)
-    let bytes = CompiledEffectWriter.write(.create(name, "spirv", units, reflection, values, used.map { $0.text }, compositions: shader.compositions))
+    let bytes = CompiledEffectWriter.write(.create(name, target, units, reflection, values, used.map { $0.text }, compositions: shader.compositions))
     do {
         return try EffectTranslator.translate(try! RavenEffect.read(bytes))
     } catch {
