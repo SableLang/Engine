@@ -193,6 +193,9 @@ shader WaterSurface {
     const val TurnCos = 0.9205f
     const val TurnSin = 0.3907f
 
+    /// How steep the waves of an open sea are, as a mean of all their sides.
+    const val Hidden = 0.12f
+
     /// As `WaterShoal.lean`.
     const val Lean = 0.8f
 
@@ -400,6 +403,18 @@ shader WaterSurface {
         val along = spot - float2(float(x), float(z))
         val first = z * samples + x
         return lerp(lerp(foam[first], foam[first + 1], along.x), lerp(foam[first + samples], foam[first + samples + 1], along.x), along.y)
+    }
+
+    /// How much of what waves left on a shore is known, by `WaterFoam`: all of it about whoever looks, and
+    /// less towards the end of its square.
+    func Left(place: float2): float {
+        if (numbers[5].w == 0f) {
+            return 0f
+        }
+
+        val side = numbers[5].z * (numbers[5].w - 1f)
+        val spot = place - numbers[5].xy
+        return Smooth(0f, side * 0.1f, min(min(spot.x, spot.y), min(side - spot.x, side - spot.y)))
     }
 
     /// As `WaterShoal.sample(at:)`, in water so deep.
@@ -873,9 +888,31 @@ shader WaterSurface {
 
     // ---- What it is like -------------------------------------------------------------------------
 
-    /// How much of a pixel that is so wide is white, with so much foam, at a place in the world: the
-    /// window moves, and its pattern is not to go with it. It has holes and veins of three
-    /// sizes, and those that are smaller than the pixel are only how much of it they leave.
+    /// How much of a pixel is white, with so much foam, at a place in the world; `dx` and `dy` are what it
+    /// is wide there. From afar it is many times as long as it is wide, and is looked at in up to
+    /// four places along that: else no pattern was left where one is still seen from side to side, and a
+    /// whitecap far out was one smooth white spot.
+    func Foamed(froth: float, place: float2, flow: float2, dx: float2, dy: float2): float {
+        val one = length(dx)
+        val other = length(dy)
+        val long = one > other ? dx : dy
+        val longest = max(one, other)
+        val count = clamp(ceil(longest / max(min(one, other) * 2f, 0.0001f)), 1f, 4f)
+        val wide = max(longest / count, min(one, other))
+        var sum = 0f
+        for (index in 0 .. 3) {
+            if (float(index) >= count) {
+                break
+            }
+
+            sum += Film(froth, place + long * ((float(index) + 0.5f) / count - 0.5f), flow, wide)
+        }
+
+        return sum / count
+    }
+
+    /// How much of a part of it that is so wide is white. Foam has holes and veins of
+    /// three sizes, and those that are smaller than the part are only how much of it they leave.
     func Film(froth: float, place: float2, flow: float2, wide: float): float {
         // It lies on the water and goes as fast.
         var away = float4(0f)
@@ -895,10 +932,12 @@ shader WaterSurface {
         // A fresh sheet is torn, and what is old is thin anyway.
         val much = froth * (1.75f - 1.2f * froth * lerp(huge, large, 0.5f))
         val veins = abs(middle * 2f - 1f) * 0.55f + lerp(0.5f, abs(small * 2f - 1f), smallSeen) * 0.45f
-        // From afar it is the mean of all there is between two veins. And a sheet is not as white
-        // everywhere: there are fewer bubbles between them.
+        // From afar it is the mean of all there is between two veins, first of the smaller ones and then of
+        // the larger. And a sheet is not as white everywhere: there are fewer bubbles between them.
         val near = saturate((much - veins) * 2.5f) * (1f - 0.3f * veins)
-        return lerp(Smooth(0f, 1.2f, much) * 0.85f, near, middleSeen)
+        val mean = Smooth(0f, 1.2f, much) * 0.6f
+        val patches = mean * 1.6f * Smooth(0.45f, 0.62f, large * 0.45f + middle * 0.55f)
+        return lerp(lerp(mean, patches, saturate(1.5f - wide * 0.74f)), near, middleSeen)
     }
 
     [FragmentShader]
@@ -979,11 +1018,23 @@ shader WaterSurface {
 
         // Where it is shallow, where waves broke, and where something went through or it goes too fast.
         var froth = waves.white * (1f - 0.8f * known)
+        val raised = isFar ? 0f : Ending(at)
+        if (froth > 0f && raised < 1f) {
+            // Where the sea is drawn flat all of what is white would be seen. Waves hide most of it from who is
+            // not far above them: they leave as much as the look down is steeper than they are.
+            val away = moved + float3(numbers[0].x, 0f, numbers[0].y) - viewPosition
+            val down = abs(away.y) / max(length(away.xz), 0.001f)
+            froth = froth * lerp(down / (down + Hidden), 1f, raised)
+        }
+
         if (!isFar) {
             froth = max(froth, Drifting(at))
+            val left = Left(at)
             if (numbers[3].y > 0f) {
                 if (bed.run > 0f) {
-                    froth = max(froth, 1f - Smooth(0f, numbers[3].y, sheet))
+                    // A sheet that runs back gets thin all over, and isn't white for it: where it is known what
+                    // waves left, there is only a line at its very end.
+                    froth = max(froth, (1f - Smooth(0f, numbers[3].y * lerp(1f, 0.25f, left), sheet)) * lerp(1f, 0.6f, left))
                 } else if (depth < numbers[3].y || dot(rest.zw, rest.zw) > 0.04f) {
                     val stirred = numbers[3].w > 0f ? saturate(4f / numbers[3].w * bed.shares.y) : 0f
                     froth = max(froth, Edge(at, rest, stirred))
@@ -994,7 +1045,7 @@ shader WaterSurface {
             if (numbers[3].z > 0f && bed.full > 0.5f) {
                 // The front of one is white all over, and what runs back has less and less.
                 val broken = Smooth(0.12f, 0.3f, waves.high / max(depth, 0.05f)) * Smooth(0.5f, 1.2f, bed.full) * (1f - known)
-                froth = max(froth, broken * lerp(0.45f, 1f, 1f - Smooth(-0.06f, 0.02f, waves.front)))
+                froth = max(froth, broken * lerp(lerp(0.45f, 0f, left), 1f, 1f - Smooth(-0.06f, 0.02f, waves.front)))
             }
         }
 
@@ -1003,7 +1054,7 @@ shader WaterSurface {
         // Much of it is a sheet, and what is left later a net that gets thinner.
         var film = 0f
         if (froth > 0f) {
-            film = Film(froth, numbers[0].xy + at, rest.zw, max(length(dx), length(dy)))
+            film = Foamed(froth, numbers[0].xy + at, rest.zw, dx, dy)
         }
 
         val roughness = sqrt(sqrt(saturate(numbers[4].z * numbers[4].z + 2f * lost)))
