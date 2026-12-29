@@ -71,15 +71,16 @@ cuts and falls into them, `water-flow`, water that runs down slopes, over banks 
 `ground`, sand, snow and mud that take footprints, ruts and hollows, get wet and dry, `ground-renderer`, which draws that on terrain,
 `ground-physics`, which has feet, wheels and bodies press into it and be slowed by it, `ground-animation`, which has feet stand in their prints, `ground-audio`, which has steps sound like what they are taken on, and
 `water-ground`, which has waves and rivers wet it and wipe its marks away; and
-ten that are not for programs: `test-shaders`, which compiles the shaders for tests, `test-gpu`, which gives them a device of Vulkan or of Metal, `test-commands`, which gives them the
+eleven that are not for programs: `test-shaders`, which compiles the shaders for tests, `test-gpu`, which gives them a device of Vulkan or of Metal, `test-commands`, which gives them the
 numbers of what a device was told, `test-app`, which runs a game in a test, without a screen, a disk or a clock,
 `test-pictures`, which holds what was drawn to pictures that are kept,
 `test-mannequin`, somebody who walks, with a skeleton and a skin,
 `sample-stress`, a hundred thousand entities that all move, to measure,
 `sample-showcase`, balls of all materials on hills with grass, to look at and
-to measure, `sample-gallery`, sculptures of hundreds of thousands of triangles in a court with bounced light, and
+to measure, `sample-gallery`, sculptures of hundreds of thousands of triangles in a court with bounced light,
 `sample-beach`, a beach that many of these make together, to walk on:
-`sable run --release -p sample-beach`. None is published (`publish: false` in each
+`sable run --release -p sample-beach`, and `sample-night`, a market street with
+hundreds of lamps that swing, each with its shadow, to walk in. None is published (`publish: false` in each
 `package.sb`).
 
 - **The core never needs a feature.** A feature built on another one says so.
