@@ -1,0 +1,204 @@
+module Water
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The thin sheet that a wave leaves on a beach: it stays where the wave was, runs back down as
+/// fast as so thin a sheet does, and some of it goes into the sand.
+///
+/// Waves are only where they are at a time (`WaterWaves`), so that by themselves they would lay a
+/// beach bare as they go down. A `WaterSurface` that has this is as high as the higher of both.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// // Far from any shore there is none.
+/// let swash = WaterSwash()
+/// swash.advance(by: 1.0 / 30, WaterSurface(WaterWaves(WaterSea(WaterSpectrum()), at: 5)))
+/// assert(swash.depth(at: .zero) == 0 && swash.flow(at: .zero) == .zero)
+/// ```
+public final class WaterSwash {
+    // A sample of the zone that waves run over and lay bare: which, where in the open sea the wave
+    // there came from, how much is left of its height and of how far it goes sideways, where it rests over
+    // the ground, and which of these the sheet runs on to along X and along Z, with how much of it.
+    struct Spot {
+        let at: Int
+        let from: Vector2
+        let share: F32
+        let wide: F32
+        let rest: F32
+        let speed: F32
+        let toX: Int
+        let toZ: Int
+        let shareX: F32
+    }
+
+    // How thick a sheet is at most that stays as a wave goes down. What is more goes with it.
+    static const thick: F32 = 0.05
+
+    // How fast one of 1 m would go down a slope of 1, in m/s (Manning, for sand), and how fast any goes.
+    static const speed: F32 = 45
+    static const fastest: F32 = 4
+
+    // How much goes into the sand, in m/s.
+    static const soaked: F32 = 0.0008
+
+    // A sheet that is no thicker isn't seen, and is only wet sand.
+    package static const least: F32 = 0.003
+
+    // How thick it is at each sample of the window, and how fast it would be there if it were 1 m.
+    package private(set) var depths: F32[] = []
+    private(set) var speeds: Vector2[] = []
+
+    // Another each time that changes.
+    package private(set) var revision: Int = 0
+
+    var spots: Spot[] = []
+    var next: F32[] = []
+    var window: WaterWindow? = none
+    var shoal: WaterShoal? = none
+
+    /// None yet.
+    public init() { }
+
+    /// Goes on by so many seconds, with the waves of a surface as they are now. A step is a 30th of a
+    /// second, or as long as it takes to run over a sample.
+    public fn advance(by seconds: F32, _ surface: WaterSurface) {
+        guard let field = surface.field, let now = surface.shoal, !now.runs.isEmpty && !surface.waves.squares.isEmpty else {
+            if !spots.isEmpty {
+                (spots, depths, speeds, next, window, shoal) = ([], [], [], [], none, none)
+                revision += 1
+            }
+
+            return
+        }
+
+        if shoal == none || shoal! !== now {
+            learn(field, now)
+        }
+
+        if spots.isEmpty {
+            return
+        }
+
+        let most = 0.5 * field.window.step / WaterSwash.fastest
+        let steps = ((seconds.maximum(0) / most).ceiling() as Int).max(other: 1)
+        for _ in 0..<steps {
+            run(seconds.maximum(0) / steps as F32, field.window.step)
+        }
+
+        let square = surface.waves.squares[0]
+        for spot in spots {
+            // Where the wave is that came here, one step back the way it moved.
+            let first = square.read(square.moves, spot.from.x as F64, spot.from.y as F64)
+            let from = spot.from - Vector2(first[0], first[2]) * (spot.share * spot.wide)
+            let covered = square.read(square.moves, from.x as F64, from.y as F64)[1] * spot.share + spot.rest
+            depths[spot.at] = depths[spot.at].minimum(WaterSwash.thick).maximum(covered)
+        }
+
+        revision += 1
+    }
+
+    // Has what lies there go on down, some of it along X and the rest along Z.
+    fn run(_ seconds: F32, _ step: F32) {
+        for spot in spots {
+            next[spot.at] = 0
+        }
+
+        for spot in spots {
+            let depth = depths[spot.at] - WaterSwash.soaked * seconds
+            if !(depth > 0) {
+                continue
+            }
+
+            let speed = (spot.speed * F32.cbrt(depth * depth)).minimum(WaterSwash.fastest)
+            let gone = depth * speed * seconds / step
+            next[spot.at] += depth - gone
+            // Beyond the last of them is the sea.
+            if spot.toX >= 0 {
+                next[spot.toX] += gone * spot.shareX
+            }
+
+            if spot.toZ >= 0 {
+                next[spot.toZ] += gone * (1 - spot.shareX)
+            }
+        }
+
+        for spot in spots {
+            depths[spot.at] = next[spot.at]
+        }
+    }
+
+    // Which samples have it, for a bed as it is known now. What lies there stays.
+    fn learn(_ field: WaterField, _ now: WaterShoal) {
+        let (samples, step) = (field.window.samples, field.window.step)
+        let count = samples * samples
+        var kept = F32[](repeating: 0, count: count)
+        if let window, window.samples == samples && window.step == step {
+            let by = (field.window.origin - window.origin) / step
+            let (right, down) = (by.x.rounded() as Int, by.y.rounded() as Int)
+            for spot in spots {
+                let (x, z) = (spot.at % samples - right, spot.at / samples - down)
+                if x >= 0 && z >= 0 && x < samples && z < samples {
+                    kept[z * samples + x] = depths[spot.at]
+                }
+            }
+        }
+
+        (window, shoal, depths) = (field.window, now, kept)
+        speeds = Vector2[](repeating: .zero, count: count)
+        next = F32[](repeating: 0, count: count)
+        spots.removeAll(keepingCapacity: true)
+        for at in field.shoreline {
+            let (x, z) = (at % samples, at / samples)
+            if !(now.runs[at] > 0) || x == 0 || z == 0 || x == samples - 1 || z == samples - 1 {
+                depths[at] = 0
+                continue
+            }
+
+            let up = Vector2(field.texels[at + 1].y - field.texels[at - 1].y, field.texels[at + samples].y - field.texels[at - samples].y) / (step * 2)
+            let steep = up.length
+            let speed = steep > 0.0001 ? WaterSwash.speed * steep.squareRoot() : 0
+            let (alongX, alongZ) = (up.x.abs(), up.y.abs())
+            let (toX, toZ) = (up.x > 0 ? at - 1 : at + 1, up.y > 0 ? at - samples : at + samples)
+            speeds[at] = speed > 0 ? up * (-speed / steep) : .zero
+
+            let place = field.window.origin + Vector2(x as F32, z as F32) * step
+            let (bed, texel) = (now.texels[at], field.texels[at])
+            let depth = field.coverage[at] > 0 ? (texel.x - texel.y).maximum(0) : 0
+            spots.append(Spot(
+                at: at, from: place + now.way * bed.x, share: now.shares(depth, bed, now.runs[at]).x, wide: bed.z, rest: texel.x - texel.y, speed: speed,
+                toX: now.runs[toX] > 0 ? toX : -1, toZ: now.runs[toZ] > 0 ? toZ : -1, shareX: alongX / (alongX + alongZ).maximum(0.0001)))
+        }
+
+        revision += 1
+    }
+
+    /// How thick it is at a place, in meters; 0 where there is none. Under a wave that is there it is as
+    /// deep as the water.
+    public fn depth(at place: Vector2) -> F32 {
+        guard let window, window.contains(place) && !spots.isEmpty else { return 0 }
+        let (first, along) = corner(window, place)
+        let second = first + window.samples
+        let near = depths[first] + (depths[first + 1] - depths[first]) * along.x
+        return near + (depths[second] + (depths[second + 1] - depths[second]) * along.x - near) * along.y
+    }
+
+    /// How fast it runs down there, in m/s.
+    public fn flow(at place: Vector2) -> Vector2 {
+        guard let window, window.contains(place) && !spots.isEmpty else { return .zero }
+        let (first, along) = corner(window, place)
+        let second = first + window.samples
+        let near = speeds[first] + (speeds[first + 1] - speeds[first]) * along.x
+        let whole = near + (speeds[second] + (speeds[second + 1] - speeds[second]) * along.x - near) * along.y
+        let thick = depth(at: place).minimum(WaterSwash.thick)
+        let flow = whole * F32.cbrt(thick * thick)
+        return flow * (WaterSwash.fastest / flow.length.maximum(WaterSwash.fastest))
+    }
+
+    fn corner(_ window: WaterWindow, _ place: Vector2) -> (first: Int, along: Vector2) {
+        let (at, last) = ((place - window.origin) / window.step, window.samples - 2)
+        let (x, z) = ((at.x as Int).min(other: last), (at.y as Int).min(other: last))
+        return (first: z * window.samples + x, along: at - Vector2(x as F32, z as F32))
+    }
+}
