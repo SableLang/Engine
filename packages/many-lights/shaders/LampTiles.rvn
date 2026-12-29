@@ -40,8 +40,10 @@ shader LampTiles {
     /// How much rougher a surface is to a look.
     const val Wider = 0.05f
 
-    /// At how many pixels a lamp is looked at.
-    const val Looks = 4
+    /// At how many pixels a lamp is looked at: at one of each quarter of the tile, whichever that is, and at one
+    /// that is more likely the more it mirrors. What is dull is lit about as what is beside it is, but a pole that
+    /// is two pixels wide mirrors lamps that give the wall behind it nothing, and without those it is dark.
+    const val Looks = 8
 
     var depthBuffer: DepthTexture2D
     var normals: Texture2D
@@ -65,7 +67,7 @@ shader LampTiles {
     var size: int2
     var offset: int2
 
-    /// Of the whole picture, and which of its pixels one of these shows: each so many further.
+    /// Of the whole picture, and which of its pixels one of these shows: `LampSurface.Shown`.
     var fullSize: int2
     var reduction: int = 1
 
@@ -90,6 +92,8 @@ shader LampTiles {
     [PerFrame] var farPlane: float = 1000f
 
     groupshared var clusterOf: int[Lanes]
+    /// How much each pixel is to be looked at.
+    groupshared var glints: float[Lanes]
     groupshared var present: uint[FrameClusters.MaxWords]
     groupshared var seen: uint[FrameClusters.MaxWords]
     groupshared var hidden: uint[FrameClusters.MaxWords]
@@ -120,10 +124,17 @@ shader LampTiles {
         }
 
         clusterOf[own] = -1
+        glints[own] = 0f
         chosen.Store(LampTile.Texel(tile, own), float4(0f, 0f, 0f, 0f))
         barrier()
 
         LookAt(tile, own)
+        barrier()
+
+        if (own < 4) {
+            LookAtGlint(tile, own)
+        }
+
         barrier()
 
         if (own < FrameClusters.MaxWords) {
@@ -225,13 +236,16 @@ shader LampTiles {
         val quarter = inside.x / half + inside.y / half * 2
         val looked = int(Random.Hash3(uint(tile.x), uint(tile.y), uint(turn * 4 + quarter)) % uint(half * half))
 
+        val at = int3(shown.x, shown.y, 0)
+
         if (inside.x % half + inside.y % half * half == looked) {
-            places[quarter] = float4(surface.position, 1f)
-            val at = int3(shown.x, shown.y, 0)
-            ways[quarter] = float4(surface.normal, normals.Load(at).a)
-            views[quarter] = float4(Math.SafeNormalize(eye - surface.position), ColorSpaces.Luminance(albedo.Load(at).rgb))
-            mirrored[quarter] = float4(reflectance.Load(at).rgb, 0f)
+            Look(quarter, surface, at)
         }
+
+        // The largest of these is each as often as its weight says.
+        val shine = 0.02f + ColorSpaces.Luminance(reflectance.Load(at).rgb) / (Brdf.Alpha(normals.Load(at).a) + Wider)
+        val any = Random.Float01(Random.Hash3(uint(pixel.x), uint(pixel.y), uint(turn) + 0x2545f491u))
+        glints[lane] = pow(max(any, 1e-6f), 1f / shine)
 
         if (isGuided == 0) {
             return
@@ -256,9 +270,40 @@ shader LampTiles {
         }
     }
 
+    /// What is at a pixel of the whole picture, for `Worth`.
+    func Look(index: int, surface: LampSurface, at: int3) {
+        places[index] = float4(surface.position, 1f)
+        ways[index] = float4(surface.normal, normals.Load(at).a)
+        views[index] = float4(Math.SafeNormalize(eye - surface.position), ColorSpaces.Luminance(albedo.Load(at).rgb))
+        mirrored[index] = float4(reflectance.Load(at).rgb, 0f)
+    }
+
+    /// Looks at the pixel of a quarter that has the most to mirror, in this frame.
+    func LookAtGlint(tile: int2, quarter: int) {
+        val half = LampTile.Size / 2
+        val first = int2(quarter % 2, quarter / 2) * half
+        var most = 0f
+        var best = first
+
+        for (each in 0 .. half * half - 1) {
+            val inside = first + int2(each % half, each / half)
+            val glint = glints[inside.y * LampTile.Size + inside.x]
+
+            if (glint > most) {
+                most = glint
+                best = inside
+            }
+        }
+
+        if (most > 0f) {
+            val shown = LampSurface.Shown(tile * LampTile.Size + best - offset, reduction, fullSize)
+            Look(quarter + 4, LampSurface.At(depthBuffer, normals, reflectance, inverseViewProjection, fullSize, shown), int3(shown.x, shown.y, 0))
+        }
+    }
+
     /// About what a lamp gives the tile: by how bright the surface is, and by how it mirrors.
     ///
-    /// Four looks may miss what is mirrored in a few pixels, so that they see it as somewhat rougher.
+    /// The looks may miss what is mirrored in a few pixels, so that they see it as somewhat rougher.
     func Worth(lamp: PunctualLight): float {
         var worth = 0f
 
@@ -285,17 +330,21 @@ shader LampTiles {
     func Choose(tile: int2, word: int) {
         var sum = 0f
         var count = 0
+        var known = 0
         var sumBefore = 0f
         var countBefore = 0
+        var knownBefore = 0
 
         for (each in 0 .. FrameClusters.MaxWords - 1) {
             if (each == word) {
                 sumBefore = sum
                 countBefore = count
+                knownBefore = known
             }
 
             sum += sums[each]
             count += int(countbits(present[each]))
+            known += int(countbits(present[each] & seen[each]))
         }
 
         var bits = present[word]
@@ -321,12 +370,16 @@ shader LampTiles {
             return
         }
 
-        // A tenth goes to all alike, for what the four looks do not show.
+        // A tenth goes to all alike, for what the looks do not show.
         val even = sum > 0f ? sum * 0.1f / float(count) : 1f
-        val part = (sum + even * float(count)) / float(most)
+        // And a fifth to those by which some of the pixels were lit in the last frame, or what is lit by few that
+        // no look is at would be dark for a frame each time.
+        val again = sum * 0.2f / float(max(known, 1))
+        val part = (sum + even * float(count) + again * float(known)) / float(most)
+        val knownHere = present[word] & seen[word]
         val offsetOfFirst = Random.Float01(Random.Hash3(uint(tile.x), uint(tile.y), uint(turn) + 0x5bd1e995u))
-        var reached = sumBefore + even * float(countBefore)
-        val end = sumBefore + sums[word] + even * float(countBefore + int(countbits(bits)))
+        var reached = sumBefore + even * float(countBefore) + again * float(knownBefore)
+        val end = sumBefore + sums[word] + even * float(countBefore + int(countbits(bits))) + again * float(knownBefore + int(countbits(knownHere)))
         var entry = max(int(ceil(reached / part - offsetOfFirst)), 0)
         // As the next word has its first, however numbers are rounded.
         val entryAfter = countBefore + int(countbits(bits)) == count ? most : clamp(int(ceil(end / part - offsetOfFirst)), 0, most)
@@ -338,7 +391,7 @@ shader LampTiles {
 
             val bit = firstbitlow(bits)
             bits = bits & (bits - 1u)
-            val share = worths[word * 32 + bit] + even
+            val share = worths[word * 32 + bit] + even + ((knownHere >> bit & 1u) != 0u ? again : 0f)
             reached += share
 
             for (point in 0 .. Lanes - 1) {
