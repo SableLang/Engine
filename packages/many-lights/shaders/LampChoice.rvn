@@ -14,9 +14,8 @@ import Renderer.FrameLighting
 // way. What is chosen counts for as much more as it was unlikely, so that on average the light is that of all
 // lamps, each with its shadow. What one frame has of it is grain, which `LampHistory` and `LampFilter` take out.
 //
-// Lamps are weighed before that, and where a pixel has more of them in its cluster than `candidates`, only that
-// many: one from each of as many equal parts of the list, again by chance, which counts for its part. So the cost
-// goes by the pixels and the rays, and not by the lamps.
+// The lamps that are weighed for it are those `LampTiles` has for the pixel's tile. So the cost goes by the pixels
+// and the rays, and not by the lamps.
 
 shader LampChoice {
     /// How many lamps are chosen for a pixel. One that is chosen twice is looked at twice.
@@ -36,7 +35,6 @@ shader LampChoice {
     var normals: Texture2D
     var reflectance: Texture2D
     var inverseViewProjection: mat4
-    var view: mat4
     var eye: float3
 
     /// In pixels.
@@ -44,8 +42,9 @@ shader LampChoice {
 
     var samples: int = 2
 
-    /// How many lamps are weighed for a pixel at the most.
-    var candidates: int = 48
+    /// `LampTiles.chosen`, and where its tiles lie.
+    var candidates: Texture2D
+    var offset: int2
 
     /// Another in each frame.
     var turn: int = 0
@@ -66,13 +65,12 @@ shader LampChoice {
     [Format("rgba16f")] var light: RWTexture2D<float4>
     [Format("rgba16f")] var mirrors: RWTexture2D<float4>
 
+    /// `LampTiles.foundBefore`, for the next frame.
+    [Format("rgba16f")] var found: RWTexture2D<float4>
+
     // As `ClusteredShading` has them.
     [PerFrame] var lights: Buffer<PunctualLight>
-    [PerFrame] var clusters: Buffer<uint>
-    [PerFrame] var lightWords: int = 1
     [PerFrame] var tanHalfFov: float2 = float2(1f, 0.5625f)
-    [PerFrame] var nearPlane: float = 0.1f
-    [PerFrame] var farPlane: float = 1000f
 
     [ComputeShader(8, 8, 1)]
     func Main([Semantic("SV_DispatchThreadID")] thread: uint3) {
@@ -86,6 +84,8 @@ shader LampChoice {
         val surface = LampSurface.At(depthBuffer, normals, reflectance, inverseViewProjection, size, pixel)
         light.Store(pixel, float4(0f, 0f, 0f, surface.isThere ? 1f : 0f))
         mirrors.Store(pixel, float4(0f, 0f, 0f, surface.isThere ? 1f : 0f))
+
+        found.Store(pixel, float4(0f, 0f, 0f, 0f))
 
         if (!surface.isThere) {
             return
@@ -102,7 +102,6 @@ shader LampChoice {
         val color = albedo.Load(at).rgb
         lit.mirrored = Reflectance(lit)
         lit.taken = DiffuseModels.EnergyRemaining(lit.f0, ShadingAngles.Of(lit.n, lit.v, lit.n).NdotV)
-        val first = FrameClusters.Of(Transform.WorldToView(view, surface.position), tanHalfFov, nearPlane, farPlane) * lightWords
         val count = clamp(samples, 1, MostSamples)
         val seed = Random.Hash3(uint(pixel.x), uint(pixel.y), uint(turn))
 
@@ -113,58 +112,23 @@ shader LampChoice {
         var left = (float4(0f, 1f, 2f, 3f) + start) / float(count)
         var chosen = int4(-1, -1, -1, -1)
         var weights = float4(0f, 0f, 0f, 0f)
+        var parts = float4(0f, 0f, 0f, 0f)
         var total = 0f
 
-        var there = 0
+        val tile = LampTile.Of(pixel, offset)
 
-        for (each in 0 .. FrameClusters.MaxWords - 1) {
-            if (each >= lightWords) {
+        for (i in 0 .. LampTile.Size * LampTile.Size - 1) {
+            val texel = LampTile.Texel(tile, i)
+            val entry = candidates.Load(int3(texel.x, texel.y, 0)).xy
+
+            if (entry.x < 0.5f) {
                 break
             }
 
-            there += int(countbits(clusters[first + each]))
-        }
-
-        // Where each stands for itself alone, `part` is one and all of them are gone through in turn.
-        val weighed = min(there, max(candidates, 1))
-        val part = float(there) / float(max(weighed, 1))
-        val offset = Random.Float01(Random.Combine(seed, 7u))
-        var word = 0
-        var bits = clusters[first]
-        // How many lamps come before the first that is left in `bits`.
-        var passed = 0
-
-        for (i in 0 .. 63) {
-            if (i >= weighed) {
-                break
-            }
-
-            val place = min(int((float(i) + offset) * part), there - 1)
-
-            for (skipped in 0 .. FrameClusters.MaxWords - 1) {
-                val here = int(countbits(bits))
-
-                if (passed + here > place) {
-                    break
-                }
-
-                passed += here
-                word += 1
-                bits = clusters[first + word]
-            }
-
-            for (skipped in 0 .. 31) {
-                if (passed >= place) {
-                    break
-                }
-
-                bits = bits & (bits - 1u)
-                passed += 1
-            }
-
-            val index = word * 32 + firstbitlow(bits)
+            val index = int(entry.x) - 1
+            val part = abs(entry.y)
             val given = Given(lights[index], lit)
-            val weight = part * ColorSpaces.Luminance(given.light * color + given.mirrored * lit.mirrored)
+            val weight = part * (entry.y < 0f ? LampTile.Hidden : 1f) * ColorSpaces.Luminance(given.light * color + given.mirrored * lit.mirrored)
 
             if (weight > 0f) {
                 total += weight
@@ -175,6 +139,7 @@ shader LampChoice {
                         left[k] = left[k] / share
                         chosen[k] = index
                         weights[k] = weight
+                        parts[k] = part
                     } else {
                         left[k] = (left[k] - share) / max(1f - share, 1e-6f)
                     }
@@ -188,6 +153,7 @@ shader LampChoice {
             return
         }
 
+        var looked = float4(0f, 0f, 0f, 0f)
         var sum: LampGiven
         sum.light = float3(0f, 0f, 0f)
         sum.mirrored = float3(0f, 0f, 0f)
@@ -197,15 +163,18 @@ shader LampChoice {
                 val lamp = lights[chosen[k]]
                 val seen = Seen(lamp, lit, surface.depth, Random.Combine(seed, uint(k + 1)))
 
+                looked[k] = float(chosen[k] + 1) * (seen > 0f ? 1f : -1f)
+
                 if (seen > 0f) {
                     val given = Given(lamp, lit)
-                    val counts = seen * part * total / (weights[k] * float(count))
+                    val counts = seen * parts[k] * total / (weights[k] * float(count))
                     sum.light += given.light * counts
                     sum.mirrored += given.mirrored * counts
                 }
             }
         }
 
+        found.Store(pixel, looked)
         // As much as the format holds.
         light.Store(pixel, float4(min(sum.light, float3(65000f)), 1f))
         mirrors.Store(pixel, float4(min(sum.mirrored, float3(65000f)), 1f))

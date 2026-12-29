@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package ManyLights
+
+import Shaders.Core
+import Shaders.Geometry
+import Shaders.Shading
+import Renderer.FrameLighting
+
+// Which lamps the pixels of a tile weigh: `LampChoice` goes through no others.
+//
+// All lamps in the clusters of the tile's pixels are looked at, at four of the pixels and roughly. Where there are
+// no more than `candidates`, all are taken. Else that many are by chance, the more likely the more they give there,
+// and each counts for as much more as it was unlikely. Each has some chance, so that on average none is missing.
+//
+// A lamp that was hidden when it was last looked for is less likely, and not out: something may have moved. A tile
+// remembers that until one of its pixels sees the lamp.
+
+struct LampTile {
+    /// How many pixels a tile is on a side, and how many texels its list is.
+    const val Size = 8
+
+    /// The tiles lie elsewhere in each frame, by `offset`, so that their edges are not seen.
+    static func Of(pixel: int2, offset: int2): int2 => int2((pixel.x + offset.x) / Size, (pixel.y + offset.y) / Size)
+
+    /// The texel of an entry of its list.
+    static func Texel(tile: int2, entry: int): int2 => int2(tile.x * Size + entry % Size, tile.y * Size + entry / Size)
+
+    /// How much less a lamp that was hidden is chosen.
+    const val Hidden = 0.1f
+}
+
+shader LampTiles {
+    const val Lanes = LampTile.Size * LampTile.Size
+
+    const val MostLamps = FrameClusters.MaxWords * 32
+
+    /// At how many pixels a lamp is looked at.
+    const val Looks = 4
+
+    var depthBuffer: DepthTexture2D
+    var normals: Texture2D
+    var reflectance: Texture2D
+    var motion: Texture2D
+    var inverseViewProjection: mat4
+    var view: mat4
+
+    /// What `LampChoice` found in the last frame: up to four lamps by their number from one on, below zero for one
+    /// that was hidden.
+    var foundBefore: Texture2D
+    var isGuided: int = 0
+
+    /// The lamps that were hidden from each tile, 32 to a texel, and where the tiles lay.
+    var hiddenBefore: Texture2D
+    var offsetBefore: int2
+
+    /// In pixels.
+    var size: int2
+    var offset: int2
+
+    /// Another in each frame.
+    var turn: int = 0
+
+    /// How many lamps a tile has at the most.
+    var candidates: int = 24
+
+    /// The number of a lamp from one on, and for how many of its like it counts: below zero for one that was
+    /// hidden. Nothing after the last.
+    [Format("rg32f")] var chosen: RWTexture2D<float4>
+
+    [Format("rgba16f")] var hiddenNow: RWTexture2D<float4>
+
+    // As `ClusteredShading` has them.
+    [PerFrame] var lights: Buffer<PunctualLight>
+    [PerFrame] var clusters: Buffer<uint>
+    [PerFrame] var lightWords: int = 1
+    [PerFrame] var tanHalfFov: float2 = float2(1f, 0.5625f)
+    [PerFrame] var nearPlane: float = 0.1f
+    [PerFrame] var farPlane: float = 1000f
+
+    groupshared var clusterOf: int[Lanes]
+    groupshared var present: uint[FrameClusters.MaxWords]
+    groupshared var seen: uint[FrameClusters.MaxWords]
+    groupshared var hidden: uint[FrameClusters.MaxWords]
+    groupshared var places: float4[Looks]
+    groupshared var ways: float4[Looks]
+    groupshared var worths: float[MostLamps]
+    /// Of the lamps of each word.
+    groupshared var sums: float[FrameClusters.MaxWords]
+
+    [ComputeShader(LampTile.Size * LampTile.Size)]
+    func Main([Semantic("SV_GroupID")] group: uint3, [Semantic("SV_GroupIndex")] lane: uint) {
+        val tile = int2(int(group.x), int(group.y))
+        val own = int(lane)
+
+        if (own < FrameClusters.MaxWords) {
+            present[own] = 0u
+            seen[own] = 0u
+            hidden[own] = isGuided != 0 ? Remembered(tile, own) : 0u
+        }
+
+        if (own < Looks) {
+            places[own] = float4(0f, 0f, 0f, 0f)
+            ways[own] = float4(0f, 0f, 0f, 0f)
+        }
+
+        clusterOf[own] = -1
+        chosen.Store(LampTile.Texel(tile, own), float4(0f, 0f, 0f, 0f))
+        barrier()
+
+        LookAt(tile, own)
+        barrier()
+
+        if (own < FrameClusters.MaxWords) {
+            hidden[own] = hidden[own] & ~seen[own]
+            val bits = hidden[own]
+            hiddenNow.Store(Word(tile, own), float4(float(bits & 255u), float(bits >> 8 & 255u), float(bits >> 16 & 255u), float(bits >> 24)))
+        }
+
+        // The pixels of a tile are in a cluster or two: one lane for each run of the same.
+        if (clusterOf[own] >= 0 && (own == 0 || clusterOf[own - 1] != clusterOf[own])) {
+            for (word in 0 .. FrameClusters.MaxWords - 1) {
+                if (word >= lightWords) {
+                    break
+                }
+
+                atomicOr(present[word], clusters[clusterOf[own] * lightWords + word])
+            }
+        }
+
+        barrier()
+
+        for (turnOfLane in 0 .. MostLamps / Lanes - 1) {
+            val index = turnOfLane * Lanes + own
+            val bit = 1u << (index % 32)
+
+            if ((present[index / 32] & bit) != 0u) {
+                val wasHidden = (hidden[index / 32] & bit) != 0u
+                worths[index] = Worth(lights[index]) * (wasHidden ? LampTile.Hidden : 1f)
+            }
+        }
+
+        barrier()
+
+        if (own < FrameClusters.MaxWords) {
+            sums[own] = 0f
+            var bits = present[own]
+
+            for (turnOfBit in 0 .. 31) {
+                if (bits == 0u) {
+                    break
+                }
+
+                sums[own] = sums[own] + worths[own * 32 + firstbitlow(bits)]
+                bits = bits & (bits - 1u)
+            }
+        }
+
+        barrier()
+
+        if (own < FrameClusters.MaxWords) {
+            Choose(tile, own)
+        }
+    }
+
+    /// The texel of a word of a tile's memory.
+    static func Word(tile: int2, word: int): int2 => int2(tile.x * 8 + word % 8, tile.y * 4 + word / 8)
+
+    /// What the tile that was where the middle of this one was remembers.
+    func Remembered(tile: int2, word: int): uint {
+        val middle = clamp(tile * LampTile.Size + int2(LampTile.Size / 2, LampTile.Size / 2) - offset, int2(0, 0), size - int2(1, 1))
+        val was = Before(middle)
+
+        if (!LampSurface.Contains(size, was)) {
+            return 0u
+        }
+
+        val texel = Word(LampTile.Of(was, offsetBefore), word)
+        val parts = hiddenBefore.Load(int3(texel.x, texel.y, 0))
+        return uint(parts.x) | uint(parts.y) << 8 | uint(parts.z) << 16 | uint(parts.w) << 24
+    }
+
+    /// Where what a pixel shows was in the last frame.
+    func Before(pixel: int2): int2 {
+        val moved = motion.Load(int3(pixel.x, pixel.y, 0)).xy * float2(float(size.x), float(size.y))
+        return int2(int(floor(float(pixel.x) + 0.5f + moved.x)), int(floor(float(pixel.y) + 0.5f + moved.y)))
+    }
+
+    /// What one pixel has to say: its cluster, what it found in the last frame, and for one of each quarter of the
+    /// tile what is there.
+    func LookAt(tile: int2, lane: int) {
+        val inside = int2(lane % LampTile.Size, lane / LampTile.Size)
+        val pixel = tile * LampTile.Size + inside - offset
+
+        if (!LampSurface.Contains(size, pixel)) {
+            return
+        }
+
+        val surface = LampSurface.At(depthBuffer, normals, reflectance, inverseViewProjection, size, pixel)
+
+        if (!surface.isThere) {
+            return
+        }
+
+        clusterOf[lane] = FrameClusters.Of(Transform.WorldToView(view, surface.position), tanHalfFov, nearPlane, farPlane)
+
+        val half = LampTile.Size / 2
+        val quarter = inside.x / half + inside.y / half * 2
+        val looked = int(Random.Hash3(uint(tile.x), uint(tile.y), uint(turn * 4 + quarter)) % uint(half * half))
+
+        if (inside.x % half + inside.y % half * half == looked) {
+            places[quarter] = float4(surface.position, 1f)
+            ways[quarter] = float4(surface.normal, 0f)
+        }
+
+        if (isGuided == 0) {
+            return
+        }
+
+        val was = Before(pixel)
+
+        if (LampSurface.Contains(size, was)) {
+            val found = foundBefore.Load(int3(was.x, was.y, 0))
+
+            for (k in 0 .. 3) {
+                val number = int(abs(found[k])) - 1
+
+                if (number >= 0 && number < MostLamps) {
+                    if (found[k] > 0f) {
+                        atomicOr(seen[number / 32], 1u << (number % 32))
+                    } else {
+                        atomicOr(hidden[number / 32], 1u << (number % 32))
+                    }
+                }
+            }
+        }
+    }
+
+    /// About what a lamp gives the tile, whatever the surface is made of and however it is turned, within reason.
+    func Worth(lamp: PunctualLight): float {
+        var worth = 0f
+
+        for (look in 0 .. Looks - 1) {
+            if (places[look].w > 0f) {
+                val normal = ways[look].xyz
+                val sample = Lighting.Resolve(lamp, places[look].xyz, 0.5f, normal)
+                worth += ColorSpaces.Luminance(sample.radiance) * saturate(dot(normal, sample.l) + 0.05f)
+            }
+        }
+
+        return worth
+    }
+
+    /// The entries of the lamps of one word.
+    ///
+    /// The lamps lie in a row, each as long as its share, and `most` points on it, equally far apart, say which are
+    /// taken: one by several, if it is longer than that. A word knows from the sums before it which are its own.
+    func Choose(tile: int2, word: int) {
+        var sum = 0f
+        var count = 0
+        var sumBefore = 0f
+        var countBefore = 0
+
+        for (each in 0 .. FrameClusters.MaxWords - 1) {
+            if (each == word) {
+                sumBefore = sum
+                countBefore = count
+            }
+
+            sum += sums[each]
+            count += int(countbits(present[each]))
+        }
+
+        var bits = present[word]
+
+        if (bits == 0u) {
+            return
+        }
+
+        val most = clamp(candidates, 1, Lanes)
+        val hiddenHere = hidden[word]
+
+        if (count <= most) {
+            for (entry in 0 .. 31) {
+                if (bits == 0u) {
+                    break
+                }
+
+                val bit = firstbitlow(bits)
+                Take(tile, countBefore + entry, word * 32 + bit, 1f, (hiddenHere >> bit & 1u) != 0u)
+                bits = bits & (bits - 1u)
+            }
+
+            return
+        }
+
+        // A tenth goes to all alike, for what the four looks do not show.
+        val even = sum > 0f ? sum * 0.1f / float(count) : 1f
+        val part = (sum + even * float(count)) / float(most)
+        val offsetOfFirst = Random.Float01(Random.Hash3(uint(tile.x), uint(tile.y), uint(turn) + 0x5bd1e995u))
+        var reached = sumBefore + even * float(countBefore)
+        val end = sumBefore + sums[word] + even * float(countBefore + int(countbits(bits)))
+        var entry = max(int(ceil(reached / part - offsetOfFirst)), 0)
+        // As the next word has its first, however numbers are rounded.
+        val entryAfter = countBefore + int(countbits(bits)) == count ? most : clamp(int(ceil(end / part - offsetOfFirst)), 0, most)
+
+        for (turnOfBit in 0 .. 31) {
+            if (bits == 0u) {
+                break
+            }
+
+            val bit = firstbitlow(bits)
+            bits = bits & (bits - 1u)
+            val share = worths[word * 32 + bit] + even
+            reached += share
+
+            for (point in 0 .. Lanes - 1) {
+                if (entry >= entryAfter || (bits != 0u && part * (float(entry) + offsetOfFirst) >= reached)) {
+                    break
+                }
+
+                Take(tile, entry, word * 32 + bit, part / share, (hiddenHere >> bit & 1u) != 0u)
+                entry += 1
+            }
+        }
+    }
+
+    func Take(tile: int2, entry: int, index: int, counts: float, wasHidden: bool) {
+        chosen.Store(LampTile.Texel(tile, entry), float4(float(index + 1), wasHidden ? -counts : counts, 0f, 0f))
+    }
+}

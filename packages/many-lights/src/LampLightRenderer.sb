@@ -12,6 +12,7 @@ import Shaders
 /// It goes after the clusters of lights and the lamps' shadows, after the main
 /// pass and after what says how surfaces moved.
 public final class LampLightRenderer: SceneRenderer, ResizeTarget {
+    static let tiling: String = "LampTiles"
     static let choice: String = "LampChoice"
     static let history: String = "LampHistory"
     static let smoothing: String = "LampFilter"
@@ -21,6 +22,7 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
     public let asset: LampLightAsset
     public let view: RenderView
 
+    let tile: ComputeRenderer
     let choose: ComputeRenderer
     let join: ComputeRenderer
     let filters: ComputeRenderer[]
@@ -31,6 +33,8 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
     let light: HistoryTextures
     let mirrors: HistoryTextures
     let surfaces: HistoryTextures
+    let found: HistoryTextures
+    let hidden: HistoryTextures
 
     // What the camera was in the last frame, and how many there were.
     var before: Matrix4x4 = .identity
@@ -40,16 +44,20 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
         self.resources = resources
         self.asset = asset
         self.view = view
+        tile = ComputeRenderer(resources, LampLightRenderer.tiling)
+        tile.seesScene = true
         choose = ComputeRenderer(resources, LampLightRenderer.choice)
         choose.seesScene = true
         choose.permutationKeys = [LampLightKeys.tracesTriangles.any]
         choose.parameters.set(LampLightKeys.tracesTriangles, resources.device.features.hasRayTracing)
         join = ComputeRenderer(resources, LampLightRenderer.history)
         filters = (0..<asset.filterSteps).map { _ in ComputeRenderer(resources, LampLightRenderer.smoothing) }.toArray()
-        steps = [[choose, join], filters].flatMap { $0 }.toArray()
+        steps = [[tile, choose, join], filters].flatMap { $0 }.toArray()
         light = HistoryTextures(resources.device)
         mirrors = HistoryTextures(resources.device)
         surfaces = HistoryTextures(resources.device)
+        found = HistoryTextures(resources.device)
+        hidden = HistoryTextures(resources.device)
         super.init()
     }
 
@@ -64,6 +72,8 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
         light.reset()
         mirrors.reset()
         surfaces.reset()
+        found.reset()
+        hidden.reset()
         turn = 0
     }
 
@@ -97,24 +107,39 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
         turn = (turn + 1) % 65536
     }
 
+    // Where the tiles lie in a frame: each of the 64 places in its turn, far from the last. There is none before
+    // the first.
+    static fn offset(_ turn: Int) -> Int2 {
+        let of = turn.max(other: 0)
+        return Int2(I32(of * 5 % 8), I32((of * 3 + of / 8) % 8))
+    }
+
+    // How many tiles there are, wherever they lie.
+    static fn tiles(_ size: Int2) -> Int2 => (size + Int2(14, 14)) / 8
+
     fn makeTextures(_ frame: CompositorFrame, _ size: Int2) throws(FrameError) {
         let usage = TextureUsage.Storage | .Sampled
         for name in ["Chosen", "ChosenMirrors", "Between", "BetweenMirrors", "Again", "AgainMirrors"] {
             try frame.make(own(name), size, .Rgba16Float, usage, for: self)
         }
 
-        for (history, name) in [(light, "Light"), (mirrors, "Mirrors"), (surfaces, "Surfaces")] {
-            let wanted = TextureDescription(format: .Rgba16Float, width: Int(size.x), height: Int(size.y), usage: usage | .CopySource, name: own(name))
+        try frame.make(own("Tiles"), LampLightRenderer.tiles(size) * 8, .Rg32Float, usage, for: self)
+        // 32 texels for each tile, with 32 lamps in each.
+        let words = LampLightRenderer.tiles(size) * Int2(8, 4)
+        for (history, name, extent) in [(light, "Light", size), (mirrors, "Mirrors", size), (surfaces, "Surfaces", size), (found, "Found", size), (hidden, "Hidden", words)] {
+            let wanted = TextureDescription(format: .Rgba16Float, width: Int(extent.x), height: Int(extent.y), usage: usage | .CopySource, name: own(name))
             // Unfiltered, what is joined is what the frame has.
-            let output = filters.isEmpty && name != "Surfaces" ? (name == "Light" ? asset.light : asset.mirrors) : own(name)
+            let output = !filters.isEmpty ? own(name) : name == "Light" ? asset.light : name == "Mirrors" ? asset.mirrors : own(name)
             try history.begin(frame, wanted, output: output, history: own("\(name).Before"), for: self)
         }
     }
 
     // The steps are named after this one, which has its name by now.
     fn nameSteps() {
+        tile.name = own("Tiling")
+        bind(tile, [("motion", asset.motion), ("foundBefore", own("Found.Before")), ("hiddenBefore", own("Hidden.Before"))], [("chosen", own("Tiles")), ("hiddenNow", own("Hidden"))])
         choose.name = own("Choice")
-        bind(choose, [("albedo", asset.albedo)], [("light", own("Chosen")), ("mirrors", own("ChosenMirrors"))])
+        bind(choose, [("albedo", asset.albedo), ("candidates", own("Tiles"))], [("light", own("Chosen")), ("mirrors", own("ChosenMirrors")), ("found", own("Found"))])
         join.name = own("History")
         var (from, fromMirrors) = filters.isEmpty ? (asset.light, asset.mirrors) : (own("Light"), own("Mirrors"))
         bind(join, [
@@ -150,11 +175,19 @@ public final class LampLightRenderer: SceneRenderer, ResizeTarget {
             step.parameters.set(LampLightKeys.inverse(step.shaderName), inverse)
         }
 
-        choose.parameters.set(LampLightKeys.view, camera.view)
+        let tiles = LampLightRenderer.tiles(size)
+        tile.groups = Int3(tiles.x, tiles.y, 1)
+        tile.parameters.set(LampLightKeys.view, camera.view)
+        tile.parameters.set(LampLightKeys.candidates, I32(asset.candidates))
+        tile.parameters.set(LampLightKeys.isGuided, light.hasHistory ? 1 : 0)
+        tile.parameters.set(LampLightKeys.offsetBefore, LampLightRenderer.offset(turn - 1))
+        for step in [tile, choose] {
+            step.parameters.set(LampLightKeys.turn(step.shaderName), I32(turn))
+            step.parameters.set(LampLightKeys.offset(step.shaderName), LampLightRenderer.offset(turn))
+        }
+
         choose.parameters.set(LampLightKeys.eye, camera.position)
         choose.parameters.set(LampLightKeys.samples, I32(asset.samples))
-        choose.parameters.set(LampLightKeys.candidates, I32(asset.candidates))
-        choose.parameters.set(LampLightKeys.turn, I32(turn))
         choose.parameters.set(LampLightKeys.bias, asset.bias)
         choose.parameters.set(LampLightKeys.clearance, asset.clearance)
         join.parameters.set(LampLightKeys.previousViewProjection, before)
