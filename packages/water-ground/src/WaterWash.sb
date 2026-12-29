@@ -9,7 +9,8 @@ import Water
 ///
 /// It goes from tile to tile about whoever looks, the nearest first and then on, a few each
 /// time. A tile is looked at every meter, and closely only where a shore goes through it.
-/// On a beach of one in ten all have had their turn after 18 frames or so.
+/// On a beach of one in ten all have had their turn after 18 frames or so. What is further away has
+/// turns of its own, which are fewer, so that it takes none from what is near.
 ///
 /// ```sable
 /// import Ground
@@ -31,9 +32,21 @@ public final class WaterWash {
 
     // The tiles about the one that is looked from, by how far they are, when each had its
     // turn, and whose turn is next.
-    let around: Int2[]
-    var times: F64[]
-    var next: Int = 0
+    struct Turns {
+        let around: Int2[]
+        var times: F64[]
+        var next: Int = 0
+
+        init(_ around: Int2[]) {
+            self.around = around
+            times = F64[](repeating: 0, count: around.count)
+        }
+    }
+
+    // Those that are near, and those that are not; and at how many places the latter may still ask.
+    var near: Turns
+    var distant: Turns
+    var owed: Int = 0
     var time: F64 = 0
 
     // What there is in a tile, by place: how much of its marks goes.
@@ -50,6 +63,11 @@ public final class WaterWash {
     static const fine: Int = GroundWetness.side
     static const coarse: Int = 4
 
+    // The same of one that is far away, and how many of those have a turn at most: under the sea they ask
+    // for nothing, and still are work.
+    static const rough: Int = 8
+    static const most: Int = 8
+
     // Water that is a film is none, how deep it is that no shore can be near, how deep that no
     // wave lays the ground bare, and how long
     // it was away at most, in seconds: what it did where no one was isn't made up for.
@@ -61,27 +79,38 @@ public final class WaterWash {
     /// By such settings.
     public init(_ settings: WaterWashSettings) {
         self.settings = settings
-        let half = (settings.reach / WaterWash.tile).ceiling().maximum(0).minimum(16) as I32
-        var all: Int2[] = []
+        // A square, as the map is.
+        let far = settings.far.maximum(settings.reach)
+        let half = (far / WaterWash.tile).ceiling().maximum(0).minimum(16) as I32
+        let close = (settings.reach / WaterWash.tile).ceiling().maximum(0) as I32
+        var (all, others) = ([] as Int2[], [] as Int2[])
         for z in -half...half {
             for x in -half...half {
-                if (Vector2(x as F32, z as F32) * WaterWash.tile).length <= settings.reach + WaterWash.tile {
+                let isClose = x.abs() <= close && z.abs() <= close
+                if isClose && (Vector2(x as F32, z as F32) * WaterWash.tile).length <= settings.reach + WaterWash.tile {
                     all.append(Int2(x, z))
+                } else if settings.far > settings.reach {
+                    others.append(Int2(x, z))
                 }
             }
         }
 
-        all.sort { one, other in
-            let (near, far) = (one.x * one.x + one.y * one.y, other.x * other.x + other.y * other.y)
-            return near != far ? near < far : one.y != other.y ? one.y < other.y : one.x < other.x
+        fn isBefore(_ one: Int2, _ other: Int2) -> Bool {
+            let (first, second) = (one.x * one.x + one.y * one.y, other.x * other.x + other.y * other.y)
+            return first != second ? first < second : one.y != other.y ? one.y < other.y : one.x < other.x
         }
 
-        around = all
-        times = F64[](repeating: 0, count: all.count)
+        all.sort { isBefore($0, $1) }
+        others.sort { isBefore($0, $1) }
+        near = Turns(all)
+        distant = Turns(others)
     }
 
-    /// How many tiles are in reach.
-    public var tileCount: Int => around.count
+    /// How many tiles are in reach,
+    public var tileCount: Int => near.around.count
+
+    /// and how many more are looked at less often.
+    public var farCount: Int => distant.around.count
 
     /// Does some of it, so many seconds after the last time. `surface` has the water at a place.
     public fn update(_ wetness: GroundWetness, _ marks: GroundMarks, about eye: Vector2, _ seconds: F64, _ surface: (Vector2) -> WaterSurface?) {
@@ -92,43 +121,75 @@ public final class WaterWash {
         }
 
         let from = Int2((eye.x / WaterWash.tile).floor() as I32, (eye.y / WaterWash.tile).floor() as I32)
-        for _ in 0..<around.count {
-            let gone = (time - times[next]).minimum(WaterWash.longest) as F32
-            times[next] = time
-            let tile = from + around[next]
-            next = (next + 1) % around.count
-            let low = Vector2(tile.x as F32, tile.y as F32) * WaterWash.tile
-            if let water = surface(low + Vector2(WaterWash.tile, WaterWash.tile) * 0.5) {
-                wash(tile, low, water, gone, wetness, marks)
-            }
-
+        for _ in 0..<near.around.count {
+            turn(&near, from, WaterWash.fine, wetness, marks, surface)
             if askedCount >= settings.places {
                 break
             }
         }
+
+        // Half as many again in the mean, whatever a single tile takes.
+        let asked = askedCount
+        owed = (owed + settings.places / 2).min(other: settings.places)
+        for _ in 0..<distant.around.count.min(other: WaterWash.most) {
+            if askedCount - asked >= owed {
+                break
+            }
+
+            turn(&distant, from, WaterWash.rough, wetness, marks, surface)
+        }
+
+        owed -= askedCount - asked
     }
 
-    fn wash(_ tile: Int2, _ low: Vector2, _ water: WaterSurface, _ gone: F32, _ wetness: GroundWetness, _ marks: GroundMarks) {
+    // Has the next of some tiles have its turn, in so many parts.
+    fn turn(_ turns: inout Turns, _ from: Int2, _ parts: Int, _ wetness: GroundWetness, _ marks: GroundMarks, _ surface: (Vector2) -> WaterSurface?) {
+        let index = turns.next
+        let gone = (time - turns.times[index]).minimum(WaterWash.longest) as F32
+        turns.times[index] = time
+        turns.next = (index + 1) % turns.around.count
+        let tile = from + turns.around[index]
+        let low = Vector2(tile.x as F32, tile.y as F32) * WaterWash.tile
+        if let water = surface(low + Vector2(WaterWash.tile, WaterWash.tile) * 0.5) {
+            wash(tile, low, water, gone, parts, wetness, marks)
+        }
+    }
+
+    fn wash(_ tile: Int2, _ low: Vector2, _ water: WaterSurface, _ gone: F32, _ close: Int, _ wetness: GroundWetness, _ marks: GroundMarks) {
         var parts = WaterWash.coarse
         // How many there are before the tile, and from one row to the next.
         var (before, row) = (0, parts + 1)
-        let first = look(low, water, parts, gone, before)
+        let first = look(low, water, parts, gone, before, 0)
         if first.wet == 0 {
             return
         }
 
         let isDeep = first.wet == (parts + 1) * (parts + 1) && first.shallowest > WaterWash.deep
         if !isDeep {
-            parts = WaterWash.fine
-            (before, row) = (1, parts + 2)
-            _ = look(low, water, parts, gone, before)
+            // Places between those that were looked at need the last of them, and so one more beside it.
+            let after = close == WaterWash.fine ? 0 : 1
+            parts = close
+            (before, row) = (1, parts + 2 + after)
+            _ = look(low, water, parts, gone, before, after)
         }
 
         for z in 0..<GroundWetness.side {
             for x in 0..<GroundWetness.side {
-                let index = (z + 1) * row + x + 1
-                let amount = isDeep ? 1 : covered(index, row)
-                wetness.wet((tile.x as Int) * GroundWetness.side + x, (tile.y as Int) * GroundWetness.side + z, amount, holding: isDeep ? 0.5 : held(overs[index]))
+                let (column, line) = ((tile.x as Int) * GroundWetness.side + x, (tile.y as Int) * GroundWetness.side + z)
+                if isDeep {
+                    wetness.wet(column, line, 1)
+                } else if close == WaterWash.fine {
+                    let index = (z + 1) * row + x + 1
+                    wetness.wet(column, line, covered(index, row), holding: held(overs[index]))
+                } else {
+                    // Every other place was looked at, and those between have the mean of them.
+                    let index = (z / 2 + 1) * row + x / 2 + 1
+                    let (right, down) = (x % 2, z % 2 * row)
+                    let one = covered(index, row) + covered(index + right, row)
+                    let other = covered(index + down, row) + covered(index + down + right, row)
+                    let over = overs[index] + overs[index + right] + overs[index + down] + overs[index + down + right]
+                    wetness.wet(column, line, (one + other) * 0.25, holding: held(over * 0.25))
+                }
             }
         }
 
@@ -180,17 +241,17 @@ public final class WaterWash {
     // How much of what is wet stays in ground so high over water that rests. A little does anywhere.
     fn held(_ over: F32) -> F32 => 0.5 * (1 - over.maximum(0) / settings.rise.maximum(0.01)).maximum(0.1)
 
-    // How much of its marks goes at each place of a tile and at so many before it, and -1 where it is dry; how many are
+    // How much of its marks goes at each place of a tile and at so many before and after it, and -1 where it is dry; how many are
     // wet, and how deep the shallowest of them rests.
-    fn look(_ low: Vector2, _ water: WaterSurface, _ parts: Int, _ gone: F32, _ before: Int) -> (wet: Int, shallowest: F32) {
+    fn look(_ low: Vector2, _ water: WaterSurface, _ parts: Int, _ gone: F32, _ before: Int, _ after: Int) -> (wet: Int, shallowest: F32) {
         let step = WaterWash.tile / parts as F32
         shares.removeAll(keepingCapacity: true)
         heights.removeAll(keepingCapacity: true)
         grounds.removeAll(keepingCapacity: true)
         overs.removeAll(keepingCapacity: true)
         var (wet, shallowest) = (0, F32.infinity)
-        for row in -before...parts {
-            for column in -before...parts {
+        for row in -before...(parts + after) {
+            for column in -before...(parts + after) {
                 let place = low + Vector2(column as F32, row as F32) * step
                 let share = share(at: place, water, gone)
                 shares.append(share.goes)
