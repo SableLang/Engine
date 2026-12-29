@@ -31,6 +31,10 @@ shader Taa {
     /// Whether to clip against the neighborhood's variance rather than its full min/max box.
     [Permutation] val VarianceClipping: bool = true
 
+    /// Whether the image is made of a smaller one, of which each frame has other points. Each pixel then goes by
+    /// what of this frame lies near its middle, and by the more frames before the less that is.
+    [Permutation] val Upscales: bool = false
+
     var current: Texture2D
     var history: Texture2D
 
@@ -41,7 +45,12 @@ shader Taa {
     var linearSampler: Sampler
     var pointSampler: Sampler
 
+    /// One pixel of this frame, and one of what is made.
     var texelSize: float2 = float2(0.001f, 0.001f)
+    var historyTexel: float2 = float2(0.001f, 0.001f)
+
+    /// How far this frame's image is moved, in UV.
+    var jitter: float2 = float2(0f, 0f)
 
     /// How much history to keep per frame. 0.9 is about 10 frames of accumulation.
     var feedback: float = 0.9f
@@ -69,8 +78,12 @@ shader Taa {
     [FragmentShader]
     [Semantic("SV_Target")]
     func Fragment(): float4 {
+        if (Upscales) {
+            return Rebuilt()
+        }
+
         val currentColor = ColorSpaces.RgbToYCoCg(Fullscreen.Finite(current.Sample(linearSampler, uv).rgb))
-        val historyUv = uv + Motion()
+        val historyUv = uv + Motion(uv)
 
         // Off-screen history is no history: blending the clamped border pixel is what produces the
         // streaks along the screen edge that TAA is notorious for.
@@ -112,26 +125,116 @@ shader Taa {
 
         val historyColor = clamp(ColorSpaces.RgbToYCoCg(before), minimum, maximum)
 
-        // Weighed by how bright each is for its surroundings: averaged as light, one sample of a lamp
-        // outweighs nine of what is beside it, and an edge against the sky is jagged after the curve.
-        // By the surroundings and not by a constant, for the frame is in cd/m² and has no scale.
-        val scale = 1f / max(mean.x, Const.Epsilon)
-        val keep = saturate(feedback) / (1f + max(historyColor.x, 0f) * scale)
-        val take = (1f - saturate(feedback)) / (1f + max(currentColor.x, 0f) * scale)
-        val blended = (historyColor * keep + currentColor * take) / (keep + take)
-        return float4(max(ColorSpaces.YCoCgToRgb(blended), float3(0f)), 1f)
+        return float4(Blended(historyColor, currentColor, 1f - saturate(feedback), mean.x), 1f)
+    }
+
+    /// `share` of the one and the rest of the other, back in RGB. Weighed by how bright each is for its
+    /// surroundings: averaged as light, one sample of a lamp outweighs nine of what is beside it, and an edge
+    /// against the sky is jagged after the curve. By the surroundings and not by a constant, for the frame is in
+    /// cd/m² and has no scale.
+    func Blended(before: float3, now: float3, share: float, surroundings: float): float3 {
+        val scale = 1f / max(surroundings, Const.Epsilon)
+        val keep = (1f - share) / (1f + max(before.x, 0f) * scale)
+        val take = share / (1f + max(now.x, 0f) * scale)
+        return max(ColorSpaces.YCoCgToRgb((before * keep + now * take) / (keep + take)), float3(0f))
+    }
+
+    /// How much of what is known of how a place varies is left after a frame.
+    static val Remembers: float = 0.9f
+
+    /// A pixel of an image larger than this frame's, and how much its surroundings vary, by luminance.
+    func Rebuilt(): float4 {
+        // Where in this frame what the pixel shows is.
+        val position = (uv + jitter) / texelSize
+        val center = floor(position) + 0.5f
+        val scaling = texelSize / historyTexel
+
+        // Whether what the pixel shows stands still. What moves is averaged more by being moved, so that it is
+        // taken from a smaller part of the pixel only where it is not.
+        val motion = Motion(uv + jitter)
+        val historyUv = uv + motion
+        val still = saturate(1f - 2f * length(motion / historyTexel))
+        val width = lerp(2.29f, 4f, still)
+
+        var moment1 = float3(0f)
+        var moment2 = float3(0f)
+        var minimum = float3(1000000f)
+        var maximum = float3(-1000000f)
+        var near = float3(0f)
+        var nearWeight = 0f
+        var wide = float3(0f)
+        var wideWeight = 0f
+
+        for (y in -1 .. 1) {
+            for (x in -1 .. 1) {
+                val there = center + float2(float(x), float(y))
+                val tap = ColorSpaces.RgbToYCoCg(Fullscreen.Finite(current.Sample(pointSampler, there * texelSize).rgb))
+                val offset = there - position
+                val finer = offset * scaling
+
+                // About as wide as a pixel: of what is made, and of this frame.
+                val weight = exp(-width * dot(finer, finer))
+                val wider = exp(-2.29f * dot(offset, offset))
+                near += tap * weight
+                nearWeight += weight
+                wide += tap * wider
+                wideWeight += wider
+
+                moment1 += tap
+                moment2 += tap * tap
+                minimum = min(minimum, tap)
+                maximum = max(maximum, tap)
+            }
+        }
+
+        val mean = moment1 / 9f
+        val deviations = sqrt(max(moment2 / 9f - mean * mean, float3(0f)))
+        val varied = min(deviations.x, 60000f)
+        val smooth = max(ColorSpaces.YCoCgToRgb(wide / wideWeight), float3(0f))
+        if (feedback <= 0f || !Fullscreen.InBounds(historyUv)) {
+            return float4(smooth, 0f)
+        }
+
+        val before = Smooth(historyUv)
+        if (!Fullscreen.IsFinite(before)) {
+            return float4(smooth, 0f)
+        }
+
+        // What is finer than one frame sees is in some and not in others. With only this one's box, a thin line
+        // would go each time that a frame looks past it. Known only of what stands still: else what comes out
+        // from behind a thing that moved would keep that for as long as it varied.
+        val remembered = max(varied, history.Sample(linearSampler, historyUv).a * Remembers * still)
+        val more = remembered / max(varied, mean.x * 0.001f + Const.Epsilon)
+
+        if (VarianceClipping) {
+            val deviation = max(deviations * min(more, 64f), float3(remembered, 0f, 0f)) * varianceGamma * (1f + 0.6f * still)
+            minimum = mean - deviation
+            maximum = mean + deviation
+        } else {
+            minimum = min(minimum, mean - remembered)
+            maximum = max(maximum, mean + remembered)
+        }
+
+        val historyColor = clamp(ColorSpaces.RgbToYCoCg(before), minimum, maximum)
+        val now = near / max(nearWeight, 0.000001f)
+
+        // Few frames have a point near the middle, and those count for the more; but not of what stands still, which
+        // has the time. Each pixel goes by other frames than the one beside it, and shows how those differ.
+        val fill = lerp(scaling.x * scaling.y, 1f, still)
+        val share = min((1f - saturate(feedback)) * fill * saturate(nearWeight), 0.5f)
+        return float4(Blended(historyColor, now, share, 2f * mean.x), remembered * still)
     }
 
     /// The offset from here to where it was, of the nearest surface about the pixel: an edge that moves
     /// takes the pixels it half covers with it, which would otherwise follow what is behind it.
-    func Motion(): float2 {
+    func Motion(at: float2): float2 {
         // Reverse Z: the nearest is the largest.
-        var nearest = DepthBuffer.At(depthBuffer, uv)
-        var there = uv
+        var nearest = DepthBuffer.At(depthBuffer, at)
+        var there = at
 
         for (y in -1 .. 1) {
             for (x in -1 .. 1) {
-                val tap = uv + float2(float(x), float(y)) * texelSize
+                val tap = at + float2(float(x), float(y)) * texelSize
                 val depth = DepthBuffer.At(depthBuffer, tap)
 
                 if (depth > nearest) {
@@ -157,7 +260,7 @@ shader Taa {
     /// The history between its texels, by Catmull and Rom's curve: a bilinear tap softens the image each
     /// frame it is read in, and it is read in every one. Nine taps in five, without the corners.
     func Smooth(at: float2): float3 {
-        val position = at / texelSize
+        val position = at / historyTexel
         val center = floor(position - 0.5f) + 0.5f
         val f = position - center
         val w0 = f * (-0.5f + f * (1f - 0.5f * f))
@@ -165,9 +268,9 @@ shader Taa {
         val w2 = f * (0.5f + f * (2f - 1.5f * f))
         val w3 = f * f * (-0.5f + 0.5f * f)
         val w12 = w1 + w2
-        val middle = (center + w2 / w12) * texelSize
-        val before = (center - 1f) * texelSize
-        val after = (center + 2f) * texelSize
+        val middle = (center + w2 / w12) * historyTexel
+        val before = (center - 1f) * historyTexel
+        val after = (center + 2f) * historyTexel
 
         val top = w12.x * w0.y
         val left = w0.x * w12.y

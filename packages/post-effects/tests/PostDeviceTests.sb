@@ -194,6 +194,144 @@ fn framesSeenFromSeveralPlacesMakeAnEdgeSmooth() throws {
     }
 }
 
+// Lines a pixel wide, a slanted edge and steps of three pixels: what a frame of fewer pixels has not. `moved` is how far
+// it all went, in pixels of 96 by 48.
+fn figure(_ place: F32, _ y: F32, moved: F32) -> F32 {
+    let x = place - moved
+    if y < 16 {
+        return x - (x / 8).floor() * 8 < 1 ? 1000 : 100
+    }
+
+    if y < 32 {
+        return x + y * 0.3 < 50 ? 1000 : 100
+    }
+
+    return (x / 3).floor() % 2 == 0 ? 600 : 200
+}
+
+fn halton(_ index: Int, _ base: Int) -> F32 {
+    var (rest, value, part) = (index, 0 as F32, 1 / (base as F32))
+    while rest > 0 {
+        value += ((rest % base) as F32) * part
+        rest /= base
+        part /= base as F32
+    }
+
+    return value
+}
+
+// How a scene of two thirds of the frame looks when put together, or only stretched, and how it should.
+fn rebuilt(_ device: any GraphicsDevice, speed: F32, frames: Int) throws -> (made: F32[], stretched: F32[], wanted: F32[]) {
+    let (small, large) = (Int2(64, 32), Int2(96, 48))
+    let frame = ImageFrame(device, size: small)
+    frame.compositor.frameSize = large
+    try frame.image("Scene") { _, _ in gray(0) }
+    let node = try resolving(frame)
+    node.asset.upscales = true
+    node.asset.feedback = 0.9
+    var scene: F32[] = []
+    let last = ((frames - 1) as F32) * speed
+    for i in 0..<frames {
+        let jitter = Vector2(halton(i % 18 + 1, 2) - 0.5, halton(i % 18 + 1, 3) - 0.5)
+        frame.view.advance()
+        frame.view.camera!.jitter = Vector2(2 * jitter.x / 64, 2 * jitter.y / 32)
+        let between = (frame.view.previousJitter - frame.view.jitter) * Vector2(0.5, -0.5)
+        try frame.image("Motion") { _, _ in Vector4(between.x - speed / 96, between.y, 0, 0) }
+        scene.removeAll(keepingCapacity: true)
+        let moved = (i as F32) * speed
+        try frame.image("Scene") { x, y in
+            let light = figure(((x as F32) + 0.5 - jitter.x) * 1.5, ((y as F32) + 0.5 + jitter.y) * 1.5, moved: moved)
+            scene.append(light)
+            return gray(light)
+        }
+
+        try frame.draw(node)
+    }
+
+    let made = try frame.pixels(read: node.resolved, large).map { $0.x }
+    var (stretched, wanted): (F32[], F32[]) = ([], [])
+    for y in 0..<48 {
+        for x in 0..<96 {
+            let (across, down) = (((x as F32) + 0.5) / 1.5 - 0.5, ((y as F32) + 0.5) / 1.5 - 0.5)
+            let (left, top) = (across.floor(), down.floor())
+            fn at(_ x: F32, _ y: F32) -> F32 => scene[Int(y.maximum(0).minimum(31)) * 64 + Int(x.maximum(0).minimum(63))]
+            let upper = at(left, top) + (at(left + 1, top) - at(left, top)) * (across - left)
+            let lower = at(left, top + 1) + (at(left + 1, top + 1) - at(left, top + 1)) * (across - left)
+            stretched.append(upper + (lower - upper) * (down - top))
+            var sum: F32 = 0
+            for part in 0..<64 {
+                sum += figure((x as F32) + ((part % 8) as F32 + 0.5) / 8, (y as F32) + ((part / 8) as F32 + 0.5) / 8, moved: last)
+            }
+
+            wanted.append(sum / 64)
+        }
+    }
+
+    return (made: made, stretched: stretched, wanted: wanted)
+}
+
+// The mean difference, but for the margin that came into sight of late.
+fn off(_ one: F32[], _ other: F32[], rows: Range<Int> = 0..<48) -> F32 {
+    let all = rows.flatMap { y in
+        (12..<90).map { (one[y * 96 + $0] - other[y * 96 + $0]).abs() }
+    }
+
+    return all.reduce(0) { $0 + $1 } / (all.count as F32)
+}
+
+@test(arguments: [0, 0.4, 1.7] as F32[], tags: ["nightly"])
+fn aSmallerSceneIsRebuiltAndNotStretched(_ speed: F32) throws {
+    try GpuTestDevice.run { device in
+        let (made, stretched, wanted) = try rebuilt(device, speed: speed, frames: 72)
+        var said = ""
+        for rows in [0..<16, 16..<32, 32..<48, 0..<48] {
+            said += " \(off(made, wanted, rows: rows)) of \(off(stretched, wanted, rows: rows))"
+        }
+
+        TestContext.current.log("at \(speed) pixels a frame:\(said)")
+        expect(off(made, wanted) < off(stretched, wanted) * (speed == 0 ? 0.45 : speed < 1 ? 0.98 : 0.7), "\(said)")
+        device.waitIdle()
+    }
+}
+
+// A bright block with stripes goes over a wall at 2.4 pixels a frame: the wall it leaves is as it was.
+@test(tags: ["nightly"])
+fn aRebuiltImageLeavesNothingBehindWhatMoves() throws {
+    try GpuTestDevice.run { device in
+        let frame = ImageFrame(device, size: Int2(64, 32))
+        frame.compositor.frameSize = Int2(96, 48)
+        try frame.image("Scene") { _, _ in gray(0) }
+        let node = try resolving(frame)
+        node.asset.upscales = true
+        node.asset.feedback = 0.9
+        for i in 0..<22 {
+            let jitter = Vector2(halton(i % 18 + 1, 2) - 0.5, halton(i % 18 + 1, 3) - 0.5)
+            frame.view.advance()
+            frame.view.camera!.jitter = Vector2(2 * jitter.x / 64, 2 * jitter.y / 32)
+            let between = (frame.view.previousJitter - frame.view.jitter) * Vector2(0.5, -0.5)
+            fn inside(_ x: Int) -> F32 => ((x as F32) + 0.5 - jitter.x) * 1.5 - 10 - 2.4 * (i as F32)
+            try frame.image("Motion") { x, _ in Vector4(between.x - (inside(x) >= 0 && inside(x) < 24 ? 2.4 / 96 : 0), between.y, 0, 0) }
+            try frame.image("Depth", isDepth: true) { x, _ in Vector4(inside(x) >= 0 && inside(x) < 24 ? 0.6 : 0.5, 0, 0, 0) }
+            try frame.image("Scene") { x, _ in
+                let place = inside(x)
+                return gray(place < 0 || place >= 24 ? 100 : (place / 2).floor() % 2 == 0 ? 2000 : 4000)
+            }
+
+            try frame.draw(node)
+        }
+
+        // The block has come to 60.4.
+        let row = try frame.pixels(read: node.resolved, Int2(96, 48))[(24 * 96)..<(25 * 96)].map { $0.x }
+        TestContext.current.log("\(row[40..<64])")
+        for x in 0..<56 {
+            expectClose(row[x], 100, within: 15)
+        }
+
+        expect(row[64..<80].allSatisfy { $0 > 1500 }, "\(row[60..<84])")
+        device.waitIdle()
+    }
+}
+
 @test(tags: ["nightly"])
 fn whatMovedIsTakenAlongAndLeavesNothingBehind() throws {
     try GpuTestDevice.run { device in
