@@ -1,0 +1,140 @@
+module Rendering
+
+import Platform.Graphics
+import Sable.Math.Geometry
+import Shaders
+
+/// A texture that a feature draws, for materials to sample as any other: the picture
+/// of a video, or a screen in the world. It has smaller levels where it is asked to,
+/// so that it does not flicker where it is shown small.
+///
+/// ```sable
+/// import Platform.Graphics
+/// import Platform.Graphics.Null
+/// import Sable.Math.Geometry
+/// import Shaders
+///
+/// let device = NullDevice()
+/// let resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+/// let picture = DrawnTexture(resources, DrawnTexture.halves(resources), .Rgba8UNormSrgb, "Picture")
+/// device.beginFrame()
+/// let commands = device.beginCommandList()
+/// try! picture.draw(Int2(64, 32), none, commands) { () throws(GraphicsError) in }
+/// commands.finish()
+/// device.graphicsQueue.submit([commands])
+/// device.endFrame()
+/// assert(picture.view.isValid && picture.levelCount == 1)
+/// ```
+public final class DrawnTexture {
+    let resources: RenderResources
+    let halves: EffectPipelines
+    let format: PixelFormat
+    let name: String
+    var texture: TextureHandle = .null
+    var size: Int2 = .zero
+
+    // Each level alone, where there are more than one.
+    var levels: TextureViewHandle[] = []
+    var isNew: Bool = true
+
+    /// All of it, which another drawing may change: null before the first.
+    public private(set) var view: TextureViewHandle = .null
+
+    /// One in whose format `PictureHalf` can draw. The name is that of its passes.
+    public init(_ resources: RenderResources, _ halves: EffectPipelines, _ format: PixelFormat, _ name: String) {
+        (self.resources, self.halves, self.format, self.name) = (resources, halves, format, name)
+    }
+
+    deinit {
+        destroy()
+    }
+
+    /// What makes the levels, for all of a feature's to share: `shader(for:)` is what `draw` is given.
+    public static fn halves(_ resources: RenderResources) -> EffectPipelines => EffectPipelines(resources, "PictureHalf", .opaque)
+
+    /// How many levels it has: none before it is drawn.
+    public var levelCount: Int => view.isValid ? levels.count.max(other: 1) : 0
+
+    /// Whether it was asked to have smaller levels.
+    public var hasLevels: Bool => !levels.isEmpty
+
+    /// Draws all of it, in a pass whose viewport it is, and leaves it to be sampled. Outside of
+    /// any other pass, and `body` covers it. `half` makes its levels; without that there is one.
+    public fn draw(_ size: Int2, _ half: Effect?, _ commands: any CommandList, _ body: () throws(GraphicsError) -> Void) throws(GraphicsError) {
+        if self.size != size || !view.isValid || hasLevels != (half != none) {
+            try make(size, hasLevels: half != none)
+        }
+
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: isNew ? .Undefined : .ShaderRead, after: .ColorTarget)]))
+        begin(commands, levels.first ?? view, size, name)
+        try body()
+        commands.endRenderPass()
+        isNew = false
+        if let half {
+            try makeLevels(half, commands)
+        }
+
+        let last = levels.isEmpty ? 0 : levels.count - 1
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .ColorTarget, after: .ShaderRead, baseMipLevel: last, mipLevelCount: 1)]))
+    }
+
+    // Each of the one before it, which is left to be read.
+    fn makeLevels(_ half: Effect, _ commands: any CommandList) throws(GraphicsError) {
+        for level in 1..<levels.count {
+            let small = Int2((size.x >> level).max(other: 1), (size.y >> level).max(other: 1))
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .ColorTarget, after: .ShaderRead, baseMipLevel: level - 1, mipLevelCount: 1)]))
+            begin(commands, levels[level], small, "\(name).Level")
+            let source = ResourceParameters()
+            source.set(ParameterKey("PictureHalf.picture"), levels[level - 1])
+            source.set(ParameterKey("PictureHalf.linearSampler"), try resources.samplers.getOrCreate(.linearClamp))
+            try halves.bind(commands, half, format, source)
+            EffectPipelines.push("texel", Vector2(1 / small.x as F32, 1 / small.y as F32), half, commands)
+            commands.draw(3)
+            commands.endRenderPass()
+        }
+    }
+
+    fn begin(_ commands: any CommandList, _ target: TextureViewHandle, _ size: Int2, _ name: String) {
+        commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: target, load: .DontCare)], name: name))
+        commands.setViewport(Viewport(width: size.x as F32, height: size.y as F32))
+        commands.setScissor(PixelRect(x: 0, y: 0, width: Int(size.x), height: Int(size.y)))
+    }
+
+    fn make(_ size: Int2, hasLevels: Bool) throws(GraphicsError) {
+        destroy()
+        // Down to one texel.
+        var count = 1
+        while hasLevels && size.x.max(other: size.y) >> count > 0 {
+            count += 1
+        }
+
+        let device = resources.device
+        texture = try device.createTexture(TextureDescription(format: format, width: Int(size.x), height: Int(size.y), usage: TextureUsage.Sampled | .ColorTarget | .CopySource, mipLevels: count, name: name))
+        view = try device.createTextureView(texture)
+        if hasLevels {
+            for level in 0..<count {
+                levels.append(try device.createTextureView(TextureViewDescription(texture: texture, baseMipLevel: level, mipLevelCount: 1)))
+            }
+        }
+
+        (self.size, isNew) = (size, true)
+    }
+
+    fn destroy() {
+        // The device keeps them for as long as a frame reads them.
+        for level in levels {
+            resources.device.destroy(level)
+        }
+
+        levels.removeAll()
+        if view.isValid {
+            resources.device.destroy(view)
+        }
+
+        if texture.isValid {
+            resources.device.destroy(texture)
+        }
+
+        (view, texture) = (.null, .null)
+    }
+}

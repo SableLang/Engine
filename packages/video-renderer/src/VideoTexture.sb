@@ -13,22 +13,18 @@ final class VideoTexture {
 
     let resources: RenderResources
     let pipelines: EffectPipelines
-    let halves: EffectPipelines
     let given: ResourceParameters = ResourceParameters()
     var ring: UploadRing
     var padded: U8[] = []
 
-    // What the textures are for, and three planes, with the first in the place
+    // What the planes are for, and the three of them, with the first in the place
     // of those that there are none of.
     var held: VideoFormat? = none
     var planes: (texture: TextureHandle, view: TextureViewHandle)[] = []
-    var picture: TextureHandle = .null
     var isNew: Bool = true
 
-    // All of it, and each level alone where there are more than one. None before the first picture.
-    var view: TextureViewHandle = .null
-    var levels: TextureViewHandle[] = []
-    var hasLevels: Bool = false
+    // What is made of them.
+    let picture: DrawnTexture
 
     // The version of the last that was sent.
     var version: Int = 0
@@ -36,7 +32,7 @@ final class VideoTexture {
     init(_ resources: RenderResources, _ pipelines: EffectPipelines, _ halves: EffectPipelines) {
         self.resources = resources
         self.pipelines = pipelines
-        self.halves = halves
+        picture = DrawnTexture(resources, halves, VideoTexture.format, "Video")
         ring = UploadRing(resources.device, "Video.Staging", .CopySource)
     }
 
@@ -53,55 +49,24 @@ final class VideoTexture {
         }
 
         let isOther = held.map { $0.width != format.width || $0.height != format.height || $0.layout != format.layout } ?? true
-        if isOther || hasLevels != (half != none) {
-            hasLevels = half != none
+        if isOther {
             try make(format)
         }
 
         held = format
         let sent = try send(frame, format, commands)
-        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: picture, before: isNew ? .Undefined : .ShaderRead, after: .ColorTarget)]))
-        commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: levels.first ?? view, load: .DontCare)], name: "Video"))
-        commands.setViewport(Viewport(width: format.width as F32, height: format.height as F32))
-        commands.setScissor(PixelRect(x: 0, y: 0, width: format.width, height: format.height))
-        try pipelines.bind(commands, variant, VideoTexture.format, given)
-        let numbers = VideoColorCoefficients(format.matrix, format.range)
-        EffectPipelines.push("brightness", Vector4(numbers.offset, numbers.scale, numbers.redV, numbers.blueU), variant, commands)
-        EffectPipelines.push("color", VideoTexture.color(numbers, format), variant, commands)
-        EffectPipelines.push("layout", (format.layout == .Bgra ? 2 : format.layout == .Gray ? 1 : 0) as F32, variant, commands)
-        commands.draw(3)
-        commands.endRenderPass()
-        if let half {
-            try makeLevels(format, half, commands)
+        try picture.draw(Int2(format.width as I32, format.height as I32), half, commands) { () throws(GraphicsError) in
+            try pipelines.bind(commands, variant, VideoTexture.format, given)
+            let numbers = VideoColorCoefficients(format.matrix, format.range)
+            EffectPipelines.push("brightness", Vector4(numbers.offset, numbers.scale, numbers.redV, numbers.blueU), variant, commands)
+            EffectPipelines.push("color", VideoTexture.color(numbers, format), variant, commands)
+            EffectPipelines.push("layout", (format.layout == .Bgra ? 2 : format.layout == .Gray ? 1 : 0) as F32, variant, commands)
+            commands.draw(3)
         }
 
-        let last = levels.isEmpty ? 0 : levels.count - 1
-        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: picture, before: .ColorTarget, after: .ShaderRead, baseMipLevel: last, mipLevelCount: 1)]))
         isNew = false
         return sent
     }
-
-    // Each of the one before it, which is left to be read.
-    fn makeLevels(_ format: VideoFormat, _ half: Effect, _ commands: any CommandList) throws(GraphicsError) {
-        for level in 1..<levels.count {
-            let (width, height) = (VideoTexture.side(format.width, level), VideoTexture.side(format.height, level))
-            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: picture, before: .ColorTarget, after: .ShaderRead, baseMipLevel: level - 1, mipLevelCount: 1)]))
-            commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: levels[level], load: .DontCare)], name: "Video.Level"))
-            commands.setViewport(Viewport(width: width as F32, height: height as F32))
-            commands.setScissor(PixelRect(x: 0, y: 0, width: width, height: height))
-            let source = ResourceParameters()
-            source.set(ParameterKey("VideoHalf.picture"), levels[level - 1])
-            source.set(ParameterKey("VideoHalf.linearSampler"), try resources.samplers.getOrCreate(.linearClamp))
-            try halves.bind(commands, half, VideoTexture.format, source)
-            EffectPipelines.push("texel", Vector2(1 / width as F32, 1 / height as F32), half, commands)
-            commands.draw(3)
-            commands.endRenderPass()
-        }
-    }
-
-    static fn side(_ whole: Int, _ level: Int) -> Int => (whole >> level).max(other: 1)
-
-    var levelCount: Int => view.isValid ? levels.count.max(other: 1) : 0
 
     static fn color(_ numbers: VideoColorCoefficients, _ format: VideoFormat) -> Vector4 {
         let isHalf = format.layout == .Yuv420 || format.layout == .Yuv422
@@ -158,21 +123,6 @@ final class VideoTexture {
             planes[plane].view = try device.createTextureView(texture)
         }
 
-        // Down to one texel.
-        var count = 1
-        while hasLevels && format.width.max(other: format.height) >> count > 0 {
-            count += 1
-        }
-
-        picture = try device.createTexture(TextureDescription(
-            format: VideoTexture.format, width: format.width, height: format.height, usage: TextureUsage.Sampled | .ColorTarget | .CopySource, mipLevels: count, name: "Video.Picture"))
-        view = try device.createTextureView(picture)
-        if hasLevels {
-            for level in 0..<count {
-                levels.append(try device.createTextureView(TextureViewDescription(texture: picture, baseMipLevel: level, mipLevelCount: 1)))
-            }
-        }
-
         isNew = true
         for (index, name) in ["first", "blue", "red"].enumerated() {
             given.set(ParameterKey("VideoPicture.\(name)"), planes[index < planes.count ? index : 0].view)
@@ -192,19 +142,5 @@ final class VideoTexture {
         }
 
         planes.removeAll()
-        for level in levels {
-            resources.device.destroy(level)
-        }
-
-        levels.removeAll()
-        if view.isValid {
-            resources.device.destroy(view)
-        }
-
-        if picture.isValid {
-            resources.device.destroy(picture)
-        }
-
-        (view, picture) = (.null, .null)
     }
 }
