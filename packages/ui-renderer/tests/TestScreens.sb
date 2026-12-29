@@ -1,0 +1,126 @@
+module TestScreens
+
+// A screen of one color with interfaces over it, on whatever device.
+
+import Anbu
+import InterfaceRendering
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import Rendering
+import Sable.Drawing
+import Sable.Math.Geometry
+import Shaders
+import TestCommands
+import TestShaders
+
+public final class Screen {
+    public let device: any GraphicsDevice
+    public let resources: RenderResources
+    public let compositor: GraphicsCompositor
+    public let interfaces: InterfaceRenderFeature
+    public let node: InterfaceScreenRenderer
+    public let size: Int2
+    public let target: TextureHandle
+    let graph: RenderGraph
+
+    public init(_ device: any GraphicsDevice = NullDevice(NullDeviceOptions(record: true)), size: Int2 = Int2(64, 32), format: PixelFormat = .Rgba8UNorm, isSampled: Bool = true, hasShaders: Bool = true) throws {
+        self.device = device
+        self.size = size
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        if hasShaders {
+            resources.effects.add(ShaderSources())
+        }
+
+        compositor = GraphicsCompositor(RenderSystem(threads: 1), resources)
+        compositor.frameSize = size
+        interfaces = compositor.system.add(InterfaceRenderFeature(resources))
+        node = InterfaceScreenRenderer(resources, InterfaceScreenAsset(target: "Out"))
+        compositor.game = node
+        let usage = TextureUsage.ColorTarget | .CopySource | .CopyDestination | (isSampled ? .Sampled : .None)
+        let description = TextureDescription(format: format, width: Int(size.x), height: Int(size.y), usage: usage, name: "Out")
+        target = try device.createTexture(description)
+        compositor.imports["Out"] = ImportedTexture(texture: target, view: try device.createTextureView(target), description: description, entry: .CopySource, exit: .CopySource)
+        graph = RenderGraph(device)
+    }
+
+    /// Shows a document of boxes, in the style given.
+    @discardable
+    public fn show(_ style: String, _ classes: String...) -> InterfaceLayer {
+        let document = Document()
+        document.load(style)
+        for name in classes {
+            document.root.append(Element("box", classes: [name]))
+        }
+
+        let layer = InterfaceLayer(document)
+        interfaces.add(layer)
+        return layer
+    }
+
+    /// Fills the screen with a color, as it is seen, and draws a frame over it.
+    public fn draw(over color: Rgba8 = Rgba8(r: 0, g: 0, b: 0)) throws {
+        // The shaders may be compiled beside the first.
+        for _ in 0..<2 {
+            try fill(color)
+            (device as? NullDevice)?.recorder?.clear()
+            device.beginFrame()
+            try resources.beginFrame()
+            graph.reset()
+            compositor.collect()
+            let frame = try compositor.build(graph)
+            let commands = device.beginCommandList()
+            try frame.execute(commands)
+            commands.finish()
+            device.graphicsQueue.submit([commands])
+            device.endFrame()
+        }
+    }
+
+    /// The names of the last frame's passes that draw, on a device that draws nothing.
+    public var passes: String[] => (device as! NullDevice).recorder!.ofKind(.BeginRenderPass).map { $0.call.name ?? "" }
+
+    /// How many rectangles it drew.
+    public var quadCount: Int => (device as! NullDevice).recorder!.ofKind(.Draw).count(where: { $0.a == 6 })
+
+    /// How often it sent something to the device.
+    public var copyCount: Int => (device as! NullDevice).recorder!.ofKind(.CopyBuffer).count + (device as! NullDevice).recorder!.ofKind(.CopyBufferToTexture).count
+
+    fn fill(_ color: Rgba8) throws {
+        let count = Int(size.x) * Int(size.y)
+        let pixels = (0..<count).flatMap { _ in [color.r, color.g, color.b, color.a] }.toArray()
+        let upload = try device.createBuffer(BufferDescription(size: count * 4, usage: .CopySource, access: .HostUpload, name: "Pixels"))
+        try device.write(upload, offset: 0, pixels[0...])
+        try submit { commands in
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .CopyDestination)]))
+            commands.copyBufferToTexture(upload, sourceOffset: 0, to: TextureRegion(texture: target), size: Int3(size.x, size.y, 1))
+            commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .CopyDestination, after: .CopySource)]))
+        }
+
+        device.destroy(upload)
+    }
+
+    fn submit(_ body: (any CommandList) throws -> Void) throws {
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        try body(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        device.waitIdle()
+    }
+
+    /// The pixels of the screen, row by row from the top.
+    public fn picture() throws -> Int4[] {
+        let count = Int(size.x) * Int(size.y)
+        let buffer = try device.createBuffer(BufferDescription(size: count * 4, usage: .CopyDestination, access: .HostReadback, name: "Picture"))
+        try submit { commands in
+            commands.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(size.x, size.y, 1), to: buffer, destinationOffset: 0)
+        }
+
+        var bytes = U8[](repeating: 0, count: count * 4)
+        try device.read(buffer, offset: 0, into: &bytes[0...])
+        device.destroy(buffer)
+        return (0..<count).map { Int4(I32(bytes[$0 * 4]), I32(bytes[$0 * 4 + 1]), I32(bytes[$0 * 4 + 2]), I32(bytes[$0 * 4 + 3])) }.toArray()
+    }
+}

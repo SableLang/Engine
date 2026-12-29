@@ -45,6 +45,7 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `app`, which starts a game and runs its frames, with or without anything that draws them, so a server is this and a platform without windows;
 `audio`, which so far has voices, buses, effects, spatial sound, streaming, events, music, their records, an ECS system and a mix that a tool can turn;
 `video`, which reads WebM and Matroska files and plays their pictures in step with their sound, of themselves only those that aren't compressed, `video-av1`, which decodes AV1 for it by dav1d, and `video-renderer`, which shows them over the screen or in a material;
+`ui-renderer`, which draws interfaces made with Anbu over the picture;
 `xr`, which draws the world for each eye of a headset, has entities follow the head and hands, and
 makes its controllers input devices;
 `physics`, bodies, shapes, constraints, queries and characters, simulated by
@@ -69,8 +70,7 @@ cuts and falls into them, `water-flow`, water that runs down slopes, over banks 
 `ground`, sand, snow and mud that take footprints, ruts and hollows, get wet and dry, `ground-renderer`, which draws that on terrain,
 `ground-physics`, which has feet, wheels and bodies press into it and be slowed by it, `ground-animation`, which has feet stand in their prints, `ground-audio`, which has steps sound like what they are taken on, and
 `water-ground`, which has waves and rivers wet it and wipe its marks away; and
-ten that are not for programs: `engine-pins`, which pins Anbu
-until a package draws with it, and tries it with a test, `test-shaders`, which compiles the shaders for tests, `test-commands`, which gives them the
+nine that are not for programs: `test-shaders`, which compiles the shaders for tests, `test-commands`, which gives them the
 numbers of what a device was told, `test-app`, which runs a game in a test, without a screen, a disk or a clock,
 `test-pictures`, which holds what was drawn to pictures that are kept,
 `test-mannequin`, somebody who walks, with a skeleton and a skin,
@@ -157,7 +157,7 @@ which CI fails on a package or a dependency that is not allowed.
 | `global-illumination` | the surface cache, screen probes and reflections | `shaders`, `textures`, `models`, `renderer`, `distance-fields`; Platform, Geometry | [#28](https://github.com/SableLang/Engine/issues/28) |
 | `virtual-geometry` | dense meshes as clusters | `content`, `assets`, `shaders`, `textures`, `models`, `renderer`, `world-renderer`, `gpu-culling`; Platform, Geometry | [#29](https://github.com/SableLang/Engine/issues/29) |
 | `ray-tracing` | ray tracing on the hardware | `shaders`, `textures`, `models`, `renderer`; Platform | [#30](https://github.com/SableLang/Engine/issues/30) |
-| `ui-renderer` | Anbu's draw list on the GPU | `shaders`, `textures`, `renderer`; Platform, Anbu | [#42](https://github.com/SableLang/Engine/issues/42) |
+| `ui-renderer` | Anbu's interfaces over the picture | `shaders`, `textures`, `renderer`; Platform, Anbu | [#42](https://github.com/SableLang/Engine/issues/42) |
 | `xr` | tracking, and rendering to a headset | `ecs`, `engine`, `input`, `renderer`, `world-renderer`; Platform | [#41](https://github.com/SableLang/Engine/issues/41) |
 
 **Bridges, and starting a game**

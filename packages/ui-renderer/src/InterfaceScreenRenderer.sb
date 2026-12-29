@@ -1,0 +1,172 @@
+module InterfaceRendering
+
+import Platform.Graphics
+import Platform.Graphics.RenderGraph
+import Rendering
+import Sable.Math.Geometry
+import Shaders
+
+/// The node that draws interfaces over the picture (`InterfaceScreenAsset`). It
+/// adds no pass to a frame that has none, and one for all those that do not look
+/// at what is under them.
+public final class InterfaceScreenRenderer: SceneRenderer {
+    let resources: RenderResources
+    let quads: EffectPipelines
+    let scenes: EffectPipelines
+    let asset: InterfaceScreenAsset
+
+    /// How many the last frame had.
+    public private(set) var drawCount: Int = 0
+
+    /// How many of those had their picture drawn anew, in part or whole.
+    public private(set) var changedCount: Int = 0
+
+    public init(_ resources: RenderResources, _ asset: InterfaceScreenAsset) {
+        self.resources = resources
+        self.asset = asset
+        quads = EffectPipelines(resources, "InterfaceQuad", .premultipliedAlpha)
+        scenes = EffectPipelines(resources, "InterfaceBeneath", .opaque)
+        super.init()
+    }
+
+    public override fn unnamed() -> String => "Interfaces"
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        (degraded, drawCount, changedCount) = (none, 0, 0)
+        guard let feature = compositor.system.feature(InterfaceRenderFeature.self) else {
+            return
+        }
+
+        let layers = feature.visible
+        if layers.isEmpty {
+            return
+        }
+
+        let target = try frame.texture(asset.target, for: self)
+        let size = try frame.textureSize(asset.target, for: self)
+        let screen = try frame.describeTexture(asset.target, for: self)
+        let variant = quads.shader(for: screen.format)
+        if variant == none {
+            degraded = quads.missing
+        }
+
+        // Those to be drawn in one pass: what the next one looks at is under it.
+        var waiting: InterfaceDraw[] = []
+        for (index, layer) in layers.enumerated() {
+            let (corner, extent) = layer.area(on: size)
+            if extent.x <= 0 || extent.y <= 0 {
+                continue
+            }
+
+            // With no shader too, so that it can be used and its time goes on.
+            layer.arrange(extent, at: feature.now)
+            guard let variant else {
+                continue
+            }
+
+            let picture: InterfacePicture
+            do {
+                picture = try feature.picture(of: layer)
+            } catch {
+                throw .Device(node: description(), reason: error.description())
+            }
+
+            picture.look(at: layer.document)
+            if picture.isStale(layer, extent) {
+                changedCount += 1
+                var beneath: GraphTexture? = none
+                if picture.readsScene {
+                    try draw(waiting, variant, screen.format, size, target, frame)
+                    waiting = []
+                    beneath = try self.beneath(frame, "Interface.Beneath.\(index)", screen, target, corner, extent)
+                }
+
+                try frame.addPass(for: self, part: "Record", { pass in
+                    if let beneath {
+                        try pass.reads(beneath)
+                    }
+
+                    pass.sideEffect()
+                }, { graph in
+                    try picture.record(layer, extent, graph.commandList, beneath: beneath.map { graph.view($0) })
+                })
+            }
+
+            drawCount += 1
+            waiting.append(InterfaceDraw(picture: picture, corner: corner, size: extent, opacity: layer.opacity.minimum(1)))
+        }
+
+        if let variant {
+            try draw(waiting, variant, screen.format, size, target, frame)
+        }
+    }
+
+    // Draws pictures that were recorded.
+    fn draw(_ draws: InterfaceDraw[], _ variant: Effect, _ format: PixelFormat, _ size: Int2, _ target: GraphTexture, _ frame: CompositorFrame) throws(FrameError) {
+        if draws.isEmpty {
+            return
+        }
+
+        try frame.addPass(for: self, { pass in
+            try pass.colorAttachment(target, load: .Load)
+        }, { graph in
+            let commands = graph.commandList
+            let sampler = try self.resources.samplers.getOrCreate(.linearClamp)
+            for one in draws {
+                let given = ResourceParameters()
+                given.set(ParameterKey("InterfaceQuad.picture"), one.picture.picture.view)
+                given.set(ParameterKey("InterfaceQuad.linearSampler"), sampler)
+                try self.quads.bind(commands, variant, format, given)
+
+                // Clip space is 2 long and has its Y up, from the middle.
+                let (across, down) = (2 / size.x as F32, 2 / size.y as F32)
+                EffectPipelines.push("place", Vector4(one.size.x as F32 * across, one.size.y as F32 * -down, one.corner.x as F32 * across - 1, 1 - one.corner.y as F32 * down), variant, commands)
+                let texture = one.picture.picture.textureSize
+                EffectPipelines.push("part", Vector2(one.size.x as F32 / texture.x as F32, one.size.y as F32 / texture.y as F32), variant, commands)
+                EffectPipelines.push("opacity", one.opacity, variant, commands)
+                commands.draw(6)
+            }
+        })
+    }
+
+    // What is on the screen under a layer, for its document to read; none, and why,
+    // where that cannot be had.
+    fn beneath(_ frame: CompositorFrame, _ name: String, _ screen: TextureDescription, _ target: GraphTexture, _ corner: Int2, _ extent: Int2) throws(FrameError) -> GraphTexture? {
+        guard screen.usage.contains(.Sampled) else {
+            degraded = "'\(asset.target)' is not declared with the usage Sampled, so that an interface that looks at what is under it sees nothing"
+            return none
+        }
+
+        guard let variant = scenes.shader(for: .Rgba8UNorm) else {
+            degraded = scenes.missing
+            return none
+        }
+
+        try frame.make(name, extent, .Rgba8UNorm, for: self)
+        let made = try frame.texture(name, for: self)
+        try frame.addPass(for: self, part: "Beneath", { pass in
+            try pass.reads(target)
+            try pass.colorAttachment(made, load: .DontCare)
+        }, { graph in
+            let commands = graph.commandList
+            let given = ResourceParameters()
+            given.set(ParameterKey("InterfaceBeneath.scene"), graph.view(target))
+            given.set(ParameterKey("InterfaceBeneath.linearSampler"), try self.resources.samplers.getOrCreate(.linearClamp))
+            try self.scenes.bind(commands, variant, .Rgba8UNorm, given)
+            let (across, down) = (1 / screen.width as F32, 1 / screen.height as F32)
+            EffectPipelines.push("part", Vector4(extent.x as F32 * across, extent.y as F32 * down, corner.x as F32 * across, corner.y as F32 * down), variant, commands)
+            EffectPipelines.push("isLight", (EffectPipelines.takesEncoded(screen.format) ? 0 : 1) as F32, variant, commands)
+            commands.draw(3)
+        })
+
+        return made
+    }
+}
+
+// A picture, and where it goes, in pixels.
+struct InterfaceDraw {
+    let picture: InterfacePicture
+    let corner: Int2
+    let size: Int2
+    let opacity: F32
+}

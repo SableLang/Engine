@@ -2,7 +2,7 @@
 """Prints the packages a change can reach, as options for 'sable test'.
 
     python3 -I tools/members.py origin/master
-    -p ecs -p engine-pins
+    -p ecs -p engine
 
 Run from the repository root. A package is reached when a file under its
 directory changed since the merge base of HEAD and the given commit (commits,
