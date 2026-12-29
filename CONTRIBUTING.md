@@ -92,8 +92,8 @@ nothing to run.
 
 A test too slow for a pull request is `@test(tags: ["nightly"])`.
 
-One that needs a Vulkan device is too, and asks `VulkanTestDevice` for it: it is
-skipped where there is no driver, and fails instead with
+One that needs a device is too, and asks `GpuTestDevice` of `test-gpu` for it, which is
+Vulkan's: it is skipped where there is no driver, and fails instead with
 `PLATFORM_REQUIRE_VULKAN=1`. With Homebrew's MoltenVK and validation layer, set
 `VK_LAYER_MESSAGE_ID_FILTER=WARNING-CreateDevice-extension-not-found` as
 Platform's CI does, or the layer's warning of an extension it does not know
@@ -109,12 +109,12 @@ there, Mesa 26.2.4 crashes while it builds an acceleration structure.
 
 `tools/lavapipe.sh` runs tests as that job does, in Docker, on any machine.
 
-What needs Metal asks `MetalTestDevice`, and Raven's `metal` target needs the C library
+The same tests run on Metal with `ENGINE_TEST_GRAPHICS=metal`. Raven's `metal` target needs the C library
 of SPIRV-Cross, named in `RAVEN_SPIRV_CROSS`. Homebrew's has no shared one; the
 `metal` job of `nightly.yml` says where to get it:
 
 ```bash
-RAVEN_SPIRV_CROSS=/path/to/libspirv-cross.dylib sable test -p test-shaders --filter 'tag:nightly'
+ENGINE_TEST_GRAPHICS=metal RAVEN_SPIRV_CROSS=/path/to/libspirv-cross.dylib sable test -p post-effects --filter 'tag:nightly'
 ```
 
 ## Golden images

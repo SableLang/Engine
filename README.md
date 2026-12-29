@@ -70,7 +70,7 @@ cuts and falls into them, `water-flow`, water that runs down slopes, over banks 
 `ground`, sand, snow and mud that take footprints, ruts and hollows, get wet and dry, `ground-renderer`, which draws that on terrain,
 `ground-physics`, which has feet, wheels and bodies press into it and be slowed by it, `ground-animation`, which has feet stand in their prints, `ground-audio`, which has steps sound like what they are taken on, and
 `water-ground`, which has waves and rivers wet it and wipe its marks away; and
-nine that are not for programs: `test-shaders`, which compiles the shaders for tests, `test-commands`, which gives them the
+ten that are not for programs: `test-shaders`, which compiles the shaders for tests, `test-gpu`, which gives them a device of Vulkan or of Metal, `test-commands`, which gives them the
 numbers of what a device was told, `test-app`, which runs a game in a test, without a screen, a disk or a clock,
 `test-pictures`, which holds what was drawn to pictures that are kept,
 `test-mannequin`, somebody who walks, with a skeleton and a skin,
