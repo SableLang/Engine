@@ -87,8 +87,8 @@ nothing to run.
 - **Every night** (`nightly.yml`): the tests tagged `nightly`, the property
   tests (tagged `property`) with ten times the cases, and the whole suite
   optimized. A job of its own runs what needs a Vulkan device, the golden images
-  among it, on lavapipe (Mesa's, on the CPU). There is no runner with a GPU
-  ([#45](https://github.com/SableLang/Engine/issues/45)).
+  among it, on lavapipe (Mesa's, on the CPU). Another has our
+  shaders taken by Metal, on macOS.
 
 A test too slow for a pull request is `@test(tags: ["nightly"])`.
 
@@ -108,6 +108,14 @@ ARM it needs `LP_NATIVE_VECTOR_WIDTH=256`: with 4 lanes, as it has by itself
 there, Mesa 26.2.4 crashes while it builds an acceleration structure.
 
 `tools/lavapipe.sh` runs tests as that job does, in Docker, on any machine.
+
+What needs Metal asks `MetalTestDevice`, and Raven's `metal` target needs the C library
+of SPIRV-Cross, named in `RAVEN_SPIRV_CROSS`. Homebrew's has no shared one; the
+`metal` job of `nightly.yml` says where to get it:
+
+```bash
+RAVEN_SPIRV_CROSS=/path/to/libspirv-cross.dylib sable test -p test-shaders --filter 'tag:nightly'
+```
 
 ## Golden images
 
