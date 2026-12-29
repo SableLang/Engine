@@ -7,8 +7,9 @@ import Sable.Math.Geometry
 /// on the screen. Each level is an object of its own, and all but one of a
 /// group are hidden, in each view by itself.
 ///
-/// A view with no `screenHeightScale`, as a shadow's is, keeps every level it
-/// sees.
+/// A view with no `screenHeightScale` has no sizes to go by. A light's draws the
+/// level that the cameras have, the finest where they differ, so that no other
+/// throws its shadow on it. Any other draws the finest.
 ///
 /// With a `crossFadeDuration` two levels are drawn while one gives way to the
 /// other, each in part (`FadeRenderFeature`).
@@ -24,9 +25,15 @@ public final class LodRenderFeature: SubRenderFeature {
     var free: Int[] = []
     var members: RenderDataColumn<LodMembership>? = none
 
-    // For each group, its level in each view.
-    var levels: LodLevel[] = []
-    var viewCount: Int = 0
+    // What each view with sizes to go by has of each group. By the view and not
+    // by its number, which is another as soon as a light has more views.
+    var seen: ViewLevels[] = []
+
+    // The level of each group that throws a shadow; -1 where no camera chose.
+    var casting: I32[] = []
+
+    // How many frames there were.
+    var turn: Int = 0
 
     // How high each group is in the view that is looked at, by its finest
     // level that is seen.
@@ -75,8 +82,12 @@ public final class LodRenderFeature: SubRenderFeature {
 
         groups[group] = LodGroup(thresholds: [])
         free.append(group)
-        for view in 0..<viewCount where group * viewCount + view < levels.count {
-            levels[group * viewCount + view] = LodLevel()
+        for i in 0..<seen.count where group < seen[i].levels.count {
+            seen[i].levels[group] = LodLevel()
+        }
+
+        if group < casting.count {
+            casting[group] = -1
         }
     }
 
@@ -103,20 +114,20 @@ public final class LodRenderFeature: SubRenderFeature {
 
     /// The level a group has in a view; none until it was seen there.
     public fn level(of group: Int, in view: RenderView) -> Int? {
-        let now = state(group, view.index)
+        let now = state(group, view)
         return now.level < 0 ? none : Int(now.level)
     }
 
     /// The level that gives way in a view, while it does.
     public fn fadingLevel(of group: Int, in view: RenderView) -> Int? {
-        let now = state(group, view.index)
+        let now = state(group, view)
         return now.from < 0 ? none : Int(now.from)
     }
 
     /// How much of a level is there in a view, from 0 to 1. Those of the two
     /// that are drawn come to 1.
     public fn fade(of group: Int, level: Int, in view: RenderView) -> F32 {
-        let now = state(group, view.index)
+        let now = state(group, view)
         if now.from < 0 || crossFadeDuration <= 0 {
             return 1
         }
@@ -134,7 +145,7 @@ public final class LodRenderFeature: SubRenderFeature {
         }
 
         let length = fade(of: Int(member.group), level: Int(member.level), in: view)
-        return (member.level == state(Int(member.group), view.index).from ? 1 - length : 0, length)
+        return (member.level == state(Int(member.group), view).from ? 1 - length : 0, length)
     }
 
     // Whether it gives way or is given way to, in any view.
@@ -144,71 +155,151 @@ public final class LodRenderFeature: SubRenderFeature {
             return false
         }
 
-        return (0..<viewCount).contains(where: { state(Int(member.group), $0).from >= 0 })
+        return seen.contains(where: { one in
+            let group = Int(member.group)
+            return group < one.levels.count && one.levels[group].from >= 0
+        })
+    }
+
+    /// Whether an object throws a shadow, as far as its level goes. What keeps
+    /// shadows has to draw them anew when this is another.
+    public fn casts(_ object: RenderObjectId) -> Bool {
+        let member = members.map { $0.values[object.index] } ?? LodMembership()
+        let group = Int(member.group)
+        return group <= 0 || group >= casting.count || casting[group] < 0 || casting[group] == member.level
     }
 
     // ---- A frame -----------------------------------------------------------
 
     public override fn prepare(_ system: RenderSystem) throws {
-        if viewCount != system.views.count {
-            viewCount = system.views.count
-            levels.removeAll()
-        }
-
-        while levels.count < groups.count * viewCount {
-            levels.append(LodLevel())
-        }
-
+        turn += system.isSameFrame ? 0 : 1
         if groupCount == 0 {
+            seen.removeAll()
+            casting.removeAll()
             return
         }
 
-        for view in system.views where view.screenHeightScale > 0 {
-            select(system, view)
+        while casting.count < groups.count {
+            casting.append(-1)
+        }
+
+        let lights = system.stages.filter { $0.draws.contains(.CastsShadow) }.reduce(RenderStageMask.empty) { $0 | $1.mask }
+        let sized = system.views.filter { $0.screenHeightScale > 0 }
+        let flat = system.views.filter { $0.screenHeightScale <= 0 }
+        // What only a light sees has a size for the cameras too.
+        var lit = U64[](repeating: 0, count: (system.objects.count + 63) >> 6)
+        for view in flat where view.stages.intersects(lights) {
+            let words = system.visibility.words(of: view.index)
+            for w in 0..<words.count.min(other: lit.count) {
+                lit[w] |= words[w]
+            }
+        }
+
+        for view in sized {
+            select(system, view, lit)
+        }
+
+        if !sized.isEmpty {
+            // A view that is gone, or not drawn any more, has no say.
+            seen.removeAll(where: { $0.turn < turn - 1 })
+            for group in 1..<groups.count {
+                var finest: I32 = -1
+                for one in seen where group < one.levels.count && one.levels[group].level >= 0 && (finest < 0 || one.levels[group].level < finest) {
+                    finest = one.levels[group].level
+                }
+
+                casting[group] = finest
+            }
+        }
+
+        for view in flat {
+            keepOne(system, view, isLight: view.stages.intersects(lights))
         }
     }
 
-    fn select(_ system: RenderSystem, _ view: RenderView) {
-        heights = F32[](repeating: -1, count: groups.count)
-        finest = I32[](repeating: .max, count: groups.count)
-        // The members that are seen, looked at once for how high they are and
-        // once more to hide those that are not chosen.
-        var seen: Int[] = []
+    // The levels of a view's groups, where it had some before too.
+    fn place(of view: RenderView) -> Int {
+        var place = seen.count
+        if let known = seen.firstIndex(where: { $0.view === view }) {
+            place = known
+        } else {
+            seen.append(ViewLevels(view: view))
+        }
+
+        while seen[place].levels.count < groups.count {
+            seen[place].levels.append(LodLevel())
+        }
+
+        return place
+    }
+
+    // Goes through the objects in some words that are a level of a group.
+    fn eachMember(_ words: U64[:], and others: U64[:] = [], _ body: (Int, LodMembership) -> Void) {
         let members = members!.values
-        let words = system.visibility.words(of: view.index)
-        for w in 0..<words.count {
-            var rest = words[w]
+        for w in 0..<words.count.max(other: others.count) {
+            var rest = (w < words.count ? words[w] : 0) | (w < others.count ? others[w] : 0)
             while rest != 0 {
                 let index = (w << 6) + rest.trailingZeroCount
                 rest &= rest &- 1
-                let member = members[index]
-                if member.group <= 0 {
-                    continue
-                }
-
-                seen.append(index)
-                let group = Int(member.group)
-                let height = LodRenderFeature.height(system.objects.all[index].bounds, view)
-                // By the finest, as a simpler mesh may be a little smaller, and
-                // its group would change back at once.
-                if member.level < finest[group] || (member.level == finest[group] && height > heights[group]) {
-                    finest[group] = member.level
-                    heights[group] = height
+                if index < members.count && members[index].group > 0 {
+                    body(index, members[index])
                 }
             }
         }
+    }
 
+    fn select(_ system: RenderSystem, _ view: RenderView, _ lit: U64[]) {
+        heights = F32[](repeating: -1, count: groups.count)
+        finest = I32[](repeating: .max, count: groups.count)
+        eachMember(system.visibility.words(of: view.index), and: lit[0...]) { index, member in
+            let group = Int(member.group)
+            let height = LodRenderFeature.height(system.objects.all[index].bounds, view)
+            // By the finest, as a simpler mesh may be a little smaller, and its
+            // group would change back at once.
+            if member.level < finest[group] || (member.level == finest[group] && height > heights[group]) {
+                finest[group] = member.level
+                heights[group] = height
+            }
+        }
+
+        let place = place(of: view)
+        // However often it is drawn in a frame, it fades on once.
+        let time = seen[place].turn == turn ? 0 : deltaTime.maximum(0)
+        seen[place].turn = turn
         for group in 1..<groups.count where heights[group] >= 0 {
-            let slot = group * viewCount + view.index
-            levels[slot] = advance(levels[slot], groups[group], heights[group], system.isSameFrame ? 0 : deltaTime.maximum(0))
+            seen[place].levels[group] = advance(seen[place].levels[group], groups[group], heights[group], time)
         }
 
-        for index in seen {
-            let member = members[index]
-            let now = levels[Int(member.group) * viewCount + view.index]
-            if member.level != now.level && member.level != now.from {
-                system.visibility.hide(RenderObjectId(index), in: view.index)
+        let levels = seen[place].levels
+        hide(system, view) { member in
+            let now = levels[Int(member.group)]
+            return member.level != now.level && member.level != now.from
+        }
+    }
+
+    // For a view that has nothing to choose by.
+    fn keepOne(_ system: RenderSystem, _ view: RenderView, isLight: Bool) {
+        finest = I32[](repeating: .max, count: groups.count)
+        eachMember(system.visibility.words(of: view.index)) { _, member in
+            finest[Int(member.group)] = finest[Int(member.group)].min(other: member.level)
+        }
+
+        hide(system, view) { member in
+            let group = Int(member.group)
+            return member.level != (isLight && casting[group] >= 0 ? casting[group] : finest[group])
+        }
+    }
+
+    fn hide(_ system: RenderSystem, _ view: RenderView, where isLeftOut: (LodMembership) -> Bool) {
+        var hidden: Int[] = []
+        eachMember(system.visibility.words(of: view.index)) { index, member in
+            if isLeftOut(member) {
+                hidden.append(index)
             }
+        }
+
+        for index in hidden {
+            system.visibility.hide(RenderObjectId(index), in: view.index)
         }
     }
 
@@ -250,9 +341,12 @@ public final class LodRenderFeature: SubRenderFeature {
         return height.isNaN ? 0 : height
     }
 
-    fn state(_ group: Int, _ view: Int) -> LodLevel {
-        let slot = group * viewCount + view
-        return view >= 0 && view < viewCount && slot >= 0 && slot < levels.count ? levels[slot] : LodLevel()
+    fn state(_ group: Int, _ view: RenderView) -> LodLevel {
+        guard let levels = seen.first(where: { $0.view === view })?.levels, group >= 0, group < levels.count else {
+            return LodLevel()
+        }
+
+        return levels[group]
     }
 
     fn check(_ group: Int) {
@@ -272,4 +366,11 @@ struct LodLevel: Sendable {
     var level: I32 = -1
     var from: I32 = -1
     var elapsed: F32 = 0
+}
+
+// What a view has of each group, by its number, and when it was last drawn.
+struct ViewLevels {
+    let view: RenderView
+    var levels: LodLevel[] = []
+    var turn: Int = -1
 }
