@@ -1,0 +1,233 @@
+module Rendering.Lights
+
+import Sable.Math
+import Sable.Math.Geometry
+
+// The air over a round Earth for one sun, worked out once so that a direction costs little: gas that
+// scatters blue most, haze that scatters all colors and mostly on ahead, and ozone, which takes yellow
+// away. Light that was scattered more than once is as Hillaire has it, "A Scalable and Production Ready
+// Sky and Atmosphere Rendering Technique" (2020): the second time over goes every way alike, and each
+// time after that is as much less.
+//
+// Lengths are in km, and light is for a sun of 1 until the end.
+package struct SkyModel: Sendable {
+    static const ground: F64 = 6360
+    static const top: F64 = 6460
+
+    // From how high up it is seen, so that the ground goes over into the horizon as in the open.
+    static const eye: F64 = 0.1
+
+    // How much a km at sea level takes, but for the haze.
+    static let gas: Vector3 = Vector3(0.005802, 0.013558, 0.0331)
+    static let ozone: Vector3 = Vector3(0.00065, 0.001881, 0.000085)
+    static const hazeHeight: F32 = 1.2
+
+    // How much of what haze takes goes on another way, and how far ahead.
+    static const kept: F32 = 0.92
+    static const ahead: F32 = 0.76
+
+    static const steps: Int = 32
+
+    // What is left of the sun, by its height over the horizon and that of the place; and what light
+    // scattered more than once adds there.
+    static const sunSide: Int = 96
+    static const upSide: Int = 24
+    static const oftenSunSide: Int = 16
+    static const oftenUpSide: Int = 8
+
+    // Towards the sun.
+    let sun: Vector3
+    let albedo: F32
+    let haze: Vector3
+    var left: Vector3[] = []
+    var often: Vector3[] = []
+
+    // What falls on the ground from the sun and from all of the sky, over pi.
+    var falling: Vector3 = .zero
+
+    package init(_ sky: SkyParameters) {
+        sun = -PhysicalSky.normalized(sky.sunDirection)
+        albedo = sky.groundAlbedo.max(0).min(1)
+        haze = PhysicalSky.haze(PhysicalSky.turbidity(sky)) / SkyModel.hazeHeight
+        left = tabulated()
+        often = scattered()
+        var all = Vector3.zero
+        let count = 8
+        for ring in 0..<count {
+            for turn in 0..<count {
+                // As many of them as there is light by how steep it falls.
+                let far = ((ring as F32 + 0.5) / count as F32).squareRoot()
+                let angle = (turn as F32 + 0.5) * F32.pi * 2 / count as F32
+                all += march(Vector3(far * F32.cos(angle), (1 - far * far).squareRoot(), far * F32.sin(angle)), towards: sun, from: SkyModel.ground + SkyModel.eye, 16).light
+            }
+        }
+
+        let direct = sun.y > 0 ? remains(at: SkyModel.eye, sun.y as F64) * (sun.y / F32.pi) : .zero
+        falling = all / (count * count) as F32 + direct
+    }
+
+    // What comes from a direction that one looks in, in cd/m².
+    package fn radiance(_ direction: Vector3) -> Vector3 {
+        let found = march(PhysicalSky.normalized(direction), towards: sun, from: SkyModel.ground + SkyModel.eye, SkyModel.steps)
+        return (found.light + found.through * falling * (found.isGround ? albedo : 0)) * PhysicalSky.solarConstant
+    }
+
+    // ---- Through the air ----
+
+    // What a km at a height scatters, by gas and by haze, and takes in all.
+    fn air(_ height: F64) -> (gas: Vector3, haze: Vector3, all: Vector3) {
+        let up = height.max(0) as F32
+        let gas = SkyModel.gas * F32.exp(-up / 8)
+        let haze = haze * F32.exp(-up / SkyModel.hazeHeight)
+        return (gas: gas, haze: haze * SkyModel.kept, all: gas + haze + SkyModel.ozone * (1 - (up - 25).abs() / 15).max(0))
+    }
+
+    // How far it is to where the air ends, or to the ground, by the cosine to straight up.
+    static fn end(_ from: F64, _ cosine: F64) -> (far: F64, isGround: Bool) {
+        let across = from * from * (cosine * cosine - 1)
+        let low = across + ground * ground
+        if cosine < 0 && low >= 0 {
+            return (far: (-from * cosine - low.squareRoot()).max(0), isGround: true)
+        }
+
+        return (far: -from * cosine + (across + top * top).max(0).squareRoot(), isGround: false)
+    }
+
+    // The light on the way of a ray, how much is left of what is at its end, and how much of a light that
+    // is everywhere would be scattered into it. Each step is longer than the one before.
+    fn march(_ way: Vector3, towards sun: Vector3, from: F64, _ steps: Int, isFirst: Bool = false) -> (light: Vector3, through: Vector3, share: Vector3, isGround: Bool) {
+        let (far, isGround) = SkyModel.end(from, way.y as F64)
+        let cosine = way.dot(sun)
+        let (gasPhase, hazePhase) = isFirst ? (0.25 / F32.pi, 0.25 / F32.pi) : (SkyModel.gasPhase(cosine), SkyModel.hazePhase(cosine))
+        var (light, share, through) = (Vector3.zero, Vector3.zero, Vector3.one)
+        for step in 0..<steps {
+            let (begin, end) = (step as F64 / steps as F64, (step + 1) as F64 / steps as F64)
+            let along = far * (begin * begin + end * end) * 0.5
+            let long = (far * (end * end - begin * begin)) as F32
+            // Where that is, over the middle of the Earth.
+            let (x, y, z) = (way.x as F64 * along, from + way.y as F64 * along, way.z as F64 * along)
+            let radius = (x * x + y * y + z * z).squareRoot()
+            let height = radius - SkyModel.ground
+            let high = (x * sun.x as F64 + y * sun.y as F64 + z * sun.z as F64) / radius
+            let air = air(height)
+            let after = SkyModel.fading(air.all * long)
+            // All there is in the step, thinned by the step itself.
+            let held = through * (Vector3.one - after) / air.all.max(Vector3(1e-12, 1e-12, 1e-12))
+            var given = remains(at: height, high) * (air.gas * gasPhase + air.haze * hazePhase)
+            if !isFirst {
+                given += often(at: height, high) * (air.gas + air.haze)
+            }
+
+            light += held * given
+            share += held * (air.gas + air.haze)
+            through = through * after
+        }
+
+        return (light: light, through: through, share: share, isGround: isGround)
+    }
+
+    static fn fading(_ depth: Vector3) -> Vector3 => Vector3(.exp(-depth.x), .exp(-depth.y), .exp(-depth.z))
+
+    static fn gasPhase(_ cosine: F32) -> F32 => 3 / (16 * F32.pi) * (1 + cosine * cosine)
+
+    // Cornette and Shanks.
+    static fn hazePhase(_ cosine: F32) -> F32 {
+        let g = ahead
+        let away = 1 + g * g - 2 * g * cosine
+        return 3 / (8 * F32.pi) * (1 - g * g) * (1 + cosine * cosine) / ((2 + g * g) * away * away.squareRoot())
+    }
+
+    // ---- What is known beforehand ----
+
+    // Heights lie closer near the ground, and the sun's near the horizon.
+    static fn height(_ row: Int, of rows: Int) -> F64 {
+        let share = row as F64 / (rows - 1) as F64
+        return share * share * (top - ground)
+    }
+
+    static fn high(_ column: Int, of columns: Int) -> F64 {
+        let share = column as F64 / (columns - 1) as F64 * 2 - 1
+        return share * share.abs()
+    }
+
+    // As if there were no ground: where that is in the way is known exactly, and the table needn't have an edge.
+    fn tabulated() -> Vector3[] {
+        var found: Vector3[] = []
+        found.reserveCapacity(SkyModel.sunSide * SkyModel.upSide)
+        for row in 0..<SkyModel.upSide {
+            let from = SkyModel.ground + SkyModel.height(row, of: SkyModel.upSide)
+            for column in 0..<SkyModel.sunSide {
+                let high = SkyModel.high(column, of: SkyModel.sunSide)
+                let far = -from * high + (from * from * (high * high - 1) + SkyModel.top * SkyModel.top).max(0).squareRoot()
+                var depth = Vector3.zero
+                let steps = 40
+                for step in 0..<steps {
+                    let (begin, end) = (step as F64 / steps as F64, (step + 1) as F64 / steps as F64)
+                    let along = far * (begin * begin + end * end) * 0.5
+                    let radius = (from * from + along * along + 2 * from * high * along).max(0).squareRoot()
+                    depth += air(radius - SkyModel.ground).all * (far * (end * end - begin * begin)) as F32
+                }
+
+                found.append(SkyModel.fading(depth))
+            }
+        }
+
+        return found
+    }
+
+    fn scattered() -> Vector3[] {
+        var found: Vector3[] = []
+        found.reserveCapacity(SkyModel.oftenSunSide * SkyModel.oftenUpSide)
+        let count = 6
+        for row in 0..<SkyModel.oftenUpSide {
+            let from = SkyModel.ground + SkyModel.height(row, of: SkyModel.oftenUpSide).max(0.01)
+            for column in 0..<SkyModel.oftenSunSide {
+                let high = SkyModel.high(column, of: SkyModel.oftenSunSide) as F32
+                let sun = Vector3((1 - high * high).max(0).squareRoot(), high, 0)
+                var (light, share) = (Vector3.zero, Vector3.zero)
+                for ring in 0..<count {
+                    for turn in 0..<count {
+                        let up = 1 - (ring as F32 + 0.5) * 2 / count as F32
+                        let (across, angle) = ((1 - up * up).squareRoot(), (turn as F32 + 0.5) * F32.pi * 2 / count as F32)
+                        let one = march(Vector3(across * F32.cos(angle), up, across * F32.sin(angle)), towards: sun, from: from, 12, isFirst: true)
+                        light += one.light
+                        share += one.share
+                        if one.isGround && high > 0 {
+                            light += one.through * remains(at: 0, high as F64) * (high * albedo / F32.pi)
+                        }
+                    }
+                }
+
+                let all = (count * count) as F32
+                // And again of that, and again.
+                found.append(light / all / (Vector3.one - share / all).max(Vector3(0.01, 0.01, 0.01)))
+            }
+        }
+
+        return found
+    }
+
+    // What is left of the sun at a height, by the sine of how high it is there.
+    fn remains(at height: F64, _ high: F64) -> Vector3 {
+        if SkyModel.end(SkyModel.ground + height.max(0.0001), high).isGround {
+            return .zero
+        }
+
+        return SkyModel.read(left, SkyModel.sunSide, SkyModel.upSide, height, high)
+    }
+
+    fn often(at height: F64, _ high: F64) -> Vector3 =>
+        often.isEmpty ? .zero : SkyModel.read(often, SkyModel.oftenSunSide, SkyModel.oftenUpSide, height, high)
+
+    static fn read(_ table: Vector3[], _ columns: Int, _ rows: Int, _ height: F64, _ high: F64) -> Vector3 {
+        let side = high < 0 ? -(-high).squareRoot() : high.squareRoot()
+        let x = ((side * 0.5 + 0.5) * (columns - 1) as F64).max(0).min((columns - 1) as F64)
+        let y = ((height.max(0) / (top - ground)).squareRoot() * (rows - 1) as F64).min((rows - 1) as F64)
+        let (column, row) = (min(x as Int, columns - 2), min(y as Int, rows - 2))
+        let (right, up) = ((x - column as F64) as F32, (y - row as F64) as F32)
+        let first = row * columns + column
+        let one = table[first] * (1 - right) + table[first + 1] * right
+        let other = table[first + columns] * (1 - right) + table[first + columns + 1] * right
+        return one * (1 - up) + other * up
+    }
+}
