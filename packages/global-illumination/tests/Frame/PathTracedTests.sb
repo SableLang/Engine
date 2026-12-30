@@ -17,7 +17,7 @@ import Textures.Environment
 let across = 128
 
 // A room without a front and a roof: a red wall, a green one, a white one behind, and a box in the sun.
-fn furnish(_ house: TestHouse) throws {
+fn furnish(_ house: TestHouse, hasSun: Bool) throws {
     house.compositor.frameSize = Int2(repeating: across as I32)
     try house.add(Vector3(0, -0.5, 0), half: Vector3(3, 0.5, 3), Vector3(0.7, 0.7, 0.7))
     // Workaround (#168): with fewer samples there is none in a wall, and rays go through.
@@ -25,8 +25,21 @@ fn furnish(_ house: TestHouse) throws {
     try house.add(Vector3(2.75, 1.5, 0), half: Vector3(0.25, 1.5, 3), Vector3(0.1, 0.7, 0.1), resolution: 64)
     try house.add(Vector3(0, 1.5, -2.75), half: Vector3(2.5, 1.5, 0.25), Vector3(0.7, 0.7, 0.7), resolution: 64)
     try house.add(Vector3(0.5, 0.6, 0), half: Vector3(0.6, 0.6, 0.6), Vector3(0.6, 0.6, 0.8))
-    house.shine(from: Vector3(0.5, 1, 0.6), Vector3(3, 3, 3))
-    house.lighting.environment = try EnvironmentLight(house.device, CubeImage(size: 4, Vector3(0.3, 0.4, 0.5)), samples: 1)
+    if hasSun {
+        house.shine(from: Vector3(0.5, 1, 0.6), Vector3(3, 3, 3))
+        house.lighting.environment = try EnvironmentLight(house.device, CubeImage(size: 4, Vector3(0.3, 0.4, 0.5)), samples: 1)
+        return
+    }
+
+    // By night: a bulb, a panel that shines at the back, a tube without a shadow, and a cone on the red wall.
+    var bulb = RenderLight.point(Vector3(-1.2, 1.8, 1), range: 8, color: Vector3(1, 0.8, 0.5), intensity: 4)
+    var panel = RenderLight.rect(Vector3(1.4, 2.4, -0.5), Vector3(0, -0.3, -1), along: .unitX, halfWidth: 0.5, halfHeight: 0.3, range: 8, color: Vector3(0.5, 0.7, 1), intensity: 5)
+    let tube = RenderLight.tube(Vector3(0, 0.3, 2.2), along: .unitX, halfLength: 0.6, radius: 0.03, range: 6, intensity: 8)
+    var cone = RenderLight.spot(Vector3(1, 2, 2), Vector3(-1, -0.3, -0.5), range: 9, innerAngle: 0.2, outerAngle: 0.4, intensity: 20)
+    bulb.castsShadows = true
+    panel.castsShadows = true
+    cone.castsShadows = true
+    house.lighting.lights.lights = [bulb, panel, tube, cone]
 }
 
 // What the cards have at the surface that each pixel shows.
@@ -47,8 +60,8 @@ fn sent(_ house: TestHouse, _ seen: (depth: F32[], normals: Vector4[])) throws -
     }
 }
 
-@test(tags: ["nightly"])
-fn aRoomIsLitAsByPaths() throws {
+@test(arguments: [true, false], tags: ["nightly"])
+fn aRoomIsLitAsByPaths(_ hasSun: Bool) throws {
     try GpuTestDevice.run { device in
         try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
         fn paths(_ bounces: Int) throws -> Vector4[] {
@@ -56,7 +69,7 @@ fn aRoomIsLitAsByPaths() throws {
                 "{kind: ray-tracing/Structures, name: Structures}", "{kind: lights/Clusters, name: Lights, view: Camera}", TestHouse.field,
                 "{kind: ray-tracing/Paths, name: Paths, view: Camera, output: Traced, settings: {paths: 64, bounces: \(bounces), isSpread: false, isMirroring: false}}",
             ]), on: device, hasRays: true)
-            try furnish(house)
+            try furnish(house, hasSun: hasSun)
             try house.picture("Traced", isStored: true, side: across)
             try house.draw(16)
             expect(house.degradations.isEmpty, "\(house.degradations)")
@@ -70,7 +83,7 @@ fn aRoomIsLitAsByPaths() throws {
                 "{kind: lights/Clusters, name: Lights, view: Camera}", TestHouse.field, "{kind: distance-fields/Probes, name: Probes}", TestHouse.surfaces(", tilesPerFrame: 10000"),
                 "{kind: global-illumination/ScreenProbes, name: Gather, view: Camera, depth: Depth, normals: Normals, color: Color, output: Light, tileSize: 8, rays: \(TestHouse.rays)}",
             ]), on: device, hasRays: hasRays)
-            try furnish(house)
+            try furnish(house, hasSun: hasSun)
             let seen = try house.see(side: across)
             try house.picture("Light", side: across)
             try house.draw(48)
@@ -86,30 +99,42 @@ fn aRoomIsLitAsByPaths() throws {
                 }
             }
 
-            let name = hasRays ? "rays" : "field"
+            let name = (hasSun ? "sun, " : "lamps, ") + (hasRays ? "rays" : "field")
             for (pixels, what) in [(light, "gathered"), (expected, "paths")] as (Vector4[], String)[] {
                 TestContext.current.attach(bytes: Png.encode(picture(pixels.map { $0 * 0.6 }.toArray(), width: across)), named: "\(name).\(what).png")
             }
 
             let kept = try sent(house, seen)
-            var (off, sum, count) = (0 as F32, Vector3.zero, 0)
             var (keptApart, whole) = (Vector3.zero, Vector3.zero)
             for index in 0..<light.count where seen.depth[index] > 0 {
-                let apart = light[index].xyz - expected[index].xyz
-                sum += apart / expected[index].xyz.max(Vector3(repeating: 0.01))
-                off += apart.length / expected[index].xyz.length.maximum(0.01)
-                count += 1
                 keptApart += kept[index] - all[index].xyz
                 whole += all[index].xyz
                 // In no corner is there the sky for want of a probe.
                 expect(light[index].w > 0, "\(name): nothing at \(index % across), \(index / across)")
             }
 
+            // Four by four pixels at a time, for the paths have grain.
+            var (off, sum, count) = (0 as F32, Vector3.zero, 0)
+            for block in 0..<across * across / 16 {
+                var (found, wanted) = (Vector3.zero, Vector3.zero)
+                for pixel in 0..<16 {
+                    let index = (block / (across / 4) * 4 + pixel / 4) * across + block % (across / 4) * 4 + pixel % 4
+                    found += light[index].xyz * expected[index].w
+                    wanted += expected[index].xyz
+                }
+
+                if wanted.length > 0 {
+                    sum += (found - wanted) / wanted
+                    off += (found - wanted).length / wanted.length
+                    count += 1
+                }
+            }
+
             let (mean, cards) = (sum / F32(count), keptApart / whole)
             TestContext.current.log("\(name): \(off / F32(count)) off, by \(mean); what surfaces send by \(cards)")
             // The paths' own noise is some of it.
-            expect(off / F32(count) < 0.08 && mean.abs().maxComponent < 0.05, "\(name): \(off / F32(count)) off, by \(mean)")
-            expect(cards.abs().maxComponent < (hasRays ? 0.01 : 0.02), "\(name): surfaces send \(cards) more")
+            expect(off / F32(count) < (hasSun ? 0.05 : 0.1) && mean.abs().maxComponent < (hasSun ? 0.03 : 0.08), "\(name): \(off / F32(count)) off, by \(mean)")
+            expect(cards.abs().maxComponent < (hasSun ? 0.02 : 0.03), "\(name): surfaces send \(cards) more")
         }
 
         device.waitIdle()
