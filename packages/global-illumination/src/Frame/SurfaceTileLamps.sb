@@ -17,12 +17,13 @@ package struct SurfaceTileLamps {
     // Those of each tile one after another, by place in `records`.
     package private(set) var chosen: I32[] = []
 
-    let lamps: RenderLight[]
+    let reaches: Reach[]
     let most: Int
 
     package init(_ lights: RenderLight[], most: Int) {
-        lamps = lights.filter { $0.intensity > 0 && ($0.kind == .Directional || $0.range > 0) }.toArray()
+        let lamps = lights.filter { $0.intensity > 0 && ($0.kind == .Directional || $0.range > 0) }.toArray()
         records = lamps.map { $0.record() }.toArray()
+        reaches = lamps.map { Reach($0) }.toArray()
         self.most = most
     }
 
@@ -31,26 +32,47 @@ package struct SurfaceTileLamps {
     package mutating fn choose(_ tiles: inout SurfaceTile[], _ card: (Int) -> SurfaceCard) {
         chosen.removeAll(keepingCapacity: true)
         var last: I32 = -1
-        var near: Int[] = []
+        var near: I32[] = []
+        var worths: F32[] = []
         for index in 0..<tiles.count {
             let one = card(Int(tiles[index].card))
             if tiles[index].card != last {
                 last = tiles[index].card
                 let whole = BoundingSphere(one.center, one.halfSize.length)
-                near = (0..<lamps.count).filter { SurfaceTileLamps.worth(lamps[$0], whole) > 0 }.toArray()
+                near.removeAll(keepingCapacity: true)
+                for lamp in 0..<reaches.count where reaches[lamp].worth(whole) > 0 {
+                    near.append(I32(lamp))
+                }
             }
 
             let place = SurfaceTileLamps.bounds(of: tiles[index], one)
-            var found = near.map { (lamp: $0, worth: SurfaceTileLamps.worth(lamps[$0], place)) }.filter { $0.worth > 0 }.toArray()
-            if found.count > most {
-                found.sort { $0.worth != $1.worth ? $0.worth > $1.worth : $0.lamp < $1.lamp }
+            let first = chosen.count
+            worths.removeAll(keepingCapacity: true)
+            for lamp in near {
+                let worth = reaches[Int(lamp)].worth(place)
+                // The best so far are in order, so that most lamps are told by the last.
+                if worth <= 0 || worths.count == most && (most == 0 || worth <= worths[most - 1]) {
+                    continue
+                }
+
+                if worths.count < most {
+                    worths.append(worth)
+                    chosen.append(lamp)
+                }
+
+                var at = worths.count - 1
+                while at > 0 && worths[at - 1] < worth {
+                    worths[at] = worths[at - 1]
+                    chosen[first + at] = chosen[first + at - 1]
+                    at -= 1
+                }
+
+                worths[at] = worth
+                chosen[first + at] = lamp
             }
 
-            tiles[index].firstLamp = I32(chosen.count)
-            tiles[index].lampCount = I32(found.count.min(other: most))
-            for one in found.prefix(most) {
-                chosen.append(I32(one.lamp))
-            }
+            tiles[index].firstLamp = I32(first)
+            tiles[index].lampCount = I32(worths.count)
         }
     }
 
@@ -66,38 +88,60 @@ package struct SurfaceTileLamps {
         return BoundingSphere(center, corner.length)
     }
 
-    // About how much light a lamp may bring to what is within a ball; 0 for none.
-    static fn worth(_ lamp: RenderLight, _ place: BoundingSphere) -> F32 {
-        let bright = Photometry.luminance(lamp.radiance)
-        if lamp.kind == .Directional {
-            return bright > 0 ? .infinity : 0
+    // What is asked of a lamp for each tile.
+    struct Reach {
+        let position: Vector3
+        let range: F32
+        let direction: Vector3
+
+        // How bright all of it is, how far it goes from its middle, and the cone.
+        let bright: F32
+        let size: F32
+        let sine: F32
+        let cosine: F32
+        let kind: LightKind
+
+        init(_ lamp: RenderLight) {
+            position = lamp.position
+            range = lamp.range
+            direction = lamp.direction
+            size = lamp.radius + lamp.halfLength
+            sine = F32.sin(lamp.outerAngle)
+            cosine = F32.cos(lamp.outerAngle)
+            kind = lamp.kind
+            // Those with a shape say how bright each bit of them is.
+            let area = lamp.kind == .Rect || lamp.kind == .Tube ? 4 * lamp.radius * lamp.halfLength : 1
+            bright = Photometry.luminance(lamp.radiance) * area
         }
 
-        let away = place.center - lamp.position
-        let far = away.length
-        if far > lamp.range + place.radius {
-            return 0
-        }
+        // About how much light it may bring to what is within a ball; 0 for none.
+        fn worth(_ place: BoundingSphere) -> F32 {
+            if kind == .Directional {
+                return bright > 0 ? .infinity : 0
+            }
 
-        let ahead = away.dot(lamp.direction)
-        if lamp.kind == .Rect && ahead < -place.radius {
-            return 0
-        }
+            let away = place.center - position
+            let square = away.lengthSquared
+            let reach = range + place.radius
+            if square > reach * reach {
+                return 0
+            }
 
-        // How far out of the cone.
-        let aside = (far * far - ahead * ahead).maximum(0).squareRoot()
-        if lamp.kind == .Spot && aside * F32.cos(lamp.outerAngle) - ahead * F32.sin(lamp.outerAngle) > place.radius {
-            return 0
-        }
+            if kind == .Rect || kind == .Spot {
+                let ahead = away.dot(direction)
+                if kind == .Rect && ahead < -place.radius {
+                    return 0
+                }
 
-        let gap = (far - place.radius - lamp.radius - lamp.halfLength).maximum(0.1)
-        // Those with a shape say how bright each bit of them is.
-        let size: F32 = match lamp.kind {
-            case .Rect => 4 * lamp.radius * lamp.halfLength
-            case .Tube => 4 * lamp.radius * lamp.halfLength
-            default    => 1
-        }
+                // How far out of the cone.
+                let aside = (square - ahead * ahead).maximum(0).squareRoot()
+                if kind == .Spot && aside * cosine - ahead * sine > place.radius {
+                    return 0
+                }
+            }
 
-        return bright * size / (gap * gap)
+            let gap = (square.squareRoot() - place.radius - size).maximum(0.1)
+            return bright / (gap * gap)
+        }
     }
 }
