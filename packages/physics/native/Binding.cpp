@@ -1164,6 +1164,11 @@ void engine_physics_body_restitution(World *world, uint32 id, float restitution)
 
 void engine_physics_body_gravity(World *world, uint32 id, float factor) { world->bodies().SetGravityFactor(BodyID(id), factor); }
 
+float engine_physics_body_falls(World *world, uint32 id) {
+    const Body &body = *world->body(id);
+    return body.IsStatic() ? 0 : body.GetMotionProperties()->GetGravityFactor();
+}
+
 void engine_physics_body_damping(World *world, uint32 id, float linear, float angular) {
     Body &body = *world->body(id);
     if (!body.IsStatic()) {

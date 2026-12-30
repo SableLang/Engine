@@ -1,0 +1,276 @@
+module Physics.Systems
+
+import Ecs
+import Engine
+import Physics
+import Physics.Shapes
+import Sable.Math.Geometry
+
+@query
+struct Bounded {
+    let entity: Entity
+    let area: ForceArea
+    let collider: Collider
+    let local: LocalTransform
+}
+
+@query(none: [Collider.self, ColliderShape.self])
+struct Boundless {
+    let entity: Entity
+    let area: ForceArea
+    let local: LocalTransform
+}
+
+/// Pushes the bodies in each `ForceArea` before every step. `EngineLoop.addPhysics` adds
+/// it. It finds the areas, and the `PhysicsSystem` that it is of has it push once every
+/// body is there, so that a new one is not without its area for a step.
+///
+/// Gravity and pull are for a body as its `RigidBody.gravityFactor` says, and make all
+/// fall alike. Wind takes along what is light for how wide it is. A body that sleeps is
+/// woken when an area it is in changes, comes or goes, and by a gust that could move it.
+///
+/// Characters have a gravity of their own and are not pushed.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Physics
+/// import Physics.Systems
+/// import Sable.Math.Geometry
+///
+/// var loop = EngineLoop()
+/// let physics = loop.addPhysics(PhysicsWorld()).world
+/// // Nothing falls anywhere.
+/// _ = loop.world.create(LocalTransform(), ForceArea(.Gravity(acceleration: .zero), replacesGravity: true))
+/// let crate = loop.world.create(LocalTransform(position: Vector3(0, 5, 0)), Collider(try! physics.shapes.box(0.5)), RigidBody())
+/// for _ in 0..<60 {
+///     loop.frame(.milliseconds(17))
+/// }
+///
+/// assert((loop.world.read(LocalTransform.self, of: crate).position.y - 5).abs() < 0.001)
+/// ```
+@system(.FixedUpdate, after: [ColliderShapeSystem.self], before: [PhysicsSystem.self])
+public final class ForceAreaSystem {
+    // An area, and where it is.
+    struct Placed: Equatable {
+        let entity: Entity
+        let area: ForceArea
+
+        // Nothing for one that is everywhere.
+        let shape: ShapeId
+        let position: Vector3
+        let rotation: Quaternion
+
+        operator == (left: Placed, right: Placed) -> Bool => left.entity == right.entity && left.area == right.area && left.shape == right.shape && left.position == right.position && left.rotation == right.rotation
+    }
+
+    // What a body is in for.
+    struct Swept {
+        let body: BodyHandle
+        let center: Vector3
+        var gravity: Vector3
+        var fall: Vector3 = .zero
+        var priority: I32 = .min
+        var isReplaced: Bool = false
+        var wind: Vector3 = .zero
+        var isBlown: Bool = false
+    }
+
+    // How much of its weight pushes a body off that lies still.
+    static let held: F32 = 0.3
+
+    public let world: PhysicsWorld
+
+    /// In kg/m³: what wind weighs.
+    public var airDensity: F32 = 1.2
+
+    /// How much of the wind that meets a body it holds back: a ball half, and a box all.
+    public var drag: F32 = 1
+
+    /// How many bodies were in an area in the last step.
+    public private(set) var pushedCount: Int = 0
+
+    /// How many areas do nothing, as their force is no number or their shape is one that
+    /// has no inside, such as a mesh.
+    public private(set) var refusedCount: Int = 0
+
+    var known: Placed[] = []
+    var areas: Placed[] = []
+    var pushed: Swept[] = []
+    var places: [BodyHandle: Int] = [:]
+    var all: BodyHandle[] = []
+
+    /// For the bodies of that system, which has one of these.
+    public init(_ bodies: PhysicsSystem) {
+        world = bodies.world
+        bodies.areas = self
+    }
+
+    /// Finds the areas, for what has a world and no frame loop, before `PhysicsSystem` does
+    /// its step.
+    public fn apply(in world: inout World) {
+        find(world.query(Bounded.self), world.query(Boundless.self), Placement(located: world.query(Located.self), hung: world.query(Hung.self)))
+    }
+
+    fn update(_ bounded: Query<Bounded>, _ boundless: Query<Boundless>, _ located: Query<Located>, _ hung: Query<Hung>) {
+        find(bounded, boundless, Placement(located: located, hung: hung))
+    }
+
+    // Right before the world is stepped.
+    fn push(_ bodies: PhysicsSystem, _ seconds: F32) {
+        wake()
+        pushed.removeAll(keepingCapacity: true)
+        places.removeAll(keepingCapacity: true)
+        for area in areas {
+            reach(area, bodies, (world.stepCount as F64) * (seconds as F64))
+        }
+
+        for body in pushed {
+            push(body, seconds)
+        }
+
+        pushedCount = pushed.count
+    }
+
+    fn find(_ bounded: Query<Bounded>, _ boundless: Query<Boundless>, _ placement: Placement) {
+        refusedCount = 0
+        areas.removeAll(keepingCapacity: true)
+        var chunks = bounded.chunks()
+        while let chunk = chunks.next() {
+            let colliders = chunk.values(Collider.self)
+            let found = chunk.values(ForceArea.self)
+            let locals = chunk.values(LocalTransform.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                let shape = colliders[index].shape
+                if found[index].force.isFinite && world.shapes.contains(shape) && world.shapes.canBeDynamic(shape) {
+                    let (position, rotation) = Placement.world(locals[index], placement.above(entity))
+                    areas.append(Placed { entity: entity, area: found[index], shape: shape, position: position, rotation: rotation })
+                } else {
+                    refusedCount += 1
+                }
+            }
+        }
+
+        var others = boundless.chunks()
+        while let chunk = others.next() {
+            let found = chunk.values(ForceArea.self)
+            let locals = chunk.values(LocalTransform.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                if found[index].force.isFinite {
+                    let (position, rotation) = Placement.world(locals[index], placement.above(entity))
+                    areas.append(Placed { entity: entity, area: found[index], shape: .nothing, position: position, rotation: rotation })
+                } else {
+                    refusedCount += 1
+                }
+            }
+        }
+    }
+
+    // What sleeps in an area that is another now, or gone, lies there for no reason.
+    fn wake() {
+        if areas == known {
+            return
+        }
+
+        for area in areas where !known.contains(area) {
+            wake(area)
+        }
+
+        for area in known where !areas.contains(area) {
+            wake(area)
+        }
+
+        known = areas
+    }
+
+    fn wake(_ area: Placed) {
+        if area.shape.isNothing {
+            for body in world.bodies where world.motion(of: body) == .Dynamic {
+                world.wake(body)
+            }
+        } else if world.shapes.contains(area.shape) {
+            world.wakeBodies(in: world.shapes.bounds(of: area.shape).transformed(by: Matrix4x4(scale: .one, rotation: area.rotation, translation: area.position)))
+        }
+    }
+
+    fn reach(_ area: Placed, _ bodies: PhysicsSystem, _ time: F64) {
+        all.removeAll(keepingCapacity: true)
+        if area.shape.isNothing {
+            for body in world.bodies where area.area.layers.contains(world.layer(of: body)) {
+                all.append(body)
+            }
+        } else {
+            for hit in world.overlap(area.shape, at: area.position, rotation: area.rotation, filter: QueryFilter(layers: area.area.layers, findsCharacters: false)) where all.last != hit.body && bodies.entity(of: hit.body) != area.entity {
+                all.append(hit.body)
+            }
+        }
+
+        for body in all where world.motion(of: body) == .Dynamic {
+            add(area, to: body, time)
+        }
+    }
+
+    fn add(_ area: Placed, to body: BodyHandle, _ time: F64) {
+        let place: Int
+        if let known = places[body] {
+            place = known
+        } else {
+            place = pushed.count
+            places[body] = place
+            pushed.append(Swept { body: body, center: world.centerOfMass(of: body), gravity: world.gravity })
+        }
+
+        let center = pushed[place].center
+        if area.area.force.isWind {
+            pushed[place].wind += area.area.force.wind(at: center, area.rotation, time: time)
+            pushed[place].isBlown = true
+            return
+        }
+
+        let falls = area.area.force.acceleration(at: center, from: area.position, area.rotation)
+        if !area.area.replacesGravity {
+            pushed[place].fall += falls
+        } else if !pushed[place].isReplaced || area.area.priority > pushed[place].priority {
+            (pushed[place].gravity, pushed[place].priority, pushed[place].isReplaced) = (falls, area.area.priority, true)
+        } else if area.area.priority == pushed[place].priority {
+            pushed[place].gravity += falls
+        }
+    }
+
+    fn push(_ body: Swept, _ seconds: F32) {
+        let mass = world.mass(of: body.body)
+        // What it is to fall by, over what the world will do.
+        let fall = (body.gravity + body.fall - world.gravity) * (mass * world.gravityFactor(of: body.body))
+        let now = world.state(of: body.body)
+        var blows = Vector3.zero
+        if body.isBlown {
+            let past = body.wind - now.linearVelocity
+            let speed = past.length
+            if speed > 1e-4 {
+                let way = past * (1 / speed)
+                let blown = airDensity * 0.5 * drag * breadth(body.body, now.rotation, way) * speed * speed
+                // Never faster than the wind.
+                let most = mass * speed / seconds
+                blows = way * blown.minimum(most)
+            }
+        }
+
+        // One that sleeps lies on something, which holds it as it falls and against a
+        // little wind.
+        if !now.isAwake && blows.length < mass * ForceAreaSystem.held * world.gravity.length.maximum(1) {
+            return
+        }
+
+        let force = fall + blows
+        if force != .zero {
+            world.applyForce(force, to: body.body, at: body.center, wakes: !now.isAwake)
+        }
+    }
+
+    // How wide the box about a body is as seen from somewhere, in m².
+    fn breadth(_ body: BodyHandle, _ rotation: Quaternion, _ way: Vector3) -> F32 {
+        let size = world.shapes.bounds(of: world.shape(of: body)).size
+        let own = rotation.conjugate.transform(way).abs()
+        return size.y * size.z * own.x + size.x * size.z * own.y + size.x * size.y * own.z
+    }
+}

@@ -1,0 +1,155 @@
+module ForceAreaSystemTests
+
+import Ecs
+import Engine
+import Physics
+import Physics.Shapes
+import Physics.Systems
+import Sable.Math.Geometry
+import Sable.Serialize.Json
+import Sable.Testing
+
+let second: F32 = 1.0 / 60
+
+@noncopy
+struct Rig {
+    var world: World = World()
+    let areas: ForceAreaSystem
+    let bodies: PhysicsSystem
+
+    init() {
+        bodies = PhysicsSystem(PhysicsWorld())
+        areas = ForceAreaSystem(bodies)
+    }
+
+    var shapes: PhysicsShapes => bodies.world.shapes
+
+    mutating fn run(_ steps: Int = 1) {
+        for _ in 0..<steps {
+            areas.apply(in: &world)
+            bodies.apply(in: &world, second)
+        }
+    }
+
+    mutating fn area(_ area: ForceArea, half: F32, at position: Vector3 = .zero, rotation: Quaternion = .identity) -> Entity => world.create(LocalTransform(position: position, rotation: rotation), Collider(try! shapes.box(half), isSensor: true), area)
+
+    mutating fn ball(_ position: Vector3, mass: F32 = 1, radius: F32 = 0.25, factor: F32 = 1) -> Entity {
+        var body = RigidBody()
+        (body.mass, body.gravityFactor) = (mass, factor)
+        return world.create(LocalTransform(position: position), Collider(try! shapes.sphere(radius)), body)
+    }
+
+    fn position(_ entity: Entity) -> Vector3 => world.read(LocalTransform.self, of: entity).position
+
+    fn velocity(_ entity: Entity) -> Vector3 => bodies.world.linearVelocity(of: world.read(PhysicsBody.self, of: entity).handle)
+}
+
+@test
+fn gravityIsAnotherInAnAreaAndTurnsWithIt() {
+    var rig = Rig()
+    // On its side: its down is along x.
+    _ = rig.area(ForceArea(.Gravity(acceleration: Vector3(0, -5, 0)), replacesGravity: true), half: 5, rotation: Quaternion(axis: .unitZ, angle: F32.pi / 2))
+    let (inside, outside, floats) = (rig.ball(.zero), rig.ball(Vector3(20, 0, 0)), rig.ball(Vector3(0, 2, 0), factor: 0))
+    rig.run(30)
+    let speed = rig.velocity(inside)
+    expect((speed.x - 2.5).abs() < 0.1 && speed.y.abs() < 0.001, "\(speed)")
+    expect(rig.velocity(outside).y < -4.8 && rig.velocity(outside).x == 0)
+    expect(rig.velocity(floats) == .zero && rig.areas.pushedCount == 2)
+}
+
+@test
+fn theHigherOneHoldsAndTheRestComesOnTop() {
+    var rig = Rig()
+    _ = rig.area(ForceArea(.Gravity(acceleration: Vector3(0, -100, 0)), replacesGravity: true), half: 5)
+    var above = ForceArea(.Gravity(acceleration: Vector3(0, 3, 0)), replacesGravity: true)
+    above.priority = 1
+    _ = rig.area(above, half: 4)
+    _ = rig.area(ForceArea(.Gravity(acceleration: Vector3(2, 0, 0))), half: 3)
+    let ball = rig.ball(.zero)
+    rig.run(30)
+    let speed = rig.velocity(ball)
+    expect((speed.x - 1).abs() < 0.05 && (speed.y - 1.5).abs() < 0.06, "\(speed)")
+}
+
+@test
+fn aPlanetHoldsWhatIsAroundIt() {
+    var rig = Rig()
+    _ = rig.world.create(LocalTransform(), Collider(try! rig.shapes.sphere(5)))
+    _ = rig.world.create(LocalTransform(), Collider(try! rig.shapes.sphere(30), isSensor: true), ForceArea(.Pull(acceleration: 10, radius: 5), replacesGravity: true))
+    let balls = [rig.ball(Vector3(8, 0, 0)), rig.ball(Vector3(0, -8, 0)), rig.ball(Vector3(-5, 5, 5))]
+    rig.run(400)
+    for ball in balls {
+        expect((rig.position(ball).length - 5.25).abs() < 0.05, "\(rig.position(ball))")
+    }
+}
+
+@test
+fn windTakesAlongWhatIsLight() {
+    var rig = Rig()
+    _ = rig.world.create(LocalTransform(position: Vector3(0, -1, 0)), Collider(try! rig.shapes.box(Vector3(200, 1, 200))))
+    // Everywhere, as it has no collider.
+    _ = rig.world.create(LocalTransform(), ForceArea(.Wind(velocity: Vector3(8, 0, 0), gusts: 0)))
+    let (light, heavy) = (rig.ball(Vector3(0, 0.25, 0), mass: 0.05), rig.ball(Vector3(0, 0.25, 5), mass: 50))
+    rig.run(240)
+    let speed = rig.velocity(light).x
+    expect(speed > 4 && speed <= 8 && rig.position(heavy).x < 1, "\(speed) \(rig.position(heavy).x)")
+}
+
+@test
+fn aGustGoesAlongWithTheWind() {
+    let wind = AreaForce.Wind(velocity: Vector3(10, 0, 0), gusts: 0.5)
+    var (low, high) = (F32.infinity, -F32.infinity)
+    for step in 0..<600 {
+        let speed = wind.wind(at: .zero, .identity, time: step as F64 * 0.05).x
+        (low, high) = (low.minimum(speed), high.maximum(speed))
+    }
+
+    expect(low >= 5 && low < 6 && high > 14 && high <= 15)
+    // What is here now is 10 m on in a second.
+    expect((wind.wind(at: .zero, .identity, time: 3).x - wind.wind(at: Vector3(10, 0, 0), .identity, time: 4).x).abs() < 0.001)
+    expect(AreaForce.Wind(velocity: Vector3(0, 0, 1), gusts: 0).wind(at: .one, Quaternion(axis: .up, angle: F32.pi / 2), time: 1).distance(to: .unitX) < 0.001)
+}
+
+@test
+fn whatSleepsWakesAsTheAreaChanges() {
+    var rig = Rig()
+    _ = rig.world.create(LocalTransform(position: Vector3(0, -1, 0)), Collider(try! rig.shapes.box(Vector3(20, 1, 20))))
+    let ball = rig.ball(Vector3(0, 0.25, 0))
+    let area = rig.area(ForceArea(.Gravity(acceleration: Vector3(0, -5, 0)), replacesGravity: true), half: 5)
+    rig.run(200)
+    let body = rig.world.read(PhysicsBody.self, of: ball).handle
+    expect(!rig.bodies.world.isAwake(body))
+    rig.world.modify(ForceArea.self, of: area) { $0.force = .Gravity(acceleration: Vector3(0, 0.5, 0)) }
+    rig.run(60)
+    expect(rig.position(ball).y > 0.4)
+    // It hangs there asleep, until the area is gone.
+    rig.world.modify(ForceArea.self, of: area) { $0.force = .Gravity(acceleration: .zero) }
+    rig.run()
+    rig.bodies.world.setLinearVelocity(.zero, of: body)
+    rig.run(120)
+    let height = rig.position(ball).y
+    expect(!rig.bodies.world.isAwake(body) && height > 0.4)
+    rig.world.destroy(area)
+    rig.run(120)
+    expect((rig.position(ball).y - 0.25).abs() < 0.02)
+}
+
+@test
+fn itsLayersAndItsShapeSayWhom() {
+    var rig = Rig()
+    var area = ForceArea(.Gravity(acceleration: .zero), replacesGravity: true)
+    area.layers = .empty
+    _ = rig.area(area, half: 5)
+    _ = rig.world.create(LocalTransform(), Collider(try! rig.shapes.plane(distance: -50), isSensor: true), ForceArea(.Gravity(acceleration: .zero)))
+    _ = rig.world.create(LocalTransform(), ForceArea(.Pull(acceleration: 1, radius: 0)))
+    let ball = rig.ball(.zero)
+    rig.run(10)
+    expect(rig.areas.pushedCount == 0 && rig.areas.refusedCount == 2 && rig.velocity(ball).y < -1)
+}
+
+@test
+fn aFileHasIt() throws {
+    let area = try Json.decode(ForceArea.self, from: "{\"force\": {\"Wind\": {\"velocity\": {\"x\": 1, \"y\": 0, \"z\": 2}, \"gusts\": 0.5}}}")
+    expect(area == ForceArea(.Wind(velocity: Vector3(1, 0, 2), gusts: 0.5)))
+    expect(try Json.decode(ForceArea.self, from: try Json.encode(area)) == area)
+}
