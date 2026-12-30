@@ -768,6 +768,11 @@ const Shape *engine_physics_compound(const Child *children, int64 count) {
     return finish(settings.Create());
 }
 
+const Shape *engine_physics_placed(const Shape *shape, Triple position, Turn rotation) {
+    start();
+    return keep(new RotatedTranslatedShape(in(position), in(rotation), shape));
+}
+
 const Shape *engine_physics_weighted(const Shape *shape, Triple shift) {
     start();
     return keep(new OffsetCenterOfMassShape(shape, in(shift)));

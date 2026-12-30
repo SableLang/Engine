@@ -1,0 +1,169 @@
+module ColliderShapeSystemTests
+
+import Ecs
+import Engine
+import Physics
+import Physics.Shapes
+import Physics.Systems
+import Sable.Math.Geometry
+import Sable.Serialize.Json
+import Sable.Testing
+import Sable.Time
+
+@registry
+enum Stored { }
+
+let second: F32 = 1.0 / 60
+
+@noncopy
+struct Rig {
+    var world: World = World()
+    let shapes: ColliderShapeSystem
+    let bodies: PhysicsSystem
+
+    init() {
+        let physics = PhysicsWorld()
+        (shapes, bodies) = (ColliderShapeSystem(physics), PhysicsSystem(physics))
+    }
+
+    mutating fn run(_ steps: Int = 1) {
+        for _ in 0..<steps {
+            shapes.apply(in: &world)
+            bodies.apply(in: &world, second)
+        }
+    }
+
+    fn description(_ entity: Entity) -> ShapeDescription => bodies.world.shapes[world.read(Collider.self, of: entity).shape]
+
+    fn isSolid(_ x: F32, _ y: F32, _ z: F32) -> Bool => bodies.world.isSolid(at: Vector3(x, y, z))
+}
+
+fn isBox(_ description: ShapeDescription, _ half: Vector3) -> Bool {
+    if case .Box(let found) = description {
+        return found.distance(to: half) < 0.001
+    }
+
+    return false
+}
+
+@test
+fn aSceneFromAFileCollides() throws {
+    var made = World()
+    var crate = ColliderShape(.Box(halfExtents: Vector3(0.5, 0.5, 0.5)))
+    (crate.center, crate.friction) = (Vector3(0, 0.5, 0), 0.7)
+    let ground = Hierarchy.createTransform(in: &made)
+    made.add(ColliderShape(.Plane), to: ground)
+    let falling = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 2, 0)), in: &made)
+    made.add(crate, to: falling)
+    made.add(RigidBody(), to: falling)
+    let asset = SceneAsset(name: "yard", content: try SceneContent.capture([ground, falling], in: made, Stored.components))
+    let read = try Json.decode(SceneAsset.self, from: try Json.encode(asset))
+
+    var loop = EngineLoop(threads: 1)
+    let physics = loop.addPhysics(PhysicsWorld())
+    let entities = try read.content.instantiate(in: &loop.world, Stored.components)
+    for _ in 0..<120 {
+        loop.frame(.milliseconds(17))
+    }
+
+    expect(physics.bodyCount == 2)
+    // Its entity is at its bottom.
+    let there = entities.filter { loop.world.has(RigidBody.self, on: $0) }.toArray()
+    expect(there.count == 1 && loop.world.read(LocalTransform.self, of: there[0]).position.y.abs() < 0.03)
+    expect(loop.world.read(Collider.self, of: there[0]).friction == 0.7)
+}
+
+@test
+fn aFileSaysOnlyWhatIsNotAsUsual() throws {
+    let read = try Json.decode(ColliderShape.self, from: "{\"form\": {\"Sphere\": {\"radius\": 2}}}")
+    expect(read == ColliderShape(.Sphere(radius: 2)))
+    for form in [ColliderForm.Plane, .Capsule(halfHeight: 1, radius: 0.5), .Cylinder(halfHeight: 1, radius: 0.5)] {
+        expect(try Json.decode(ColliderShape.self, from: try Json.encode(ColliderShape(form))).form == form)
+    }
+
+    expect(Stored.components.binder(named: "Collider") == none && Stored.components.binder(named: "RigidBody") != none)
+}
+
+@test
+fn itIsAsLargeAsItsEntity() {
+    var rig = Rig()
+    let scaled = LocalTransform(scale: Vector3(2, 3, -4))
+    let box = rig.world.create(scaled, ColliderShape(.Box(halfExtents: .one)))
+    let ball = rig.world.create(scaled, ColliderShape(.Sphere(radius: 1)))
+    let capsule = rig.world.create(scaled, ColliderShape(.Capsule(halfHeight: 1, radius: 1)))
+    let drum = rig.world.create(scaled, ColliderShape(.Cylinder(halfHeight: 1, radius: 1)))
+    rig.run()
+    expect(rig.description(box) == .Box(halfExtents: Vector3(2, 3, 4)) && rig.description(ball) == .Sphere(radius: 4))
+    expect(rig.description(capsule) == .Capsule(halfHeight: 3, radius: 4) && rig.description(drum) == .Cylinder(halfHeight: 3, radius: 4))
+
+    rig.world.modify(LocalTransform.self, of: box) { $0.scale = .one }
+    rig.run()
+    expect(rig.description(box) == .Box(halfExtents: .one) && rig.bodies.bodyCount == 4)
+}
+
+@test
+fn itIsWhereItsMiddleIsAndTurned() {
+    var rig = Rig()
+    // A beam along x that is stood up, of an entity that is stretched upward.
+    var beam = ColliderShape(.Box(halfExtents: Vector3(2, 0.25, 0.25)))
+    (beam.center, beam.rotation) = (Vector3(0, 2, 0), Quaternion(axis: .unitZ, angle: F32.pi / 2))
+    _ = rig.world.create(LocalTransform(position: Vector3(10, 0, 0), scale: Vector3(1, 2, 1)), beam)
+    var slope = ColliderShape(.Plane)
+    slope.center = Vector3(0, -3, 0)
+    _ = rig.world.create(LocalTransform(), slope)
+    rig.run()
+    expect(rig.isSolid(10, 7.9, 0) && rig.isSolid(10, 0.1, 0) && !rig.isSolid(10, 8.1, 0) && !rig.isSolid(10.4, 4, 0))
+    expect(rig.isSolid(50, -3.1, 50) && !rig.isSolid(50, -2.9, 50))
+}
+
+@test
+fn aParentScalesItToo() {
+    var rig = Rig()
+    let parent = Hierarchy.createTransform(LocalTransform(rotation: Quaternion(axis: .up, angle: F32.pi / 2), scale: Vector3(3, 3, 3)), in: &rig.world)
+    let part = Hierarchy.createTransform(LocalTransform(position: Vector3(0, 0, 1), scale: Vector3(1, 2, 1)), in: &rig.world)
+    rig.world.add(ColliderShape(), to: part)
+    Hierarchy.setParent(of: part, to: parent, in: &rig.world)
+    rig.run()
+    expect(isBox(rig.description(part), Vector3(1.5, 3, 1.5)), "\(rig.description(part))")
+    let count = rig.bodies.world.shapes.count
+    // One that is only moved and turned is the same.
+    for angle in 1..<20 {
+        rig.world.modify(LocalTransform.self, of: part) { $0.rotation = Quaternion(axis: .up, angle: angle as F32 * 0.3) }
+        rig.run()
+    }
+
+    expect(rig.bodies.world.shapes.count == count)
+}
+
+@test
+fn oneThatChangesChangesItsColliderAndOneThatGoesTakesIt() {
+    var rig = Rig()
+    let wall = rig.world.create(LocalTransform(), ColliderShape())
+    let own = rig.world.create(LocalTransform(position: Vector3(9, 0, 0)), Collider(try! rig.bodies.world.shapes.sphere(1)))
+    rig.run()
+    rig.world.modify(ColliderShape.self, of: wall) { $0.form = .Sphere(radius: 3) }
+    rig.run()
+    expect(rig.description(wall) == .Sphere(radius: 3) && rig.isSolid(0, 2.9, 0))
+    rig.world.remove(ColliderShape.self, from: wall)
+    rig.run()
+    expect(!rig.world.has(Collider.self, on: wall) && !rig.isSolid(0, 0, 0))
+    expect(rig.world.has(Collider.self, on: own) && rig.bodies.bodyCount == 1)
+}
+
+@test
+fn oneThatCannotBeIsTriedAgain() {
+    var rig = Rig()
+    let flat = rig.world.create(LocalTransform(scale: Vector3(1, 0, 1)), ColliderShape())
+    var elsewhere = ColliderShape()
+    elsewhere.layer = PhysicsLayer(7)
+    _ = rig.world.create(LocalTransform(), elsewhere)
+    rig.run()
+    expect(rig.shapes.refusedCount == 2 && rig.bodies.bodyCount == 0)
+    rig.world.modify(LocalTransform.self, of: flat) { $0.scale = .one }
+    rig.run()
+    expect(rig.shapes.refusedCount == 1 && rig.bodies.bodyCount == 1)
+    // It keeps what it had.
+    rig.world.modify(ColliderShape.self, of: flat) { $0.form = .Sphere(radius: -1) }
+    rig.run()
+    expect(rig.shapes.refusedCount == 2 && isBox(rig.description(flat), Vector3(0.5, 0.5, 0.5)))
+}

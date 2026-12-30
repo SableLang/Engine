@@ -1,0 +1,157 @@
+module Physics.Systems
+
+import Ecs
+import Engine
+import Physics
+import Sable.Math.Geometry
+
+@query(none: [ShapedCollider.self])
+struct Shapeless {
+    let entity: Entity
+    let shape: ColliderShape
+    let local: LocalTransform
+}
+
+@query(none: [ColliderShape.self])
+struct Unshaped {
+    let entity: Entity
+    let made: ShapedCollider
+}
+
+@query(changed: [ColliderShape.self, LocalTransform.self])
+struct Reshaped {
+    let entity: Entity
+    let shape: ColliderShape
+    let made: ShapedCollider
+    let local: LocalTransform
+}
+
+// What its parent scaled.
+@query(all: [Parent.self], changed: [WorldTransform.self])
+struct ReshapedPart {
+    let entity: Entity
+    let shape: ColliderShape
+    let made: ShapedCollider
+    let local: LocalTransform
+    let world: WorldTransform
+}
+
+/// Gives each entity with a `ColliderShape` the `Collider` that it says, and another
+/// when it or the scale of the entity is another. `EngineLoop.addPhysics` adds it.
+///
+/// A size is a shape that the world keeps, for all that are as large: this is for
+/// things that are scaled once in a while, and not for one that grows in every frame.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Physics
+/// import Physics.Systems
+/// import Sable.Math.Geometry
+///
+/// let physics = PhysicsWorld()
+/// let system = ColliderShapeSystem(physics)
+/// var world = World()
+/// let wall = world.create(LocalTransform(scale: Vector3(4, 1, 1)), ColliderShape())
+/// system.apply(in: &world)
+/// assert(physics.shapes[world.read(Collider.self, of: wall).shape] == .Box(halfExtents: Vector3(2, 0.5, 0.5)))
+/// ```
+@system(.FixedUpdate, before: [PhysicsSystem.self])
+public final class ColliderShapeSystem {
+    public let world: PhysicsWorld
+
+    /// How many it could make no collider of in the last step, as they have no width or
+    /// height, or a layer the world hasn't. It tries them again each step, but for one that
+    /// had a collider, which keeps that until it changes again.
+    public private(set) var refusedCount: Int = 0
+
+    // Since which version 'apply' has seen everything.
+    var seen: U64 = 0
+
+    public init(_ world: PhysicsWorld) {
+        self.world = world
+    }
+
+    /// Does a step, for what has a world and no frame loop.
+    public fn apply(in world: inout World) {
+        let last = seen
+        seen = world.version
+        var commands = CommandBuffer()
+        step(world.query(Shapeless.self), world.query(Unshaped.self), world.query(Reshaped.self, since: last), world.query(ReshapedPart.self, since: last), Placement(located: world.query(Located.self), hung: world.query(Hung.self)), &commands)
+        commands.playback(into: &world)
+        _ = world.advanceVersion()
+    }
+
+    fn update(_ shapeless: Query<Shapeless>, _ unshaped: Query<Unshaped>, _ reshaped: Query<Reshaped>, _ parts: Query<ReshapedPart>, _ located: Query<Located>, _ hung: Query<Hung>, _ commands: inout CommandBuffer) {
+        step(shapeless, unshaped, reshaped, parts, Placement(located: located, hung: hung), &commands)
+    }
+
+    fn step(_ shapeless: Query<Shapeless>, _ unshaped: Query<Unshaped>, _ reshaped: Query<Reshaped>, _ parts: Query<ReshapedPart>, _ placement: Placement, _ commands: inout CommandBuffer) {
+        refusedCount = 0
+        var gone = unshaped.chunks()
+        while let chunk = gone.next() {
+            for entity in chunk.entities {
+                commands.remove(ShapedCollider.self, from: entity)
+                commands.remove(Collider.self, from: entity)
+            }
+        }
+
+        var fresh = shapeless.chunks()
+        while let chunk = fresh.next() {
+            let shapes = chunk.values(ColliderShape.self)
+            let locals = chunk.values(LocalTransform.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                make(entity, shapes[index], ColliderShapeSystem.scale(locals[index], placement.above(entity)), &commands)
+            }
+        }
+
+        var changed = reshaped.chunks()
+        while let chunk = changed.next() {
+            remake(chunk, placement, &commands)
+        }
+
+        var moved = parts.chunks()
+        while let chunk = moved.next() {
+            remake(chunk, placement, &commands)
+        }
+    }
+
+    fn remake(_ chunk: Chunk, _ placement: Placement, _ commands: inout CommandBuffer) {
+        let shapes = chunk.values(ColliderShape.self)
+        let made = chunk.values(ShapedCollider.self)
+        let locals = chunk.values(LocalTransform.self)
+        let isPart = chunk.signature.contains(Parent.self)
+        for (index, entity) in chunk.entities.enumerated() {
+            // Most only moved.
+            let scale = ColliderShapeSystem.scale(locals[index], isPart ? placement.above(entity) : none)
+            if made[index].shape != shapes[index] || !ColliderShapeSystem.isSame(made[index].scale, scale) {
+                make(entity, shapes[index], scale, &commands)
+            }
+        }
+    }
+
+    fn make(_ entity: Entity, _ shape: ColliderShape, _ scale: Vector3, _ commands: inout CommandBuffer) {
+        guard world.layers.contains(shape.layer), let collider = try? shape.collider(scale, world.shapes) else {
+            refusedCount += 1
+            return
+        }
+
+        commands.add(collider, to: entity)
+        commands.add(ShapedCollider(shape: shape, scale: scale), to: entity)
+    }
+
+    // How large an entity is in the world; a mirrored one is as large.
+    static fn scale(_ local: LocalTransform, _ above: Matrix4x4?) -> Vector3 {
+        let own = local.scale.abs()
+        guard let above, let parent = above.decomposed()?.scale else {
+            return own
+        }
+
+        // Along its own axes, however it is turned below its parent.
+        fn along(_ axis: Vector3) -> F32 => (local.rotation.transform(axis) * parent).length
+        return own * Vector3(along(.unitX), along(.unitY), along(.unitZ))
+    }
+
+    // Up to what turning a matrix leaves of it: one that only turns is no larger.
+    static fn isSame(_ a: Vector3, _ b: Vector3) -> Bool => (a - b).abs().maxComponent <= a.maxComponent * 1e-4
+}
