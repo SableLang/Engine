@@ -7,29 +7,22 @@ import Shaders.Core
 
 // Lights with a shape: a tube, a rectangle, a sphere.
 //
-// A punctual light is a fiction — nothing is a point — and the places it shows are the places that
-// look cheap: a highlight that is a dot rather than a strip, a shadow with no penumbra, a fluorescent
-// tube that lights a room like a bulb. What an area light needs is the integral of the BRDF over the
-// light's solid angle, which has no closed form for GGX.
+// A punctual light is a fiction: nothing is a point, and the places it shows are the places that look
+// cheap: a highlight that is a dot rather than a strip, a fluorescent tube that lights a room like a
+// bulb. What a lamp with a shape needs is the integral of the BRDF over all that is seen of it.
 //
-// **The representative point is the approximation this library uses**, and it is worth being precise
-// about what it does: instead of integrating over the shape, it picks the single point on the shape
-// most responsible for the highlight — the one nearest the reflection ray — and shades a punctual
-// light there, widening the lobe to cover the angle the shape subtends. Karis's, from the 2013 course
-// notes, and what Unreal shipped with for years.
+// **What is sent evenly** has a closed form: `TubeFlow` and `RectFlow`, Lambert's for a polygon.
 //
-// ⚠ Two things it gets wrong, both worth knowing before reaching for it:
+// **So has a GGX highlight, over the half vectors.** How the facets of a GGX surface point is a cosine
+// lobe stretched by the roughness, exactly. So `RectShare` and `BallShare` take the lamp to the half
+// vectors between it and the view, undo the stretch, and have Lambert's formula tell how many of the
+// facets mirror it. What is left of the BRDF, the Fresnel and the masking, changes slowly, and is taken
+// at one point. Linearly transformed cosines (Heitz et al. 2016) do the same over the directions of the
+// light, where the lobe is no stretched cosine and a table of fitted ones is needed.
 //
-//   - The highlight has the right *position* and roughly the right *size*, and the wrong *shape*. A
-//     tube seen edge-on should streak; this gives a widened blob. Only a real integral fixes that.
-//   - The point is one of the mirror's and moves with the camera, so what a surface sends evenly must not
-//     use it. `TubeFlow` and `RectFlow` are for that: closed forms of the light of the whole lamp.
-//
-// **Linearly transformed cosines are the upgrade** for the highlight. LTC has the polygon integral of
-// `RectFlow` under a transformed cosine lobe, at the cost of
-// a fitted lookup table — two 64×64 float textures whose values come from an offline optimization
-// this repository has no way to run. Adding LTC is adding that table and a second `Resolve`; nothing
-// here is in its way.
+// ⚠ An edge that is straight on the lamp is curved among the half vectors, and much so where the view is
+// along the surface. It is taken as two straight ones that meet where it is nearest the middle of the
+// lobe, for that is where it is seen.
 
 struct AreaLights {
     /// The point on a segment nearest a ray, as an offset from the ray's origin.
@@ -85,6 +78,16 @@ struct AreaLights {
         val down = clamp(dot(offset, rect.bitangent), -rect.halfHeight, rect.halfHeight)
 
         return center + rect.tangent * across + rect.bitangent * down
+    }
+
+    /// The light of a whole ball, as `TubeFlow` has a tube's. `l` is towards it and `size` the sine of the angle that
+    /// its radius is seen under.
+    ///
+    /// The part of it before the surface is near a parabola between where it touches the horizon from below and from
+    /// above, and it is exact at both.
+    static func BallFlow(l: float3, size: float, n: float3): float3 {
+        val height = dot(n, l)
+        return abs(height) < size ? l + n * (Math.Pow2(height + size) / (4f * size) - height) : l
     }
 
     /// The light of a whole tube, as a vector: its length along a surface's normal is what that surface gets.
@@ -186,14 +189,94 @@ struct AreaLights {
         return sine > 1e-9f ? side * (atan2(sine, dot(from, to)) / sine) : float3(0f, 0f, 0f)
     }
 
-    /// How much wider a shape of a given angular size makes the specular lobe.
-    ///
-    /// The lobe has to grow to cover what the light covers, or a large near light produces a highlight
-    /// the size of a pinprick. Saturated at one because a lobe wider than the hemisphere is not a
-    /// lobe, which is the case of a surface pressed against a light panel.
-    static func Widen(alpha: float, radius: float, distance: float): float {
-        val halfAngle = saturate(radius / max(distance, Const.Epsilon))
-        return saturate(alpha + halfAngle * 0.5f)
+    /// A direction to a light as the half vector between it and the view, with the stretch of the lobe undone: there
+    /// the facets are a cosine lobe about z. Not of unit length.
+    static func ToLobe(l: float3, lobe: LobeFrame): float3 {
+        val h = l + lobe.v
+        return float3(dot(h, lobe.tangent) / lobe.alpha, dot(h, lobe.bitangent) / lobe.alpha, dot(h, lobe.n))
+    }
+
+    /// An edge between two directions, among the facets.
+    static func LobeEdge(from: float3, to: float3, lobe: LobeFrame): float {
+        val start = Math.SafeNormalize(from)
+        val finish = Math.SafeNormalize(to)
+
+        // Around the mirrored view a direction is as far from the middle of the lobe as this is from z, but for a
+        // factor. The point of the edge that is nearest there; and for a wide lobe one more in its middle.
+        val first = float3(dot(start, lobe.aside), dot(start, lobe.bitangent) / lobe.facing, dot(start, lobe.mirrored))
+        val span = float3(dot(finish, lobe.aside), dot(finish, lobe.bitangent) / lobe.facing, dot(finish, lobe.mirrored)) - first
+        val across = dot(first.xy, span.xy)
+        val over = dot(first.xy, first.xy) * span.z - across * first.z
+        val under = dot(span.xy, span.xy) * first.z - across * span.z
+        val nearest = abs(under) > 1e-9f ? saturate(over / under) : 0.5f
+        val middle = ToLobe(Math.SafeNormalize(lerp(start, finish, lerp(nearest, 0.5f, lobe.alpha))), lobe)
+        return EdgeFlow(ToLobe(start, lobe), middle).z + EdgeFlow(middle, ToLobe(finish, lobe)).z
+    }
+
+    /// Which share of a surface's facets mirrors a rectangle to the eye. Its center is seen from the surface, and
+    /// `across` and `down` are half its sides.
+    static func RectShare(center: float3, across: float3, down: float3, lobe: LobeFrame): float {
+        var before = center - across + down
+        var heightBefore = dot(lobe.n, before)
+        var flow = 0f
+        var leaving = float3(0f, 0f, 0f)
+        var arriving = float3(0f, 0f, 0f)
+        var isCut = false
+
+        for (i in 0 .. 3) {
+            val corner = center + (i == 1 || i == 2 ? across : -across) + (i >= 2 ? down : -down)
+            val height = dot(lobe.n, corner)
+            val isBefore = heightBefore >= 0f
+            val isHere = height >= 0f
+
+            if (isBefore && isHere) {
+                flow += LobeEdge(before, corner, lobe)
+            } else if (isBefore || isHere) {
+                val cut = lerp(before, corner, heightBefore / (heightBefore - height))
+                isCut = true
+
+                if (isBefore) {
+                    flow += LobeEdge(before, cut, lobe)
+                    leaving = cut
+                } else {
+                    flow += LobeEdge(cut, corner, lobe)
+                    arriving = cut
+                }
+            }
+
+            before = corner
+            heightBefore = height
+        }
+
+        if (isCut) {
+            flow += LobeEdge(leaving, arriving, lobe)
+        }
+
+        return saturate(abs(flow) * (0.5f * Const.InvPi))
+    }
+
+    /// Which share of a surface's facets mirrors a ball to the eye. `size` is the sine of the angle that its radius
+    /// is seen under, along `l`.
+    static func BallShare(l: float3, size: float, lobe: LobeFrame): float {
+        val h = Math.SafeNormalize(l + lobe.v)
+        val nh = max(dot(lobe.n, h), 0.01f)
+        val vh = max(dot(lobe.v, h), 0.01f)
+        val slope = float2(dot(h, lobe.tangent), dot(h, lobe.bitangent)) / nh
+
+        // Among the slopes of the facets it is an ellipse, narrower along the view. A disk of the same area is near
+        // it for a wide lobe. For a narrow one the disk is moved to be as far from the slope as the ellipse is.
+        val radius2 = size * size / (4f * vh * nh * nh * nh)
+        val alpha2 = lobe.alpha * lobe.alpha
+        val far = length(slope)
+        val stretched = sqrt(slope.x * slope.x / vh + slope.y * slope.y * vh)
+        val radius = sqrt(radius2)
+        val beside = stretched > radius ? radius + far * (1f - radius / stretched) : stretched
+        val apart = Math.Pow2(lerp(far, beside, radius2 / (radius2 + alpha2)))
+
+        // Of a disk seen from beside its axis.
+        val outside = apart + alpha2 - radius2
+        val root = sqrt(outside * outside + 4f * radius2 * alpha2)
+        return outside > 0f ? 2f * radius2 * alpha2 / (root * (root + outside)) : 0.5f * (1f - outside / root)
     }
 
     /// How much of a one-sided light's emission reaches a point in front of it.
@@ -201,6 +284,42 @@ struct AreaLights {
     /// A rectangle emits from one face, which is what makes it a panel rather than a glowing slab —
     /// and what makes a light hidden behind its own fixture stay hidden.
     static func FrontFacing(normal: float3, toSurface: float3): float => saturate(dot(normal, toSurface))
+}
+
+/// The facets of a GGX surface, and from where they are looked at.
+struct LobeFrame {
+    var n: float3
+    var v: float3
+
+    /// Along the surface, in the plane of the view.
+    var tangent: float3
+    var bitangent: float3
+
+    /// It is never zero.
+    var alpha: float
+
+    /// The view mirrored, and what is square to it in the plane of the view.
+    var mirrored: float3
+    var aside: float3
+
+    /// The cosine between the normal and the view, and never zero.
+    var facing: float
+
+    static func Of(n: float3, v: float3, alpha: float): LobeFrame {
+        val along = v - n * dot(n, v)
+        val length2 = dot(along, along)
+
+        var lobe: LobeFrame
+        lobe.n = n
+        lobe.v = v
+        lobe.tangent = length2 > 1e-8f ? along * rsqrt(length2) : Math.OrthonormalTangent(n)
+        lobe.bitangent = cross(n, lobe.tangent)
+        lobe.alpha = Brdf.ClampAlpha(alpha)
+        lobe.mirrored = reflect(-v, n)
+        lobe.aside = cross(lobe.bitangent, lobe.mirrored)
+        lobe.facing = max(dot(n, v), 0.01f)
+        return lobe
+    }
 }
 
 /// A rectangle light's parameters, which travel together to the closest-point search.
