@@ -1,0 +1,116 @@
+module ScreenLightRendererTests
+
+import GlobalIllumination.Frame
+import GlobalIllumination.Probes
+import Platform.Graphics
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestGpu
+import TestHouse
+import Textures.Environment
+
+let keep = "{kind: global-illumination/ScreenLight, name: Kept, view: Camera, depth: Depth, color: Color}"
+let gather = "{kind: global-illumination/ScreenProbes, name: Gather, view: Camera, depth: Depth, normals: Normals, output: Light, tileSize: 8, filter: 0, maxFrames: 1, unknownAlbedo: 0, rays: \(TestHouse.rays)}"
+let mirror = "{kind: global-illumination/Reflections, name: Mirror, view: Camera, depth: Depth, normals: Normals, color: Dark, output: Mirrored, unknownAlbedo: 0, screen: {stepCount: 64, linearThickness: 0.5}, rays: \(TestHouse.rays)}"
+let pyramid = "{kind: HiZ, name: Pyramid, depth: Depth, reduction: Nearest}"
+
+// What the screen shows is `Color`; `Dark` is what lamps do in the frame.
+fn house(_ nodes: String[], on device: any GraphicsDevice = NullDevice(NullDeviceOptions(record: true))) throws -> TestHouse {
+    var all = [TestHouse.lamps, TestHouse.seen, pyramid]
+    all.append(contentsOf: nodes)
+    let house = try TestHouse(TestHouse.document(all), on: device)
+    try house.furnish()
+    try house.see()
+    try house.picture("Dark") { _, _ in .zero }
+    try house.picture("Light")
+    try house.picture("Mirrored", isStored: true)
+    return house
+}
+
+@test
+fn aFrameHasTheLightOfTheLast() throws {
+    let house = try house([gather, mirror, keep])
+    let node = house.node("Kept", ScreenLightRenderer.self)
+    expect(!node.history.hasHistory)
+    try house.draw()
+    expect(node.history.hasHistory && house.degradations.isEmpty, "\(house.degradations)")
+    try house.draw(2)
+    expect(node.history.hasHistory && house.degradations.isEmpty, "\(house.degradations)")
+    node.history.reset()
+    expect(!node.history.hasHistory)
+    // A frame that keeps nothing leaves nothing.
+    try house.draw()
+    node.isEnabled = false
+    try house.draw()
+    node.isEnabled = true
+    try house.draw()
+    expect(node.history.hasHistory && house.degradations.isEmpty, "\(house.degradations)")
+}
+
+@test
+fn aDeviceWithoutComputeKeepsNone() throws {
+    var features = NullDevice().features
+    features.hasCompute = false
+    let house = try TestHouse(TestHouse.document([keep]), on: NullDevice(NullDeviceOptions(record: true, features: features)))
+    try house.see()
+    try house.draw()
+    let node = house.node("Kept", ScreenLightRenderer.self)
+    expect(node.degraded == "the device runs no compute" && !node.history.hasHistory)
+}
+
+// The box shines on the screen alone: no lamp and no card has it.
+fn shining(_ house: TestHouse, side: Int = TestHouse.side) throws {
+    let (_, normals) = try house.see(side: side)
+    try house.picture("Color", { x, y in normals[x + y * side].z > 0.5 ? Vector4(4, 2, 1, 1) : .zero }, side: side)
+}
+
+@test(tags: ["nightly"])
+fn raysSeeWhatTheScreenShowed() throws {
+    try GpuTestDevice.run { device in
+        let house = try house([gather, mirror, keep], on: device)
+        try house.setSky(SphericalHarmonicsL2())
+        try shining(house)
+        try house.draw()
+        // There was no frame before the first.
+        for name in ["Light", "Mirrored"] {
+            expect(try house.pixels(name).allSatisfy { $0.xyz == .zero }, "\(name)")
+        }
+
+        try house.draw()
+        expect(house.degradations.isEmpty, "\(house.degradations)")
+        let (light, mirrored) = (try house.pixels("Light"), try house.pixels("Mirrored"))
+        let lit = light.filter { $0.x > 0.01 }
+        expect(lit.count > 60 && lit.allSatisfy { ($0.x - 2 * $0.y).abs() < 0.02 * $0.x && ($0.x - 4 * $0.z).abs() < 0.02 * $0.x }, "\(lit.count)")
+        let seen = mirrored.filter { $0.x > 0 }
+        expect(seen.count > 30 && seen.allSatisfy { $0.xyz == Vector3(4, 2, 1) }, "\(seen.count)")
+        // Nor is there one after it is forgotten.
+        house.node("Kept", ScreenLightRenderer.self).history.reset()
+        try house.draw()
+        expect(try house.pixels("Light").allSatisfy { $0.xyz == .zero })
+    }
+}
+
+// From another place, or at another size, each has the light of where it was.
+@test(arguments: [(0, 32), (0.4, 32), (0, 48)] as (F32, Int)[], tags: ["nightly"])
+fn itIsFoundWhereItWas(_ aside: F32, _ next: Int) throws {
+    try GpuTestDevice.run { device in
+        let house = try house([mirror, keep], on: device)
+        try house.setSky(SphericalHarmonicsL2())
+        try shining(house)
+        try house.draw()
+        house.view.camera = RenderCamera(position: Vector3(aside, 3, 5), forward: Vector3(0, -0.5, -1).normalized(), aspectRatio: 1)
+        try shining(house, side: next)
+        try house.picture("Dark", { _, _ in Vector4(0, 0, 8, 1) }, side: next)
+        try house.picture("Mirrored", isStored: true, side: next)
+        try house.draw()
+        expect(house.degradations.isEmpty, "\(house.degradations)")
+        let mirrored = try house.pixels("Mirrored")
+        // What was not to be seen has the light of lamps in this frame.
+        let (seen, new) = (mirrored.filter { $0.xyz == Vector3(4, 2, 1) }.count, mirrored.filter { $0.xyz == Vector3(0, 0, 8) }.count)
+        TestContext.current.log("\(seen) seen, \(new) new")
+        expect(seen > 30 * next * next / 1024 && new * 4 < seen, "\(seen) seen, \(new) new")
+    }
+}
