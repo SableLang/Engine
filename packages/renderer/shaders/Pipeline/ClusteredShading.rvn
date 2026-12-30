@@ -196,7 +196,7 @@ shader ClusteredShading : SunCascades {
 
     /// What the surface at a point sends to the eye of the light from one side: `IShadingModel.Shade`,
     /// for a pass that adds to it what no material knows of.
-    func Reflect(d: MaterialData, p: ShadingPoint, a: ShadingAngles, s: ShadingVectors, alpha: float): float3 {
+    func Reflect(d: MaterialData, p: ShadingPoint, a: ShadingAngles, s: ShadingVectors, alpha: float): ShadedLight {
         return shading.Shade(d, a, s, alpha)
     }
 
@@ -214,7 +214,7 @@ shader ClusteredShading : SunCascades {
         s.v = v
         s.l = light.l
 
-        val shaded = Reflect(d, p, angles, s, alpha)
+        val shaded = Reflect(d, p, angles, s, alpha).Of(d.diffuseColor)
         var visibility = 1f
 
         if (UseShadows) {
@@ -342,7 +342,11 @@ shader ClusteredShading : SunCascades {
         alpha: float,
         seen: LampsSeen
     ): float3 {
-        val sample = Lighting.Mirrored(light, p.positionWS, n, v, alpha)
+        if (Lighting.HasSize(light)) {
+            return OfSize(light, d, p, n, v, alpha, seen)
+        }
+
+        val sample = Lighting.Resolve(light, p.positionWS)
         val arriving = sample.radiance * lightProfiles.Share(light, sample.l)
         val angles = ShadingAngles.Of(n, v, sample.l)
 
@@ -351,11 +355,7 @@ shader ClusteredShading : SunCascades {
         s.v = v
         s.l = sample.l
 
-        if (Lighting.HasSize(light)) {
-            return OfSize(light, d, p, s, sample, angles, alpha) * SeenOf(light, seen, p.positionWS, sample.l, n)
-        }
-
-        var reflectedLight = Reflect(d, p, angles, s, alpha)
+        var reflectedLight = Reflect(d, p, angles, s, alpha).Of(d.diffuseColor)
 
         if (LightLooks.Picture(light) != 0u) {
             val pixel = LightPictureBlur.Pixel(length(p.positionVS), tanHalfFov.y)
@@ -383,36 +383,49 @@ shader ClusteredShading : SunCascades {
         return reflectedLight * SeenOf(light, seen, p.positionWS, sample.l, n)
     }
 
-    /// What a lamp with a size gives with nothing in the way.
+    /// What a lamp with a size gives.
     ///
-    /// All of it lights what the surface sends evenly, and what is smooth mirrors a part of it. The two are told apart
-    /// by what is left where the surface has no color of its own.
+    /// All of it lights what the surface sends evenly, and what is smooth mirrors a part of it.
     func OfSize(
         light: PunctualLight,
         d: MaterialData,
         p: ShadingPoint,
-        s: ShadingVectors,
-        sample: LightSample,
-        angles: ShadingAngles,
-        alpha: float
+        n: float3,
+        v: float3,
+        alpha: float,
+        seen: LampsSeen
     ): float3 {
-        val all = Lighting.Even(light, p.positionWS, s.n)
-        val anglesOfAll = ShadingAngles.Of(s.n, s.v, all.l)
-        val vectors = ShadingVectors(s.n, s.v, all.l)
-        var mirror = d
-        mirror.diffuseColor = float3(0f, 0f, 0f)
-        var even = (Reflect(d, p, anglesOfAll, vectors, alpha) - Reflect(mirror, p, anglesOfAll, vectors, alpha)) * all.radiance
-        var sharp = Reflect(mirror, p, angles, s, alpha) * sample.radiance
+        val kind = KeptShading.KindOf(shading.Kept(d).code)
+        val all = Lighting.Even(light, p.positionWS, n)
+        val fromAll = Reflect(d, p, ShadingAngles.Of(n, v, all.l), ShadingVectors(n, v, all.l), alpha)
+        val sample = Lighting.Mirrored(light, p.positionWS, ShadingLobes.Facets(d, kind == KeptShading.Anisotropic, n, v, alpha))
+        val sharp = Reflect(d, p, ShadingAngles.Of(n, v, sample.l), ShadingVectors(n, v, sample.l), alpha).mirrored
+        val pixel = LightPictureBlur.Pixel(length(p.positionVS), tanHalfFov.y)
+        val isRect = light.kind == LightKind.Rect
+        val far = length(light.position - p.positionWS)
 
-        if (LightLooks.Picture(light) != 0u) {
-            val pixel = LightPictureBlur.Pixel(length(p.positionVS), tanHalfFov.y)
-            val isRect = light.kind == LightKind.Rect
-            val blur = isRect ? LightPictureBlur.Lobe(length(light.position - p.positionWS), alpha, pixel) : pixel
-            even = even * lightPictures.Color(light, p.positionWS, sample.l, isRect ? LightPictureBlur.Whole : pixel)
-            sharp = sharp * lightPictures.Color(light, p.positionWS, sample.l, blur)
+        var reflectedLight = (fromAll.even * d.diffuseColor + fromAll.rest) * all.radiance * Painted(light, p, sample.l, isRect ? LightPictureBlur.Whole : pixel)
+        reflectedLight += sharp * sample.radiance * Painted(light, p, sample.l, isRect ? LightPictureBlur.Lobe(far, alpha, pixel) : pixel)
+
+        if (kind == KeptShading.ClearCoat) {
+            val facets = ShadingLobes.CoatFacets(d, v)
+            val onCoat = Lighting.Mirrored(light, p.positionWS, facets)
+            val coat = Reflect(d, p, ShadingAngles.Of(n, v, onCoat.l), ShadingVectors(n, v, onCoat.l), alpha).coat
+            reflectedLight += coat * onCoat.radiance * Painted(light, p, onCoat.l, isRect ? LightPictureBlur.Lobe(far, facets.Wide(), pixel) : pixel)
         }
 
-        return even + sharp
+        reflectedLight = reflectedLight * lightProfiles.Share(light, sample.l)
+
+        if (Math.MaxComponent(reflectedLight) <= 0f) {
+            return float3(0f)
+        }
+
+        return reflectedLight * SeenOf(light, seen, p.positionWS, sample.l, n)
+    }
+
+    /// What color a lamp's picture gives its light.
+    func Painted(light: PunctualLight, p: ShadingPoint, l: float3, across: float): float3 {
+        return LightLooks.Picture(light) == 0u ? float3(1f, 1f, 1f) : lightPictures.Color(light, p.positionWS, l, across)
     }
 
     /// A flat color per cascade, for `ShowCascades`. Magenta is "inside none of them".

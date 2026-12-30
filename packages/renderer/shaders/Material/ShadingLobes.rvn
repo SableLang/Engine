@@ -16,32 +16,62 @@ struct ShadedLight {
     /// takes on `diffuseColor`.
     var even: float3
 
-    /// All else, as it is: what is mirrored, and what comes through from behind.
+    /// What the GGX lobe of the surface mirrors: `ShadingLobes.Facets`.
     var mirrored: float3
 
-    func Of(diffuseColor: float3): float3 => even * diffuseColor + mirrored
+    /// What a clear coat over it does: `ShadingLobes.CoatFacets`.
+    var coat: float3
+
+    /// All else, as it is: a sheen, a strand of hair, and what comes through from behind.
+    var rest: float3
+
+    static func Plain(even: float3, mirrored: float3): ShadedLight => ShadedLight(even, mirrored, float3(0f, 0f, 0f), float3(0f, 0f, 0f))
+
+    func Of(diffuseColor: float3): float3 => even * diffuseColor + Uncolored()
+
+    func Uncolored(): float3 => mirrored + coat + rest
 }
 
 struct ShadingLobes {
+    /// How rough what is brushed is along its tangent, and across it.
+    static func Brushed(d: MaterialData, alpha: float): float2 {
+        val strength = clamp(d.anisotropy, -1f, 1f)
+        return float2(alpha * (1f + strength), alpha * (1f - strength))
+    }
+
+    /// The facets that make `ShadedLight.mirrored`, and whether they are brushed.
+    static func Facets(d: MaterialData, isBrushed: bool, n: float3, v: float3, alpha: float): LobeFrame {
+        if (isBrushed) {
+            return LobeFrame.Of(n, v, Normals.Frame(n, d.tangentFrame.tangent, 1f).tangent, Brushed(d, alpha))
+        }
+
+        return LobeFrame.Of(n, v, alpha)
+    }
+
+    static func CoatNormal(d: MaterialData, v: float3): float3 => Normals.FaceForward(Math.SafeNormalize(d.clearCoatNormalWS), v)
+
+    /// Those that make `ShadedLight.coat`.
+    static func CoatFacets(d: MaterialData, v: float3): LobeFrame => LobeFrame.Of(CoatNormal(d, v), v, Brdf.Alpha(d.clearCoatRoughness))
+
     static func Remaining(d: MaterialData, a: ShadingAngles): float3 => DiffuseModels.EnergyRemaining(d.f0, a.NdotV)
 
     static func Standard(d: MaterialData, a: ShadingAngles, alpha: float): ShadedLight {
         val even = DiffuseModels.Lambert(float3(1f)) * Remaining(d, a) * a.NdotL
-        return ShadedLight(even, SpecularModels.Ggx(d.f0, a, alpha) * a.NdotL)
+        return ShadedLight.Plain(even, SpecularModels.Ggx(d.f0, a, alpha) * a.NdotL)
     }
 
     static func OrenNayar(d: MaterialData, a: ShadingAngles, s: ShadingVectors, alpha: float): ShadedLight {
         // `LdotV` and not a cosine from `ShadingAngles`: Oren-Nayar's azimuth term is the angle
         // between the light and the view, which is the one relation the bundle does not carry.
         val rough = DiffuseModels.OrenNayar(float3(1f), a.NdotL, a.NdotV, dot(s.l, s.v), alpha)
-        return ShadedLight(rough * Remaining(d, a) * a.NdotL, SpecularModels.Ggx(d.f0, a, alpha) * a.NdotL)
+        return ShadedLight.Plain(rough * Remaining(d, a) * a.NdotL, SpecularModels.Ggx(d.f0, a, alpha) * a.NdotL)
     }
 
     static func Burley(d: MaterialData, a: ShadingAngles, alpha: float): ShadedLight {
         // `a.VdotH` is `LdotH`: the half vector bisects the view and light directions, so it makes
         // the same angle with each — see `ShadingAngles.VdotH`, which is why there is no `LdotH`.
         val retro = DiffuseModels.Burley(float3(1f), a.NdotL, a.NdotV, a.VdotH, d.perceptualRoughness)
-        return ShadedLight(retro * Remaining(d, a) * a.NdotL, SpecularModels.Ggx(d.f0, a, alpha) * a.NdotL)
+        return ShadedLight.Plain(retro * Remaining(d, a) * a.NdotL, SpecularModels.Ggx(d.f0, a, alpha) * a.NdotL)
     }
 
     static func Anisotropic(d: MaterialData, a: ShadingAngles, s: ShadingVectors, alpha: float): ShadedLight {
@@ -49,31 +79,30 @@ struct ShadingLobes {
         val mesh = d.tangentFrame
         val handedness = Math.SignedOne(dot(cross(mesh.normal, mesh.tangent), mesh.bitangent))
         val halfTs = Normals.ToTangent(Normals.Frame(s.n, mesh.tangent, handedness), h)
-
-        val strength = clamp(d.anisotropy, -1f, 1f)
-        val alphas = float2(alpha * (1f + strength), alpha * (1f - strength))
+        val alphas = Brushed(d, alpha)
         val even = DiffuseModels.Lambert(float3(1f)) * Remaining(d, a) * a.NdotL
-        return ShadedLight(even, SpecularModels.GgxAnisotropic(d.f0, halfTs, a, alphas) * a.NdotL)
+        return ShadedLight.Plain(even, SpecularModels.GgxAnisotropic(d.f0, halfTs, a, alphas) * a.NdotL)
     }
 
     static func ClearCoated(d: MaterialData, a: ShadingAngles, s: ShadingVectors, alpha: float): ShadedLight {
-        val coatNormal = Normals.FaceForward(Math.SafeNormalize(d.clearCoatNormalWS), s.v)
-        val coatAngles = ShadingAngles.Of(coatNormal, s.v, s.l)
-        val coat = ClearCoat.Lobe(coatAngles, d.clearCoatRoughness)
+        val coatAngles = ShadingAngles.Of(CoatNormal(d, s.v), s.v, s.l)
 
         // The base's cosine and the coat's differ once the coat has its own normal, so each lobe is
         // weighted by its own. Using one for both is what puts a highlight on a face the coat's
         // normal points away from.
         val under = Standard(d, a, alpha)
-        val even = under.even * ClearCoat.Attenuation(coatAngles.NdotV, d.clearCoat)
-        return ShadedLight(even, ClearCoat.Combine(under.mirrored, coat * coatAngles.NdotL, coatAngles, d.clearCoat))
+        val left = ClearCoat.Attenuation(coatAngles.NdotV, d.clearCoat)
+        return ShadedLight(under.even * left, under.mirrored * left, Coat(d, coatAngles), float3(0f, 0f, 0f))
     }
+
+    /// What the coat alone mirrors.
+    static func Coat(d: MaterialData, a: ShadingAngles): float3 => float3(ClearCoat.Lobe(a, d.clearCoatRoughness) * a.NdotL * saturate(d.clearCoat))
 
     static func Sheened(d: MaterialData, a: ShadingAngles, alpha: float): ShadedLight {
         val under = Standard(d, a, alpha)
         val left = Sheen.Attenuation(d.sheenColor, a.NdotV, d.sheenRoughness)
         val sheen = Sheen.Lobe(d.sheenColor, a, d.sheenRoughness)
-        return ShadedLight(under.even * left, under.mirrored * left + sheen * a.NdotL)
+        return ShadedLight(under.even * left, under.mirrored * left, float3(0f, 0f, 0f), sheen * a.NdotL)
     }
 
     static func Scattered(d: MaterialData, a: ShadingAngles, s: ShadingVectors, alpha: float, wrap: float, transmissionPower: float): ShadedLight {
@@ -85,7 +114,7 @@ struct ShadingLobes {
         back.l = s.l
 
         val through = Subsurface.Transmission(d.scatterColor, back, d.thickness, transmissionPower)
-        return ShadedLight(wrapped * Remaining(d, a), SpecularModels.Ggx(d.f0, a, alpha) * a.NdotL + through)
+        return ShadedLight(wrapped * Remaining(d, a), SpecularModels.Ggx(d.f0, a, alpha) * a.NdotL, float3(0f, 0f, 0f), through)
     }
 
     static func Strand(d: MaterialData, s: ShadingVectors): ShadedLight {
@@ -96,7 +125,7 @@ struct ShadingLobes {
         // No cosine: Kajiya-Kay's diffuse is already a cylinder's, taken from the angle to the
         // strand rather than to a normal, and multiplying it by `NdotL` darkens the one term the
         // model exists to get right.
-        return ShadedLight(Hair.DiffuseKajiyaKay(float3(1f), tangent, s.l), d.f0 * primary + d.diffuseColor * secondary)
+        return ShadedLight(Hair.DiffuseKajiyaKay(float3(1f), tangent, s.l), float3(0f, 0f, 0f), float3(0f, 0f, 0f), d.f0 * primary + d.diffuseColor * secondary)
     }
 
     static func Cel(d: MaterialData, a: ShadingAngles, alpha: float, steps: float, specularThreshold: float, softness: float): ShadedLight {
@@ -112,6 +141,6 @@ struct ShadingLobes {
         val quantized = (band + edge) / count
 
         val lobe = Math.MaxComponent(SpecularModels.Ggx(d.f0, a, alpha))
-        return ShadedLight(float3(Const.InvPi * quantized), d.f0 * (step(specularThreshold, lobe) * a.NdotL))
+        return ShadedLight(float3(Const.InvPi * quantized), float3(0f, 0f, 0f), float3(0f, 0f, 0f), d.f0 * (step(specularThreshold, lobe) * a.NdotL))
     }
 }

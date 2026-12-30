@@ -7,6 +7,7 @@ import Shaders.Core
 import Shaders.Geometry
 import Shaders.Shading
 import Renderer.FrameLighting
+import Renderer.Material
 
 // The light of a scene as it is, by paths from the camera that go on from surface to surface: slow, and what the
 // rest is held to.
@@ -115,6 +116,18 @@ shader PathTracer {
             lit.f0 = Brdf.F0FromMetalness(surface.baseColor, surface.metalness, surface.reflectance)
             lit.color = surface.baseColor * (1f - surface.metalness)
             lit.alpha = Brdf.ClampAlpha(Brdf.Alpha(surface.roughness))
+            lit.kind = KindOf(surface)
+            lit.made.diffuseColor = lit.color
+            lit.made.f0 = lit.f0
+            lit.made.perceptualRoughness = surface.roughness
+            lit.made.normalWS = lit.n
+            lit.made.clearCoatNormalWS = lit.n
+            lit.made.clearCoat = surface.clearCoat
+            lit.made.clearCoatRoughness = surface.clearCoatRoughness
+            lit.made.anisotropy = surface.anisotropy
+            lit.made.sheenColor = surface.sheenColor
+            lit.made.sheenRoughness = surface.sheenRoughness
+            lit.made.tangentFrame = Normals.Frame(lit.n, rays.Along(instance, int(met.y)), 1f)
 
             if (isMirroring == 0) {
                 lit.f0 = float3(0f, 0f, 0f)
@@ -137,8 +150,7 @@ shader PathTracer {
 
             way = next.xyz
             origin = lit.position
-            val angles = ShadingAngles.Of(lit.n, lit.v, way)
-            share *= Of(lit, angles) * (angles.NdotL / next.w)
+            share *= Of(lit, way) / next.w
 
             // What brings little is followed less often, and counts for more.
             if (bounce > 2) {
@@ -155,24 +167,57 @@ shader PathTracer {
         return light
     }
 
-    /// What a surface makes of light: what `LampChoice` and `ClusteredShading` do of a standard one.
-    func Of(lit: PathPoint, angles: ShadingAngles): float3 {
-        if (isMirroring == 0) {
-            return lit.color * Const.InvPi
+    /// Which of the shading models it is of.
+    func KindOf(surface: RaySurface): int {
+        if (surface.clearCoat > 0f) {
+            return KeptShading.ClearCoat
         }
 
-        return lit.color * DiffuseModels.EnergyRemaining(lit.f0, angles.NdotV) * Const.InvPi + SpecularModels.Ggx(lit.f0, angles, lit.alpha)
+        if (surface.anisotropy != 0f) {
+            return KeptShading.Anisotropic
+        }
+
+        return Math.MaxComponent(surface.sheenColor) > 0f ? KeptShading.Sheen : KeptShading.Standard
     }
 
-    /// A direction to go on in, and how likely it was: a sum over both ways it may have come about.
+    /// What a surface makes of light from a direction, cosine included: what `LampChoice` and `ClusteredShading` do.
+    func Of(lit: PathPoint, l: float3): float3 {
+        val angles = ShadingAngles.Of(lit.n, lit.v, l)
+
+        if (isMirroring == 0) {
+            return lit.color * (Const.InvPi * angles.NdotL)
+        }
+
+        val s = ShadingVectors(lit.n, lit.v, l)
+
+        if (lit.kind == KeptShading.ClearCoat) {
+            return ShadingLobes.ClearCoated(lit.made, angles, s, lit.alpha).Of(lit.color)
+        }
+
+        if (lit.kind == KeptShading.Anisotropic) {
+            return ShadingLobes.Anisotropic(lit.made, angles, s, lit.alpha).Of(lit.color)
+        }
+
+        if (lit.kind == KeptShading.Sheen) {
+            return ShadingLobes.Sheened(lit.made, angles, lit.alpha).Of(lit.color)
+        }
+
+        return ShadingLobes.Standard(lit.made, angles, lit.alpha).Of(lit.color)
+    }
+
+    /// A direction to go on in, and how likely it was: a sum over all ways it may have come about.
     func Next(lit: PathPoint, seed: uint): float4 {
         val by = Random.Float3From(Random.Combine(seed, 3u))
-        val mirroring = Mirroring(lit)
+        val coated = lit.kind == KeptShading.ClearCoat && isMirroring != 0 ? 0.25f : 0f
+        val mirroring = Mirroring(lit) * (1f - coated)
+        val facets = ShadingLobes.Facets(lit.made, lit.kind == KeptShading.Anisotropic, lit.n, lit.v, lit.alpha)
+        val coat = ShadingLobes.CoatFacets(lit.made, lit.v)
         var l: float3
 
         if (by.z < mirroring) {
-            val h = Sampling.TangentToWorld(Sampling.ImportanceSampleGgx(by.xy, lit.alpha), lit.n)
-            l = reflect(-lit.v, h)
+            l = reflect(-lit.v, facets.Facet(by.xy))
+        } else if (by.z < mirroring + coated) {
+            l = reflect(-lit.v, coat.Facet(by.xy))
         } else {
             l = Sampling.TangentToWorld(Sampling.CosineHemisphere(by.xy), lit.n)
         }
@@ -183,8 +228,14 @@ shader PathTracer {
             return float4(0f, 0f, 0f, 0f)
         }
 
-        val mirrored = Sampling.ImportanceSampleGgxPdf(angles.NdotH, lit.alpha) / max(4f * angles.VdotH, 1e-6f)
-        return float4(l, lerp(Sampling.CosineHemispherePdf(angles.NdotL), mirrored, mirroring))
+        var likely = Sampling.CosineHemispherePdf(angles.NdotL) * (1f - mirroring - coated)
+        likely += facets.Facets(l) * mirroring / max(4f * angles.VdotH, 1e-6f)
+
+        if (coated > 0f) {
+            likely += coat.Facets(l) * coated / max(4f * angles.VdotH, 1e-6f)
+        }
+
+        return float4(l, likely)
     }
 
     /// How often the way a mirror sends light is taken.
@@ -235,9 +286,7 @@ shader PathTracer {
         val towards = isFar ? -lamp.direction : LampPlaces.Any(lamp, lit.position, Random.Combine(seed, 2u)) - lit.position
         val far = length(towards)
         val l = towards / max(far, 1e-6f)
-        val angles = ShadingAngles.Of(lit.n, lit.v, l)
-
-        if (angles.NdotL <= 0f) {
+        if (dot(lit.n, l) <= 0f) {
             return float3(0f, 0f, 0f)
         }
 
@@ -272,7 +321,7 @@ shader PathTracer {
             }
         }
 
-        return Of(lit, angles) * arriving * (angles.NdotL * total / weight)
+        return Of(lit, l) * arriving * (total / weight)
     }
 
     /// By the place on it that is nearest.
@@ -302,4 +351,8 @@ struct PathPoint {
     var color: float3
     var f0: float3
     var alpha: float
+
+    /// Its model, of `KeptShading`, and what that reads.
+    var kind: int
+    var made: MaterialData
 }

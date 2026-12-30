@@ -238,23 +238,39 @@ shader LampChoice {
         mirrors.Store(pixel, float4(min(sum.mirrored, float3(65000f)), 1f))
     }
 
-    /// How often a ray goes to where the lamp is mirrored, and not to anywhere on it.
+    /// How often a ray goes to where the surface mirrors the lamp, to where a clear coat over it does, and else to
+    /// anywhere on it.
     ///
     /// What a ray finds counts for all the light of the lamp. If that is as often as the mirrored light is a part of
     /// it, then the sum is right: what the mirrored light has wrong by the other rays, the rest has by these.
-    func MirroredShare(lamp: PunctualLight, lit: LampLit, given: LampGiven, color: float3): float {
+    func MirroredShare(lamp: PunctualLight, lit: LampLit, given: LampGiven, color: float3): float2 {
         if (LampPlaces.IsPoint(lamp)) {
-            return 0f
+            return float2(0f, 0f)
         }
 
-        val mirrored = ColorSpaces.Luminance(given.mirrored * lit.mirrored)
-        return mirrored / max(mirrored + ColorSpaces.Luminance(given.light * color), 1e-9f)
+        return given.sharp / max(ColorSpaces.Luminance(given.mirrored * lit.mirrored + given.light * color), 1e-9f)
+    }
+
+    func Facets(lit: LampLit): LobeFrame {
+        val alpha = Brdf.Alpha(lit.roughness)
+
+        if (KeptShading.KindOf(lit.code) == KeptShading.Anisotropic) {
+            return ShadingLobes.Facets(lit.made, true, lit.n, lit.v, alpha)
+        }
+
+        return LobeFrame.Of(lit.n, lit.v, alpha)
     }
 
     /// Where on the lamp a ray goes to.
-    func Place(lamp: PunctualLight, lit: LampLit, from: float3, side: float3, mirroredShare: float, seed: uint): float3 {
-        if (Random.Float01(Random.Combine(seed, 11u)) < mirroredShare) {
-            return LampPlaces.Mirrored(lamp, from, lit.n, lit.v, Brdf.Alpha(lit.roughness), seed)
+    func Place(lamp: PunctualLight, lit: LampLit, from: float3, side: float3, mirroredShare: float2, seed: uint): float3 {
+        val by = Random.Float01(Random.Combine(seed, 11u))
+
+        if (by < mirroredShare.x) {
+            return LampPlaces.Mirrored(lamp, from, Facets(lit), seed)
+        }
+
+        if (by < mirroredShare.x + mirroredShare.y) {
+            return LampPlaces.Mirrored(lamp, from, ShadingLobes.CoatFacets(lit.made, lit.v), seed)
         }
 
         return LampPlaces.Before(lamp, from, side, seed)
@@ -290,9 +306,15 @@ shader LampChoice {
         }
 
         // The others know themselves what they make of a lamp behind them.
-        val shaded = KeptShading.Shade(lit.code, lit.values, lit.made, angles, ShadingVectors(lit.n, lit.v, guess.l), guess.alpha)
+        var made = lit.made
+
+        if (Lighting.HasSize(lamp)) {
+            made.clearCoatRoughness = sqrt(Lighting.Guess(lamp, lit.position, lit.n, lit.v, Brdf.Alpha(made.clearCoatRoughness)).alpha)
+        }
+
+        val shaded = KeptShading.Shade(lit.code, lit.values, made, angles, ShadingVectors(lit.n, lit.v, guess.l), guess.alpha)
         val least = Lighting.HasSize(lamp) ? 0.05f * Const.InvPi * saturate(guess.cosine) : 0f
-        return arriving * (ColorSpaces.Luminance(shaded.even * color + shaded.mirrored) + least)
+        return arriving * (ColorSpaces.Luminance(shaded.Of(color)) + least)
     }
 
     /// What a lamp would give with nothing in the way: `ClusteredShading.Contribution`,
@@ -301,8 +323,27 @@ shader LampChoice {
         var given: LampGiven
         given.light = float3(0f, 0f, 0f)
         given.mirrored = float3(0f, 0f, 0f)
+        given.sharp = float2(0f, 0f)
         val alpha = Brdf.Alpha(lit.roughness)
-        val sample = Lighting.Mirrored(lamp, lit.position, lit.n, lit.v, alpha)
+        val hasCoat = KeptShading.KindOf(lit.code) == KeptShading.ClearCoat && Lighting.HasSize(lamp)
+        var facets = Facets(lit)
+        var sample = LightSample(lit.n, float3(0f, 0f, 0f))
+        var onCoat = sample
+
+        // In a loop, so that it is there once: a second place for the coat alone made every surface dearer, by two
+        // thirds of this pass.
+        for (turn in 0 .. (hasCoat ? 1 : 0)) {
+            onCoat = Lighting.Mirrored(lamp, lit.position, facets)
+
+            if (turn == 0) {
+                sample = onCoat
+
+                if (hasCoat) {
+                    facets = ShadingLobes.CoatFacets(lit.made, lit.v)
+                }
+            }
+        }
+
         val angles = ShadingAngles.Of(lit.n, lit.v, sample.l)
 
         val isStandard = KeptShading.KindOf(lit.code) == KeptShading.Standard
@@ -344,24 +385,39 @@ shader LampChoice {
         var shaded: ShadedLight
 
         if (isStandard) {
-            shaded.even = lit.taken * (Const.InvPi * anglesOfAll.NdotL)
-            shaded.mirrored = SpecularModels.Ggx(lit.f0, angles, alpha) * angles.NdotL
+            shaded = ShadedLight.Plain(lit.taken * (Const.InvPi * anglesOfAll.NdotL), SpecularModels.Ggx(lit.f0, angles, alpha) * angles.NdotL)
         } else {
             shaded = KeptShading.Shade(lit.code, lit.values, lit.made, angles, ShadingVectors(lit.n, lit.v, sample.l), alpha)
 
             if (Lighting.HasSize(lamp)) {
                 val ofAll = KeptShading.Shade(lit.code, lit.values, lit.made, anglesOfAll, ShadingVectors(lit.n, lit.v, all.l), alpha)
                 shaded.even = ofAll.even
+                shaded.rest = ofAll.rest
             }
         }
 
+        var coat = arriving * sharp * shaded.coat
+
+        if (hasCoat) {
+            coat = ShadingLobes.Coat(lit.made, ShadingAngles.Of(facets.n, lit.v, onCoat.l)) * onCoat.radiance * share
+
+            if (LightLooks.Picture(lamp) != 0u) {
+                val far = length(lamp.position - lit.position)
+                val across = lamp.kind == LightKind.Rect ? LightPictureBlur.Lobe(far, Brdf.Alpha(lit.made.clearCoatRoughness), lit.across) : lit.across
+                coat = coat * lightPictures.Color(lamp, lit.position, onCoat.l, across)
+            }
+        }
+
+        val mirrored = arriving * sharp * shaded.mirrored
+
         given.light = arrivingOfAll * even * shaded.even
-        given.mirrored = arriving * sharp * shaded.mirrored / max(lit.mirrored, float3(0.001f))
+        given.mirrored = (mirrored + coat + arrivingOfAll * even * shaded.rest) / max(lit.mirrored, float3(0.001f))
+        given.sharp = float2(ColorSpaces.Luminance(mirrored), ColorSpaces.Luminance(coat))
         return given
     }
 
     /// Whether a place on the lamp sees the surface: another by each seed, so that a large one has a soft shadow.
-    func Seen(lamp: PunctualLight, lit: LampLit, depth: float, mirroredShare: float, seed: uint): float {
+    func Seen(lamp: PunctualLight, lit: LampLit, depth: float, mirroredShare: float2, seed: uint): float {
         // It casts none.
         if (lamp.shadowIndex < -1.5f) {
             return 1f
@@ -430,4 +486,7 @@ struct LampLit {
 struct LampGiven {
     var light: float3
     var mirrored: float3
+
+    /// How bright the mirrored light of its facets is, and of a clear coat's.
+    var sharp: float2
 }
