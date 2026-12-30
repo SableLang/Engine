@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package Renderer.FrameLighting
+
+import Shaders.Core
+import Shaders.Geometry
+import Shaders.Shading
+
+// The light that something without a surface sends on: a cell of fog, a puff of smoke. It takes light from
+// all sides, and sends it on by how far that is turned (`PhaseFunction`).
+
+/// The slot for that, in what is drawn without the scene's light too.
+protocol IAirLight {
+    /// What a place sends the way `way`, which is from the eye to it, of the light it takes. `g` is how much of it
+    /// goes on forward, `across` how wide the place is, in meters, and `shadowed` whether the sun and the lamps are
+    /// asked for their shadows.
+    func Scattered(world: float3, positionVS: float3, way: float3, g: float, across: float, shadowed: bool): float3
+}
+
+shader NoAirLight : IAirLight {
+    func Scattered(world: float3, positionVS: float3, way: float3, g: float, across: float, shadowed: bool): float3 => float3(0f, 0f, 0f)
+}
+
+/// The sun, the lamps and the sky.
+shader AirLight : SunCascades, IAirLight {
+    /// Where the lamps' shadows come from.
+    compose val punctualShadow: IPunctualShadowSource = NoPunctualShadows
+
+    /// How the lamps spread their light.
+    compose val lightProfiles: ILightProfileSource = NoLightProfiles
+
+    /// What pictures they shine.
+    compose val lightPictures: ILightPictureSource = NoLightPictures
+
+    /// The light of all of them with their shadows, where the frame has it.
+    compose val lampVolume: ILampVolumeSource = NoLampVolume
+
+    // As `ClusteredShading` has them.
+    [PerFrame] var lightDirection: float3
+    [PerFrame] var lightColor: float3
+    [PerFrame] var lights: Buffer<PunctualLight>
+    [PerFrame] var clusters: Buffer<uint>
+    [PerFrame] var lightWords: int = 1
+    [PerFrame] var tanHalfFov: float2 = float2(1f, 0.5625f)
+    [PerFrame] var nearPlane: float = 0.1f
+    [PerFrame] var farPlane: float = 1000f
+    [PerFrame] var environmentSh: ShCoefficients
+
+    func Scattered(world: float3, positionVS: float3, way: float3, g: float, across: float, shadowed: bool): float3 {
+        val toSun = -Math.SafeNormalize(lightDirection)
+        var light = lightColor * PhaseFunction.HenyeyGreenstein(dot(way, toSun), g) * lightPictures.Sun(world, across)
+
+        if (shadowed) {
+            light *= SunVisibility(world, positionVS, toSun, 1f)
+        }
+
+        return light + Lamps(world, positionVS, way, g, across, shadowed) + Sky(way, g)
+    }
+
+    /// The light of the sky that goes on this way: more is of what is ahead, by
+    /// as much as light goes on forward.
+    func Sky(way: float3, g: float): float3 {
+        var ahead = environmentSh.l1m1 * way.y
+        ahead += environmentSh.l10 * way.z
+        ahead += environmentSh.l11 * way.x
+        return max(environmentSh.l00 * 0.282095f + ahead * (0.488603f * g), float3(0f)) * ambientIntensity
+    }
+
+    /// The lamps that reach the place.
+    func Lamps(world: float3, positionVS: float3, way: float3, g: float, across: float, shadowed: bool): float3 {
+        if (shadowed && lampVolume.Reaches(-positionVS.z)) {
+            return LampAir.Scattered(lampVolume.At(positionVS, tanHalfFov), way, g)
+        }
+
+        var total = float3(0f, 0f, 0f)
+        val first = FrameClusters.Of(positionVS, tanHalfFov, nearPlane, farPlane) * lightWords
+        for (word in 0 .. FrameClusters.MaxWords - 1) {
+            if (word >= lightWords) {
+                break
+            }
+
+            var bits = clusters[first + word]
+            for (turn in 0 .. 31) {
+                if (bits == 0u) {
+                    break
+                }
+
+                val light = lights[word * 32 + firstbitlow(bits)]
+                val sample = Lighting.Resolve(light, world, 1f, way)
+                var seen = lightProfiles.Share(light, sample.l)
+                if (shadowed) {
+                    seen *= punctualShadow.Visibility(light, world, sample.l, 1f)
+                }
+
+                // It is lit by all of a rectangle.
+                val blur = light.kind == LightKind.Rect ? LightPictureBlur.Whole : across
+                val color = lightPictures.Color(light, world, sample.l, blur)
+                total += sample.radiance * color * (PhaseFunction.HenyeyGreenstein(dot(way, sample.l), g) * seen)
+                bits = bits & (bits - 1u)
+            }
+        }
+
+        return total
+    }
+}
