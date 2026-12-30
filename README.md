@@ -45,7 +45,7 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting, inverse kinematics, move sets and constraints, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer;
 `app`, which starts a game and runs its frames, with or without anything that draws them, so a server is this and a platform without windows;
 `audio`, which so far has voices, buses, effects, spatial sound, streaming, events, music, their records, an ECS system and a mix that a tool can turn;
-`video`, which reads WebM and Matroska files and plays their pictures in step with their sound, of themselves only those that aren't compressed, `video-av1`, which decodes AV1 for it by dav1d, and `video-renderer`, which shows them over the screen or in a material;
+`video`, which reads WebM and Matroska files and plays their pictures in step with their sound, of themselves only those that aren't compressed, `video-av1`, which decodes AV1 for it by dav1d, and `video-renderer`, which shows them over the screen, in a material or in an interface;
 `ui-renderer`, which draws interfaces made with Anbu over the picture;
 `xr`, which draws the world for each eye of a headset, has entities follow the head and hands, and
 makes its controllers input devices;
