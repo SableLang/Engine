@@ -1,0 +1,187 @@
+module WorldRendering
+
+import Ecs
+import Engine
+import Models
+import Sable.Collections
+import Sable.Math.Geometry
+
+@query(any: [MeshRenderable.self, PrimitiveShape.self])
+struct PlacedMeshes {
+    let entity: Entity
+    let place: WorldTransform
+}
+
+@query
+struct Levels {
+    let level: LodLevel
+}
+
+@query(changed: [LodLevel.self])
+struct RenumberedLevels {
+    let level: LodLevel
+}
+
+/// Tells its followers of the meshes that a world draws: which came, which
+/// moved, and which went. Without any it does nothing.
+///
+/// They are told of what is solid, and of a `LodGroupComponent` of its first
+/// level alone.
+///
+/// ```sable
+/// fn follow(_ follower: any MeshFollower, _ renderer: WorldRenderer) {
+///     renderer.following.add(follower)
+/// }
+/// ```
+@system(.PreRender, after: [MeshExtractionSystem.self])
+public final class MeshFollowingSystem {
+    let extraction: MeshExtractionSystem
+    var followers: (any MeshFollower)[] = []
+    var followed: [Entity: FollowedMesh] = [:]
+
+    // The meshes that the followers were told of, and those of them that are
+    // others now.
+    var known: Set<GeometryKey> = Set()
+    var renewed: Set<GeometryKey> = Set()
+
+    var seenVersion: Int = -1
+    var seenLevels: Int = 0
+    var isStale: Bool = false
+    var turn: Int = 0
+
+    public init(_ extraction: MeshExtractionSystem) {
+        self.extraction = extraction
+        extraction.residency.whenAdded([weak self] { key, mesh in self?.learn(key, mesh) })
+    }
+
+    /// How many entities they were told of.
+    public var count: Int => followed.count
+
+    /// Adds one, which is told of all there is too: where there is something
+    /// already, all is drawn anew for it, as no mesh is kept here.
+    public fn add(_ follower: any MeshFollower) {
+        for (entity, _) in followed {
+            tell { $0.go(entity) }
+        }
+
+        followed.removeAll()
+        known.removeAll()
+        renewed.removeAll()
+        followers.append(follower)
+        isStale = true
+        if extraction.residency.count > 0 {
+            extraction.renew()
+        }
+    }
+
+    fn tell(_ what: (any MeshFollower) -> Void) {
+        for follower in followers {
+            what(follower)
+        }
+    }
+
+    fn learn(_ key: GeometryKey, _ mesh: MeshData) {
+        if followers.isEmpty {
+            return
+        }
+
+        tell { $0.learn(key, mesh) }
+        if !known.insert(key) {
+            renewed.insert(key)
+        }
+
+        isStale = true
+    }
+
+    fn update(_ all: Query<PlacedMeshes>, _ moved: Query<MovedMeshes>, _ levels: Query<Levels>, _ renumbered: Query<RenumberedLevels>) {
+        if followers.isEmpty {
+            return
+        }
+
+        var chunks = renumbered.chunks()
+        let version = extraction.drawn.version
+        if isStale || seenVersion != version || seenLevels != levels.entityCount || chunks.next() != none {
+            (isStale, seenVersion, seenLevels) = (false, version, levels.entityCount)
+            settle(all, levels)
+        }
+
+        moved.forEach { entity, place in
+            if let one = followed[entity], one.place != place.matrix {
+                followed[entity]!.place = place.matrix
+                tell { $0.move(entity, place.matrix) }
+            }
+        }
+
+        tell { $0.frame(extraction.drawn) }
+    }
+
+    fn settle(_ all: Query<PlacedMeshes>, _ levels: Query<Levels>) {
+        turn += 1
+        all.forEach { entity, place in
+            guard let look = extraction.drawn.look(of: entity), !look.isSeenThrough else {
+                return
+            }
+
+            if let there = levels.place(of: entity), levels.read(LodLevel.self, at: there).level > 0 {
+                return
+            }
+
+            guard isKnown(look.geometry) else {
+                isStale = true
+                return
+            }
+
+            let before = followed[entity]
+            followed[entity] = FollowedMesh(look: look, place: place.matrix, turn: turn)
+            guard let known = before else {
+                tell { $0.come(entity, look, place.matrix) }
+                return
+            }
+
+            let old = known.look
+            if old.geometry != look.geometry || old.isStatic != look.isStatic || old.castsShadows != look.castsShadows || renewed.contains(look.geometry) {
+                tell { $0.go(entity) }
+                tell { $0.come(entity, look, place.matrix) }
+                return
+            }
+
+            if old.number != look.number {
+                tell { $0.change(entity, look) }
+            }
+
+            if known.place != place.matrix {
+                tell { $0.move(entity, place.matrix) }
+            }
+        }
+
+        renewed.removeAll()
+        for (entity, one) in followed where one.turn != turn {
+            followed.remove(entity)
+            tell { $0.go(entity) }
+        }
+    }
+
+    // What a `MeshPath` draws may have nothing on the device that was told of, and
+    // is asked for then.
+    fn isKnown(_ key: GeometryKey) -> Bool {
+        if known.contains(key) {
+            return true
+        }
+
+        guard case .Asset(let reference) = key, let source = extraction.meshSource, let mesh = source.mesh(for: reference) else {
+            return false
+        }
+
+        learn(key, mesh)
+        source.release(reference)
+        return true
+    }
+}
+
+struct FollowedMesh {
+    let look: DrawnLook
+    var place: Matrix4x4
+
+    // When it was last found to be drawn.
+    let turn: Int
+}

@@ -1,0 +1,218 @@
+module DistanceFields.Extraction
+
+import Content
+import DistanceFields
+import DistanceFields.Frame
+import Ecs
+import Geometry.DistanceFields
+import Models
+import Sable.Math.Geometry
+import WorldRendering
+
+/// Keeps the fields of a world's meshes in a `DistanceFieldScene`: rays meet each
+/// mesh from when it is drawn, and its field is there, until it is drawn no more.
+///
+/// A mesh without a field of its own (`MeshData.distanceField`) has none, but a
+/// `PrimitiveShape` has. What bends has none either, and neither has what casts no
+/// shadow, such as what is about a lamp, or what is smaller than `smallest`.
+///
+/// ```sable
+/// import Assets
+/// import DistanceFields.Frame
+/// import WorldRendering
+///
+/// // The renderer was made with `DistanceFieldsPackage(scene, lighting)`.
+/// fn follow(_ scene: DistanceFieldScene, _ renderer: WorldRenderer, _ assets: AssetManager) {
+///     renderer.following.add(DistanceFieldFollower(scene, AssetFieldSource(assets)))
+/// }
+/// ```
+public final class DistanceFieldFollower: MeshFollower {
+    let scene: DistanceFieldScene
+    let source: (any MeshFieldSource)?
+
+    /// How long the longest side of what has a field is at least, in meters.
+    public var smallest: F32 = 0.3
+
+    // Which field each mesh names, and what is there of those that are used.
+    var names: [GeometryKey: AssetReference] = [:]
+    var sizes: [GeometryKey: Vector3] = [:]
+    var used: [AssetReference: UsedField] = [:]
+
+    // Those of shapes, by what `PrimitiveField` makes them for.
+    var shapes: [ShapeSize: UsedShape] = [:]
+    var fielded: [Entity: FieldedMesh] = [:]
+    var waiting: Entity[] = []
+
+    /// Without a source, only shapes have fields.
+    public init(_ scene: DistanceFieldScene, _ source: (any MeshFieldSource)? = none) {
+        self.scene = scene
+        self.source = source
+    }
+
+    /// The number that the scene has the field of an entity by, if it has one.
+    public fn field(of entity: Entity) -> Int? => fielded[entity]?.number
+
+    /// How many wait for their field.
+    public var waitingCount: Int => waiting.count
+
+    public fn learn(_ key: GeometryKey, _ mesh: MeshData) {
+        names[key] = mesh.isMorphed || mesh.isSkinned ? none : mesh.distanceField
+        let box = mesh.positions.reduce(BoundingBox.empty) { $0.merged(with: $1) }
+        sizes[key] = box.isEmpty ? .zero : box.size
+    }
+
+    public fn come(_ entity: Entity, _ look: DrawnLook, _ place: Matrix4x4) {
+        if !look.castsShadows {
+            return
+        }
+
+        var made = FieldedMesh(geometry: look.geometry, place: place)
+        if case .Asset(_) = look.geometry {
+            guard let name = names[look.geometry], source != none else {
+                return
+            }
+
+            made.name = name
+            used[name, default: UsedField()].count += 1
+            if used[name]!.load == none {
+                waiting.append(entity)
+            }
+        }
+
+        put(&made)
+        fielded[entity] = made
+    }
+
+    public fn change(_ _entity: Entity, _ _look: DrawnLook) { }
+
+    public fn move(_ entity: Entity, _ place: Matrix4x4) {
+        guard var one = fielded.remove(entity) else {
+            return
+        }
+
+        one.place = place
+        put(&one)
+        fielded[entity] = one
+    }
+
+    public fn go(_ entity: Entity) {
+        guard var one = fielded.remove(entity) else {
+            return
+        }
+
+        clear(&one)
+        waiting.removeAll { $0 == entity }
+        if let name = one.name {
+            used[name]!.count -= 1
+            if used[name]!.count == 0 {
+                used.remove(name)
+                source?.release(name)
+            }
+        }
+    }
+
+    public fn frame(_ _drawn: DrawnObjects) {
+        if waiting.isEmpty {
+            return
+        }
+
+        var left: Entity[] = []
+        for entity in waiting {
+            var one = fielded[entity]!
+            let name = one.name!
+            if used[name]!.load == none {
+                match source!.field(for: name) {
+                    case .Waiting => {
+                        left.append(entity)
+                        continue
+                    }
+                    case .Failed           => used[name]!.load = .Some(none)
+                    case .Ready(let field) => used[name]!.load = field
+                }
+            }
+
+            put(&one)
+            fielded[entity] = one
+        }
+
+        waiting = left
+    }
+
+    fn clear(_ one: inout FieldedMesh) {
+        if let number = one.number {
+            scene.remove(number)
+        }
+
+        one.number = none
+        leave(&one)
+    }
+
+    // Gives up the field of a shape's size.
+    fn leave(_ one: inout FieldedMesh) {
+        if let size = one.size {
+            shapes[size]!.count -= 1
+            if shapes[size]!.count == 0 {
+                shapes.remove(size)
+            }
+        }
+
+        one.size = none
+    }
+
+    // Puts it where it is, if it has a field.
+    fn put(_ one: inout FieldedMesh) {
+        guard let place = one.place.decomposed(), (sizes[one.geometry]! * place.scale.abs()).maxComponent >= smallest, let (field, scale) = field(for: &one, place.scale) else {
+            clear(&one)
+            return
+        }
+
+        let instance = DistanceFieldInstance(field, position: place.translation, rotation: place.rotation, scale: scale)
+        if let number = one.number {
+            scene.replace(number, instance)
+        } else {
+            one.number = scene.add(instance)
+        }
+    }
+
+    fn field(for one: inout FieldedMesh, _ scale: Vector3) -> (MeshDistanceField, Vector3)? {
+        guard case .Primitive(let kind) = one.geometry else {
+            return one.name.flatMap { used[$0]?.load }.flatMap { $0 }.map { ($0, scale) }
+        }
+
+        let size = ShapeSize(kind: kind, size: PrimitiveField.isFlat(kind) ? scale.abs() : .one)
+        if one.size != size {
+            leave(&one)
+            shapes[size, default: UsedShape(field: PrimitiveField.make(kind, scale: size.size).field)].count += 1
+            one.size = size
+        }
+
+        return (shapes[size]!.field, PrimitiveField.isFlat(kind) ? .one : scale)
+    }
+}
+
+struct FieldedMesh {
+    let geometry: GeometryKey
+    var place: Matrix4x4
+
+    // Which field it has: one that is an asset, or that of a shape.
+    var name: AssetReference? = none
+    var size: ShapeSize? = none
+    var number: Int? = none
+}
+
+// None within some: it could not be loaded.
+struct UsedField {
+    var load: MeshDistanceField?? = none
+    var count: Int = 0
+}
+
+struct UsedShape {
+    let field: MeshDistanceField
+    var count: Int = 0
+}
+
+@derive(Equatable, Hashable)
+struct ShapeSize {
+    let kind: PrimitiveKind
+    let size: Vector3
+}

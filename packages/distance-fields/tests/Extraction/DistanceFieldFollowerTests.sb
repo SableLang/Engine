@@ -1,0 +1,145 @@
+module DistanceFieldFollowerTests
+
+import Content
+import DistanceFields.Extraction
+import DistanceFields.Frame
+import Ecs
+import Engine
+import Geometry.DistanceFields
+import Models
+import Platform.Graphics.Null
+import Rendering
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import WorldRendering
+
+final class Files: MeshSource, MeshFieldSource {
+    var meshes: [AssetReference: MeshData] = [:]
+    var fields: [AssetReference: MeshFieldLoad] = [:]
+    var released: AssetReference[] = []
+
+    fn mesh(for reference: AssetReference) -> MeshData? => meshes[reference]
+
+    fn field(for reference: AssetReference) -> MeshFieldLoad => fields[reference] ?? .Waiting
+
+    fn release(_ reference: AssetReference) {
+        released.append(reference)
+    }
+}
+
+fn reference(_ number: U64) -> AssetReference => AssetReference(AssetId(UUID(high: 1, low: number)))
+
+final class Stage {
+    let renderer: WorldRenderer
+    let scene: DistanceFieldScene = DistanceFieldScene()
+    let files: Files = Files()
+    let fields: DistanceFieldFollower
+    var loop: EngineLoop = EngineLoop(threads: 1)
+
+    init() throws {
+        let device = NullDevice()
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device)), vertexCapacity: 1 << 14, indexCapacity: 1 << 16, threads: 1)
+        renderer.extraction.meshSource = files
+        fields = DistanceFieldFollower(scene, files)
+        renderer.following.add(fields)
+        loop.add(TransformSystem())
+        renderer.register(in: &loop)
+    }
+
+    @discardable
+    fn add(_ mesh: MeshRenderable, _ place: LocalTransform = LocalTransform()) -> Entity {
+        let made = Hierarchy.createTransform(place, in: &loop.world)
+        loop.world.add(mesh, to: made)
+        return made
+    }
+
+    @discardable
+    fn add(_ kind: PrimitiveKind, _ place: LocalTransform = LocalTransform()) -> Entity {
+        let made = Hierarchy.createTransform(place, in: &loop.world)
+        loop.world.add(PrimitiveShape(kind), to: made)
+        return made
+    }
+
+    fn frame(_ count: Int = 1) {
+        for _ in 0..<count {
+            loop.frame(.milliseconds(16))
+        }
+    }
+}
+
+@test
+fn aShapeIsInTheFieldWhereItsEntityIs() throws {
+    let stage = try Stage()
+    let wall = stage.add(.Cube, LocalTransform(position: Vector3(5, 0, 0), scale: Vector3(4, 2, 0.5)))
+    let ball = stage.add(.Sphere, LocalTransform(scale: Vector3(repeating: 2)))
+    stage.frame()
+    expect(stage.scene.count == 2)
+    expect(nearEqual(stage.scene.instances[0].sample(Vector3(5, 0, 1)), 0.75, tolerance: 0.05))
+    expect(nearEqual(stage.scene.instances[1].sample(Vector3(0, 1.2, 0)), 0.2, tolerance: 0.05))
+    let version = stage.scene.version
+    stage.frame(3)
+    expect(stage.scene.version == version)
+    stage.loop.world.set(LocalTransform(position: Vector3(0, 9, 0)), on: ball)
+    stage.frame()
+    expect(stage.scene.version == version + 1 && stage.scene.instances[1].position.y == 9 && stage.fields.field(of: ball) == 1)
+    stage.loop.world.destroy(wall)
+    stage.frame()
+    expect(stage.scene.count == 1 && stage.fields.field(of: wall) == none)
+}
+
+@test
+fn aWallOfAnotherSizeHasAnotherField() throws {
+    let stage = try Stage()
+    let wall = stage.add(.Cube)
+    stage.frame()
+    stage.loop.world.set(LocalTransform(scale: Vector3(6, 1, 1)), on: wall)
+    stage.frame()
+    let instance = stage.scene.instances[0]
+    expect(stage.scene.count == 1 && instance.scale == .one && instance.sample(Vector3(2.8, 0, 0)) < 0)
+}
+
+@test
+fn aMeshIsInItOnceItsFieldIsThere() throws {
+    let stage = try Stage()
+    var rock = MeshPrimitives.sphere()
+    rock.distanceField = reference(10)
+    stage.files.meshes[reference(1)] = rock
+    let both = [stage.add(MeshRenderable(reference(1))), stage.add(MeshRenderable(reference(1)), LocalTransform(position: .unitX))]
+    stage.frame(2)
+    expect(stage.scene.count == 0 && stage.fields.waitingCount == 2)
+    stage.files.fields[reference(10)] = .Ready(PrimitiveField.make(.Sphere).field)
+    stage.frame()
+    expect(stage.scene.count == 2 && stage.fields.waitingCount == 0)
+    stage.loop.world.destroy(both[0])
+    stage.frame()
+    expect(stage.scene.count == 1 && !stage.files.released.contains(reference(10)))
+    stage.loop.world.destroy(both[1])
+    stage.frame()
+    expect(stage.scene.count == 0 && stage.files.released.contains(reference(10)))
+}
+
+@test
+fn whatRaysAreToPassHasNoField() throws {
+    let stage = try Stage()
+    var flower = MeshPrimitives.cube()
+    flower.distanceField = reference(10)
+    stage.files.meshes[reference(1)] = flower
+    stage.files.fields[reference(10)] = .Ready(PrimitiveField.make(.Cube).field)
+    stage.add(MeshRenderable(reference(1), castsShadows: false))
+    // One that bends, one without a field, and one whose field is broken.
+    flower.morphTargets = [try .sparsify("open", positions: flower.positions, threshold: 0)]
+    stage.files.meshes[reference(2)] = flower
+    stage.add(MeshRenderable(reference(2)))
+    stage.files.meshes[reference(3)] = MeshPrimitives.cube()
+    stage.add(MeshRenderable(reference(3)))
+    var broken = MeshPrimitives.cube()
+    broken.distanceField = reference(11)
+    stage.files.meshes[reference(4)] = broken
+    stage.files.fields[reference(11)] = .Failed
+    stage.add(MeshRenderable(reference(4)))
+    stage.add(.Cube, LocalTransform(scale: Vector3(repeating: 0.05)))
+    stage.frame(3)
+    expect(stage.renderer.extraction.drawn.count == 5 && stage.scene.count == 0 && stage.fields.waitingCount == 0)
+}
