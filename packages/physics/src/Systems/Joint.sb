@@ -1,0 +1,161 @@
+module Physics.Systems
+
+import Ecs
+import Engine
+import Physics
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// Holds two bodies together, or one to the world, so that a scene's file can have a door
+/// or a rope: `JointSystem` makes the constraint, from where the two are by then.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Physics
+/// import Physics.Systems
+/// import Sable.Math.Geometry
+///
+/// var loop = EngineLoop()
+/// let physics = loop.addPhysics(PhysicsWorld())
+/// let door = loop.world.create(LocalTransform(position: Vector3(0, 1, 0)), ColliderShape(.Box(halfExtents: Vector3(0.5, 1, 0.05))), RigidBody())
+/// var hinge = Joint(.Hinge(minimum: 0, maximum: 1.5))
+/// hinge.anchor = Vector3(-0.5, 0, 0)
+/// loop.world.add(hinge, to: door)
+/// // The door has a body after one step, and is held from the next.
+/// loop.frame(.milliseconds(17))
+/// loop.frame(.milliseconds(17))
+/// assert(physics.world.constraintCount == 1)
+/// ```
+@component
+@derive(Equatable, Debug, Serializable)
+public struct Joint: DefaultComponent, LinkedComponent {
+    public var form: JointForm
+
+    /// Whose body it holds: its own entity's if it says none. A body with several joints
+    /// has the others on entities of their own.
+    @serialize(defaulted)
+    public var body: EntityLink = EntityLink()
+
+    /// To whose body, or to the world if it says none.
+    @serialize(defaulted)
+    public var other: EntityLink = EntityLink()
+
+    /// Where it holds, in the space of the joint's entity.
+    @serialize(defaulted)
+    public var anchor: Vector3 = .zero
+
+    /// Where a rope or a pulley holds the other, in that one's space, or in the world.
+    @serialize(defaulted)
+    public var otherAnchor: Vector3 = .zero
+
+    /// What it turns about or slides along, as its entity is turned.
+    @serialize(defaulted)
+    public var axis: Vector3 = .up
+
+    /// The Y of one with six axes and what the other wheel of a gear turns about. Zero for
+    /// any across the first, and for the same.
+    @serialize(defaulted)
+    public var secondAxis: Vector3 = .zero
+
+    /// Whether the two still collide. They shouldn't where they are held closer than
+    /// they'd lie.
+    @serialize(defaulted)
+    public var collides: Bool = true
+
+    /// How stiffly it gives at its limits, in swings a second, or 0 for not at all.
+    @serialize(defaulted)
+    public var springFrequency: F32 = 0
+
+    @serialize(defaulted)
+    public var springDamping: F32 = 0
+
+    /// Of a hinge or a slider. It can be changed at any time, as can its target, and the
+    /// axes of one that has six. What else is changed makes the joint anew, from where
+    /// its bodies are.
+    @serialize(defaulted)
+    public var motor: ConstraintMotor = .Off
+
+    @serialize(defaulted)
+    public var motorTarget: F32 = 0
+
+    /// The most force or torque the motor has, or 0 for as much as it takes.
+    @serialize(defaulted)
+    public var motorStrength: F32 = 0
+
+    /// The force in newtons that breaks it, or 0 for none. Its entity then has a
+    /// `BrokenJoint`.
+    @serialize(defaulted)
+    public var breakForce: F32 = 0
+
+    /// The torque in N·m that does.
+    @serialize(defaulted)
+    public var breakTorque: F32 = 0
+
+    public init(_ form: JointForm = .Fixed, to other: Entity = .null) {
+        (self.form, self.other) = (form, EntityLink(other))
+    }
+
+    public static var defaultValue: Joint => Joint()
+
+    public mutating fn relink(_ other: (Entity) -> Entity) {
+        body.relink(other)
+        self.other.relink(other)
+    }
+
+    // Whether a constraint can be made of it: a file may say anything.
+    var isValid: Bool {
+        get {
+            let isWhole = anchor.isFinite && otherAnchor.isFinite && axis.isFinite && secondAxis.isFinite && motorTarget.isFinite
+            let isPositive = springFrequency >= 0 && springDamping >= 0 && motorStrength >= 0 && breakForce >= 0 && breakTorque >= 0
+            if !isWhole || !isPositive || form.kind.hasAxis && axis.length <= 1e-6 {
+                return false
+            }
+
+            return match form {
+                case .Fixed, .Point                            => true
+                case .Hinge(let least, let most)               => least <= 0 && most >= 0
+                case .Slider(let least, let most)              => least <= 0 && most >= 0
+                case .Rope(let least, let most)                => least >= 0 && most >= least
+                case .Cone(let angle)                          => angle >= 0 && angle <= F32.pi
+                case .SixAxis(let axes)                        => axes.isValid
+                case .Pulley(let first, let second, let ratio) => first.isFinite && second.isFinite && ratio > 0 && ratio.isFinite
+                case .Gear(let ratio)                          => ratio != 0 && ratio.isFinite
+            }
+        }
+    }
+
+    // The constraint, for a joint whose entity is there, and whose other one is.
+    fn description(_ first: BodyHandle, _ second: BodyHandle, _ place: Matrix4x4, _ rotation: Quaternion, _ otherPlace: Matrix4x4) -> ConstraintDescription {
+        let at = place.transformPosition(anchor)
+        // A constraint has the second as the first sees it.
+        let isTurned = !second.isNothing && (form.kind.hasMotor || form.kind == .SixAxis)
+        var made = ConstraintDescription(form.kind, isTurned ? second : first, isTurned ? first : second, at: at, axis: rotation.transform(axis))
+        made.secondAxis = rotation.transform(secondAxis)
+        match form {
+            case .Fixed, .Point: { }
+            case .Hinge(let least, let most):
+                (made.minimum, made.maximum) = (least.maximum(-F32.pi), most.minimum(.pi))
+            case .Slider(let least, let most):
+                (made.minimum, made.maximum) = (least, most)
+            case .Rope(let least, let most):
+                made.secondAnchor = otherPlace.transformPosition(otherAnchor)
+                (made.minimum, made.maximum) = (least, most)
+            case .Cone(let angle): made.coneAngle = angle
+            case .SixAxis(let axes): made.axes = axes
+            case .Pulley(let one, let two, let ratio):
+                made = .pulley(first, second, from: at, over: place.transformPosition(one), and: place.transformPosition(two), to: otherPlace.transformPosition(otherAnchor), ratio: ratio)
+            case .Gear(let ratio): made.ratio = ratio
+        }
+
+        made.collides = collides
+        (made.springFrequency, made.springDamping) = (springFrequency, springDamping)
+        (made.breakForce, made.breakTorque) = (breakForce, breakTorque)
+        if made.kind.hasMotor {
+            (made.motor, made.motorTarget, made.motorStrength) = (motor, motorTarget, motorStrength)
+        }
+
+        return made
+    }
+}

@@ -1,0 +1,210 @@
+module Physics.Systems
+
+import Ecs
+import Engine
+import Physics
+import Sable.Math.Geometry
+
+@query(none: [BrokenJoint.self])
+struct Jointed {
+    let entity: Entity
+    let joint: Joint
+}
+
+/// Makes a constraint of each entity's `Joint`, and changes and takes it as that is
+/// changed and taken. `EngineLoop.addPhysics` adds it.
+///
+/// ```sable
+/// import Ecs
+/// import Engine
+/// import Physics
+/// import Physics.Systems
+/// import Sable.Math.Geometry
+///
+/// let physics = PhysicsWorld()
+/// let bodies = PhysicsSystem(physics)
+/// let joints = JointSystem(bodies)
+/// var world = World()
+/// let lamp = world.create(LocalTransform(), Collider(try! physics.shapes.sphere(0.2)), RigidBody(), Joint(.Point))
+/// joints.apply(in: &world)
+/// bodies.apply(in: &world, 1.0 / 60)
+/// assert(joints.constraint(of: lamp) != none)
+/// ```
+///
+/// It is made in the step in which both have a body. A joint is held for as long as both
+/// have the same one, and made again where one of them got another.
+@system(.FixedUpdate, before: [PhysicsSystem.self])
+public final class JointSystem {
+    struct MadeJoint {
+        var joint: Joint
+        var constraint: ConstraintHandle
+        var isSeen: Bool = true
+    }
+
+    // Where it is to be made.
+    struct WantedJoint {
+        let entity: Entity
+        let joint: Joint
+        let place: Matrix4x4
+        let rotation: Quaternion
+        let otherPlace: Matrix4x4
+    }
+
+    public let world: PhysicsWorld
+
+    /// The entities whose joints broke in the last step.
+    public private(set) var broken: Entity[] = []
+
+    /// How many joints hold nothing, as one of their bodies isn't there or neither of them
+    /// is free to move, or as their values are none that a joint can have. It tries them
+    /// again each step.
+    public private(set) var refusedCount: Int = 0
+
+    var made: [Entity: MadeJoint] = [:]
+    var wanted: WantedJoint[] = []
+
+    /// For the bodies of that system, which has one of these.
+    public init(_ bodies: PhysicsSystem) {
+        world = bodies.world
+        bodies.joints = self
+    }
+
+    /// The constraint that was made of an entity's joint.
+    public fn constraint(of entity: Entity) -> ConstraintHandle? => made[entity]?.constraint
+
+    /// Finds the joints, for what has a world and no frame loop, before `PhysicsSystem`
+    /// does its step.
+    public fn apply(in world: inout World) {
+        find(world.query(Jointed.self), Placement(located: world.query(Located.self), hung: world.query(Hung.self)))
+    }
+
+    fn update(_ jointed: Query<Jointed>, _ located: Query<Located>, _ hung: Query<Hung>) {
+        find(jointed, Placement(located: located, hung: hung))
+    }
+
+    fn find(_ jointed: Query<Jointed>, _ placement: Placement) {
+        refusedCount = 0
+        wanted.removeAll(keepingCapacity: true)
+        var seen = 0
+        var chunks = jointed.chunks()
+        while let chunk = chunks.next() {
+            let joints = chunk.values(Joint.self)
+            for (index, entity) in chunk.entities.enumerated() {
+                if keeps(entity, joints[index]) {
+                    seen += 1
+                } else {
+                    want(entity, joints[index], placement)
+                }
+            }
+        }
+
+        if seen < made.count {
+            for entity in made.keys.toArray() where !made[entity]!.isSeen {
+                drop(entity)
+            }
+        }
+
+        if !made.isEmpty {
+            for entity in made.keys.toArray() {
+                made[entity]!.isSeen = false
+            }
+        }
+    }
+
+    // Whether there is a constraint of it already, which is then as it says.
+    fn keeps(_ entity: Entity, _ joint: Joint) -> Bool {
+        guard let held = made[entity] else {
+            return false
+        }
+
+        if !world.contains(held.constraint) {
+            made.remove(entity)
+            return false
+        }
+
+        if held.joint != joint {
+            var same = held.joint
+            (same.motor, same.motorTarget) = (joint.motor, joint.motorTarget)
+            var axes: JointAxes? = none
+            if case .SixAxis(let found) = joint.form, case .SixAxis(let old) = same.form, found.isCone == old.isCone {
+                same.form = joint.form
+                axes = found
+            }
+
+            if same != joint || !joint.isValid {
+                drop(entity)
+                return false
+            }
+
+            if let axes {
+                world.setAxes(axes, of: held.constraint)
+            } else if joint.form.kind.hasMotor {
+                world.setMotor(joint.motor, target: joint.motorTarget, of: held.constraint)
+            }
+
+            made[entity]!.joint = joint
+        }
+
+        made[entity]!.isSeen = true
+        return true
+    }
+
+    fn want(_ entity: Entity, _ joint: Joint, _ placement: Placement) {
+        guard joint.isValid, let local = placement.local(entity) else {
+            refusedCount += 1
+            return
+        }
+
+        let above = placement.above(entity)
+        var otherPlace = Matrix4x4.identity
+        if let other = placement.local(joint.other.entity) {
+            otherPlace = other.matrix * (placement.above(joint.other.entity) ?? .identity)
+        }
+
+        wanted.append(WantedJoint { entity: entity, joint: joint, place: local.matrix * (above ?? .identity), rotation: Placement.world(local, above).1, otherPlace: otherPlace })
+    }
+
+    fn drop(_ entity: Entity) {
+        if let gone = made.remove(entity) {
+            world.destroyConstraint(gone.constraint)
+        }
+    }
+
+    // Right before the world is stepped, when all that is to have a body has one: what
+    // 'body' gives of an entity.
+    fn hold(_ body: (Entity) -> BodyHandle) {
+        for one in wanted {
+            let joint = one.joint
+            let first = body(joint.body.isNull ? one.entity : joint.body.entity)
+            let second = joint.other.isNull ? .nothing : body(joint.other.entity)
+            let isThere = !first.isNothing && first != second && second.isNothing == joint.other.isNull
+            guard isThere, world.motion(of: first) == .Dynamic || !second.isNothing && world.motion(of: second) == .Dynamic, !second.isNothing || !joint.form.isBetweenTwo else {
+                refusedCount += 1
+                continue
+            }
+
+            let constraint = world.createConstraint(joint.description(first, second, one.place, one.rotation, one.otherPlace))
+            made[one.entity] = MadeJoint { joint: joint, constraint: constraint, isSeen: false }
+        }
+
+        wanted.removeAll(keepingCapacity: true)
+    }
+
+    // Right after it.
+    fn tell(_ commands: inout CommandBuffer) {
+        broken.removeAll(keepingCapacity: true)
+        if world.broken.isEmpty {
+            return
+        }
+
+        for (entity, held) in made where world.broken.contains(held.constraint) {
+            broken.append(entity)
+        }
+
+        // By their order, as a dictionary has none.
+        broken.sort()
+        for entity in broken {
+            commands.add(BrokenJoint(), to: entity)
+        }
+    }
+}

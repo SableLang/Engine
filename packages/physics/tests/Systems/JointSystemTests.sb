@@ -1,0 +1,233 @@
+module JointSystemTests
+
+import Ecs
+import Engine
+import Physics
+import Physics.Systems
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize.Json
+import Sable.Testing
+
+@registry
+enum Stored { }
+
+@noncopy
+struct Rig {
+    var world: World = World()
+    let bodies: PhysicsSystem
+    let shapes: ColliderShapeSystem
+    let joints: JointSystem
+
+    init(gravity: Vector3 = Vector3(0, -9.81, 0)) {
+        var settings = PhysicsWorldSettings()
+        settings.gravity = gravity
+        bodies = PhysicsSystem(PhysicsWorld(settings))
+        shapes = ColliderShapeSystem(bodies.world)
+        joints = JointSystem(bodies)
+    }
+
+    mutating fn run(_ steps: Int = 1) {
+        for _ in 0..<steps {
+            shapes.apply(in: &world)
+            joints.apply(in: &world)
+            bodies.apply(in: &world, 1.0 / 60)
+        }
+    }
+
+    mutating fn ball(_ position: Vector3, _ motion: BodyMotion = .Dynamic) -> Entity {
+        let ball = Hierarchy.createTransform(LocalTransform(position: position), in: &world)
+        world.add(ColliderShape(.Sphere(radius: 0.2)), to: ball)
+        world.add(RigidBody(motion), to: ball)
+        return ball
+    }
+
+    fn place(_ entity: Entity) -> Vector3 => world.read(LocalTransform.self, of: entity).position
+}
+
+@test
+fn aSceneFromAFileHangsTogether() throws {
+    var editor = Rig()
+    // A hook, and two balls below it: each a meter from the one above.
+    let hook = editor.ball(Vector3(0, 5, 0), .Static)
+    let (upper, lower) = (editor.ball(Vector3(0, 4, 0)), editor.ball(Vector3(0, 3, 0)))
+    for (one, above) in [(upper, hook), (lower, upper)] {
+        editor.world.add(Joint(.Rope(minimum: 0, maximum: 1), to: above), to: one)
+    }
+
+    let asset = SceneAsset(name: "chain", content: try SceneContent.capture([hook, upper, lower], in: editor.world, Stored.components))
+    let file = try Json.encode(asset)
+    var rig = Rig()
+    let made = try (try Json.decode(SceneAsset.self, from: file)).instantiate(in: &rig.world, Stored.components)
+    rig.run(120)
+    expect(rig.joints.refusedCount == 0 && rig.bodies.world.constraintCount == 2)
+    expect((rig.place(made[1]).y - 4).abs() < 0.02 && (rig.place(made[2]).y - 3).abs() < 0.02, "\(rig.place(made[1])) \(rig.place(made[2]))")
+}
+
+@test
+fn eachOfAPrefabHasItsOwn() {
+    var rig = Rig(gravity: .zero)
+    let root = rig.ball(.zero)
+    let part = rig.ball(Vector3(1, 0, 0))
+    Hierarchy.setParent(of: part, to: root, in: &rig.world)
+    rig.world.add(Joint(.Fixed, to: root), to: part)
+    let prefab = Prefab.capture(root, in: rig.world)
+    let copy = prefab.instantiate(in: &rig.world, at: LocalTransform(position: Vector3(0, 0, 10)))
+    rig.run()
+    let physics = rig.bodies.world
+    expect(physics.constraintCount == 2)
+    let state = physics.state(of: require(rig.joints.constraint(of: copy[1])))
+    expect(rig.bodies.entity(of: state.first) == copy[1] && rig.bodies.entity(of: state.second) == copy[0])
+    expect(state.firstAnchor.distance(to: Vector3(1, 0, 10)) < 0.001, "\(state)")
+}
+
+@test
+fn itIsWhereItsEntityIsAndTurned() {
+    var rig = Rig(gravity: .zero)
+    let door = rig.ball(Vector3(3, 0, 0))
+    // Of its own entity, scaled, and turned so that its up is the world's X.
+    let pin = Hierarchy.createTransform(LocalTransform(position: Vector3(2, 0, 0), rotation: Quaternion(axis: .unitZ, angle: -F32.pi / 2), scale: Vector3(2, 2, 2)), in: &rig.world)
+    var hinge = Joint(.Hinge(minimum: -0.5, maximum: 0.5))
+    (hinge.body, hinge.anchor) = (EntityLink(door), Vector3(0, 0.25, 0))
+    rig.world.add(hinge, to: pin)
+    rig.run()
+    let state = rig.bodies.world.state(of: require(rig.joints.constraint(of: pin)))
+    expect(state.firstAnchor.distance(to: Vector3(2.5, 0, 0)) < 0.001 && (state.axis.x.abs() - 1).abs() < 0.001, "\(state)")
+}
+
+@test
+fn aMotorIsTurnedOnWithoutMakingItAnew() {
+    var rig = Rig(gravity: .zero)
+    let lift = rig.ball(.zero)
+    var slide = Joint(.Slider(minimum: 0, maximum: 5))
+    rig.world.add(slide, to: lift)
+    rig.run()
+    let constraint = rig.joints.constraint(of: lift)
+    (slide.motor, slide.motorTarget) = (.Place, 2)
+    rig.world.set(slide, on: lift)
+    rig.run(300)
+    expect(rig.joints.constraint(of: lift) == constraint && (rig.place(lift).y - 2).abs() < 0.05, "\(rig.place(lift))")
+    // Another form is another constraint.
+    slide.form = .Point
+    rig.world.set(slide, on: lift)
+    rig.run()
+    expect(rig.joints.constraint(of: lift) != constraint && rig.bodies.world.constraintCount == 1)
+    rig.world.remove(Joint.self, from: lift)
+    rig.run()
+    expect(rig.bodies.world.constraintCount == 0 && rig.joints.constraint(of: lift) == none)
+}
+
+@test
+fn oneThatBreaksSaysSoAndIsMended() {
+    var rig = Rig()
+    let lamp = rig.ball(Vector3(0, 5, 0))
+    var chain = Joint(.Point)
+    chain.breakForce = 50
+    rig.world.add(chain, to: lamp)
+    rig.world.modify(RigidBody.self, of: lamp) { $0.mass = 2 }
+    rig.run(30)
+    expect(rig.joints.broken.isEmpty && (rig.place(lamp).y - 5).abs() < 0.01)
+    rig.world.modify(RigidBody.self, of: lamp) { $0.mass = 20 }
+    var told = 0
+    for _ in 0..<30 {
+        rig.run()
+        told += rig.joints.broken.filter { $0 == lamp }.count
+    }
+
+    expect(told == 1 && rig.world.has(BrokenJoint.self, on: lamp) && rig.place(lamp).y < 4.5)
+    expect(rig.bodies.world.constraintCount == 0)
+    rig.world.modify(RigidBody.self, of: lamp) { $0.mass = 2 }
+    rig.world.set(LocalTransform(position: Vector3(0, 3, 0)), on: lamp)
+    rig.world.add(PhysicsTeleport(), to: lamp)
+    rig.bodies.world.setLinearVelocity(.zero, of: rig.world.read(PhysicsBody.self, of: lamp).handle)
+    rig.world.remove(BrokenJoint.self, from: lamp)
+    rig.run(30)
+    expect((rig.place(lamp).y - 3).abs() < 0.05 && !rig.world.has(BrokenJoint.self, on: lamp), "\(rig.place(lamp))")
+}
+
+@test
+fn itWaitsForItsBodiesAndGoesWithThem() {
+    var rig = Rig(gravity: .zero)
+    let later = Hierarchy.createTransform(LocalTransform(position: Vector3(1, 0, 0)), in: &rig.world)
+    let first = rig.ball(.zero)
+    rig.world.add(Joint(.Point, to: later), to: first)
+    rig.run(3)
+    expect(rig.joints.refusedCount == 1 && rig.bodies.world.constraintCount == 0)
+    rig.world.add(ColliderShape(.Sphere(radius: 0.2)), to: later)
+    rig.run()
+    expect(rig.joints.refusedCount == 0 && rig.bodies.world.constraintCount == 1)
+    // Another body, for being able to move.
+    rig.world.add(RigidBody(), to: later)
+    rig.run(2)
+    expect(rig.bodies.world.constraintCount == 1 && rig.joints.refusedCount == 0)
+    rig.world.destroy(later)
+    rig.run(2)
+    expect(rig.bodies.world.constraintCount == 0 && rig.joints.refusedCount == 1)
+}
+
+@test
+fn whatIsNoJointIsRefused() {
+    var rig = Rig(gravity: .zero)
+    let still = rig.ball(Vector3(5, 0, 0), .Static)
+    var flat = Joint(.hinge)
+    flat.axis = .zero
+    var nowhere = Joint(.Point)
+    nowhere.anchor = Vector3(.nan, 0, 0)
+    let bad = [flat, nowhere, Joint(.Hinge(minimum: 1, maximum: 2)), Joint(.Rope(minimum: 2, maximum: 1)), Joint(.Gear(ratio: 1)), Joint(.Gear(ratio: 0), to: still), Joint(.Cone(angle: -1))]
+    for (index, joint) in bad.enumerated() {
+        let ball = rig.ball(Vector3(0, F32(index), 0))
+        rig.world.add(joint, to: ball)
+    }
+
+    // One that is held to itself, and one that can't move.
+    let own = rig.ball(Vector3(0, -2, 0))
+    rig.world.add(Joint(.Point, to: own), to: own)
+    rig.world.add(Joint(.Point), to: still)
+    rig.run(2)
+    expect(rig.joints.refusedCount == bad.count + 2 && rig.bodies.world.constraintCount == 0, "\(rig.joints.refusedCount)")
+}
+
+@test
+fn everyFormIsMade() throws {
+    var rig = Rig(gravity: .zero)
+    let post = rig.ball(Vector3(0, 0, 5), .Static)
+    let forms: JointForm[] = [.Fixed, .Point, .hinge, .slider, .Rope(minimum: 0, maximum: 9), .Cone(angle: 1), .SixAxis(JointAxes()), .Pulley(firstWheel: Vector3(0, 3, 0), secondWheel: Vector3(0, 3, 5), ratio: 1), .Gear(ratio: 2)]
+    for (index, form) in forms.enumerated() {
+        let ball = rig.ball(Vector3(F32(index), 0, 0))
+        rig.world.add(Joint(form, to: post), to: ball)
+        rig.run()
+        let constraint = require(rig.joints.constraint(of: ball))
+        expect(rig.bodies.world.state(of: constraint).kind == form.kind)
+        expect(try Json.decode(JointForm.self, from: try Json.encode(form)) == form)
+    }
+
+    rig.run(5)
+    expect(rig.joints.refusedCount == 0 && rig.bodies.world.constraintCount == forms.count)
+}
+
+@test
+fn itsBodyGoesAsItSaysWhateverHoldsIt() {
+    for isHeldByBody in [false, true] {
+        var rig = Rig(gravity: .zero)
+        let post = rig.ball(Vector3(0, 0, 9), .Static)
+        let other = isHeldByBody ? post : .null
+        var up = JointAxis.limited(0, 5)
+        (up.motor, up.motorTarget) = (.Place, 2)
+        var slide = Joint(.Slider(minimum: 0, maximum: 5), to: other)
+        (slide.motor, slide.motorTarget) = (.Place, 2)
+        var turn = Joint(.Hinge(minimum: 0, maximum: 1), to: other)
+        (turn.motor, turn.motorTarget, turn.axis) = (.Place, 0.8, .unitZ)
+        var six = Joint(.SixAxis(JointAxes(moving: .fixed, up)), to: other)
+        (six.axis, six.secondAxis) = (.unitX, .unitY)
+        let all = [slide, turn, six].enumerated().map { index, joint in
+            let ball = rig.ball(Vector3(F32(index) * 3, 0, 0))
+            rig.world.add(joint, to: ball)
+            return ball
+        }.toArray()
+
+        rig.run(300)
+        let turned = rig.world.read(LocalTransform.self, of: all[1]).rotation
+        expect((rig.place(all[0]).y - 2).abs() < 0.05 && (rig.place(all[2]).y - 2).abs() < 0.05, "\(isHeldByBody): \(rig.place(all[0])) \(rig.place(all[2]))")
+        expect((2 * F32.atan2(turned.z, turned.w) - 0.8).abs() < 0.05, "\(isHeldByBody): \(turned)")
+    }
+}

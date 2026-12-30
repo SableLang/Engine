@@ -741,6 +741,9 @@ void strainOf(const Constraint *constraint, float &push, float &turn) {
 
 Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &axes, Body &first, Body &second) {
     Vec3 axis = in(given.axis);
+    // Angles and ways are the second's as the first sees it, but what is held to the world
+    // moves as the world sees it.
+    bool isHeld = given.second == nobody;
     switch (given.kind) {
         case 0: {
             FixedConstraintSettings settings;
@@ -764,7 +767,7 @@ Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &
                 settings.mMotorSettings.SetTorqueLimit(given.motorMaximum);
             }
 
-            return settings.Create(first, second);
+            return isHeld ? settings.Create(second, first) : settings.Create(first, second);
         }
         case 3: {
             SliderConstraintSettings settings;
@@ -778,7 +781,7 @@ Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &
                 settings.mMotorSettings.SetForceLimit(given.motorMaximum);
             }
 
-            return settings.Create(first, second);
+            return isHeld ? settings.Create(second, first) : settings.Create(first, second);
         }
         case 4: {
             DistanceConstraintSettings settings;
@@ -797,8 +800,6 @@ Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &
             settings.mAxisX1 = settings.mAxisX2 = axis;
             settings.mAxisY1 = settings.mAxisY2 = other;
             settings.mSwingType = axes.isCone != 0 ? ESwingType::Cone : ESwingType::Pyramid;
-            // What is held to the world moves as the world sees it.
-            bool isHeld = given.second == nobody;
             SixDOFConstraint *joint = static_cast<SixDOFConstraint *>(isHeld ? settings.Create(second, first) : settings.Create(first, second));
             tune(joint, axes);
             return joint;
