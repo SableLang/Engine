@@ -46,6 +46,9 @@ shader LampTiles {
     /// is two pixels wide mirrors lamps that give the wall behind it nothing, and without those it is dark.
     const val Looks = 8
 
+    /// How many lamps are looked at from all of them.
+    const val ManyLamps = 256
+
     var depthBuffer: DepthTexture2D
     var normals: Texture2D
     var reflectance: Texture2D
@@ -108,7 +111,7 @@ shader LampTiles {
     groupshared var ways: float4[Looks]
     /// Where the camera is from there, and how bright its color is.
     groupshared var views: float4[Looks]
-    /// What it mirrors, and one for what is lit from behind too.
+    /// How bright what it mirrors is, and one for what is lit from behind too.
     groupshared var mirrored: float4[Looks]
     groupshared var worths: float[MostLamps]
     /// Of the lamps of each word.
@@ -163,13 +166,22 @@ shader LampTiles {
 
         barrier()
 
+        var count = 0
+
+        for (word in 0 .. FrameClusters.MaxWords - 1) {
+            count += int(countbits(present[word]))
+        }
+
+        // Each lamp is looked at from fewer places where there are many, and from others in the next frame.
+        val apart = count <= ManyLamps ? 1 : count <= ManyLamps * 2 ? 2 : 4
+
         for (turnOfLane in 0 .. MostLamps / Lanes - 1) {
             val index = turnOfLane * Lanes + own
             val bit = 1u << (index % 32)
 
             if ((present[index / 32] & bit) != 0u) {
                 val wasHidden = (hidden[index / 32] & bit) != 0u
-                worths[index] = Worth(lights[index]) * (wasHidden ? LampTile.Hidden : 1f)
+                worths[index] = Worth(lights[index], apart, index + turn) * (wasHidden ? LampTile.Hidden : 1f)
             }
         }
 
@@ -284,7 +296,7 @@ shader LampTiles {
         ways[index] = float4(surface.normal, normals.Load(at).a)
         views[index] = float4(Math.SafeNormalize(eye - surface.position), ColorSpaces.Luminance(albedo.Load(at).rgb))
         val reflected = reflectance.Load(at)
-        mirrored[index] = float4(reflected.rgb, KeptShading.IsLitFromBehind(KeptShading.KindOf(reflected.a)) ? 1f : 0f)
+        mirrored[index] = float4(ColorSpaces.Luminance(reflected.rgb), 0f, 0f, KeptShading.IsLitFromBehind(KeptShading.KindOf(reflected.a)) ? 1f : 0f)
     }
 
     /// Looks at the pixel of a quarter that has the most to mirror, in this frame.
@@ -313,10 +325,16 @@ shader LampTiles {
     /// About what a lamp gives the tile: by how bright the surface is, and by how it mirrors.
     ///
     /// The looks may miss what is mirrored in a few pixels, so that they see it as somewhat rougher.
-    func Worth(lamp: PunctualLight): float {
+    func Worth(light: PunctualLight, apart: int, first: int): float {
         var worth = 0f
+        var lamp = light
+        lamp.color = float3(ColorSpaces.Luminance(light.color), 0f, 0f)
 
-        for (look in 0 .. Looks - 1) {
+        for (each in 0 .. Looks / apart - 1) {
+            // Half of them are of any pixels and half of what mirrors, of quarters that lie across from each other.
+            val by = each * apart + first % apart
+            val look = by < Looks / 2 ? by : Looks + Looks / 2 - 1 - by
+
             if (places[look].w > 0f) {
                 val normal = ways[look].xyz
                 val v = views[look].xyz
@@ -324,8 +342,10 @@ shader LampTiles {
                 val guess = Lighting.Guess(lamp, places[look].xyz, normal, v, alpha)
                 val angles = ShadingAngles.Of(normal, v, guess.l)
                 val dull = (views[look].w + 0.02f) * Const.InvPi * saturate(max(guess.cosine, -guess.cosine * mirrored[look].w) + 0.05f)
-                val shine = ColorSpaces.Luminance(SpecularModels.Ggx(mirrored[look].rgb, angles, guess.alpha)) * angles.NdotL
-                worth += ColorSpaces.Luminance(guess.radiance) * (dull + shine)
+                // `SpecularModels.GgxFast`, of no color.
+                val facets = Brdf.DistributionGgx(angles.NdotH, guess.alpha) * Brdf.VisibilitySmithGgxFast(angles.NdotL, angles.NdotV, guess.alpha)
+                val shine = facets * Brdf.FresnelSchlickScalar(mirrored[look].x, angles.VdotH) * angles.NdotL
+                worth += guess.radiance.x * (dull + shine)
             }
         }
 
