@@ -130,6 +130,7 @@ struct Filter {
     uint32 layers;
     uint32 ignored;
     uint32 sensors;
+    uint32 characters;
 };
 
 struct Hit {
@@ -238,6 +239,9 @@ const BroadPhaseLayer moving(1);
 // look over, without anyone having to say so.
 const uint32 movingBit = 32;
 
+// And whether it is the body of a character, which many a query looks past.
+const uint32 characterBit = 64;
+
 ObjectLayer layerOf(uint32 layer, bool moves) { return ObjectLayer(moves ? layer | movingBit : layer); }
 
 uint32 gameLayer(ObjectLayer layer) { return layer & (movingBit - 1); }
@@ -290,6 +294,11 @@ struct Within {
     bool woken = false;
 };
 
+bool isCharacter(const Body &body) { return (body.GetObjectLayer() & characterBit) != 0; }
+
+// Of the body of a character, by the 'Character' that it is told of.
+Vec3 upOf(const Body &body);
+
 class Events final : public ContactListener, public BodyActivationListener {
 public:
     void begin() {
@@ -316,9 +325,15 @@ public:
         std::sort(slept.begin(), slept.end());
     }
 
-    void OnContactAdded(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &) override { touch(Began, first, second, manifold); }
+    void OnContactAdded(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &settings) override {
+        carry(first, second, manifold, settings);
+        touch(Began, first, second, manifold);
+    }
 
-    void OnContactPersisted(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &) override { touch(Continued, first, second, manifold); }
+    void OnContactPersisted(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &settings) override {
+        carry(first, second, manifold, settings);
+        touch(Continued, first, second, manifold);
+    }
 
     void OnContactRemoved(const SubShapeIDPair &pair) override {
         uint32 first = pair.GetBody1ID().GetIndexAndSequenceNumber();
@@ -350,6 +365,14 @@ public:
     Array<uint32> slept;
 
 private:
+    // What a character stands on carries it, as the character sees to itself. Its
+    // body gives way to nothing, and would hold a boat down that rises under it.
+    static void carry(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &settings) {
+        if (isCharacter(first) ? -manifold.mWorldSpaceNormal.Dot(upOf(first)) > 0.5f : isCharacter(second) && manifold.mWorldSpaceNormal.Dot(upOf(second)) > 0.5f) {
+            settings.mIsSensor = true;
+        }
+    }
+
     void touch(Phase phase, const Body &first, const Body &second, const ContactManifold &manifold) {
         uint32 a = first.GetID().GetIndexAndSequenceNumber();
         uint32 b = second.GetID().GetIndexAndSequenceNumber();
@@ -427,11 +450,12 @@ private:
 
 class LayerMask final : public ObjectLayerFilter {
 public:
-    explicit LayerMask(uint32 mask) : mask(mask) {}
-    bool ShouldCollide(ObjectLayer layer) const override { return (mask >> gameLayer(layer) & 1) != 0; }
+    explicit LayerMask(const Filter &filter) : mask(filter.layers), characters(filter.characters != 0) {}
+    bool ShouldCollide(ObjectLayer layer) const override { return (mask >> gameLayer(layer) & 1) != 0 && (characters || (layer & characterBit) == 0); }
 
 private:
     uint32 mask;
+    bool characters;
 };
 
 class Others final : public BodyFilter {
@@ -617,13 +641,46 @@ Constraint *build(const ConstraintSettingsOfOurs &given, Body &first, Body &seco
 
 // --------------------------------------------------------------- The characters
 
-struct Character {
+struct Character final : public CharacterContactListener {
     JPH_OVERRIDE_NEW_DELETE
+
+    // A character takes on the speed of what runs into it, whatever that weighs.
+    // Here as much of it as the two would share: a crate that is thrown at it
+    // hardly moves it, and a car takes it along. What it stands on carries it.
+    void OnAdjustBodyVelocity(const CharacterVirtual *character, const Body &other, Vec3 &linear, Vec3 &angular) override {
+        if (other.IsDynamic() && other.GetID() != character->GetGroundBodyID()) {
+            float share = 1 / (1 + character->GetMass() * other.GetMotionProperties()->GetInverseMass());
+            linear *= share;
+            angular *= share;
+        }
+    }
+
+    // What runs into it loses the speed that it gives away. The character steps out
+    // of it at once, so that a step of the world never finds the two together. Only
+    // the speed that the body brings: how hard the character pushes is its own.
+    void stop() {
+        for (const CharacterContact &contact : body->GetActiveContacts()) {
+            Body *other = contact.mMotionTypeB == EMotionType::Dynamic && !contact.mIsSensorB && contact.mDistance < 0.05f ? world->system.GetBodyLockInterfaceNoLock().TryGetBody(contact.mBodyB) : nullptr;
+            if (other == nullptr || !other->IsActive() || contact.mContactNormal.Dot(body->GetUp()) > 0.5f) {
+                continue;
+            }
+
+            Vec3 toward = contact.mContactNormal;
+            float speed = other->GetPointVelocity(contact.mPosition).Dot(toward) - max(body->GetLinearVelocity().Dot(toward), 0.0f);
+            if (speed > 0) {
+                Vec3 turning = Vec3(contact.mPosition - other->GetCenterOfMassPosition()).Cross(toward);
+                float gives = 1 / body->GetMass() + other->GetMotionProperties()->GetInverseMass() + turning.Dot(other->GetInverseInertia().Multiply3x3(turning));
+                other->AddImpulse(toward * (-speed / gives), contact.mPosition);
+            }
+        }
+    }
 
     World *world;
     ObjectLayer layer;
     Ref<CharacterVirtual> body;
 };
+
+Vec3 upOf(const Body &body) { return reinterpret_cast<const Character *>(body.GetUserData())->body->GetUp(); }
 
 } // namespace
 
@@ -944,7 +1001,7 @@ void engine_physics_pair(World *world, uint32 first, uint32 second, uint32 apart
 uint32 engine_physics_ray(World *world, Triple origin, Triple along, const Filter *filter, Hit *into) {
     RRayCast ray(in(origin), in(along));
     RayCastResult result;
-    if (!world->system.GetNarrowPhaseQueryNoLock().CastRay(ray, result, {}, LayerMask(filter->layers), Others(*filter))) {
+    if (!world->system.GetNarrowPhaseQueryNoLock().CastRay(ray, result, {}, LayerMask(*filter), Others(*filter))) {
         return 0;
     }
 
@@ -957,7 +1014,7 @@ uint32 engine_physics_ray(World *world, Triple origin, Triple along, const Filte
 int64 engine_physics_ray_all(World *world, Triple origin, Triple along, const Filter *filter) {
     RRayCast ray(in(origin), in(along));
     AllHitCollisionCollector<CastRayCollector> all;
-    world->system.GetNarrowPhaseQueryNoLock().CastRay(ray, RayCastSettings(), all, {}, LayerMask(filter->layers), Others(*filter));
+    world->system.GetNarrowPhaseQueryNoLock().CastRay(ray, RayCastSettings(), all, {}, LayerMask(*filter), Others(*filter));
     // Of two as far along the body made first, so that the order is the same
     // every time.
     std::sort(all.mHits.begin(), all.mHits.end(), [](const RayCastResult &a, const RayCastResult &b) { return a.mFraction != b.mFraction ? a.mFraction < b.mFraction : a.mBodyID < b.mBodyID; });
@@ -972,7 +1029,7 @@ int64 engine_physics_ray_all(World *world, Triple origin, Triple along, const Fi
 int64 engine_physics_overlap(World *world, const Shape *shape, Triple position, Turn rotation, const Filter *filter) {
     AllHitCollisionCollector<CollideShapeCollector> all;
     RMat44 place = RMat44::sRotationTranslation(in(rotation), in(position)).PreTranslated(shape->GetCenterOfMass());
-    world->system.GetNarrowPhaseQueryNoLock().CollideShape(shape, Vec3::sReplicate(1), place, CollideShapeSettings(), in(position), all, {}, LayerMask(filter->layers), Others(*filter));
+    world->system.GetNarrowPhaseQueryNoLock().CollideShape(shape, Vec3::sReplicate(1), place, CollideShapeSettings(), in(position), all, {}, LayerMask(*filter), Others(*filter));
     world->hits.clear();
     for (const CollideShapeResult &result : all.mHits) {
         world->hits.push_back({result.mBodyID2.GetIndexAndSequenceNumber(), out(in(position) + result.mContactPointOn1), direction(result.mPenetrationAxis, 1), result.mPenetrationDepth});
@@ -988,7 +1045,7 @@ uint32 engine_physics_cast(World *world, const Shape *shape, Triple position, Tu
     ClosestHitCollisionCollector<CastShapeCollector> closest;
     RMat44 place = RMat44::sRotationTranslation(in(rotation), in(position));
     RShapeCast cast = RShapeCast::sFromWorldTransform(shape, Vec3::sReplicate(1), place, in(along));
-    world->system.GetNarrowPhaseQueryNoLock().CastShape(cast, ShapeCastSettings(), in(position), closest, {}, LayerMask(filter->layers), Others(*filter));
+    world->system.GetNarrowPhaseQueryNoLock().CastShape(cast, ShapeCastSettings(), in(position), closest, {}, LayerMask(*filter), Others(*filter));
     if (!closest.HadHit()) {
         return 0;
     }
@@ -1000,7 +1057,7 @@ uint32 engine_physics_cast(World *world, const Shape *shape, Triple position, Tu
 
 uint32 engine_physics_point(World *world, Triple point, const Filter *filter) {
     AnyHitCollisionCollector<CollidePointCollector> any;
-    world->system.GetNarrowPhaseQueryNoLock().CollidePoint(in(point), any, {}, LayerMask(filter->layers), Others(*filter));
+    world->system.GetNarrowPhaseQueryNoLock().CollidePoint(in(point), any, {}, LayerMask(*filter), Others(*filter));
     return any.HadHit();
 }
 
@@ -1033,14 +1090,34 @@ Character *engine_physics_character_create(World *world, const CharacterSettings
     settings.mMaxStrength = given->maxPush;
     settings.mPenetrationRecoverySpeed = given->recovery;
     settings.mPredictiveContactDistance = given->predictive;
+    // What the rest of the world meets: rays, sensors, other bodies and other
+    // characters.
+    settings.mInnerBodyShape = given->shape;
+    settings.mInnerBodyLayer = ObjectLayer(layerOf(given->layer, true) | characterBit);
     Character *character = new Character();
     character->world = world;
     character->layer = layerOf(given->layer, true);
-    character->body = new CharacterVirtual(&settings, in(given->position), in(given->rotation), 0, &world->system);
+    character->body = new CharacterVirtual(&settings, in(given->position), in(given->rotation), reinterpret_cast<uint64>(character), &world->system);
+    character->body->SetListener(character);
     return character;
 }
 
-void engine_physics_character_destroy(Character *character) { delete character; }
+void engine_physics_character_destroy(Character *character) {
+    World *world = character->world;
+    Body *body = world->body(character->body->GetInnerBodyID().GetIndexAndSequenceNumber());
+    AABox place = body != nullptr ? body->GetWorldSpaceBounds() : AABox();
+    delete character;
+    if (place.IsValid()) {
+        world->wakeAround(place);
+    }
+}
+
+// 0xffffffff where the world has no room for one.
+uint32 engine_physics_character_body(Character *character) { return character->body->GetInnerBodyID().GetIndexAndSequenceNumber(); }
+
+void engine_physics_character_weigh(Character *character, float mass) { character->body->SetMass(mass); }
+
+void engine_physics_character_push(Character *character, float maxPush) { character->body->SetMaxStrength(maxPush); }
 
 void engine_physics_character_read(Character *character, CharacterStateOfOurs *into) {
     const CharacterVirtual &body = *character->body;
@@ -1061,13 +1138,22 @@ void engine_physics_character_update(Character *character, float seconds, Triple
     settings.mWalkStairsStepUp = in(stepUp);
     settings.mStickToFloorStepDown = in(stickDown);
     character->body->ExtendedUpdate(seconds, system.GetGravity(), settings, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
+    character->stop();
 }
 
 Triple engine_physics_character_cancel(Character *character, Triple wanted) { return out(character->body->CancelVelocityTowardsSteepSlopes(in(wanted))); }
 
 uint32 engine_physics_character_shape(Character *character, const Shape *shape, float maxPenetration) {
     PhysicsSystem &system = character->world->system;
-    return character->body->SetShape(shape, maxPenetration, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
+    if (!character->body->SetShape(shape, maxPenetration, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch)) {
+        return 0;
+    }
+
+    if (!character->body->GetInnerBodyID().IsInvalid()) {
+        character->body->SetInnerBodyShape(shape);
+    }
+
+    return 1;
 }
 
 void engine_physics_character_refresh(Character *character) {
