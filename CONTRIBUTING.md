@@ -135,7 +135,7 @@ tools/lavapipe.sh --update -p terrain-renderer GoldenImageTests
 One that agrees is left as it is, so that a small change does not go in unseen
 with another's; delete the file to have it drawn anew. Look at each before it is
 committed, and say in the commit why it changed. Where one differs in the nightly
-run, the run's summary names it, and its artifact `pictures` has the one that is
+run, the run's summary names it, and its artifact `pictures-…` has the one that is
 kept, the one that was drawn and where they differ, side by side.
 
 Some tests hold what we write to another program, and are skipped where it is
