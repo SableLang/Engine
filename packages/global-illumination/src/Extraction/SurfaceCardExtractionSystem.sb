@@ -1,0 +1,255 @@
+module GlobalIllumination.Extraction
+
+import Ecs
+import Engine
+import GlobalIllumination.Frame
+import GlobalIllumination.Surfaces
+import Sable.Math.Geometry
+import WorldRendering
+
+@query(any: [MeshRenderable.self, PrimitiveShape.self])
+struct PlacedMeshes {
+    let entity: Entity
+    let place: WorldTransform
+}
+
+@query(any: [MeshRenderable.self, PrimitiveShape.self], changed: [WorldTransform.self])
+struct MovedMeshes {
+    let entity: Entity
+    let place: WorldTransform
+}
+
+@query
+struct Levels {
+    let level: LodLevel
+}
+
+@query(changed: [LodLevel.self])
+struct ChangedLevels {
+    let level: LodLevel
+}
+
+/// Keeps the cards of a world's meshes in a `SurfaceCacheScene`: each mesh has
+/// them from when it is drawn until it is not, and they go where its entity goes.
+///
+/// What is a `StaticShadowCaster` has its picture taken with the others that
+/// stand still, and anew if it is moved after all. All else takes its picture
+/// and its light with it. Of a `LodGroupComponent` the first level has cards. What
+/// is seen through has none, and neither has what is smaller than `smallest`.
+/// What bends is drawn again as it does, one thing at a time.
+///
+/// It is made before there is anything in the world, or has all meshes drawn
+/// anew.
+///
+/// ```sable
+/// import Engine
+/// import GlobalIllumination.Frame
+/// import WorldRendering
+///
+/// // The renderer was made with `GlobalIlluminationPackage(lighting, surfaces: scene)`.
+/// fn light(_ scene: SurfaceCacheScene, _ renderer: WorldRenderer, in loop: inout EngineLoop) {
+///     loop.add(SurfaceCardExtractionSystem(renderer.extraction, scene))
+/// }
+/// ```
+@system(.PreRender, after: [MeshExtractionSystem.self])
+public final class SurfaceCardExtractionSystem {
+    // By how much of its size a thing may grow or shrink with the cards it has.
+    static const slack: F32 = 0.02
+
+    let extraction: MeshExtractionSystem
+    let scene: SurfaceCacheScene
+
+    /// How fine cards are, and how large one may be. For all that comes after.
+    public var texelsPerMetre: F32 = 8
+    public var maxResolution: I32 = 64
+
+    /// Into how many cards a large side is divided, each way, at most.
+    public var maxPieces: Int = 4
+
+    /// How long the longest side of what has cards is at least, in meters.
+    public var smallest: F32 = 0.3
+
+    /// Of how many frames one has something drawn again that bends.
+    public var bendingFrames: Int = 4
+
+    // Of each mesh that was put on the device.
+    var sides: [GeometryKey: SurfaceSides] = [:]
+    var bending: [GeometryKey: SurfaceSides] = [:]
+
+    var carded: [Entity: CardedMesh] = [:]
+    var benders: Entity[] = []
+    var nextBender: Int = 0
+    var seenVersion: Int = -1
+    var seenLevels: Int = 0
+    var isStale: Bool = true
+    var turn: Int = 0
+    var frame: Int = 0
+
+    public init(_ extraction: MeshExtractionSystem, _ scene: SurfaceCacheScene) {
+        self.extraction = extraction
+        self.scene = scene
+        extraction.residency.whenAdded([weak self] { key, mesh in
+            guard let self else {
+                return
+            }
+
+            let made = SurfaceSides(mesh.positions[0...], mesh.indices[0...])
+            self.sides[key] = made
+            self.bending[key] = mesh.isMorphed || mesh.isSkinned ? made.bending : none
+            self.isStale = true
+        })
+
+        if extraction.residency.count > 0 {
+            extraction.renew()
+        }
+    }
+
+    /// How many entities have cards.
+    public var count: Int => carded.count
+
+    /// The number that the scene has the cards of an entity by, if it has any.
+    public fn cards(of entity: Entity) -> Int? => carded[entity]?.number
+
+    fn update(_ all: Query<PlacedMeshes>, _ moved: Query<MovedMeshes>, _ levels: Query<Levels>, _ changedLevels: Query<ChangedLevels>) {
+        var chunks = changedLevels.chunks()
+        let version = extraction.drawn.version
+        if isStale || seenVersion != version || seenLevels != levels.entityCount || chunks.next() != none {
+            (isStale, seenVersion, seenLevels) = (false, version, levels.entityCount)
+            settle(all, levels)
+        }
+
+        moved.forEach { entity, place in
+            if var one = carded[entity], one.matrix != place.matrix {
+                self.place(&one, place.matrix)
+                carded[entity] = one
+            }
+        }
+
+        frame += 1
+        if frame % bendingFrames.max(other: 1) == 0 {
+            bend()
+        }
+    }
+
+    // Has cards for what is drawn, and none for what is not.
+    fn settle(_ all: Query<PlacedMeshes>, _ levels: Query<Levels>) {
+        turn += 1
+        all.forEach { entity, place in
+            guard let look = extraction.drawn.look(of: entity), !look.isSeenThrough, sides[look.geometry] != none else {
+                return
+            }
+
+            if let there = levels.place(of: entity), levels.read(LodLevel.self, at: there).level > 0 {
+                return
+            }
+
+            guard var one = carded[entity] else {
+                var made = CardedMesh(look: look, matrix: place.matrix, turn: turn)
+                self.place(&made, place.matrix)
+                carded[entity] = made
+                return
+            }
+
+            one.turn = turn
+            if one.look.geometry != look.geometry || one.look.isStatic != look.isStatic {
+                clear(&one)
+                one.look = look
+                self.place(&one, place.matrix)
+            } else if one.look.number != look.number, let number = one.number {
+                scene.refresh(number)
+            }
+
+            one.look = look
+            carded[entity] = one
+        }
+
+        benders.removeAll(keepingCapacity: true)
+        for (entity, one) in carded {
+            if one.turn != turn {
+                if let number = one.number {
+                    scene.remove(number)
+                }
+
+                carded.remove(entity)
+            } else if bending[one.look.geometry] != none && one.number != none {
+                benders.append(entity)
+            }
+        }
+
+        // A dictionary has no order, and whose turn it is goes by theirs.
+        benders.sort { $0.id < $1.id }
+    }
+
+    fn clear(_ one: inout CardedMesh) {
+        if let number = one.number {
+            scene.remove(number)
+        }
+
+        one.number = none
+        one.scale = .zero
+    }
+
+    fn place(_ one: inout CardedMesh, _ matrix: Matrix4x4) {
+        one.matrix = matrix
+        // One that is flattened to nothing has no surface.
+        guard let place = matrix.decomposed() else {
+            clear(&one)
+            return
+        }
+
+        let change = (place.scale - one.scale).abs()
+        let isSame = one.scale != .zero && change.maxComponent <= SurfaceCardExtractionSystem.slack * one.scale.abs().minComponent
+        if isSame && !one.look.isStatic {
+            if let number = one.number {
+                scene.move(number, to: place.translation, place.rotation)
+            }
+
+            return
+        }
+
+        clear(&one)
+        one.scale = place.scale
+        let sides = bending[one.look.geometry] ?? self.sides[one.look.geometry]!
+        let bounds = sides.bounds
+        if bounds.isEmpty || ((bounds.maximum - bounds.minimum) * place.scale.abs()).maxComponent < smallest {
+            return
+        }
+
+        let cards = sides.cards(scale: place.scale, texelsPerMetre: texelsPerMetre, maxResolution: maxResolution, maxPieces: maxPieces)
+        one.number = one.look.isStatic
+            ? scene.add(cards.map { $0.placed(at: place.translation, place.rotation) })
+            : scene.add(cards, at: place.translation, place.rotation)
+    }
+
+    // The next that has bent since it was last drawn for that.
+    fn bend() {
+        for step in 0..<benders.count {
+            let index = (nextBender + step) % benders.count
+            let entity = benders[index]
+            guard let look = extraction.drawn.look(of: entity), var one = carded[entity], let number = one.number, one.bends != look.bends else {
+                continue
+            }
+
+            one.bends = look.bends
+            carded[entity] = one
+            scene.refresh(number)
+            nextBender = index + 1
+            return
+        }
+    }
+}
+
+struct CardedMesh {
+    var look: DrawnLook
+    var matrix: Matrix4x4
+
+    // When it was last found to be drawn.
+    var turn: Int
+
+    // How it was bent as its cards were last to be drawn.
+    var bends: Int = 0
+
+    // Its cards, if it has any, and the scale they were made for.
+    var number: Int? = none
+    var scale: Vector3 = .zero
+}

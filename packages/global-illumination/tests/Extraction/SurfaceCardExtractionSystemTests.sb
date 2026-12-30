@@ -1,0 +1,176 @@
+module SurfaceCardExtractionSystemTests
+
+import Content
+import Ecs
+import Engine
+import GlobalIllumination.Extraction
+import GlobalIllumination.Frame
+import Models
+import Platform.Graphics.Null
+import Rendering
+import Rendering.Materials
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import WorldRendering
+
+final class Meshes: MeshSource {
+    var there: [AssetReference: MeshData] = [:]
+
+    fn mesh(for reference: AssetReference) -> MeshData? => there[reference]
+
+    fn release(_ reference: AssetReference) { }
+}
+
+fn reference(_ number: U64) -> AssetReference => AssetReference(AssetId(UUID(high: 1, low: number)))
+
+final class Stage {
+    let renderer: WorldRenderer
+    let scene: SurfaceCacheScene = SurfaceCacheScene()
+    let meshes: Meshes = Meshes()
+    let cards: SurfaceCardExtractionSystem
+    var loop: EngineLoop = EngineLoop(threads: 1)
+
+    init() throws {
+        let device = NullDevice()
+        renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device)), vertexCapacity: 1 << 14, indexCapacity: 1 << 16, threads: 1)
+        renderer.extraction.meshSource = meshes
+        cards = SurfaceCardExtractionSystem(renderer.extraction, scene)
+        loop.add(TransformSystem())
+        renderer.register(in: &loop)
+        loop.add(cards)
+    }
+
+    @discardable
+    fn add(_ place: LocalTransform = LocalTransform(), isStatic: Bool = false) -> Entity {
+        let made = Hierarchy.createTransform(place, in: &loop.world)
+        loop.world.add(PrimitiveShape(.Cube), to: made)
+        if isStatic {
+            loop.world.add(StaticShadowCaster(), to: made)
+        }
+
+        return made
+    }
+
+    fn frame(_ count: Int = 1) {
+        for _ in 0..<count {
+            loop.frame(.milliseconds(16))
+        }
+    }
+}
+
+@test
+fn aMeshHasCardsForAsLongAsItIsThere() throws {
+    let stage = try Stage()
+    let crate = stage.add()
+    stage.frame()
+    expect(stage.scene.cardCount == 6 && stage.cards.count == 1 && stage.cards.cards(of: crate) != none)
+    let version = stage.scene.version
+    stage.frame(8)
+    expect(stage.scene.version == version && stage.scene.moves == 0)
+    stage.loop.world.destroy(crate)
+    stage.frame()
+    expect(stage.scene.cardCount == 0 && stage.cards.count == 0)
+}
+
+@test
+fn whatMovesTakesItsCardsAlongAndWhatStandsHasOthers() throws {
+    let stage = try Stage()
+    let (crate, wall) = (stage.add(), stage.add(LocalTransform(position: Vector3(9, 0, 0)), isStatic: true))
+    stage.frame()
+    let (version, first) = (stage.scene.version, stage.cards.cards(of: crate))
+    stage.loop.world.set(LocalTransform(position: Vector3(2, 0, 0), rotation: Quaternion(axis: .unitY, angle: 1)), on: crate)
+    stage.frame()
+    expect(stage.scene.version == version && stage.scene.moves == 1 && stage.cards.cards(of: crate) == first)
+    stage.loop.world.set(LocalTransform(position: Vector3(8, 0, 0)), on: wall)
+    stage.frame()
+    expect(stage.scene.version > version && stage.scene.moves == 1 && stage.scene.cardCount == 12)
+    // Of another size it has others, and hardly larger the same.
+    stage.loop.world.set(LocalTransform(scale: Vector3(repeating: 1.01)), on: crate)
+    stage.frame()
+    let next = stage.scene.version
+    expect(stage.scene.moves == 2)
+    stage.loop.world.set(LocalTransform(scale: Vector3(3, 1, 1)), on: crate)
+    stage.frame()
+    expect(stage.scene.moves == 2 && stage.scene.version > next && stage.scene.cardCount == 12)
+}
+
+@test
+fn whatIsSmallHasNoneAndWhatIsLargeHasMore() throws {
+    let stage = try Stage()
+    let pebble = stage.add(LocalTransform(scale: Vector3(repeating: 0.1)))
+    stage.add(LocalTransform(scale: Vector3(20, 1, 1)))
+    stage.frame()
+    expect(stage.cards.cards(of: pebble) == none)
+    // Three each of the four long sides, and one of each end.
+    expect(stage.scene.cardCount == 14)
+    stage.loop.world.set(LocalTransform(scale: .one), on: pebble)
+    stage.frame()
+    expect(stage.scene.cardCount == 20)
+}
+
+@test
+fn itHasThemOnceItsMeshIsThereAndNoneOfASecondLevel() throws {
+    let stage = try Stage()
+    var levels: Entity[] = []
+    for level in 0..<2 {
+        let made = Hierarchy.createTransform(in: &stage.loop.world)
+        stage.loop.world.add(MeshRenderable(reference(1)), to: made)
+        stage.loop.world.add(LodLevel(I32(level)), to: made)
+        levels.append(made)
+    }
+
+    stage.frame()
+    expect(stage.scene.cardCount == 0)
+    stage.meshes.there[reference(1)] = MeshPrimitives.cube()
+    stage.frame()
+    expect(stage.scene.cardCount == 6 && stage.cards.cards(of: levels[0]) != none && stage.cards.cards(of: levels[1]) == none)
+    stage.loop.world.set(LodLevel(0), on: levels[1])
+    stage.frame()
+    expect(stage.scene.cardCount == 12)
+}
+
+@test
+fn whatBendsIsDrawnAgainOneAtATime() throws {
+    let stage = try Stage()
+    var flower = MeshPrimitives.cube()
+    flower.morphTargets = [try .sparsify("open", positions: flower.positions, threshold: 0)]
+    stage.meshes.there[reference(2)] = flower
+    var both: Entity[] = []
+    for _ in 0..<2 {
+        let made = Hierarchy.createTransform(in: &stage.loop.world)
+        stage.loop.world.add(MeshRenderable(reference(2)), to: made)
+        stage.loop.world.add(BlendShapeWeights([0]), to: made)
+        both.append(made)
+    }
+
+    stage.frame(12)
+    let version = stage.scene.version
+    stage.frame(8)
+    expect(stage.scene.version == version && stage.scene.cardCount == 12)
+    for one in both {
+        stage.loop.world.set(BlendShapeWeights([0.5]), on: one)
+    }
+
+    stage.frame(4)
+    expect(stage.scene.version == version + 1)
+    stage.frame(4)
+    expect(stage.scene.version == version + 2)
+    stage.frame(8)
+    expect(stage.scene.version == version + 2)
+}
+
+@test
+fn whatIsThereAlreadyIsNotLeftOut() throws {
+    let stage = try Stage()
+    stage.add()
+    stage.frame()
+    let scene = SurfaceCacheScene()
+    let late = SurfaceCardExtractionSystem(stage.renderer.extraction, scene)
+    var systems = SystemRunner()
+    systems.add(stage.renderer.extraction)
+    systems.add(late)
+    systems.run(.PreRender, in: &stage.loop.world)
+    expect(scene.cardCount == 6 && late.count == 1)
+}
