@@ -11,6 +11,8 @@
 
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/StreamIn.h>
+#include <Jolt/Core/StreamOut.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Core/UnorderedMap.h>
 #include <Jolt/Core/UnorderedSet.h>
@@ -32,6 +34,7 @@
 #include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/PlaneShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
@@ -45,6 +48,7 @@
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 
 using namespace JPH;
@@ -682,6 +686,46 @@ struct Character final : public CharacterContactListener {
 
 Vec3 upOf(const Body &body) { return reinterpret_cast<const Character *>(body.GetUserData())->body->GetUp(); }
 
+// A shape as bytes, and back.
+class Saved final : public StreamOut {
+public:
+    void WriteBytes(const void *data, size_t count) override {
+        const uint8 *from = static_cast<const uint8 *>(data);
+        bytes.insert(bytes.end(), from, from + count);
+    }
+
+    bool IsFailed() const override { return false; }
+
+    Array<uint8> bytes;
+};
+
+class Loaded final : public StreamIn {
+public:
+    Loaded(const uint8 *from, size_t count) : from(from), left(count) { }
+
+    void ReadBytes(void *into, size_t count) override {
+        if (count > left) {
+            isOver = true;
+            left = 0;
+            memset(into, 0, count);
+            return;
+        }
+
+        memcpy(into, from, count);
+        from += count;
+        left -= count;
+    }
+
+    bool IsEOF() const override { return isOver; }
+    bool IsFailed() const override { return isOver; }
+
+    const uint8 *from;
+    size_t left;
+    bool isOver = false;
+};
+
+thread_local Array<uint8> saved;
+
 } // namespace
 
 extern "C" {
@@ -691,6 +735,41 @@ const char *engine_physics_error() { return lastError.c_str(); }
 // -------------------------------------------------------------------- Shapes
 
 void engine_physics_shape_release(const Shape *shape) { shape->Release(); }
+
+void engine_physics_shape_hold(const Shape *shape) { shape->AddRef(); }
+
+uint32 engine_physics_shape_is_static(const Shape *shape) { return shape->MustBeStatic() ? 1 : 0; }
+
+void engine_physics_shape_bounds(const Shape *shape, Triple *corners) {
+    AABox box = shape->GetLocalBounds();
+    corners[0] = out(shape->GetCenterOfMass() + box.mMin);
+    corners[1] = out(shape->GetCenterOfMass() + box.mMax);
+}
+
+// Jolt's, and in the lowest bits how this file writes it.
+uint32 engine_physics_shape_version() { return (JPH_VERSION_MAJOR << 24) | (JPH_VERSION_MINOR << 16) | (JPH_VERSION_PATCH << 8) | 1; }
+
+int64 engine_physics_shape_save(const Shape *shape) {
+    Saved to;
+    Shape::ShapeToIDMap shapes;
+    Shape::MaterialToIDMap materials;
+    shape->SaveWithChildren(to, shapes, materials);
+    saved = std::move(to.bytes);
+    return int64(saved.size());
+}
+
+void engine_physics_shape_saved(uint8 *into) {
+    memcpy(into, saved.data(), saved.size());
+    Array<uint8>().swap(saved);
+}
+
+const Shape *engine_physics_shape_load(const uint8 *bytes, int64 count) {
+    start();
+    Loaded from(bytes, size_t(count));
+    Shape::IDToShapeMap shapes;
+    Shape::IDToMaterialMap materials;
+    return finish(Shape::sRestoreWithChildren(from, shapes, materials));
+}
 
 const Shape *engine_physics_sphere(float radius) {
     start();
@@ -771,6 +850,16 @@ const Shape *engine_physics_compound(const Child *children, int64 count) {
 const Shape *engine_physics_placed(const Shape *shape, Triple position, Turn rotation) {
     start();
     return keep(new RotatedTranslatedShape(in(position), in(rotation), shape));
+}
+
+const Shape *engine_physics_scaled(const Shape *shape, Triple scale) {
+    start();
+    if (!shape->IsValidScale(in(scale))) {
+        lastError = "a part of it is turned, and would be skewed";
+        return nullptr;
+    }
+
+    return keep(new ScaledShape(shape, in(scale)));
 }
 
 const Shape *engine_physics_weighted(const Shape *shape, Triple shift) {
