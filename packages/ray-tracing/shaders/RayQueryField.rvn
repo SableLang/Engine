@@ -28,7 +28,15 @@ struct RayInstance {
     var isTwoSided: uint
 
     var normalZ: float3
+
+    /// Where the holes of its mesh start, or `NoHoles`.
+    var firstHole: uint
+
+    /// Where its mesh's own middle is.
+    var place: float3
     var padding: uint
+
+    const val NoHoles = 0xFFFFFFFFu
 }
 
 shader RayQueryField : IDistanceFieldSource {
@@ -38,8 +46,13 @@ shader RayQueryField : IDistanceFieldSource {
 
     [PerFrame] var sceneInstances: Buffer<RayInstance>
 
-    /// The front of each triangle of each mesh, as an octahedron's 16 bits a side.
-    [PerFrame] var sceneNormals: Buffer<uint>
+    /// The front of each triangle of each mesh, as an octahedron's 16 bits a side. After those of a mesh with holes:
+    /// how large its mask is, 16 bits a side; how many triangles it has; for each which place of the texture is at a
+    /// place of the mesh, in two rows of four; and the mask, a bit for each texel.
+    [PerFrame] var sceneTriangles: Buffer<uint>
+
+    /// Through how many holes a ray goes at the most: the next is as if it were none.
+    const val MostHoles = 16
 
     func SampleField(world: float3): float => pointField.SampleField(world)
 
@@ -57,7 +70,7 @@ shader RayQueryField : IDistanceFieldSource {
         // How far, which triangle, which instance, and one for a hit.
         // The query measures in lengths of what it is given, and the protocol in the world's units.
         val way = Math.SafeNormalize(direction)
-        val answer = sceneStructure.Trace(origin, 0f, way, maxDistance)
+        val answer = Nearest(origin, 0f, way, maxDistance)
 
         if (answer.w > 0f) {
             return DistanceFieldHit(true, answer.x, origin + way * answer.x, 1, Facing(int(answer.z), int(answer.y), way))
@@ -66,11 +79,59 @@ shader RayQueryField : IDistanceFieldSource {
         return DistanceFieldHit(false, maxDistance, origin + way * maxDistance, 1, float3(0f, 0f, 0f))
     }
 
+    /// What a ray meets first, but for holes: behind one it begins anew.
+    func Nearest(origin: float3, from: float, way: float3, to: float): float4 {
+        var start = from
+        var answer = float4(0f, 0f, 0f, 0f)
+
+        for (passed in 0 .. MostHoles) {
+            answer = sceneStructure.Trace(origin, start, way, to)
+
+            if (answer.w <= 0f || passed == MostHoles || !IsHole(int(answer.z), int(answer.y), origin + way * answer.x)) {
+                return answer
+            }
+
+            // As far on as tells it from the triangle that it met.
+            start = answer.x + 0.0001f + answer.x * 0.00001f
+
+            if (start >= to) {
+                return float4(0f, 0f, 0f, 0f)
+            }
+        }
+
+        return answer
+    }
+
+    func IsHole(index: int, triangle: int, position: float3): bool {
+        val instance = sceneInstances[index]
+
+        if (instance.firstHole == RayInstance.NoHoles) {
+            return false
+        }
+
+        // What turns a normal to the world turns a place back.
+        val off = position - instance.place
+        val own = float4(instance.normalX * off.x + instance.normalY * off.y + instance.normalZ * off.z, 1f)
+        val first = int(instance.firstHole)
+        val row = first + 2 + triangle * 8
+        val texCoord = frac(float2(dot(Row(row), own), dot(Row(row + 4), own)))
+        val sides = sceneTriangles[first]
+        val size = int2(int(sides & 0xFFFFu), int(sides >> 16u))
+        val texel = min(int2(int(texCoord.x * float(size.x)), int(texCoord.y * float(size.y))), size - int2(1, 1))
+        val number = texel.y * size.x + texel.x
+        val word = sceneTriangles[first + 2 + int(sceneTriangles[first + 1]) * 8 + number / 32]
+        return (word >> uint(number % 32) & 1u) == 0u
+    }
+
+    func Row(first: int): float4 {
+        return float4(asfloat(sceneTriangles[first]), asfloat(sceneTriangles[first + 1]), asfloat(sceneTriangles[first + 2]), asfloat(sceneTriangles[first + 3]))
+    }
+
     func NormalField(hit: DistanceFieldHit): float3 => hit.normal
 
     func Facing(index: int, triangle: int, direction: float3): float3 {
         val instance = sceneInstances[index]
-        val bits = sceneNormals[int(instance.firstTriangle) + triangle]
+        val bits = sceneTriangles[int(instance.firstTriangle) + triangle]
         val packed = float2(float(bits & 0xFFFFu), float(bits >> 16u)) / 65535f * 2f - 1f
         val own = Math.DecodeOctahedral(packed)
         val normal = Math.SafeNormalize(float3(dot(instance.normalX, own), dot(instance.normalY, own), dot(instance.normalZ, own)))
@@ -98,7 +159,7 @@ shader RayQueryField : IDistanceFieldSource {
             return 1f
         }
 
-        val answer = sceneStructure.Trace(origin, bias, Math.SafeNormalize(toLight), lightDistance)
+        val answer = Nearest(origin, bias, Math.SafeNormalize(toLight), lightDistance)
 
         return answer.w > 0f ? 0f : 1f
     }

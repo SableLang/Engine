@@ -8,7 +8,9 @@ import Sable.Math.Geometry
 
 /// The acceleration structures of a `RayTracingScene` on a device that traces
 /// rays: one for each mesh, one of where they all stand, and the normal of each
-/// triangle, 4 bytes, since a query answers only which it met.
+/// triangle, 4 bytes, since a query answers only which it met. One with holes
+/// has 32 bytes more for each, and its mask.
+
 ///
 /// `prepare` finds what changed and makes what it needs, and `record` has the
 /// device build it, in the same frame.
@@ -25,8 +27,8 @@ public final class SceneStructures {
     /// `prepare`.
     public private(set) var top: AccelerationStructureHandle = .null
 
-    /// The normals of all meshes' triangles.
-    public private(set) var normals: BufferHandle = .null
+    /// The normals of all meshes' triangles, each mesh with its holes after them.
+    public private(set) var triangles: BufferHandle = .null
 
     /// How many meshes wait to be built, for the first time or as they bent.
     public private(set) var waitingCount: Int = 0
@@ -79,8 +81,8 @@ public final class SceneStructures {
             device.destroy(top)
         }
 
-        if normals.isValid {
-            device.destroy(normals)
+        if triangles.isValid {
+            device.destroy(triangles)
         }
 
         if scratch.isValid {
@@ -105,7 +107,7 @@ public final class SceneStructures {
             isTopOutdated = true
         }
 
-        if !normals.isValid {
+        if !triangles.isValid {
             try grow(to: 1024)
         }
 
@@ -121,7 +123,7 @@ public final class SceneStructures {
         for step in steps {
             if case .Copy(let from, let to, let state, let copies) = step {
                 if state == .Undefined && !copies.isEmpty {
-                    // The normals that move to a larger buffer.
+                    // The triangles that move to a larger buffer.
                     commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: from, before: .ShaderRead, after: .CopySource)]))
                 }
 
@@ -182,15 +184,15 @@ public final class SceneStructures {
 
     // Makes ready the meshes that are new or bent, as many as a frame may have.
     fn stage() throws(GraphicsError) {
-        var triangles = 0
+        var staged = 0
         waitingCount = 0
         for mesh in meshes where bottoms[ObjectIdentity(mesh)]?.version != mesh.version {
-            if triangles > 0 && trianglesPerFrame > 0 && triangles + mesh.triangleCount > trianglesPerFrame {
+            if staged > 0 && trianglesPerFrame > 0 && staged + mesh.triangleCount > trianglesPerFrame {
                 waitingCount += 1
                 continue
             }
 
-            triangles += mesh.triangleCount
+            staged += mesh.triangleCount
             try stage(mesh)
             isTopOutdated = true
         }
@@ -198,12 +200,13 @@ public final class SceneStructures {
 
     fn stage(_ mesh: RayTracingMesh) throws(GraphicsError) {
         let id = ObjectIdentity(mesh)
-        let first = try bottoms[id]?.first ?? room(for: mesh.triangleCount)
-        // Corners, indices and normals, one after another. The structure keeps
-        // what it needs of them, and the normals are copied.
+        var facing = SceneStructures.normals(of: mesh)
+        facing.append(contentsOf: SceneStructures.holes(of: mesh))
+        let first = try bottoms[id]?.first ?? room(for: facing.count)
+        // Corners, indices, and normals with holes, one after another. The
+        // structure keeps what it needs of them, and the last are copied.
         let positions = mesh.positions[0...].bytes
         let indices = mesh.indices[0...].bytes
-        let facing = SceneStructures.normals(of: mesh)
         let source = try device.createBuffer(BufferDescription(
             size: positions.count + indices.count + facing.count * 4, usage: SceneStructures.inputs | .CopySource, access: .HostUpload, name: "RayTracing.\(mesh.name)"))
         spent.append(source)
@@ -218,7 +221,7 @@ public final class SceneStructures {
         // It is built whole, until Platform has a refit (Engine#84).
         let structure = try bottoms[id]?.structure ?? device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: sizes.structure, name: "RayTracing.\(mesh.name)"))
         bottoms[id] = Bottom(mesh: mesh, structure: structure, address: try device.accelerationStructureAddress(structure), first: first, version: mesh.version)
-        steps.append(.Copy(from: source, to: normals, before: .ShaderRead, places: [BufferCopy(source: positions.count + indices.count, destination: first * 4, size: facing.count * 4)]))
+        steps.append(.Copy(from: source, to: triangles, before: .ShaderRead, places: [BufferCopy(source: positions.count + indices.count, destination: first * 4, size: facing.count * 4)]))
         steps.append(.Build(structure: structure, input: input))
         builtCount += 1
     }
@@ -230,7 +233,26 @@ public final class SceneStructures {
         }
     }
 
-    // Where the normals of so many triangles go.
+    // As `RayQueryField.IsHole` reads them: how large the mask is, how many
+    // triangles there are, where on the texture each is, and the mask.
+    static fn holes(of mesh: RayTracingMesh) -> U32[] {
+        guard let mask = mesh.cutOut else {
+            return []
+        }
+
+        var words = [U32(mask.width) | U32(mask.height) << 16, U32(mesh.triangleCount)]
+        for triangle in 0..<mesh.triangleCount {
+            let plane = mesh.texturePlane(triangle)
+            for row in [plane.u, plane.v] {
+                words.append(contentsOf: [row.x.bits, row.y.bits, row.z.bits, row.w.bits])
+            }
+        }
+
+        words.append(contentsOf: mask.words)
+        return words
+    }
+
+    // Where so many words go.
     fn room(for count: Int) throws(GraphicsError) -> Int {
         if let range = ranges.allocate(count) {
             return range.lowerBound
@@ -240,26 +262,26 @@ public final class SceneStructures {
         return ranges.allocate(count)!.lowerBound
     }
 
-    // Another buffer of normals, with those there are one after another.
+    // Another buffer of triangles, with those there are one after another.
     fn grow(to capacity: Int) throws(GraphicsError) {
-        let made = try device.createBuffer(BufferDescription(size: capacity * 4, usage: BufferUsage.Storage | .CopyDestination | .CopySource, name: "RayTracing.Normals"))
+        let made = try device.createBuffer(BufferDescription(size: capacity * 4, usage: BufferUsage.Storage | .CopyDestination | .CopySource, name: "RayTracing.Triangles"))
         let grown = RangeAllocator(capacity: capacity, checksLeaks: false)
         var copies: BufferCopy[] = []
         for (id, bottom) in bottoms {
             var moved = bottom
-            moved.first = grown.allocate(bottom.mesh.triangleCount)!.lowerBound
+            moved.first = grown.allocate(bottom.count)!.lowerBound
             bottoms[id] = moved
-            copies.append(BufferCopy(source: bottom.first * 4, destination: moved.first * 4, size: bottom.mesh.triangleCount * 4))
+            copies.append(BufferCopy(source: bottom.first * 4, destination: moved.first * 4, size: bottom.count * 4))
         }
 
-        if normals.isValid {
-            spent.append(normals)
+        if triangles.isValid {
+            spent.append(triangles)
         }
 
-        steps.append(.Copy(from: normals, to: made, before: .Undefined, places: copies))
-        normals = made
+        steps.append(.Copy(from: triangles, to: made, before: .Undefined, places: copies))
+        triangles = made
         ranges = grown
-        // Where the normals are is in the table.
+        // Where they are is in the table.
         isTopOutdated = true
     }
 
@@ -274,7 +296,7 @@ public final class SceneStructures {
                 continue
             }
 
-            _ = table.add(RayInstance(instance.transform, firstTriangle: bottom.first, isTwoSided: instance.mesh.isTwoSided))
+            _ = table.add(RayInstance(instance.transform, firstTriangle: bottom.first, firstHole: instance.mesh.cutOut == none ? none : bottom.first + instance.mesh.triangleCount, isTwoSided: instance.mesh.isTwoSided))
             _ = placed.add(SceneStructures.instance(bottom.address, instance.transform))
         }
 
@@ -330,7 +352,8 @@ public final class SceneStructures {
         scratchSize = length
     }
 
-    // The structure of a mesh, and where the normals of its triangles are.
+    // The structure of a mesh, and where its triangles are and how many
+    // words with their holes.
     struct Bottom {
         // Held, so that no other is ever taken for it.
         let mesh: RayTracingMesh
@@ -338,6 +361,8 @@ public final class SceneStructures {
         let address: U64
         var first: Int
         let version: Int
+
+        var count: Int => mesh.triangleCount + (mesh.cutOut.map { 2 + mesh.triangleCount * 8 + $0.words.count } ?? 0)
     }
 
     struct BufferCopy {
