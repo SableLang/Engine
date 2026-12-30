@@ -11,6 +11,25 @@ struct Jointed {
     let joint: Joint
 }
 
+@query
+struct Rested {
+    let entity: Entity
+    let rest: JointRest
+}
+
+// One that broke, or has no joint any more.
+@query(none: [Joint.self])
+struct Unjointed {
+    let entity: Entity
+    let rest: JointRest
+}
+
+@query(all: [BrokenJoint.self])
+struct Snapped {
+    let entity: Entity
+    let rest: JointRest
+}
+
 /// Makes a constraint of each entity's `Joint`, and changes and takes it as that is
 /// changed and taken. `EngineLoop.addPhysics` adds it.
 ///
@@ -32,7 +51,8 @@ struct Jointed {
 /// ```
 ///
 /// It is made in the step in which both have a body. A joint is held for as long as both
-/// have the same one, and made again where one of them got another.
+/// have the same one, and made again where one of them got another, as it was
+/// (`JointRest`).
 @system(.FixedUpdate, before: [PhysicsSystem.self])
 public final class JointSystem {
     struct MadeJoint {
@@ -45,9 +65,8 @@ public final class JointSystem {
     struct WantedJoint {
         let entity: Entity
         let joint: Joint
-        let place: Matrix4x4
-        let rotation: Quaternion
-        let otherPlace: Matrix4x4
+        let place: JointPlace
+        let rest: JointRest?
     }
 
     public let world: PhysicsWorld
@@ -75,14 +94,30 @@ public final class JointSystem {
     /// Finds the joints, for what has a world and no frame loop, before `PhysicsSystem`
     /// does its step.
     public fn apply(in world: inout World) {
-        find(world.query(Jointed.self), Placement(located: world.query(Located.self), hung: world.query(Hung.self)))
+        var commands = CommandBuffer()
+        find(world.query(Jointed.self), world.query(Rested.self), world.query(Unjointed.self), world.query(Snapped.self), Placement(located: world.query(Located.self), hung: world.query(Hung.self)), &commands)
+        commands.playback(into: &world)
     }
 
-    fn update(_ jointed: Query<Jointed>, _ located: Query<Located>, _ hung: Query<Hung>) {
-        find(jointed, Placement(located: located, hung: hung))
+    fn update(_ jointed: Query<Jointed>, _ rested: Query<Rested>, _ unjointed: Query<Unjointed>, _ snapped: Query<Snapped>, _ located: Query<Located>, _ hung: Query<Hung>, _ commands: inout CommandBuffer) {
+        find(jointed, rested, unjointed, snapped, Placement(located: located, hung: hung), &commands)
     }
 
-    fn find(_ jointed: Query<Jointed>, _ placement: Placement) {
+    fn find(_ jointed: Query<Jointed>, _ rested: Query<Rested>, _ unjointed: Query<Unjointed>, _ snapped: Query<Snapped>, _ placement: Placement, _ commands: inout CommandBuffer) {
+        var rid = unjointed.chunks()
+        while let chunk = rid.next() {
+            for entity in chunk.entities {
+                commands.remove(JointRest.self, from: entity)
+            }
+        }
+
+        var apart = snapped.chunks()
+        while let chunk = apart.next() {
+            for entity in chunk.entities {
+                commands.remove(JointRest.self, from: entity)
+            }
+        }
+
         refusedCount = 0
         wanted.removeAll(keepingCapacity: true)
         var seen = 0
@@ -90,10 +125,14 @@ public final class JointSystem {
         while let chunk = chunks.next() {
             let joints = chunk.values(Joint.self)
             for (index, entity) in chunk.entities.enumerated() {
-                if keeps(entity, joints[index]) {
+                let joint = joints[index]
+                let before = made[entity]?.joint
+                if keeps(entity, joint) {
                     seen += 1
                 } else {
-                    want(entity, joints[index], placement)
+                    // Put elsewhere, it begins anew.
+                    let isElsewhere = before.map { !$0.isPlaced(as: joint) } ?? false
+                    want(entity, joint, isElsewhere ? none : rested.place(of: entity).map { rested.read(JointRest.self, at: $0) }, placement)
                 }
             }
         }
@@ -149,7 +188,7 @@ public final class JointSystem {
         return true
     }
 
-    fn want(_ entity: Entity, _ joint: Joint, _ placement: Placement) {
+    fn want(_ entity: Entity, _ joint: Joint, _ rest: JointRest?, _ placement: Placement) {
         guard joint.isValid, let local = placement.local(entity) else {
             refusedCount += 1
             return
@@ -161,7 +200,7 @@ public final class JointSystem {
             otherPlace = other.matrix * (placement.above(joint.other.entity) ?? .identity)
         }
 
-        wanted.append(WantedJoint { entity: entity, joint: joint, place: local.matrix * (above ?? .identity), rotation: Placement.world(local, above).1, otherPlace: otherPlace })
+        wanted.append(WantedJoint { entity: entity, joint: joint, place: joint.place(local.matrix * (above ?? .identity), Placement.world(local, above).1, otherPlace), rest: rest })
     }
 
     fn drop(_ entity: Entity) {
@@ -172,7 +211,7 @@ public final class JointSystem {
 
     // Right before the world is stepped, when all that is to have a body has one: what
     // 'body' gives of an entity.
-    fn hold(_ body: (Entity) -> BodyHandle) {
+    fn hold(_ commands: inout CommandBuffer, _ body: (Entity) -> BodyHandle) {
         for one in wanted {
             let joint = one.joint
             let first = body(joint.body.isNull ? one.entity : joint.body.entity)
@@ -183,7 +222,15 @@ public final class JointSystem {
                 continue
             }
 
-            let constraint = world.createConstraint(joint.description(first, second, one.place, one.rotation, one.otherPlace))
+            let (firstState, secondState) = (world.state(of: first), second.isNothing ? none : world.state(of: second))
+            var place = one.place
+            if let rest = one.rest, rest.isOf(joint) {
+                place = rest.placed(firstState, secondState)
+            } else {
+                commands.add(JointRest(joint, place, firstState, secondState), to: one.entity)
+            }
+
+            let constraint = world.createConstraint(joint.description(first, second, place))
             made[one.entity] = MadeJoint { joint: joint, constraint: constraint, isSeen: false }
         }
 
@@ -205,6 +252,7 @@ public final class JointSystem {
         broken.sort()
         for entity in broken {
             commands.add(BrokenJoint(), to: entity)
+            commands.remove(JointRest.self, from: entity)
         }
     }
 }

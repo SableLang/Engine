@@ -166,6 +166,7 @@ struct ConstraintSettingsOfOurs {
     Triple firstWheel;
     Triple secondWheel;
     float ratio;
+    Turn secondTurn;
 };
 
 struct JointAxisOfOurs {
@@ -646,10 +647,11 @@ void drive(Constraint *constraint, uint32 motor, float target) {
 }
 
 template <class Settings>
-void anchored(Settings &settings, const ConstraintSettingsOfOurs &given) {
+void anchored(Settings &settings, const ConstraintSettingsOfOurs &given, bool isHeld = false) {
     settings.mSpace = EConstraintSpace::WorldSpace;
-    settings.mPoint1 = in(given.firstAnchor);
-    settings.mPoint2 = in(given.secondAnchor);
+    // Of what is held to the world the world is Jolt's first, as below.
+    settings.mPoint1 = in(isHeld ? given.secondAnchor : given.firstAnchor);
+    settings.mPoint2 = in(isHeld ? given.firstAnchor : given.secondAnchor);
 }
 
 using Axis = SixDOFConstraintSettings::EAxis;
@@ -744,10 +746,16 @@ Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &
     // Angles and ways are the second's as the first sees it, but what is held to the world
     // moves as the world sees it.
     bool isHeld = given.second == nobody;
+    // The same axes as they went with the second body since the two were at rest.
+    Quat turn = in(given.secondTurn);
+    auto one = [&](Vec3 v) { return isHeld ? turn * v : v; };
+    auto two = [&](Vec3 v) { return isHeld ? v : turn * v; };
     switch (given.kind) {
         case 0: {
             FixedConstraintSettings settings;
             anchored(settings, given);
+            settings.mAxisX2 = turn * settings.mAxisX1;
+            settings.mAxisY2 = turn * settings.mAxisY1;
             return settings.Create(first, second);
         }
         case 1: {
@@ -757,9 +765,12 @@ Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &
         }
         case 2: {
             HingeConstraintSettings settings;
-            anchored(settings, given);
-            settings.mHingeAxis1 = settings.mHingeAxis2 = axis;
-            settings.mNormalAxis1 = settings.mNormalAxis2 = axis.GetNormalizedPerpendicular();
+            anchored(settings, given, isHeld);
+            Vec3 normal = axis.GetNormalizedPerpendicular();
+            settings.mHingeAxis1 = one(axis);
+            settings.mHingeAxis2 = two(axis);
+            settings.mNormalAxis1 = one(normal);
+            settings.mNormalAxis2 = two(normal);
             settings.mLimitsMin = given.minimum;
             settings.mLimitsMax = given.maximum;
             settings.mLimitsSpringSettings = spring(given);
@@ -771,9 +782,12 @@ Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &
         }
         case 3: {
             SliderConstraintSettings settings;
-            anchored(settings, given);
-            settings.mSliderAxis1 = settings.mSliderAxis2 = axis;
-            settings.mNormalAxis1 = settings.mNormalAxis2 = axis.GetNormalizedPerpendicular();
+            anchored(settings, given, isHeld);
+            Vec3 normal = axis.GetNormalizedPerpendicular();
+            settings.mSliderAxis1 = one(axis);
+            settings.mSliderAxis2 = two(axis);
+            settings.mNormalAxis1 = one(normal);
+            settings.mNormalAxis2 = two(normal);
             settings.mLimitsMin = given.minimum;
             settings.mLimitsMax = given.maximum;
             settings.mLimitsSpringSettings = spring(given);
@@ -796,9 +810,12 @@ Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &
             Vec3 other = in(given.secondAxis);
             other -= axis * axis.Dot(other);
             other = other.Length() > 1.0e-4f ? other.Normalized() : axis.GetNormalizedPerpendicular();
-            settings.mPosition1 = settings.mPosition2 = in(given.firstAnchor);
-            settings.mAxisX1 = settings.mAxisX2 = axis;
-            settings.mAxisY1 = settings.mAxisY2 = other;
+            settings.mPosition1 = in(isHeld ? given.secondAnchor : given.firstAnchor);
+            settings.mPosition2 = in(isHeld ? given.firstAnchor : given.secondAnchor);
+            settings.mAxisX1 = one(axis);
+            settings.mAxisX2 = two(axis);
+            settings.mAxisY1 = one(other);
+            settings.mAxisY2 = two(other);
             settings.mSwingType = axes.isCone != 0 ? ESwingType::Cone : ESwingType::Pyramid;
             SixDOFConstraint *joint = static_cast<SixDOFConstraint *>(isHeld ? settings.Create(second, first) : settings.Create(first, second));
             tune(joint, axes);
@@ -825,7 +842,8 @@ Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &
         default: {
             ConeConstraintSettings settings;
             anchored(settings, given);
-            settings.mTwistAxis1 = settings.mTwistAxis2 = axis;
+            settings.mTwistAxis1 = axis;
+            settings.mTwistAxis2 = turn * axis;
             settings.mHalfConeAngle = given.halfConeAngle;
             return settings.Create(first, second);
         }
