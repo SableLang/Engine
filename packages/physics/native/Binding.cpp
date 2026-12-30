@@ -11,8 +11,6 @@
 
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
-#include <Jolt/Core/StreamIn.h>
-#include <Jolt/Core/StreamOut.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Core/UnorderedMap.h>
 #include <Jolt/Core/UnorderedSet.h>
@@ -45,6 +43,7 @@
 #include <Jolt/Physics/Constraints/PointConstraint.h>
 #include <Jolt/Physics/Constraints/SliderConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/StateRecorder.h>
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
@@ -363,6 +362,48 @@ public:
         slept.push_back(body.GetIndexAndSequenceNumber());
     }
 
+    // What it knows between two steps. The lists of the last step are the caller's.
+    void save(StreamOut &to) const {
+        Array<uint64> keys;
+        for (const auto &entry : inside) {
+            keys.push_back(entry.first);
+        }
+
+        std::sort(keys.begin(), keys.end());
+        to.Write(uint32(keys.size()));
+        for (uint64 key : keys) {
+            const Within &within = inside.find(key)->second;
+            to.Write(key);
+            to.Write(within.parts);
+            to.Write(within.sensor);
+            to.Write(within.other);
+            to.Write(within.asleep);
+            to.Write(within.woken);
+        }
+
+        to.Write(woke);
+        to.Write(slept);
+    }
+
+    void restore(StreamIn &from) {
+        inside.clear();
+        uint32 count = 0;
+        from.Read(count);
+        for (uint32 i = 0; i < count && !from.IsFailed(); i++) {
+            uint64 key = 0;
+            from.Read(key);
+            Within &within = inside[key];
+            from.Read(within.parts);
+            from.Read(within.sensor);
+            from.Read(within.other);
+            from.Read(within.asleep);
+            from.Read(within.woken);
+        }
+
+        from.Read(woke);
+        from.Read(slept);
+    }
+
     Array<Contact> contacts;
     Array<Trigger> triggers;
     Array<uint32> woke;
@@ -480,6 +521,8 @@ Triple direction(Vec3Arg axis, float sign) {
 
 // --------------------------------------------------------------------- The world
 
+struct Character;
+
 struct World {
     JPH_OVERRIDE_NEW_DELETE
 
@@ -519,6 +562,9 @@ struct World {
     Events events;
     PhysicsSystem system;
     Array<Hit> hits;
+
+    // In the order they were made.
+    Array<Character *> characters;
 };
 
 EMotionType motionOf(uint32 motion) { return motion == 0 ? EMotionType::Static : motion == 1 ? EMotionType::Kinematic : EMotionType::Dynamic; }
@@ -686,22 +732,16 @@ struct Character final : public CharacterContactListener {
 
 Vec3 upOf(const Body &body) { return reinterpret_cast<const Character *>(body.GetUserData())->body->GetUp(); }
 
-// A shape as bytes, and back.
-class Saved final : public StreamOut {
+// Bytes that Jolt writes and reads: a shape, or the state of a world.
+class Recorder final : public StateRecorder {
 public:
+    Recorder() = default;
+    Recorder(const uint8 *from, size_t count) : from(from), left(count) { }
+
     void WriteBytes(const void *data, size_t count) override {
-        const uint8 *from = static_cast<const uint8 *>(data);
-        bytes.insert(bytes.end(), from, from + count);
+        const uint8 *start = static_cast<const uint8 *>(data);
+        bytes.insert(bytes.end(), start, start + count);
     }
-
-    bool IsFailed() const override { return false; }
-
-    Array<uint8> bytes;
-};
-
-class Loaded final : public StreamIn {
-public:
-    Loaded(const uint8 *from, size_t count) : from(from), left(count) { }
 
     void ReadBytes(void *into, size_t count) override {
         if (count > left) {
@@ -719,10 +759,55 @@ public:
     bool IsEOF() const override { return isOver; }
     bool IsFailed() const override { return isOver; }
 
-    const uint8 *from;
-    size_t left;
+    Array<uint8> bytes;
+
+private:
+    const uint8 *from = nullptr;
+    size_t left = 0;
     bool isOver = false;
 };
+
+// What of a body Jolt takes for settled, and the game may have changed since.
+struct Tuning {
+    float friction, restitution;
+    float gravity, linearDamping, angularDamping, inverseMass;
+    Triple inverseInertia;
+    Turn inertiaRotation;
+    uint32 continuous;
+};
+
+Tuning tuningOf(const Body &body) {
+    Tuning tuning = {};
+    tuning.friction = body.GetFriction();
+    tuning.restitution = body.GetRestitution();
+    if (const MotionProperties *motion = body.GetMotionPropertiesUnchecked()) {
+        tuning.gravity = motion->GetGravityFactor();
+        tuning.linearDamping = motion->GetLinearDamping();
+        tuning.angularDamping = motion->GetAngularDamping();
+        tuning.inverseMass = motion->GetInverseMassUnchecked();
+        tuning.inverseInertia = out(motion->GetInverseInertiaDiagonal());
+        tuning.inertiaRotation = out(motion->GetInertiaRotation());
+        tuning.continuous = motion->GetMotionQuality() == EMotionQuality::LinearCast ? 1 : 0;
+    }
+
+    return tuning;
+}
+
+void tune(World *world, BodyID id, const Tuning &tuning) {
+    Body &body = *world->body(id.GetIndexAndSequenceNumber());
+    body.SetFriction(tuning.friction);
+    body.SetRestitution(tuning.restitution);
+    if (MotionProperties *motion = body.GetMotionPropertiesUnchecked()) {
+        motion->SetGravityFactor(tuning.gravity);
+        motion->SetLinearDamping(tuning.linearDamping);
+        motion->SetAngularDamping(tuning.angularDamping);
+        motion->SetInverseMass(tuning.inverseMass);
+        // To the bit, and so not normalized again.
+        const Turn &turn = tuning.inertiaRotation;
+        motion->SetInverseInertia(in(tuning.inverseInertia), Quat(turn.x, turn.y, turn.z, turn.w));
+        world->bodies().SetMotionQuality(id, tuning.continuous != 0 ? EMotionQuality::LinearCast : EMotionQuality::Discrete);
+    }
+}
 
 thread_local Array<uint8> saved;
 
@@ -750,7 +835,7 @@ void engine_physics_shape_bounds(const Shape *shape, Triple *corners) {
 uint32 engine_physics_shape_version() { return (JPH_VERSION_MAJOR << 24) | (JPH_VERSION_MINOR << 16) | (JPH_VERSION_PATCH << 8) | 1; }
 
 int64 engine_physics_shape_save(const Shape *shape) {
-    Saved to;
+    Recorder to;
     Shape::ShapeToIDMap shapes;
     Shape::MaterialToIDMap materials;
     shape->SaveWithChildren(to, shapes, materials);
@@ -765,7 +850,7 @@ void engine_physics_shape_saved(uint8 *into) {
 
 const Shape *engine_physics_shape_load(const uint8 *bytes, int64 count) {
     start();
-    Loaded from(bytes, size_t(count));
+    Recorder from(bytes, size_t(count));
     Shape::IDToShapeMap shapes;
     Shape::IDToMaterialMap materials;
     return finish(Shape::sRestoreWithChildren(from, shapes, materials));
@@ -891,6 +976,59 @@ uint32 engine_physics_world_step(World *world, float seconds, int32 collisionSte
     EPhysicsUpdateError error = world->system.Update(seconds, collisionSteps, &world->scratch, &world->jobs);
     world->events.end(world->bodies());
     return uint32(error);
+}
+
+// Gives how many bytes it is, which the same thread then reads as it does a shape's.
+int64 engine_physics_world_save(World *world) {
+    Recorder to;
+    to.Write(uint32(world->characters.size()));
+    BodyIDVector all;
+    world->system.GetBodies(all);
+    to.Write(uint32(all.size()));
+    for (BodyID id : all) {
+        to.Write(id);
+        to.Write(tuningOf(*world->body(id.GetIndexAndSequenceNumber())));
+    }
+
+    world->system.SaveState(to);
+    for (const Character *character : world->characters) {
+        character->body->SaveState(to);
+    }
+
+    world->events.save(to);
+    saved = std::move(to.bytes);
+    return int64(saved.size());
+}
+
+// Of the same bodies, constraints and characters. Gives whether it could.
+uint32 engine_physics_world_restore(World *world, const uint8 *bytes, int64 count) {
+    Recorder from(bytes, size_t(count));
+    uint32 characters = 0;
+    from.Read(characters);
+    if (characters != uint32(world->characters.size())) {
+        return 0;
+    }
+
+    uint32 bodies = 0;
+    from.Read(bodies);
+    for (uint32 i = 0; i < bodies && !from.IsFailed(); i++) {
+        BodyID id;
+        Tuning tuning;
+        from.Read(id);
+        from.Read(tuning);
+        tune(world, id, tuning);
+    }
+
+    if (!world->system.RestoreState(from)) {
+        return 0;
+    }
+
+    for (Character *character : world->characters) {
+        character->body->RestoreState(from);
+    }
+
+    world->events.restore(from);
+    return from.IsFailed() ? 0 : 1;
 }
 
 void engine_physics_world_optimize(World *world) { world->system.OptimizeBroadPhase(); }
@@ -1193,6 +1331,7 @@ Character *engine_physics_character_create(World *world, const CharacterSettings
     character->layer = layerOf(given->layer, true);
     character->body = new CharacterVirtual(&settings, in(given->position), in(given->rotation), reinterpret_cast<uint64>(character), &world->system);
     character->body->SetListener(character);
+    world->characters.push_back(character);
     return character;
 }
 
@@ -1200,6 +1339,7 @@ void engine_physics_character_destroy(Character *character) {
     World *world = character->world;
     Body *body = world->body(character->body->GetInnerBodyID().GetIndexAndSequenceNumber());
     AABox place = body != nullptr ? body->GetWorldSpaceBounds() : AABox();
+    world->characters.erase(std::find(world->characters.begin(), world->characters.end(), character));
     delete character;
     if (place.IsValid()) {
         world->wakeAround(place);
@@ -1248,6 +1388,14 @@ uint32 engine_physics_character_shape(Character *character, const Shape *shape, 
     }
 
     return 1;
+}
+
+// Whether or not there is room, for one that had it before.
+void engine_physics_character_reshape(World *world, uint32 id, const Shape *shape) {
+    Character *character = reinterpret_cast<Character *>(world->body(id)->GetUserData());
+    PhysicsSystem &system = world->system;
+    character->body->SetShape(shape, FLT_MAX, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, world->scratch);
+    character->body->SetInnerBodyShape(shape);
 }
 
 void engine_physics_character_refresh(Character *character) {
