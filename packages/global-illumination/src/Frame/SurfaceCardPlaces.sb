@@ -7,12 +7,21 @@ import Sable.Math.Geometry
 // Where the cards of a scene are in the atlas, and how far each is: it is given
 // a place, drawn, and lit. Rays find a card once it was lit, and lose it when it
 // is gone; one that is drawn again keeps its light meanwhile.
+//
+// Seen from somewhere, what is far has fewer texels (`SurfaceDetail`), and where
+// there is no room for all, those that have none are the farthest. A card that
+// is to have other texels gets a second place, and leaves the first once that is
+// lit.
 package struct SurfaceCardPlaces {
     struct Place {
         let key: Int
         var card: SurfaceCard
         let origin: Int2
         let isMoving: Bool
+        let level: Int
+
+        // The place of the same card that it is instead of, until it is lit.
+        var replaced: Int? = none
 
         // Which revision is asked for, and which was drawn; none for none.
         var wanted: Int
@@ -31,6 +40,9 @@ package struct SurfaceCardPlaces {
     // another's after it.
     var places: Place?[] = []
     var numbers: [Int: Int] = [:]
+
+    // The second places, by the card's key too.
+    var successors: [Int: Int] = [:]
 
     // How many cards the atlas has no room for.
     package private(set) var leftOutCount: Int = 0
@@ -53,54 +65,162 @@ package struct SurfaceCardPlaces {
     // Those that rays find, in order.
     package var lit: Int[] => (0..<places.count).filter { places[$0]?.isLit ?? false }
 
-    // Has the cards of a scene, and no others.
-    package mutating fn update(_ scene: SurfaceCacheScene) {
+    // Whether there are more cards that are to have other texels than were let.
+    package private(set) var isBehind: Bool = false
+
+    static fn distance(_ card: SurfaceCard, _ eye: Vector3?) -> F32 => eye.map { ((card.center - $0).length - card.halfSize.length).max(0) } ?? 0
+
+    // Has the cards of a scene, and no others, as they are seen from somewhere.
+    // At most so many wait for other texels.
+    package mutating fn update(_ scene: SurfaceCacheScene, from eye: Vector3? = none, changing most: Int = 0) {
         let cards = scene.all
         let there = Set(cards.map { $0.key })
         for number in 0..<places.count {
             if let place = places[number], !there.contains(place.key) {
-                atlas.release(place.origin, place.card.resolution)
-                numbers.remove(place.key)
-                places[number] = none
-                version += place.isLit ? 1 : 0
+                leave(number)
             }
         }
 
-        leftOutCount = 0
-        var next = 0
+        var missing: (card: HeldCard, distance: F32)[] = []
         for one in cards {
             if let number = numbers[one.key] {
                 places[number]!.wanted = one.revision
-                continue
+                if let second = successors[one.key] {
+                    places[second]!.wanted = one.revision
+                }
+            } else {
+                missing.append((card: one, distance: SurfaceCardPlaces.distance(one.card, eye)))
+            }
+        }
+
+        move(scene)
+        if eye != none {
+            missing.sort { $0.distance < $1.distance }
+        }
+
+        admit(missing, eye)
+        if let eye {
+            change(cards, eye, most)
+        }
+    }
+
+    // The nearest first; one that finds no room has it of those that are farther.
+    mutating fn admit(_ missing: (card: HeldCard, distance: F32)[], _ eye: Vector3?) {
+        leftOutCount = 0
+        var farthest: (number: Int, distance: F32)[]? = none
+        var next = 0
+        for (one, distance) in missing {
+            let level = SurfaceDetail.level(distance)
+            let card = SurfaceDetail.card(one.card, level)
+            var room = atlas.take(card.resolution)
+            while room == none && eye != none {
+                if farthest == none {
+                    farthest = (0..<places.count).compactMap { number in
+                        places[number].map { (number: number, distance: SurfaceCardPlaces.distance($0.card, eye)) }
+                    }.sorted { $0.distance < $1.distance }
+                }
+
+                // One that is hardly farther stays, or they would take turns.
+                guard let last = farthest!.last, last.distance > distance * SurfaceDetail.slack + 1 else {
+                    break
+                }
+
+                farthest!.removeLast()
+                if places[last.number] != none {
+                    leave(last.number)
+                    leftOutCount += 1
+                    next = next.min(other: last.number)
+                    room = atlas.take(card.resolution)
+                }
             }
 
-            guard let origin = atlas.take(one.card.resolution) else {
+            guard let origin = room else {
                 leftOutCount += 1
                 continue
             }
 
-            while next < places.count && places[next] != none {
-                next += 1
-            }
+            numbers[one.key] = place(Place(key: one.key, card: card, origin: origin, isMoving: one.isMoving, level: level, wanted: one.revision), &next)
+        }
+    }
 
-            if next == places.count {
-                places.append(none)
-            }
-
-            places[next] = Place(key: one.key, card: one.card, origin: origin, isMoving: one.isMoving, wanted: one.revision)
-            numbers[one.key] = next
+    mutating fn place(_ one: Place, _ next: inout Int) -> Int {
+        while next < places.count && places[next] != none {
+            next += 1
         }
 
-        move(scene)
+        if next == places.count {
+            places.append(none)
+        }
+
+        places[next] = one
+        return next
+    }
+
+    // Gives cards that are nearer or farther than they were other texels, those
+    // that come nearer first.
+    mutating fn change(_ cards: HeldCard[], _ eye: Vector3, _ most: Int) {
+        isBehind = false
+        if most <= 0 {
+            return
+        }
+
+        var next = 0
+        for isNearer in [true, false] {
+            for one in cards where successors[one.key] == none {
+                guard let number = numbers[one.key], let place = places[number], place.isLit else {
+                    continue
+                }
+
+                let level = SurfaceDetail.level(SurfaceCardPlaces.distance(place.card, eye), now: place.level)
+                let card = SurfaceDetail.card(one.card, level)
+                if level == place.level || (level < place.level) != isNearer || card.resolution == place.card.resolution {
+                    continue
+                }
+
+                if successors.count >= most {
+                    isBehind = true
+                    return
+                }
+
+                if let origin = atlas.take(card.resolution) {
+                    successors[one.key] = self.place(Place(key: one.key, card: card, origin: origin, isMoving: one.isMoving, level: level, replaced: number, wanted: one.revision), &next)
+                }
+            }
+        }
+    }
+
+    // Gives up a place, and the card where it is its first; the second goes with it.
+    mutating fn leave(_ number: Int) {
+        guard let place = places[number] else {
+            return
+        }
+
+        atlas.release(place.origin, place.card.resolution)
+        places[number] = none
+        version += place.isLit ? 1 : 0
+        if successors[place.key] == number {
+            successors.remove(place.key)
+            return
+        }
+
+        numbers.remove(place.key)
+        if let second = successors[place.key] {
+            leave(second)
+        }
     }
 
     // Takes those of what moves to where it is.
     package mutating fn move(_ scene: SurfaceCacheScene) {
         var isFound = false
         for one in scene.moving {
-            if let number = numbers[one.key], let place = places[number], place.card != one.card {
-                places[number]!.card = one.card
-                isFound = isFound || place.isLit
+            for number in [numbers[one.key], successors[one.key]] {
+                if let number, let place = places[number] {
+                    let card = one.card.with(place.card.resolution)
+                    if place.card != card {
+                        places[number]!.card = card
+                        isFound = isFound || place.isLit
+                    }
+                }
             }
         }
 
@@ -116,8 +236,7 @@ package struct SurfaceCardPlaces {
                 continue
             }
 
-            let distance = eye.map { ((place.card.center - $0).length - place.card.halfSize.length).max(0) } ?? 0
-            let waits = (1 + distance) * (place.drawn == none ? 1 : 4)
+            let waits = (1 + SurfaceCardPlaces.distance(place.card, eye)) * (place.drawn == none && place.replaced == none ? 1 : 4)
             if found.count == most && (most == 0 || waits >= found[most - 1].waits) {
                 continue
             }
@@ -145,8 +264,10 @@ package struct SurfaceCardPlaces {
 
     // Has one drawn again that is there still, by its key.
     mutating fn redraw(_ key: Int) {
-        if let number = numbers[key] {
-            places[number]!.drawn = places[number]!.drawn.map { _ in -1 }
+        for number in [numbers[key], successors[key]] {
+            if let number {
+                places[number]!.drawn = places[number]!.drawn.map { _ in -1 }
+            }
         }
     }
 
@@ -160,6 +281,13 @@ package struct SurfaceCardPlaces {
     package mutating fn light(_ numbers: Int[]) {
         for number in numbers {
             places[number]!.isLit = true
+            if let first = places[number]!.replaced {
+                let key = places[number]!.key
+                successors.remove(key)
+                places[number]!.replaced = none
+                leave(first)
+                self.numbers[key] = number
+            }
         }
 
         version += numbers.isEmpty ? 0 : 1
