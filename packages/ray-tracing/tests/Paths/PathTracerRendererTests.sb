@@ -1,0 +1,206 @@
+module PathTracerRendererTests
+
+import RayTracing
+import RayTracing.Frame
+import RayTracing.Paths
+import Rendering
+import Rendering.Lights
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestGpu
+import TestRays
+
+let cube = Vector3(0.5, 0.5, 0.5)
+
+fn game(_ settings: String) -> String {
+    return "{kind: Sequence, children: [{kind: ray-tracing/Structures, name: Structures}, {kind: lights/Clusters, name: Clusters, view: Camera}, {kind: distance-fields/Field, name: Field, view: Camera, resolution: 8}, {kind: ray-tracing/Paths, name: Paths, view: Camera, output: Traced, settings: {\(settings)}}]}"
+}
+
+fn tracer(_ rays: TestRays) -> PathTracerRenderer => rays.builder.node("Paths", PathTracerRenderer.self)!
+
+// ---- On this side ----------------------------------------------------
+
+@test
+fn itGoesOnUntilSomethingChanges() throws {
+    let rays = try TestRays(game: game(""))
+    try rays.picture("Traced", isWritten: true)
+    let id = rays.scene.add(RayTracingInstance(TestRays.box(cube)))
+    rays.lighting.lights.lights = [.point(Vector3(0, 3, 0), range: 9)]
+    fn draw(_ count: Int) throws -> Int {
+        for _ in 0..<count {
+            try rays.draw()
+        }
+
+        expect(rays.degradations.isEmpty, "\(rays.degradations)")
+        return tracer(rays).frameCount
+    }
+
+    // What is seen first is built in the frame that asks for it.
+    let first = try draw(1)
+    expect(try draw(3) == first + 3)
+    rays.scene.move(id, to: Matrix4x4(translation: .unitX))
+    expect(try draw(1) == 1)
+    expect(try draw(2) == 3)
+    rays.scene.paint(id, RaySurface(baseColor: .unitX))
+    expect(try draw(1) == 1)
+    rays.lighting.lights.lights[0].intensity = 2
+    expect(try draw(1) == 1)
+    rays.view.camera!.position.x += 0.1
+    expect(try draw(1) == 1)
+    expect(try draw(1) == 2)
+    tracer(rays).reset()
+    expect(try draw(1) == 1)
+}
+
+@test
+fn withoutRaysThereAreNoPaths() throws {
+    let rays = try TestRays(TestRays.nullDevice(hasRayTracing: false), game: game(""))
+    try rays.picture("Traced", isWritten: true)
+    try rays.draw()
+    expect(rays.degradations.contains("there are no paths"))
+}
+
+@test
+fn settingsOfNoSenseAreRefused() {
+    for settings in ["paths: 0", "bounces: -1", "background: {x: 0, y: -1, z: 0}"] {
+        expectThrows(FrameError.self) { _ = try TestRays(game: game(settings)) }
+    }
+}
+
+// ---- Against what is known -------------------------------------------
+
+fn onADevice(_ settings: String, _ frames: Int, _ furnish: (TestRays) -> Void, _ body: (TestRays, Vector4[]) throws -> Void) throws {
+    try GpuTestDevice.run { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        let rays = try TestRays(device, game: game("isSpread: false, \(settings)"))
+        try rays.picture("Traced", isWritten: true)
+        furnish(rays)
+        for _ in 0..<frames {
+            try rays.draw()
+        }
+
+        expect(rays.degradations.isEmpty, "\(rays.degradations)")
+        try body(rays, try rays.pixels("Traced"))
+        device.waitIdle()
+    }
+}
+
+// Where all around glows and sends on the same share, light is the same everywhere: a sum of powers.
+@test(tags: ["nightly"])
+fn insideOfWhatGlowsAllIsAlike() throws {
+    try onADevice("bounces: 3, isMirroring: false, background: {x: 100, y: 100, z: 100}", 2, { rays in
+        let surface = RaySurface(baseColor: Vector3(0.5, 0.25, 0), emission: Vector3(1, 2, 3))
+        _ = rays.scene.add(RayTracingInstance(TestRays.box(Vector3(9, 9, 9), isTwoSided: true), surface: surface))
+    }) { _rays, pixels in
+        for pixel in pixels {
+            expect(pixel.xyz.distance(to: Vector3(1.875, 2.65625, 3)) < 0.01, "\(pixel)")
+        }
+    }
+}
+
+// A floor and a box under a lamp without a size: by the formula, and in shadow where the tree of this side says so.
+@test(tags: ["nightly"])
+fn aLampLightsByTheSquareOfHowFarItIs() throws {
+    let lamp = Vector3(1, 4, 1)
+    try onADevice("bounces: 0, isMirroring: false", 1, { rays in
+        rays.furnish()
+        rays.lighting.lights.lights = [.point(lamp, range: 20, color: Vector3(1, 0.5, 0.25), intensity: 30)]
+        rays.lighting.lights.lights[0].castsShadows = true
+    }) { rays, pixels in
+        let (field, _) = rays.field()
+        var (lit, dark, others) = (0, 0, 0)
+        for index in 0..<pixels.count {
+            let (origin, direction) = rays.ray(index)
+            let hit = field.trace(origin, direction, maxDistance: 100)
+            guard hit.isHit else {
+                expect(pixels[index].xyz == .zero)
+                continue
+            }
+
+            let normal = hit.normal.dot(direction) > 0 ? hit.normal * -1 : hit.normal
+            let place = origin + direction * hit.distance + normal * 0.001
+            let (way, far) = (lamp - place, lamp.distance(to: place))
+            let isOpen = normal.dot(way) > 0 && field.shadow(place, towards: way / far, lightDistance: far, bias: 0) > 0
+            let window = 1 - F32.pow(far / 20, 4)
+            let expected: F32 = isOpen ? 30 * window * window / (far * far) * normal.dot(way / far) / F32.pi : 0
+            (lit, dark) = isOpen ? (lit + 1, dark) : (lit, dark + 1)
+            if (pixels[index].x - expected).abs() > 0.002 + expected * 0.01 || (pixels[index].y - expected / 2).abs() > 0.002 + expected * 0.01 {
+                others += 1
+            }
+        }
+
+        TestContext.current.log("\(lit) lit, \(dark) dark, \(others) others")
+        expect(lit > 200 && dark > 50 && others <= 8, "\(lit) lit, \(dark) dark, \(others) others")
+    }
+}
+
+// A panel that glows and a lamp of the same shape light a floor alike: one is met by chance, the other is asked.
+@test(tags: ["nightly"])
+fn aLampIsAsWhatGlowsInItsPlace() throws {
+    var averages: Vector3[] = []
+    for isLamp in [false, true] {
+        try onADevice("paths: 64, bounces: 1, isMirroring: false", 24, { rays in
+            _ = rays.scene.add(RayTracingInstance(TestRays.box(Vector3(4, 0.25, 4)), Matrix4x4(translation: Vector3(0, -0.25, 0)), surface: RaySurface(baseColor: Vector3(0.8, 0.4, 0.2))))
+            if isLamp {
+                // So many candelas for each square meter.
+                rays.lighting.lights.lights = [.rect(Vector3(0, 8, 0), Vector3(0, -1, 0), along: .unitX, halfWidth: 2, halfHeight: 1, range: 10000, intensity: 5 * 8)]
+            } else {
+                // It is above what the camera sees, and is met from below alone.
+                _ = rays.scene.add(RayTracingInstance(TestRays.box(Vector3(2, 0.001, 1)), Matrix4x4(translation: Vector3(0, 8, 0)), surface: RaySurface(baseColor: .zero, emission: Vector3(5, 5, 5))))
+            }
+        }) { _rays, pixels in
+            let floor = pixels[(20 * 32)..<(28 * 32)]
+            averages.append(floor.reduce(Vector3.zero) { $0 + $1.xyz } / F32(floor.count))
+        }
+    }
+
+    TestContext.current.log("\(averages)")
+    expect(averages[0].x > 0.05 && averages[0].distance(to: averages[1]) < averages[1].x * 0.03, "\(averages)")
+}
+
+// What a surface mirrors of light from all sides alike, against the same integral on this side.
+@test(arguments: [0.3, 0.6, 1] as F32[], tags: ["nightly"])
+fn whatIsMirroredIsTheIntegral(_ roughness: F32) throws {
+    for metalness in [0, 1] as F32[] {
+        let surface = RaySurface(baseColor: Vector3(0.9, 0.5, 0.1), metalness: metalness, roughness: roughness)
+        try onADevice("paths: 64, bounces: 1, background: {x: 1, y: 1, z: 1}", 16, { rays in
+            _ = rays.scene.add(RayTracingInstance(TestRays.box(Vector3(40, 0.25, 40)), Matrix4x4(translation: Vector3(0, -0.25, 0)), surface: surface))
+        }) { rays, pixels in
+            // A row as a whole, for which the view is about the same.
+            for row in [18, 24, 30] {
+                let pixel = row * 32 + 16
+                let facing = -rays.ray(pixel).direction.y
+                let average = pixels[(pixel - 2)..<(pixel + 2)].reduce(Vector3.zero) { $0 + $1.xyz } / 4
+                let expected = integral(surface, facing)
+                TestContext.current.log("\(metalness) \(roughness) \(facing): \(average), \(expected)")
+                expect(average.distance(to: expected) < 0.02, "\(average) \(expected)")
+            }
+        }
+    }
+}
+
+// By the middle of many even parts of all ways a surface sends light, seen so far from its normal.
+fn integral(_ surface: RaySurface, _ facing: F32) -> Vector3 {
+    let v = Vector3((1 - facing * facing).squareRoot(), 0, facing)
+    let f0 = Vector3(repeating: surface.reflectance * (1 - surface.metalness)) + surface.baseColor * surface.metalness
+    let alpha2 = F32.pow(surface.roughness, 4)
+    fn fresnel(_ cosine: F32) -> Vector3 => f0 + (Vector3.one - f0) * F32.pow(1 - cosine, 5)
+    let even = surface.baseColor * (1 - surface.metalness) * (Vector3.one - fresnel(facing)) / F32.pi
+    let (ups, arounds) = (400, 400)
+    var sum = Vector3.zero
+    for i in 0..<ups {
+        let up = (F32(i) + 0.5) / F32(ups)
+        for j in 0..<arounds {
+            let turn = (F32(j) + 0.5) / F32(arounds) * 2 * F32.pi
+            let side = (1 - up * up).squareRoot()
+            let l = Vector3(side * F32.cos(turn), side * F32.sin(turn), up)
+            let h = (v + l).normalized()
+            let d = 1 + (alpha2 - 1) * h.z * h.z
+            let visibility = 0.5 / (up * (facing * facing * (1 - alpha2) + alpha2).squareRoot() + facing * (up * up * (1 - alpha2) + alpha2).squareRoot())
+            sum += (even + fresnel(v.dot(h)) * (alpha2 / (F32.pi * d * d) * visibility)) * up
+        }
+    }
+
+    return sum * (2 * F32.pi / F32(ups * arounds))
+}

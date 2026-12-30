@@ -1,0 +1,305 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package RayTracing
+
+import Shaders.Core
+import Shaders.Geometry
+import Shaders.Shading
+import Renderer.FrameLighting
+
+// The light of a scene as it is, by paths from the camera that go on from surface to surface: slow, and what the
+// rest is held to.
+//
+// Nothing is left out that would make it faster and wrong: no history of other places, no filter and no limit on
+// what is bright. The picture is the average of all paths since something changed, and nothing but grain keeps it
+// from being right.
+//
+// At each surface a ray goes to a place on one lamp, and the path goes on in a direction that is the more likely the
+// more the surface makes of it. Lamps are not there to be met, so none is counted twice; what glows is met.
+
+shader PathTracer {
+    compose val rays: IRayScene = NoRayScene
+    compose val lightProfiles: ILightProfileSource = NoLightProfiles
+    compose val lightPictures: ILightPictureSource = NoLightPictures
+
+    var inverseViewProjection: mat4
+
+    /// In pixels.
+    var size: int2
+
+    /// Another in each frame, and how many paths a pixel has in it.
+    var turn: int = 0
+    var paths: int = 1
+
+    /// How many surfaces light goes by on its way to the first: 0 for the light of lamps alone.
+    var bounces: int = 8
+
+    /// Whether paths begin anywhere in a pixel, so that edges are smooth, or in its middle as what is drawn.
+    var isSpread: int = 1
+
+    /// Whether surfaces mirror. Without, they send light evenly, all that `baseColor` leaves of it.
+    var isMirroring: int = 1
+
+    /// Whether what the frames before found is still right.
+    var goesOn: int = 0
+
+    /// What comes from where nothing is.
+    var background: float3
+
+    var maxDistance: float = 10000f
+
+    /// How far off its surface a ray begins, in meters.
+    var bias: float = 0.001f
+
+    /// How near to a lamp there is nothing in the way: `LampChoice.clearance`.
+    var clearance: float = 0.05f
+
+    var lampCount: int = 0
+
+    /// All lamps of the scene, seen by the camera or not, and what comes from a direction.
+    var lamps: Buffer<PunctualLight>
+
+    /// The sum of all paths, and how many they are.
+    var sumBefore: Texture2D
+    [Format("rgba32f")] var sum: RWTexture2D<float4>
+    [Format("rgba16f")] var picture: RWTexture2D<float4>
+
+    [ComputeShader(8, 8, 1)]
+    func Main([Semantic("SV_DispatchThreadID")] thread: uint3) {
+        val pixel = int2(int(thread.x), int(thread.y))
+
+        if (pixel.x >= size.x || pixel.y >= size.y) {
+            return
+        }
+
+        var all = goesOn != 0 ? sumBefore.Load(int3(pixel.x, pixel.y, 0)) : float4(0f, 0f, 0f, 0f)
+
+        for (path in 0 .. paths - 1) {
+            val seed = Random.Combine(Random.Hash3(uint(pixel.x), uint(pixel.y), uint(turn)), uint(path))
+            all += float4(Follow(pixel, seed), 1f)
+        }
+
+        sum.Store(pixel, all)
+        picture.Store(pixel, float4(min(all.rgb / max(all.a, 1f), float3(65000f)), 1f))
+    }
+
+    /// The light that comes to a pixel along one path.
+    func Follow(pixel: int2, seed: uint): float3 {
+        val inside = isSpread != 0 ? Random.Float2From(seed) : float2(0.5f, 0.5f)
+        val uv = float2((float(pixel.x) + inside.x) / float(size.x), (float(pixel.y) + inside.y) / float(size.y))
+        // Depth is reversed: 1 is near. The far plane may be nowhere.
+        var origin = Transform.UvDepthToWorld(inverseViewProjection, uv, 1f)
+        var way = Math.SafeNormalize(Transform.UvDepthToWorld(inverseViewProjection, uv, 0.01f) - origin)
+        var light = float3(0f, 0f, 0f)
+
+        // How much of what comes from there arrives.
+        var share = float3(1f, 1f, 1f)
+
+        for (bounce in 0 .. bounces) {
+            val met = rays.Meet(origin, 0f, way, maxDistance)
+
+            if (met.w <= 0f) {
+                light += share * background
+                break
+            }
+
+            val instance = int(met.z)
+            val surface = rays.SurfaceOf(instance)
+            val facing = rays.Facing(instance, int(met.y), way)
+            var lit: PathPoint
+            // Whoever is on a side of it sees that side.
+            lit.n = dot(facing, way) > 0f ? -facing : facing
+            lit.v = -way
+            lit.position = origin + way * met.x + lit.n * bias
+            lit.f0 = Brdf.F0FromMetalness(surface.baseColor, surface.metalness, surface.reflectance)
+            lit.color = surface.baseColor * (1f - surface.metalness)
+            lit.alpha = Brdf.ClampAlpha(Brdf.Alpha(surface.roughness))
+
+            if (isMirroring == 0) {
+                lit.f0 = float3(0f, 0f, 0f)
+                lit.color = surface.baseColor
+            }
+
+            light += share * surface.emission
+            val own = Random.Combine(seed, uint(bounce + 1))
+            light += share * FromLamp(lit, own)
+
+            if (bounce == bounces) {
+                break
+            }
+
+            val next = Next(lit, own)
+
+            if (next.w <= 0f) {
+                break
+            }
+
+            way = next.xyz
+            origin = lit.position
+            val angles = ShadingAngles.Of(lit.n, lit.v, way)
+            share *= Of(lit, angles) * (angles.NdotL / next.w)
+
+            // What brings little is followed less often, and counts for more.
+            if (bounce > 2) {
+                val worth = min(Math.MaxComponent(share), 0.95f)
+
+                if (Random.Float01(Random.Combine(own, 5u)) >= worth) {
+                    break
+                }
+
+                share /= worth
+            }
+        }
+
+        return light
+    }
+
+    /// What a surface makes of light: what `LampChoice` and `ClusteredShading` do of a standard one.
+    func Of(lit: PathPoint, angles: ShadingAngles): float3 {
+        if (isMirroring == 0) {
+            return lit.color * Const.InvPi
+        }
+
+        return lit.color * DiffuseModels.EnergyRemaining(lit.f0, angles.NdotV) * Const.InvPi + SpecularModels.Ggx(lit.f0, angles, lit.alpha)
+    }
+
+    /// A direction to go on in, and how likely it was: a sum over both ways it may have come about.
+    func Next(lit: PathPoint, seed: uint): float4 {
+        val by = Random.Float3From(Random.Combine(seed, 3u))
+        val mirroring = Mirroring(lit)
+        var l: float3
+
+        if (by.z < mirroring) {
+            val h = Sampling.TangentToWorld(Sampling.ImportanceSampleGgx(by.xy, lit.alpha), lit.n)
+            l = reflect(-lit.v, h)
+        } else {
+            l = Sampling.TangentToWorld(Sampling.CosineHemisphere(by.xy), lit.n)
+        }
+
+        val angles = ShadingAngles.Of(lit.n, lit.v, l)
+
+        if (dot(lit.n, l) <= 0f) {
+            return float4(0f, 0f, 0f, 0f)
+        }
+
+        val mirrored = Sampling.ImportanceSampleGgxPdf(angles.NdotH, lit.alpha) / max(4f * angles.VdotH, 1e-6f)
+        return float4(l, lerp(Sampling.CosineHemispherePdf(angles.NdotL), mirrored, mirroring))
+    }
+
+    /// How often the way a mirror sends light is taken.
+    func Mirroring(lit: PathPoint): float {
+        if (isMirroring == 0) {
+            return 0f
+        }
+
+        val mirrored = ColorSpaces.Luminance(Brdf.FresnelSchlick(lit.f0, saturate(dot(lit.n, lit.v))))
+        return clamp(mirrored / max(mirrored + ColorSpaces.Luminance(lit.color), 1e-6f), 0.1f, 0.9f)
+    }
+
+    /// The light of all lamps, by one of them.
+    ///
+    /// It is the more likely the more it may give anywhere about the surface, whatever is in the way and however the
+    /// surface faces: so that none that gives something is ever left out.
+    func FromLamp(lit: PathPoint, seed: uint): float3 {
+        var left = Random.Float01(Random.Combine(seed, 1u))
+        var chosen = -1
+        var weight = 0f
+        var total = 0f
+
+        for (index in 0 .. lampCount - 1) {
+            val one = Weight(lamps[index], lit.position)
+
+            if (one > 0f) {
+                total += one
+                val part = one / total
+
+                if (left < part) {
+                    left = left / part
+                    chosen = index
+                    weight = one
+                } else {
+                    left = (left - part) / max(1f - part, 1e-6f)
+                }
+
+                left = min(left, 0.999999f)
+            }
+        }
+
+        if (chosen < 0) {
+            return float3(0f, 0f, 0f)
+        }
+
+        val lamp = lamps[chosen]
+        val isFar = lamp.kind == LightKind.Directional
+        val towards = isFar ? -lamp.direction : LampPlaces.Any(lamp, lit.position, Random.Combine(seed, 2u)) - lit.position
+        val far = length(towards)
+        val l = towards / max(far, 1e-6f)
+        val angles = ShadingAngles.Of(lit.n, lit.v, l)
+
+        if (angles.NdotL <= 0f) {
+            return float3(0f, 0f, 0f)
+        }
+
+        var arriving = lamp.color * lightProfiles.Share(lamp, l)
+
+        if (!isFar) {
+            arriving *= Lighting.DistanceAttenuation(far * far, lamp.range)
+        }
+
+        if (lamp.kind == LightKind.Spot) {
+            arriving *= Lighting.SpotAttenuation(l, lamp.direction, lamp.cosInner, lamp.cosOuter)
+        }
+
+        if (lamp.kind == LightKind.Rect) {
+            arriving *= AreaLights.FrontFacing(lamp.direction, -l)
+        }
+
+        if (LightLooks.Picture(lamp) != 0u) {
+            arriving *= lightPictures.Color(lamp, lit.position, l, 0f)
+        }
+
+        if (Math.MaxComponent(arriving) <= 0f) {
+            return float3(0f, 0f, 0f)
+        }
+
+        // One that casts no shadow shines through all.
+        if (lamp.shadowIndex >= -1.5f) {
+            val end = isFar ? maxDistance : far - clearance
+
+            if (end > 0f && rays.Meet(lit.position, 0f, l, end).w > 0f) {
+                return float3(0f, 0f, 0f)
+            }
+        }
+
+        return Of(lit, angles) * arriving * (angles.NdotL * total / weight)
+    }
+
+    /// By the place on it that is nearest.
+    func Weight(lamp: PunctualLight, position: float3): float {
+        val brightness = ColorSpaces.Luminance(lamp.color)
+
+        if (lamp.kind == LightKind.Directional) {
+            return brightness
+        }
+
+        val far = max(length(lamp.position - position) - lamp.radius - lamp.halfLength, 0.01f)
+        return brightness * Lighting.DistanceAttenuation(far * far, lamp.range)
+    }
+}
+
+/// Where a path met something.
+struct PathPoint {
+    /// Somewhat off the surface.
+    var position: float3
+
+    var n: float3
+
+    /// Where the path came from.
+    var v: float3
+
+    /// What it sends evenly, and what it mirrors.
+    var color: float3
+    var f0: float3
+    var alpha: float
+}

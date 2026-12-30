@@ -1,0 +1,143 @@
+module RayTracing.Paths
+
+import Platform.Graphics
+import RayTracing
+import Rendering
+import Rendering.Lights
+import Sable.Math.Geometry
+import Shaders
+
+/// Draws a picture by paths of light (`PathTracerAsset`): some more for each
+/// pixel in each frame, until the camera, a lamp or the scene changes, when it
+/// begins anew.
+///
+/// It lights by every lamp of the scene, in view or not. On a device that traces
+/// no rays it draws nothing and says so in `degraded`.
+public final class PathTracerRenderer: SceneRenderer {
+    static let shader: String = "PathTracer"
+
+    let resources: RenderResources
+    let scene: RayTracingScene
+    let lighting: SceneLighting?
+
+    public let asset: PathTracerAsset
+    public let view: RenderView
+
+    package let step: ComputeRenderer
+    let sum: HistoryTextures
+    let lamps: UploadBuffer<PunctualLight>
+
+    // What the frames before were of.
+    var before: Matrix4x4 = .identity
+    var version: Int = -1
+    var buildCount: Int = -1
+    var records: PunctualLight[] = []
+    var turn: Int = 0
+
+    /// How many frames the picture is put together of.
+    public private(set) var frameCount: Int = 0
+
+    /// `lighting` is where the lamps are; without, only what glows gives light.
+    public init(_ resources: RenderResources, _ asset: PathTracerAsset, _ view: RenderView, _ scene: RayTracingScene, _ lighting: SceneLighting?) {
+        self.resources = resources
+        self.asset = asset
+        self.view = view
+        self.scene = scene
+        self.lighting = lighting
+        step = ComputeRenderer(resources, PathTracerRenderer.shader)
+        step.seesScene = true
+        step.composition = ShaderComposition([NamedValue("rays", "RayQueryField")][0...])
+        sum = HistoryTextures(resources.device)
+        lamps = UploadBuffer(resources.device, "Paths.Lamps")
+        super.init()
+    }
+
+    public override fn unnamed() -> String => "Paths of light"
+
+    /// Begins anew with the next frame.
+    public fn reset() {
+        sum.hasHistory = false
+        turn = 0
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        if !resources.device.features.hasRayTracing {
+            degraded = "the device traces no rays, so that there are no paths"
+            return
+        }
+
+        guard let camera = view.camera, let inverse = camera.viewProjection.inverted() else {
+            throw .BadNode(node: description(), kind: "Paths", reason: "the view '\(view.name)' has no camera")
+        }
+
+        let size = try frame.textureSize(asset.output, for: self)
+        let (now, past) = ("\(description()).Sum", "\(description()).Sum.Before")
+        let wanted = TextureDescription(format: .Rgba32Float, width: Int(size.x), height: Int(size.y), usage: TextureUsage.Storage | .Sampled, name: now)
+        try sum.begin(frame, wanted, output: now, history: past, for: self)
+        try send()
+        follow(camera.viewProjection)
+
+        step.name = "\(description()).Step"
+        step.reads = [past]
+        step.writes = [now, asset.output]
+        step.descriptors.bindings = [
+            ResourceBinding("sumBefore", .Resource(name: past)), ResourceBinding("sum", .Resource(name: now)), ResourceBinding("picture", .Resource(name: asset.output)),
+            ResourceBinding("lamps", .Buffer(buffer: lamps.buffer), offset: lamps.offset, size: lamps.stride),
+        ]
+        step.groups = Int3((size.x + 7) / 8, (size.y + 7) / 8, 1)
+        set(inverse, size)
+        try step.build(compositor, frame)
+        degraded = step.degraded
+        frameCount = degraded != none ? 0 : sum.hasHistory ? frameCount + 1 : 1
+        sum.hasHistory = degraded == none
+        turn += 1
+    }
+
+    // All lamps, for a path comes to places that the camera does not see.
+    fn send() throws(FrameError) {
+        let made = (lighting?.lights.lights ?? []).filter { $0.intensity > 0 && ($0.kind == .Directional || $0.range > 0) }.map { $0.record() }.toArray()
+        if made[0...].bytes != records[0...].bytes {
+            sum.hasHistory = false
+        }
+
+        records = made
+        lamps.begin()
+        _ = lamps.add(records[0...])
+        if records.isEmpty {
+            // A shader is bound something also where there is no lamp.
+            _ = lamps.add(RenderLight(kind: .Point).record())
+        }
+
+        do {
+            try lamps.upload()
+        } catch {
+            throw .Device(node: description(), reason: error.description())
+        }
+    }
+
+    // Lets go of what is of another scene or of another place.
+    fn follow(_ viewProjection: Matrix4x4) {
+        if viewProjection != before || scene.version != version || scene.buildCount != buildCount {
+            sum.hasHistory = false
+        }
+
+        (before, version, buildCount) = (viewProjection, scene.version, scene.buildCount)
+    }
+
+    fn set(_ inverse: Matrix4x4, _ size: Int2) {
+        let (parameters, settings) = (step.parameters, asset.settings)
+        parameters.set(PathTracerRenderer.key("inverseViewProjection"), inverse)
+        parameters.set(PathTracerRenderer.key("size"), size)
+        parameters.set(PathTracerRenderer.key("turn"), I32(turn))
+        parameters.set(PathTracerRenderer.key("paths"), I32(settings.paths))
+        parameters.set(PathTracerRenderer.key("bounces"), I32(settings.bounces))
+        parameters.set(PathTracerRenderer.key("isSpread"), settings.isSpread ? 1 as I32 : 0)
+        parameters.set(PathTracerRenderer.key("isMirroring"), settings.isMirroring ? 1 as I32 : 0)
+        parameters.set(PathTracerRenderer.key("goesOn"), sum.hasHistory ? 1 as I32 : 0)
+        parameters.set(PathTracerRenderer.key("background"), settings.background)
+        parameters.set(PathTracerRenderer.key("lampCount"), I32(records.count))
+    }
+
+    static fn key<T: ShaderParameter>(_ name: String) -> ParameterKey<T> => ParameterKey("\(shader).\(name)")
+}
