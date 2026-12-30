@@ -39,8 +39,11 @@
 #include <Jolt/Physics/Constraints/ConeConstraint.h>
 #include <Jolt/Physics/Constraints/DistanceConstraint.h>
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
+#include <Jolt/Physics/Constraints/GearConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Constraints/PointConstraint.h>
+#include <Jolt/Physics/Constraints/PulleyConstraint.h>
+#include <Jolt/Physics/Constraints/SixDOFConstraint.h>
 #include <Jolt/Physics/Constraints/SliderConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/StateRecorder.h>
@@ -159,6 +162,25 @@ struct ConstraintSettingsOfOurs {
     uint32 motor;
     float motorTarget;
     float motorMaximum;
+    Triple secondAxis;
+    Triple firstWheel;
+    Triple secondWheel;
+    float ratio;
+};
+
+struct JointAxisOfOurs {
+    float minimum, maximum;
+    float friction;
+    float frequency, damping;
+    uint32 motor;
+    float target, strength;
+    float motorFrequency, motorDamping;
+};
+
+struct JointAxesOfOurs {
+    JointAxisOfOurs each[6];
+    Turn pose;
+    uint32 isCone;
 };
 
 struct CharacterSettingsOfOurs {
@@ -630,7 +652,94 @@ void anchored(Settings &settings, const ConstraintSettingsOfOurs &given) {
     settings.mPoint2 = in(given.secondAnchor);
 }
 
-Constraint *build(const ConstraintSettingsOfOurs &given, Body &first, Body &second) {
+using Axis = SixDOFConstraintSettings::EAxis;
+
+// All that can be changed of one that is made.
+void tune(SixDOFConstraint *joint, const JointAxesOfOurs &axes) {
+    const JointAxisOfOurs *each = axes.each;
+    joint->SetTranslationLimits(Vec3(each[0].minimum, each[1].minimum, each[2].minimum), Vec3(each[0].maximum, each[1].maximum, each[2].maximum));
+    joint->SetRotationLimits(Vec3(each[3].minimum, each[4].minimum, each[5].minimum), Vec3(each[3].maximum, each[4].maximum, each[5].maximum));
+    float speed[6], place[3];
+    for (int i = 0; i < Axis::Num; i++) {
+        Axis axis = Axis(i);
+        if (i < Axis::NumTranslation) {
+            joint->SetLimitsSpringSettings(axis, SpringSettings(ESpringMode::FrequencyAndDamping, each[i].frequency, each[i].damping));
+            place[i] = each[i].motor == 2 ? each[i].target : 0;
+        }
+
+        joint->SetMaxFriction(axis, each[i].friction);
+        MotorSettings &motor = joint->GetMotorSettings(axis);
+        motor = MotorSettings(each[i].motorFrequency, each[i].motorDamping);
+        if (each[i].strength > 0) {
+            motor.SetForceLimit(each[i].strength);
+            motor.SetTorqueLimit(each[i].strength);
+        }
+
+        joint->SetMotorState(axis, motorOf(each[i].motor));
+        speed[i] = each[i].motor == 1 ? each[i].target : 0;
+    }
+
+    joint->SetTargetVelocityCS(Vec3(speed[0], speed[1], speed[2]));
+    joint->SetTargetAngularVelocityCS(Vec3(speed[3], speed[4], speed[5]));
+    joint->SetTargetPositionCS(Vec3(place[0], place[1], place[2]));
+    joint->SetTargetOrientationCS(in(axes.pose));
+}
+
+// What a constraint did in the last part of a step, without its motors: an impulse, and
+// one that turns.
+void strainOf(const Constraint *constraint, float &push, float &turn) {
+    push = turn = 0;
+    switch (constraint->GetSubType()) {
+        case EConstraintSubType::Fixed: {
+            const FixedConstraint *fixed = static_cast<const FixedConstraint *>(constraint);
+            push = fixed->GetTotalLambdaPosition().Length();
+            turn = fixed->GetTotalLambdaRotation().Length();
+            break;
+        }
+        case EConstraintSubType::Point:
+            push = static_cast<const PointConstraint *>(constraint)->GetTotalLambdaPosition().Length();
+            break;
+        case EConstraintSubType::Hinge: {
+            const HingeConstraint *hinge = static_cast<const HingeConstraint *>(constraint);
+            Vector<2> across = hinge->GetTotalLambdaRotation();
+            push = hinge->GetTotalLambdaPosition().Length();
+            turn = Vec3(across[0], across[1], hinge->GetTotalLambdaRotationLimits()).Length();
+            break;
+        }
+        case EConstraintSubType::Slider: {
+            const SliderConstraint *slider = static_cast<const SliderConstraint *>(constraint);
+            Vector<2> across = slider->GetTotalLambdaPosition();
+            push = Vec3(across[0], across[1], slider->GetTotalLambdaPositionLimits()).Length();
+            turn = slider->GetTotalLambdaRotation().Length();
+            break;
+        }
+        case EConstraintSubType::Distance:
+            push = abs(static_cast<const DistanceConstraint *>(constraint)->GetTotalLambdaPosition());
+            break;
+        case EConstraintSubType::Cone: {
+            const ConeConstraint *cone = static_cast<const ConeConstraint *>(constraint);
+            push = cone->GetTotalLambdaPosition().Length();
+            turn = abs(cone->GetTotalLambdaRotation());
+            break;
+        }
+        case EConstraintSubType::SixDOF: {
+            const SixDOFConstraint *joint = static_cast<const SixDOFConstraint *>(constraint);
+            push = joint->GetTotalLambdaPosition().Length();
+            turn = joint->GetTotalLambdaRotation().Length();
+            break;
+        }
+        case EConstraintSubType::Pulley:
+            push = abs(static_cast<const PulleyConstraint *>(constraint)->GetTotalLambdaPosition());
+            break;
+        case EConstraintSubType::Gear:
+            turn = abs(static_cast<const GearConstraint *>(constraint)->GetTotalLambda());
+            break;
+        default:
+            break;
+    }
+}
+
+Constraint *build(const ConstraintSettingsOfOurs &given, const JointAxesOfOurs &axes, Body &first, Body &second) {
     Vec3 axis = in(given.axis);
     switch (given.kind) {
         case 0: {
@@ -677,6 +786,39 @@ Constraint *build(const ConstraintSettingsOfOurs &given, Body &first, Body &seco
             settings.mMinDistance = given.minimum;
             settings.mMaxDistance = given.maximum;
             settings.mLimitsSpringSettings = spring(given);
+            return settings.Create(first, second);
+        }
+        case 6: {
+            SixDOFConstraintSettings settings;
+            Vec3 other = in(given.secondAxis);
+            other -= axis * axis.Dot(other);
+            other = other.Length() > 1.0e-4f ? other.Normalized() : axis.GetNormalizedPerpendicular();
+            settings.mPosition1 = settings.mPosition2 = in(given.firstAnchor);
+            settings.mAxisX1 = settings.mAxisX2 = axis;
+            settings.mAxisY1 = settings.mAxisY2 = other;
+            settings.mSwingType = axes.isCone != 0 ? ESwingType::Cone : ESwingType::Pyramid;
+            // What is held to the world moves as the world sees it.
+            bool isHeld = given.second == nobody;
+            SixDOFConstraint *joint = static_cast<SixDOFConstraint *>(isHeld ? settings.Create(second, first) : settings.Create(first, second));
+            tune(joint, axes);
+            return joint;
+        }
+        case 7: {
+            PulleyConstraintSettings settings;
+            settings.mBodyPoint1 = in(given.firstAnchor);
+            settings.mBodyPoint2 = in(given.secondAnchor);
+            settings.mFixedPoint1 = in(given.firstWheel);
+            settings.mFixedPoint2 = in(given.secondWheel);
+            settings.mRatio = given.ratio;
+            settings.mMinLength = given.minimum;
+            settings.mMaxLength = given.maximum;
+            return settings.Create(first, second);
+        }
+        case 8: {
+            GearConstraintSettings settings;
+            settings.mHingeAxis1 = axis;
+            settings.mHingeAxis2 = in(given.secondAxis);
+            settings.mRatio = given.ratio;
             return settings.Create(first, second);
         }
         default: {
@@ -1300,10 +1442,10 @@ uint32 engine_physics_point(World *world, Triple point, const Filter *filter) {
 
 // -------------------------------------------------------------- The constraints
 
-Constraint *engine_physics_constraint_create(World *world, const ConstraintSettingsOfOurs *settings) {
+Constraint *engine_physics_constraint_create(World *world, const ConstraintSettingsOfOurs *settings, const JointAxesOfOurs *axes) {
     Body &first = *world->body(settings->first);
     Body &second = settings->second == nobody ? Body::sFixedToWorld : *world->body(settings->second);
-    Constraint *constraint = build(*settings, first, second);
+    Constraint *constraint = build(*settings, *axes, first, second);
     drive(constraint, settings->motor, settings->motorTarget);
     // The world's own reference keeps it, until it is removed.
     world->system.AddConstraint(constraint);
@@ -1313,6 +1455,15 @@ Constraint *engine_physics_constraint_create(World *world, const ConstraintSetti
 void engine_physics_constraint_destroy(World *world, Constraint *constraint) { world->system.RemoveConstraint(constraint); }
 
 void engine_physics_constraint_enable(Constraint *constraint, uint32 enabled) { constraint->SetEnabled(enabled != 0); }
+
+void engine_physics_constraint_axes(Constraint *constraint, const JointAxesOfOurs *axes) { tune(static_cast<SixDOFConstraint *>(constraint), *axes); }
+
+// A force and a torque, of a part of a step that took so long.
+void engine_physics_constraint_strain(const Constraint *constraint, float seconds, float *into) {
+    strainOf(constraint, into[0], into[1]);
+    into[0] /= seconds;
+    into[1] /= seconds;
+}
 
 void engine_physics_constraint_motor(Constraint *constraint, uint32 motor, float target) { drive(constraint, motor, target); }
 

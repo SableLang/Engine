@@ -11,11 +11,18 @@ extension PhysicsWorld {
         precondition(description.first != description.second, "a constraint is between two bodies")
         precondition(!description.kind.hasAxis || description.axis.length > 1e-6, "a constraint's axis has a length")
         precondition(description.minimum <= description.maximum, "a constraint can't be held from \(description.minimum) to \(description.maximum)")
+        precondition(description.kind != .Pulley || (description.ratio > 0 && description.ratio.isFinite), "a rope can't go \(description.ratio) times as far on one side")
+        precondition(description.kind != .Gear || (description.ratio.isFinite && description.ratio != 0), "a wheel can't turn \(description.ratio) times as often")
+        precondition((description.kind != .Pulley && description.kind != .Gear) || !description.second.isNothing, "a \(description.kind) is between two bodies")
+        precondition(description.breakForce >= 0 && description.breakTorque >= 0, "a constraint can't break below nothing")
+        let axes = description.kind == .SixAxis ? description.axes ?? JointAxes() : none
+        precondition(axes?.isValid ?? true, "a constraint's axes have to be of numbers, and their strengths not below zero")
         var settings = description.settings()
         var slot = ConstraintSlot()
         slot.kind = description.kind
         slot.first = description.first
         slot.second = description.second
+        (slot.axes, slot.breakForce, slot.breakTorque) = (axes, description.breakForce, description.breakTorque)
         slot.firstAnchor = first.rotation.conjugate.transform(description.firstAnchor - first.position)
         slot.secondAnchor = description.secondAnchor
         slot.axis = description.kind.hasAxis ? first.rotation.conjugate.transform(settings.axis) : .zero
@@ -30,11 +37,16 @@ extension PhysicsWorld {
         }
 
         slots[description.first.place].constraints += 1
+        var six = (axes ?? JointAxes()).native
         slot.native = Memory.withPointer(to: &settings) { given in
-            unsafe {
-                return joltCreateConstraint(self.native, given)
+            Memory.withPointer(to: &six) { all in
+                unsafe {
+                    return joltCreateConstraint(self.native, given, all)
+                }
             }
         }
+
+        breakableCount += slot.canBreak ? 1 : 0
 
         if slot.parts {
             part(slot.first, slot.second, 1)
@@ -73,9 +85,11 @@ extension PhysicsWorld {
             slots[slot.second.place].constraints -= 1
         }
 
-        if slot.parts {
+        if slot.parts && !slot.isBroken {
             part(slot.first, slot.second, -1)
         }
+
+        breakableCount -= slot.canBreak ? 1 : 0
 
         constraints[place] = ConstraintSlot()
         constraints[place].generation = slot.generation + 1
@@ -123,9 +137,16 @@ extension PhysicsWorld {
     }
 
     /// Turns a constraint off, keeping its anchors for when it is turned on
-    /// again.
+    /// again. One that broke is mended by it, where its bodies are.
     public fn setEnabled(_ enabled: Bool, of constraint: ConstraintHandle) {
         let place = check(constraint)
+        if enabled && constraints[place].isBroken {
+            constraints[place].isBroken = false
+            if constraints[place].parts {
+                part(constraints[place].first, constraints[place].second, 1)
+            }
+        }
+
         unsafe {
             joltEnableConstraint(constraints[place].native, enabled ? 1 : 0)
         }
@@ -143,6 +164,79 @@ extension PhysicsWorld {
         }
 
         wakeHeld(slot)
+    }
+
+    /// Changes what one with six axes lets its bodies do and what its motors go for, all
+    /// but whether it is a cone.
+    public fn setAxes(_ axes: JointAxes, of constraint: ConstraintHandle) {
+        let place = check(constraint)
+        precondition(constraints[place].kind == .SixAxis, "a constraint of the kind \(constraints[place].kind) hasn't six axes")
+        precondition(axes.isValid, "a constraint's axes have to be of numbers, and their strengths not below zero")
+        if constraints[place].axes != axes {
+            tune(place, axes)
+            wakeHeld(constraints[place])
+        }
+    }
+
+    /// What one with six axes lets its bodies do, and `none` for another.
+    public fn axes(of constraint: ConstraintHandle) -> JointAxes? => constraints[check(constraint)].axes
+
+    /// How hard it held in the last step, without what its motors did.
+    public fn strain(of constraint: ConstraintHandle) -> ConstraintStrain => strain(constraints[check(constraint)])
+
+    /// Whether it broke, by its `breakForce` or `breakTorque`, and wasn't mended.
+    public fn isBroken(_ constraint: ConstraintHandle) -> Bool => constraints[check(constraint)].isBroken
+
+    fn tune(_ place: Int, _ axes: JointAxes) {
+        var six = axes.native
+        Memory.withPointer(to: &six) { all in
+            unsafe {
+                joltSetAxes(self.constraints[place].native, all)
+            }
+        }
+
+        constraints[place].axes = axes
+    }
+
+    fn strain(_ slot: ConstraintSlot) -> ConstraintStrain {
+        var strain = ConstraintStrain()
+        if slot.isEnabled {
+            let seconds = partSeconds
+            Memory.withPointer(to: &strain) { into in
+                unsafe {
+                    joltStrain(slot.native, seconds, into.cast(to: F32.self))
+                }
+            }
+        }
+
+        return strain
+    }
+
+    // After a step. Its bodies stop one another again, and go their ways from the next on.
+    fn breakWhatGives() {
+        broken.removeAll(keepingCapacity: true)
+        if breakableCount == 0 {
+            return
+        }
+
+        for (place, slot) in constraints.enumerated() where slot.canBreak && slot.isEnabled {
+            let strain = strain(slot)
+            if !(slot.breakForce > 0 && strain.force > slot.breakForce) && !(slot.breakTorque > 0 && strain.torque > slot.breakTorque) {
+                continue
+            }
+
+            unsafe {
+                joltEnableConstraint(slot.native, 0)
+            }
+
+            (constraints[place].isEnabled, constraints[place].isBroken) = (false, true)
+            if slot.parts {
+                part(slot.first, slot.second, -1)
+            }
+
+            wakeHeld(slot)
+            broken.append(ConstraintHandle(place: place, generation: slot.generation))
+        }
     }
 
     fn handles(_ isWanted: (ConstraintSlot) -> Bool) -> ConstraintHandle[] {
