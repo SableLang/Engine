@@ -9,7 +9,7 @@ import Sable.Math.Geometry
 /// The acceleration structures of a `RayTracingScene` on a device that traces
 /// rays: one for each mesh, one of where they all stand, and the normal of each
 /// triangle, 4 bytes, since a query answers only which it met. One with holes
-/// has 32 bytes more for each, and its mask.
+/// has 32 bytes more for each, and its mask, and one that is smooth 44.
 ///
 /// `prepare` finds what changed and makes what it needs, and `record` has the
 /// device build it, in the same frame.
@@ -26,7 +26,8 @@ public final class SceneStructures {
     /// `prepare`.
     public private(set) var top: AccelerationStructureHandle = .null
 
-    /// The normals of all meshes' triangles, each mesh with its holes after them.
+    /// The normals of all meshes' triangles, each mesh with its holes after them, and
+    /// after those what makes it smooth.
     public private(set) var triangles: BufferHandle = .null
 
     /// How many meshes wait to be built, for the first time or as they bent.
@@ -207,6 +208,7 @@ public final class SceneStructures {
         let id = ObjectIdentity(mesh)
         var facing = SceneStructures.normals(of: mesh)
         facing.append(contentsOf: SceneStructures.holes(of: mesh))
+        facing.append(contentsOf: SceneStructures.corners(of: mesh))
         let first = try bottoms[id]?.first ?? room(for: facing.count)
         // Corners, indices, and normals with holes, one after another. The
         // structure keeps what it needs of them, and the last are copied.
@@ -247,14 +249,36 @@ public final class SceneStructures {
 
         var words = [U32(mask.width) | U32(mask.height) << 16, U32(mesh.triangleCount)]
         for triangle in 0..<mesh.triangleCount {
-            let plane = mesh.texturePlane(triangle)
-            for row in [plane.u, plane.v] {
-                words.append(contentsOf: [row.x.bits, row.y.bits, row.z.bits, row.w.bits])
-            }
+            append(mesh.texturePlane(triangle), to: &words)
         }
 
         words.append(contentsOf: mask.words)
         return words
+    }
+
+    // As `RayQueryField.Smooth` reads them: for each triangle how much of its
+    // second and third corner is at a place on it, and the normals of all three.
+    static fn corners(of mesh: RayTracingMesh) -> U32[] {
+        var words: U32[] = []
+        if mesh.normals.isEmpty {
+            return words
+        }
+
+        words.reserveCapacity(mesh.triangleCount * 11)
+        for triangle in 0..<mesh.triangleCount {
+            append(mesh.cornerPlane(triangle), to: &words)
+            for corner in 0..<3 {
+                words.append(PackedNormal.of(mesh.normals[Int(mesh.indices[triangle * 3 + corner])]))
+            }
+        }
+
+        return words
+    }
+
+    static fn append(_ plane: TexturePlane, to words: inout U32[]) {
+        for row in [plane.u, plane.v] {
+            words.append(contentsOf: [row.x.bits, row.y.bits, row.z.bits, row.w.bits])
+        }
     }
 
     // Where so many words go.
@@ -302,7 +326,10 @@ public final class SceneStructures {
                 continue
             }
 
-            _ = table.add(RayInstance(instance.transform, firstTriangle: bottom.first, firstHole: instance.mesh.cutOut == none ? none : bottom.first + instance.mesh.triangleCount, isTwoSided: instance.mesh.isTwoSided))
+            let mesh = instance.mesh
+            _ = table.add(RayInstance(
+                instance.transform, firstTriangle: bottom.first, firstHole: mesh.cutOut == none ? none : bottom.first + mesh.triangleCount,
+                firstSmooth: mesh.normals.isEmpty ? none : bottom.first + mesh.triangleCount + bottom.holeCount, isTwoSided: mesh.isTwoSided))
             _ = surfaces.add(instance.surface)
             _ = placed.add(SceneStructures.instance(bottom.address, instance.transform))
         }
@@ -371,7 +398,9 @@ public final class SceneStructures {
         var first: Int
         let version: Int
 
-        var count: Int => mesh.triangleCount + (mesh.cutOut.map { 2 + mesh.triangleCount * 8 + $0.words.count } ?? 0)
+        var holeCount: Int => mesh.cutOut.map { 2 + mesh.triangleCount * 8 + $0.words.count } ?? 0
+
+        var count: Int => mesh.triangleCount + holeCount + (mesh.normals.isEmpty ? 0 : mesh.triangleCount * 11)
     }
 
     struct BufferCopy {
