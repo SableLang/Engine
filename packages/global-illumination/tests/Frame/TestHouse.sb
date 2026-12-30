@@ -9,6 +9,8 @@ import GlobalIllumination.Surfaces
 import Platform.Graphics
 import Platform.Graphics.Null
 import Platform.Graphics.RenderGraph
+import RayTracing
+import RayTracing.Frame
 import Rendering
 import Rendering.Lights
 import Rendering.Materials
@@ -28,6 +30,7 @@ public final class TestHouse {
     public let lighting: SceneLighting = SceneLighting()
     public let distances: DistanceFieldScene = DistanceFieldScene()
     public let cards: SurfaceCacheScene = SurfaceCacheScene()
+    public let traced: RayTracingScene = RayTracingScene()
     public let view: RenderView = RenderView("Camera")
     public let builder: CompositorBuilder
     public let compositor: GraphicsCompositor
@@ -37,6 +40,9 @@ public final class TestHouse {
     let meshes: MeshRenderFeature
     let materials: MaterialRenderFeature
     let transforms: TransformRenderFeature
+
+    // As they are: an instance of a field is larger, by what is about it.
+    var boxes: (box: BoundingBox, color: Vector3)[] = []
 
     public static const side = 32
 
@@ -65,7 +71,7 @@ public final class TestHouse {
     }
 
     public init(
-        _ document: String, on device: any GraphicsDevice = NullDevice(NullDeviceOptions(record: true)), hasShaders: Bool = true, screenProbes: Bool = true, reflections: Bool = true, hasCache: Bool = true
+        _ document: String, on device: any GraphicsDevice = NullDevice(NullDeviceOptions(record: true)), hasShaders: Bool = true, screenProbes: Bool = true, reflections: Bool = true, hasCache: Bool = true, hasRays: Bool = false
     ) throws {
         self.device = device
         resources = RenderResources(device, EffectSystem(EffectLoader(device)))
@@ -73,10 +79,16 @@ public final class TestHouse {
             resources.effects.add(ShaderSources())
         }
 
-        setup = try RenderSetup(device, [
+        var packages: (any RenderPackage)[] = [
             LightsPackage(lighting), DistanceFieldsPackage(distances, lighting),
             GlobalIlluminationPackage(lighting, surfaces: hasCache ? cards : none, screenProbes: screenProbes, reflections: reflections),
-        ], threads: 1)
+        ]
+        // Rays then go through its triangles, and not through the field.
+        if hasRays {
+            packages.append(RayTracingPackage(traced, lighting))
+        }
+
+        setup = try RenderSetup(device, packages, threads: 1)
         meshes = setup.system.add(MeshRenderFeature(resources))
         materials = MaterialRenderFeature(resources)
         transforms = TransformRenderFeature(resources)
@@ -93,10 +105,11 @@ public final class TestHouse {
 
     /// Adds a box, and gives the number its cards are known by.
     @discardable
-    public fn add(_ center: Vector3, half: Vector3, _ color: Vector3, emissive: F32 = 0, texelsPerMetre: F32 = 8) throws -> Int {
+    public fn add(_ center: Vector3, half: Vector3, _ color: Vector3, emissive: F32 = 0, texelsPerMetre: F32 = 8, resolution: Int = 24) throws -> Int {
         let mesh = DistanceFieldShapes.box(half: half)
-        let baked = try MeshDistanceFieldBaker.bake(vertices: mesh.vertices, indices: mesh.indices, settings: DistanceFieldBuildSettings(resolution: 24))
+        let baked = try MeshDistanceFieldBaker.bake(vertices: mesh.vertices, indices: mesh.indices, settings: DistanceFieldBuildSettings(resolution: resolution))
         _ = distances.add(DistanceFieldInstance(baked, position: center))
+        boxes.append((box: BoundingBox(center - half, center + half), color: color))
         var corners: SurfaceVertex[] = []
         for axis in 0..<3 {
             for sign in [-1, 1] as F32[] {
@@ -111,6 +124,8 @@ public final class TestHouse {
             }
         }
 
+        let solid = RayTracingMesh(corners.map { $0.position }.toArray(), (0..<36).map { $0 as U32 }.toArray(), isTwoSided: true, name: "Box")
+        _ = traced.add(RayTracingInstance(solid, Matrix4x4(translation: center), surface: RaySurface(baseColor: color, emission: color * emissive)))
         let bytes = corners[0...].bytes
         let buffer = try device.createBuffer(BufferDescription(size: bytes.count, usage: .Vertex, access: .HostUpload, name: "Box"))
         try device.write(buffer, offset: 0, bytes)
@@ -142,10 +157,11 @@ public final class TestHouse {
     }
 
     /// Has the sun there, with this light.
-    public fn shine(from way: Vector3, _ light: Vector3) {
+    public fn shine(from way: Vector3, _ light: Vector3, castsShadows: Bool = true) {
         var sun = RenderLight(.Directional)
         sun.direction = way.normalized() * -1
         sun.color = light
+        sun.castsShadows = castsShadows
         lighting.lights.lights = [sun]
     }
 
@@ -223,14 +239,11 @@ public final class TestHouse {
     @discardable
     public fn see(roughness: F32 = 0, side: Int = TestHouse.side) throws -> (depth: F32[], normals: Vector4[]) {
         let camera = view.camera!
-        let inverse = camera.viewProjection.inverted()!
         var depth: F32[] = []
         var normals: Vector4[] = []
         for index in 0..<side * side {
-            let (u, v) = ((F32(index % side) + 0.5) / F32(side) * 2 - 1, 1 - (F32(index / side) + 0.5) / F32(side) * 2)
-            let near = inverse.transformPosition(Vector3(u, v, 1))
-            let way = (inverse.transformPosition(Vector3(u, v, 0.01)) - near).normalized()
-            if let (point, normal) = first(near, way) {
+            let (near, way) = ray(index, side)
+            if let (point, normal, _) = first(near, way) {
                 depth.append(camera.viewProjection.transformPosition(point).z)
                 normals.append(Vector4(normal.x, normal.y, normal.z, roughness))
             } else {
@@ -245,10 +258,22 @@ public final class TestHouse {
         return (depth: depth, normals: normals)
     }
 
-    fn first(_ from: Vector3, _ way: Vector3) -> (Vector3, Vector3)? {
-        var best: (F32, Vector3)? = none
-        for instance in distances.instances {
-            let box = instance.bounds
+    fn ray(_ index: Int, _ side: Int) -> (Vector3, Vector3) {
+        let inverse = view.camera!.viewProjection.inverted()!
+        let (u, v) = ((F32(index % side) + 0.5) / F32(side) * 2 - 1, 1 - (F32(index / side) + 0.5) / F32(side) * 2)
+        let near = inverse.transformPosition(Vector3(u, v, 1))
+        return (near, (inverse.transformPosition(Vector3(u, v, 0.01)) - near).normalized())
+    }
+
+    /// Of what stands first at a pixel; one where nothing does.
+    public fn color(at index: Int, side: Int = TestHouse.side) -> Vector3 {
+        let (from, way) = ray(index, side)
+        return first(from, way)?.2 ?? .one
+    }
+
+    fn first(_ from: Vector3, _ way: Vector3) -> (Vector3, Vector3, Vector3)? {
+        var best: (F32, Vector3, Vector3)? = none
+        for (box, color) in boxes {
             var (enter, leave, axis) = (-F32.infinity, F32.infinity, 0)
             for one in 0..<3 {
                 let (a, b) = ((box.minimum[one] - from[one]) / way[one], (box.maximum[one] - from[one]) / way[one])
@@ -262,11 +287,11 @@ public final class TestHouse {
             if enter > 0 && enter < leave && enter < (best?.0 ?? .infinity) {
                 var normal = Vector3.zero
                 normal[axis] = way[axis] > 0 ? -1 : 1
-                best = (enter, normal)
+                best = (enter, normal, color)
             }
         }
 
-        return best.map { (from + way * $0.0, $0.1) }
+        return best.map { (from + way * $0.0, $0.1, $0.2) }
     }
 
     public fn pixels(_ name: String) throws -> Vector4[] {

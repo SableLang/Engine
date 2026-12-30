@@ -1,0 +1,116 @@
+module PathTracedTests
+
+import GlobalIllumination.Frame
+import Rendering.Lights
+import Sable.Drawing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestGpu
+import TestHouse
+import TestPictures
+import Textures.Environment
+
+// What surfaces send each other and have of the sky, held to paths of light, which know nothing of cards, probes and
+// histories.
+
+let across = 128
+
+// A room without a front and a roof: a red wall, a green one, a white one behind, and a box in the sun.
+fn furnish(_ house: TestHouse) throws {
+    house.compositor.frameSize = Int2(repeating: across as I32)
+    try house.add(Vector3(0, -0.5, 0), half: Vector3(3, 0.5, 3), Vector3(0.7, 0.7, 0.7))
+    try house.add(Vector3(-2.75, 1.5, 0), half: Vector3(0.25, 1.5, 3), Vector3(0.8, 0.1, 0.1), resolution: 64)
+    try house.add(Vector3(2.75, 1.5, 0), half: Vector3(0.25, 1.5, 3), Vector3(0.1, 0.7, 0.1), resolution: 64)
+    try house.add(Vector3(0, 1.5, -2.75), half: Vector3(2.5, 1.5, 0.25), Vector3(0.7, 0.7, 0.7), resolution: 64)
+    try house.add(Vector3(0.5, 0.6, 0), half: Vector3(0.6, 0.6, 0.6), Vector3(0.6, 0.6, 0.8))
+    house.shine(from: Vector3(0.5, 1, 0.6), Vector3(3, 3, 3))
+    house.lighting.environment = try EnvironmentLight(house.device, CubeImage(size: 4, Vector3(0.3, 0.4, 0.5)), samples: 1)
+}
+
+// What the cards have at the surface that each pixel shows.
+fn sent(_ house: TestHouse, _ seen: (depth: F32[], normals: Vector4[])) throws -> Vector3[] {
+    let (_, light) = try house.copy()
+    let placed = house.node("Surfaces", SurfaceCacheRenderer.self).placed
+    let inverse = house.view.camera!.viewProjection.inverted()!
+    return (0..<seen.depth.count).map { index in
+        let (x, y) = ((F32(index % across) + 0.5) / F32(across) * 2 - 1, 1 - (F32(index / across) + 0.5) / F32(across) * 2)
+        let point = inverse.transformPosition(Vector3(x, y, seen.depth[index].max(other: 0.0001)))
+        for (id, (card, _)) in placed.enumerated() where card.facing.forward.dot(seen.normals[index].xyz) > 0.9 {
+            if let (texel, depth) = card.project(point), depth < 0.12 {
+                return light(id, texel).xyz
+            }
+        }
+
+        return .zero
+    }
+}
+
+@test(tags: ["nightly"])
+fn aRoomIsLitAsByPaths() throws {
+    try GpuTestDevice.run { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        fn paths(_ bounces: Int) throws -> Vector4[] {
+            let house = try TestHouse(TestHouse.document([
+                "{kind: ray-tracing/Structures, name: Structures}", "{kind: lights/Clusters, name: Lights, view: Camera}", TestHouse.field,
+                "{kind: ray-tracing/Paths, name: Paths, view: Camera, output: Traced, settings: {paths: 64, bounces: \(bounces), isSpread: false, isMirroring: false}}",
+            ]), on: device, hasRays: true)
+            try furnish(house)
+            try house.picture("Traced", isStored: true, side: across)
+            try house.draw(16)
+            expect(house.degradations.isEmpty, "\(house.degradations)")
+            return try house.pixels("Traced")
+        }
+
+        let (all, direct) = (try paths(8), try paths(0))
+        for hasRays in [false, true] {
+            let house = try TestHouse(TestHouse.document([
+                hasRays ? "{kind: ray-tracing/Structures, name: Structures}" : "{kind: Sequence, children: []}",
+                "{kind: lights/Clusters, name: Lights, view: Camera}", TestHouse.field, "{kind: distance-fields/Probes, name: Probes}", TestHouse.surfaces(", tilesPerFrame: 10000"),
+                "{kind: global-illumination/ScreenProbes, name: Gather, view: Camera, depth: Depth, normals: Normals, color: Color, output: Light, tileSize: 8, rays: \(TestHouse.rays)}",
+            ]), on: device, hasRays: hasRays)
+            try furnish(house)
+            let seen = try house.see(side: across)
+            try house.picture("Light", side: across)
+            try house.draw(48)
+            expect(house.degradations.isEmpty, "\(house.degradations)")
+            let light = try house.pixels("Light")
+            var expected: Vector4[] = []
+            for index in 0..<light.count {
+                expected.append(.zero)
+                if seen.depth[index] > 0 {
+                    let color = house.color(at: index, side: across)
+                    let sent = (all[index].xyz - direct[index].xyz) / color
+                    expected[index] = Vector4(sent.x, sent.y, sent.z, 1)
+                }
+            }
+
+            let name = hasRays ? "rays" : "field"
+            for (pixels, what) in [(light, "gathered"), (expected, "paths")] as (Vector4[], String)[] {
+                TestContext.current.attach(bytes: Png.encode(picture(pixels.map { $0 * 0.6 }.toArray(), width: across)), named: "\(name).\(what).png")
+            }
+
+            let kept = try sent(house, seen)
+            var (off, sum, count) = (0 as F32, Vector3.zero, 0)
+            var (keptApart, whole) = (Vector3.zero, Vector3.zero)
+            for index in 0..<light.count where seen.depth[index] > 0 {
+                let apart = light[index].xyz - expected[index].xyz
+                sum += apart / expected[index].xyz.max(Vector3(repeating: 0.01))
+                off += apart.length / expected[index].xyz.length.maximum(0.01)
+                count += 1
+                keptApart += kept[index] - all[index].xyz
+                whole += all[index].xyz
+                // In no corner is there the sky for want of a probe.
+                expect(light[index].w > 0, "\(name): nothing at \(index % across), \(index / across)")
+            }
+
+            let (mean, cards) = (sum / F32(count), keptApart / whole)
+            TestContext.current.log("\(name): \(off / F32(count)) off, by \(mean); what surfaces send by \(cards)")
+            // The paths' own noise is some of it.
+            expect(off / F32(count) < 0.08 && mean.abs().maxComponent < 0.05, "\(name): \(off / F32(count)) off, by \(mean)")
+            expect(cards.abs().maxComponent < (hasRays ? 0.01 : 0.03), "\(name): surfaces send \(cards) more")
+        }
+
+        device.waitIdle()
+    }
+}
