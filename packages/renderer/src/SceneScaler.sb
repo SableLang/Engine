@@ -1,0 +1,185 @@
+module Rendering
+
+import Sable.Math
+
+/// Finds how large a scene can be drawn for there to be so many frames a second
+/// (`RendererQuality.framesPerSecond`).
+///
+/// It goes by how far apart frames come, and by how long the device took for
+/// each. Neither says enough by itself. A device with time to spare runs slower to
+/// save power, and then takes nearly all the time there is for a scene of any
+/// size; and frames may come late for what the device has no part in, where a
+/// smaller scene helps nobody. So a scene becomes smaller where frames come late
+/// and the device was busy for most of that time.
+///
+/// It becomes larger where the device took so little that a larger one fits. Where
+/// it did not and frames come in time all the same, one a little larger is tried
+/// now and then, and the more seldom the more often that was too much.
+///
+/// The device tells of a frame when some more were begun: those drawn at another
+/// size than the one there is now say nothing.
+///
+/// ```sable
+/// let scaler = SceneScaler(RendererQuality(framesPerSecond: 100))
+/// for frame in 0..<3 {
+///     scaler.begin(frame, after: 16)
+///     scaler.took(16, frame)
+/// }
+/// assert(scaler.scale < 0.8)
+/// ```
+public final class SceneScaler {
+    /// How many sizes there are up to the whole one: each has textures of its own.
+    static const steps: F32 = 32
+
+    /// How many frames are looked at together.
+    static const window: Int = 24
+
+    /// How many are enough where each comes and takes more than `far` times what
+    /// it may.
+    static const few: Int = 3
+    static const far: F64 = 1.2
+
+    /// How much later than they are to frames may come, on average.
+    static const leeway: F64 = 1.03
+
+    /// How much of the time the device is busy where it is what holds frames up.
+    static const busy: F64 = 0.85
+
+    /// How much of the time a larger scene may take, so that it is not made
+    /// smaller again at once.
+    static const share: F64 = 0.92
+
+    /// After how many windows a larger one is tried, at first and at the most.
+    static const soonest: Int = 2
+    static const latest: Int = 128
+
+    public let quality: RendererQuality
+
+    /// How much of the output's size the next frame's scene has.
+    public private(set) var scale: F32
+
+    // Those the device has not told of, and those it did since the size changed.
+    var begun: BegunFrame[] = []
+    var times: F64[] = []
+    var intervals: F64[] = []
+
+    // How many windows were in time since a larger scene was tried, and how many
+    // there have to be. Whether there is one now that was tried and not known to
+    // fit, whether that was just now, and how many did fit in a row.
+    var calm: Int = 0
+    var wait: Int = SceneScaler.soonest
+    var isTried: Bool = false
+    var isNew: Bool = false
+    var fits: Int = 0
+
+    public init(_ quality: RendererQuality) {
+        self.quality = quality
+        scale = quality.renderScale.min(other: 1)
+    }
+
+    /// Says that a frame of that number is drawn, at `scale`, so many
+    /// milliseconds after the one before.
+    public fn begin(_ frame: Int, after milliseconds: F64) {
+        // Of a device that tells of none.
+        if begun.count >= 16 {
+            begun.remove(at: 0)
+        }
+
+        begun.append(BegunFrame(number: frame, scale: scale, interval: milliseconds))
+    }
+
+    /// Says how long the device took for one. Frames that were not begun here
+    /// are another view's.
+    public fn took(_ milliseconds: F64, _ frame: Int) {
+        guard let at = begun.firstIndex(where: { $0.number == frame }) else {
+            return
+        }
+
+        let drawn = begun[at]
+        begun = begun[(at + 1)...].toArray()
+        if drawn.scale != scale || milliseconds <= 0 {
+            return
+        }
+
+        times.append(milliseconds)
+        intervals.append(drawn.interval)
+        if times.count >= SceneScaler.few {
+            let least = limit * SceneScaler.far
+            let last = times[(times.count - SceneScaler.few)...].toArray()
+            let apart = intervals[(times.count - SceneScaler.few)...].toArray()
+            if zip(last, apart).allSatisfy({ time, interval in time > least && interval > least && time > interval * SceneScaler.busy }) {
+                shrink(from: last.sorted(by: { $0 < $1 })[SceneScaler.few / 2])
+                return
+            }
+        }
+
+        if times.count >= SceneScaler.window {
+            choose()
+        }
+    }
+
+    // How many milliseconds there are for a frame.
+    var limit: F64 => 1000 / F64(quality.framesPerSecond)
+
+    fn choose() {
+        let time = times.sorted(by: { $0 < $1 })[times.count / 2]
+        // One that came late by itself waited for something else.
+        let longest = intervals.max() ?? 0
+        let apart = (intervals.reduce(0.0) { $0 + $1 } - longest) / F64(intervals.count - 1)
+        if apart > limit * SceneScaler.leeway {
+            if time > apart * SceneScaler.busy {
+                shrink(from: time)
+            } else {
+                begin(anew: scale)
+            }
+
+            return
+        }
+
+        if isNew {
+            (isNew, fits) = (false, fits + 1)
+            // One may be on the edge, and be too much a little later.
+            wait = fits > 1 ? SceneScaler.soonest : wait
+        }
+
+        calm += 1
+        let fitting = (scale * F32((limit * SceneScaler.share / time).squareRoot()) * SceneScaler.steps).floor()
+        let now = (scale * SceneScaler.steps).floor()
+        if fitting > now {
+            // Slowly, for that is not urgent and is seen the less.
+            begin(anew: fitting.min(other: now + 2) / SceneScaler.steps)
+        } else if calm >= wait && scale < largest {
+            calm = 0
+            (isTried, isNew) = (true, true)
+            begin(anew: (now + 1) / SceneScaler.steps)
+        } else {
+            begin(anew: scale)
+        }
+    }
+
+    // Of a frame it takes all to grow with the pixels. Part of it does not, so that
+    // a scene made smaller may have to be again.
+    fn shrink(from milliseconds: F64) {
+        if isTried {
+            wait = (wait * 2).min(other: SceneScaler.latest)
+        }
+
+        (isTried, isNew, fits, calm) = (false, false, 0, 0)
+        let wanted = (scale * F32((limit / milliseconds).squareRoot()) * SceneScaler.steps).floor()
+        begin(anew: wanted.min(other: (scale * SceneScaler.steps - 1).ceiling()) / SceneScaler.steps)
+    }
+
+    var largest: F32 => quality.renderScale.min(other: 1)
+
+    fn begin(anew next: F32) {
+        scale = next.max(other: quality.smallestScale).min(other: largest)
+        times.removeAll(keepingCapacity: true)
+        intervals.removeAll(keepingCapacity: true)
+    }
+}
+
+struct BegunFrame {
+    let number: Int
+    let scale: F32
+    let interval: F64
+}
