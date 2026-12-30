@@ -7,6 +7,7 @@ import Shaders.Core
 import Shaders.Geometry
 import Shaders.Shading
 import Renderer.FrameLighting
+import Renderer.Material
 
 // The light of lamps, by a few of them for each pixel and a ray to each.
 //
@@ -32,6 +33,9 @@ shader LampChoice {
     var albedo: Texture2D
     var normals: Texture2D
     var reflectance: Texture2D
+
+    /// `KeptShading.values`, whose code is in the alpha of `reflectance`.
+    var shadingValues: Texture2D
     var inverseViewProjection: mat4
     var eye: float3
 
@@ -57,6 +61,9 @@ shader LampChoice {
 
     /// How near to a lamp there is nothing in the way: its own glass, or the shade around it.
     var clearance: float = 0.05f
+
+    /// How deep light goes into what is lit from behind too: so far on its way nothing is in the way.
+    var depthOfScattering: float = 0.02f
 
     /// How rays go through the distance field.
     var maxSteps: int = 48
@@ -100,11 +107,23 @@ shader LampChoice {
         lit.n = surface.normal
         lit.v = Math.SafeNormalize(eye - surface.position)
         lit.roughness = normals.Load(at).a
-        lit.f0 = reflectance.Load(at).rgb
+        val reflected = reflectance.Load(at)
+        lit.f0 = reflected.rgb
+        lit.code = reflected.a
         lit.across = LightPictureBlur.Pixel(surface.depth, tanHalfFov.y)
         val color = albedo.Load(at).rgb
         lit.mirrored = Reflectance(lit)
         lit.taken = DiffuseModels.EnergyRemaining(lit.f0, ShadingAngles.Of(lit.n, lit.v, lit.n).NdotV)
+
+        if (KeptShading.KindOf(lit.code) != KeptShading.Standard) {
+            lit.values = shadingValues.Load(at)
+            lit.made.diffuseColor = color
+            lit.made.f0 = lit.f0
+            lit.made.perceptualRoughness = lit.roughness
+            lit.made.normalWS = lit.n
+            KeptShading.Restore(lit.made, KeptShading.KindOf(lit.code), lit.values)
+        }
+
         val count = clamp(samples, 1, MostSamples)
         val seed = Random.Hash3(uint(pixel.x), uint(pixel.y), uint(turn))
 
@@ -190,7 +209,7 @@ shader LampChoice {
         return saturate(SpecularModels.MultiScatter(lit.f0, dfg))
     }
 
-    /// What a lamp would give with nothing in the way: `ClusteredShading.Contribution` of `StandardShading`,
+    /// What a lamp would give with nothing in the way: `ClusteredShading.Contribution`,
     /// taken apart, and without what the surface is made of.
     func Given(lamp: PunctualLight, lit: LampLit): LampGiven {
         var given: LampGiven
@@ -200,11 +219,14 @@ shader LampChoice {
         val sample = Lighting.Resolve(lamp, lit.position, alpha, reflect(-lit.v, lit.n))
         val angles = ShadingAngles.Of(lit.n, lit.v, sample.l)
 
-        if (angles.NdotL <= 0f) {
+        val isStandard = KeptShading.KindOf(lit.code) == KeptShading.Standard
+
+        // The others know themselves what they make of a lamp behind them.
+        if (isStandard && angles.NdotL <= 0f) {
             return given
         }
 
-        val arriving = sample.radiance * (lightProfiles.Share(lamp, sample.l) * angles.NdotL)
+        val arriving = sample.radiance * lightProfiles.Share(lamp, sample.l)
 
         if (Math.MaxComponent(arriving) <= 0f) {
             return given
@@ -222,8 +244,17 @@ shader LampChoice {
             }
         }
 
-        given.light = arriving * even * lit.taken * Const.InvPi
-        given.mirrored = arriving * sharp * SpecularModels.Ggx(lit.f0, angles, sample.alphaPrime) / max(lit.mirrored, float3(0.001f))
+        var shaded: ShadedLight
+
+        if (isStandard) {
+            shaded.even = lit.taken * (Const.InvPi * angles.NdotL)
+            shaded.mirrored = SpecularModels.Ggx(lit.f0, angles, sample.alphaPrime) * angles.NdotL
+        } else {
+            shaded = KeptShading.Shade(lit.code, lit.values, lit.made, angles, ShadingVectors(lit.n, lit.v, sample.l), sample.alphaPrime)
+        }
+
+        given.light = arriving * even * shaded.even
+        given.mirrored = arriving * sharp * shaded.mirrored / max(lit.mirrored, float3(0.001f))
         return given
     }
 
@@ -234,13 +265,19 @@ shader LampChoice {
             return 1f
         }
 
+        // What is lit from behind has its light through the side that faces the lamp.
+        val l = Math.SafeNormalize(lamp.position - lit.position)
+        val isThrough = KeptShading.IsLitFromBehind(KeptShading.KindOf(lit.code))
+        val facing = dot(lit.n, l)
+        val side = isThrough && facing < 0f ? -lit.n : lit.n
+
         if (!distanceField.IsExactField() && lamp.shadowIndex >= 0f) {
-            val l = Math.SafeNormalize(lamp.position - lit.position)
-            return punctualShadow.Visibility(lamp, lit.position, lit.n, saturate(dot(lit.n, l)))
+            return punctualShadow.Visibility(lamp, lit.position, side, saturate(isThrough ? abs(facing) : facing))
         }
 
-        val lift = distanceField.LiftField(lit.position, lit.n, surfaceThreshold)
-        val from = lit.position + lit.n * (lift + bias + biasOfDistance * depth)
+        val lift = distanceField.LiftField(lit.position, side, surfaceThreshold)
+        val inside = isThrough ? min(depthOfScattering, 0.5f * length(lamp.position - lit.position)) : 0f
+        val from = lit.position + side * (lift + bias + biasOfDistance * depth) + l * inside
         val way = LampPlaces.Any(lamp, from, seed) - from
         val distance = length(way)
 
@@ -264,6 +301,11 @@ struct LampLit {
 
     /// How wide a pixel is there.
     var across: float
+
+    /// How it answers light, by `KeptShading`, and what of it that reads: nothing for `KeptShading.Standard`.
+    var code: float
+    var values: float4
+    var made: MaterialData
 }
 
 /// What a lamp gives it.
