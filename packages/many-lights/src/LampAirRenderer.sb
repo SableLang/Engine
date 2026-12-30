@@ -1,0 +1,143 @@
+module ManyLights
+
+import Platform.Graphics
+import Rendering
+import Rendering.Lights
+import Sable.Math
+import Sable.Math.Geometry
+import Shaders
+
+/// Finds what the lamps send through the air of a view, each with its shadow,
+/// and gives it to what is lit there after it: fog, by the renderer's slot
+/// `lampVolume`.
+///
+/// It is for one view in a frame, as the clusters of the lights are, and goes
+/// after those, the lamps' shadows and the main pass.
+public final class LampAirRenderer: SceneRenderer, ResizeTarget {
+    static let shader: String = "LampAirChoice"
+
+    let resources: RenderResources
+
+    public let asset: LampAirAsset
+    public let view: RenderView
+
+    package let choose: ComputeRenderer
+
+    // Of each color, by the names the shader has for them.
+    let colors: (name: String, kept: HistoryTextures)[]
+
+    var cameraBefore: RenderCamera? = none
+    var turn: Int = 0
+
+    public init(_ resources: RenderResources, _ asset: LampAirAsset, _ view: RenderView) {
+        self.resources = resources
+        self.asset = asset
+        self.view = view
+        choose = ComputeRenderer(resources, LampAirRenderer.shader)
+        choose.seesScene = true
+        colors = ["red", "green", "blue"].map { (name: $0, kept: HistoryTextures(resources.device)) }
+        super.init()
+    }
+
+    public override fn unnamed() -> String => "The light of lamps in the air"
+
+    /// Whether the last frame left something for this one.
+    public var hasHistory: Bool => colors.allSatisfy { $0.kept.hasHistory }
+
+    /// Forgets the frames before, and begins with the first one's choices.
+    public fn reset() {
+        for color in colors {
+            color.kept.reset()
+        }
+
+        turn = 0
+    }
+
+    public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
+        degraded = none
+        guard let camera = view.camera else {
+            throw .BadNode(node: description(), kind: "Air", reason: "the view '\(view.name)' has no camera")
+        }
+
+        if !resources.device.features.hasCompute {
+            degraded = "the device runs no compute, so that lamps shine through walls in the air"
+            return
+        }
+
+        try begin(frame)
+        set(camera, try frame.textureSize(asset.depth, for: self))
+        try choose.build(compositor, frame)
+        degraded = choose.degraded
+        for color in colors {
+            color.kept.hasHistory = degraded == none
+        }
+
+        cameraBefore = camera
+        turn = (turn + 1) % 65536
+        if degraded == none {
+            for (color, name) in zip(colors, SceneKeys.lampAir) {
+                frame.publish(name, try frame.texture(own(color.name), for: self))
+            }
+
+            resources.scene.parameters.set(SceneKeys.lampAirNear, asset.grid.near)
+            resources.scene.parameters.set(SceneKeys.lampAirFar, asset.grid.far)
+        }
+    }
+
+    fn own(_ name: String) -> String => "\(description()).\(name)"
+
+    fn begin(_ frame: CompositorFrame) throws(FrameError) {
+        for (name, kept) in colors {
+            let wanted = TextureDescription(
+                format: .Rgba16Float, width: asset.grid.columns, height: asset.grid.rows, usage: TextureUsage.Storage | .Sampled,
+                depth: asset.grid.slices, dimension: .Texture3D, name: own(name))
+            try kept.begin(frame, wanted, output: own(name), history: own("\(name)Before"), for: self)
+        }
+
+        if !choose.reads.isEmpty {
+            return
+        }
+
+        // It is named after this one, which has its name by now.
+        choose.name = own("Choice")
+        choose.reads = [asset.depth]
+        choose.reads.append(contentsOf: colors.map { own("\($0.name)Before") })
+        choose.writes = colors.map { own($0.name) }.toArray()
+        choose.descriptors.bindings = colors.flatMap { [$0.name, "\($0.name)Before"] }.map { ResourceBinding($0, .Resource(name: own($0))) }.toArray()
+        choose.descriptors.bindings.append(ResourceBinding("depthBuffer", .Resource(name: asset.depth)))
+        choose.descriptors.bindings.append(ResourceBinding("volumeSampler", .Described(sampler: .linearClamp)))
+    }
+
+    // The stored depth of what is a meter off and of what is two say it for all: it is `x / depth - y`.
+    static fn depthScale(_ camera: RenderCamera) -> Vector2 {
+        let stored = { (depth: F32) in camera.projection.transformPosition(Vector3(0, 0, -depth)).z }
+        let scale = 2 * (stored(1) - stored(2))
+        return Vector2(scale, scale - stored(1))
+    }
+
+    fn set(_ camera: RenderCamera, _ fullSize: Int2) {
+        let grid = asset.grid
+        let values = choose.parameters
+        let before = cameraBefore ?? camera
+        choose.groups = Int3(I32((grid.columns + 7) / 8), I32((grid.rows + 7) / 8), I32(grid.slices))
+        values.set(LampAirKeys.size, Int3(I32(grid.columns), I32(grid.rows), I32(grid.slices)))
+        values.set(LampAirKeys.fullSize, fullSize)
+        values.set(LampAirKeys.depthScale, LampAirRenderer.depthScale(camera))
+        values.set(LampAirKeys.near, grid.near)
+        values.set(LampAirKeys.far, grid.far)
+        values.set(LampAirKeys.inverseView, camera.view.inverted() ?? .identity)
+        values.set(LampAirKeys.viewBefore, before.view)
+        values.set(LampAirKeys.tanHalfFovBefore, ClusterGrid.tanHalfFov(of: before))
+        values.set(LampAirKeys.kept, hasHistory ? grid.feedback : 0)
+        values.set(LampAirKeys.jitter, grid.feedback > 0 ? LampAirRenderer.jitter(turn) : .zero)
+        values.set(LampAirKeys.turn, I32(turn))
+        values.set(LampAirKeys.samples, I32(grid.samples))
+        values.set(LampAirKeys.clearance, asset.clearance)
+    }
+
+    // Where in its cells a frame looks, from their middle: never where one of the last few did.
+    static fn jitter(_ turn: Int) -> Vector3 {
+        let steps = Vector3(0.8191725, 0.6710436, 0.5497005) * F32(turn % 1024)
+        return steps - steps.floor() - Vector3(0.5, 0.5, 0.5)
+    }
+}

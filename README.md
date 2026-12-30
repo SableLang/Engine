@@ -40,7 +40,7 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `post-effects`, which has exposure, bloom, the curve to the screen with its grade, antialiasing (TAA, FXAA and SMAA), ambient occlusion, fog and lit air, depth of field, motion blur, flares, streaks, outlines and the lens's own faults, and volumes that change them by place;
 `distance-fields`, which has the distance field about the camera, and probes of light that rays through it fill, or pictures of the scene, with the occlusion and the light a frame has of them;
 `ray-tracing`, which has rays traced by the hardware in place of the distance field, where the device can;
-`many-lights`, which lights what is drawn by a few lamps for each pixel, chosen by chance, with a ray to each, so that hundreds may cast shadows;
+`many-lights`, which lights what is drawn by a few lamps for each pixel, chosen by chance, with a ray to each, so that hundreds may cast shadows, in fog too;
 `global-illumination`, which keeps on surfaces how they light each other, gathers light at probes on the screen and has what is mirrored, on this side and on the device;
 `animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting, inverse kinematics, move sets and constraints, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer;
 `app`, which starts a game and runs its frames, with or without anything that draws them, so a server is this and a platform without windows;

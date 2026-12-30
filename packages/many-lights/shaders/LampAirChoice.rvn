@@ -1,0 +1,239 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+
+package ManyLights
+
+import Shaders.Core
+import Shaders.Geometry
+import Shaders.Shading
+import Renderer.FrameLighting
+
+/// The light of the lamps in the air, for `LampVolume`: in each cell of the view what all of them send there, by a
+/// ray or a few to those that chance has chosen.
+///
+/// A lamp is the more likely the more it gives, and what comes of one that is seen is as much as all give together.
+/// So there is grain only where some are seen and others not, and the frames before take that out.
+shader LampAirChoice {
+    /// How many lamps are chosen for a cell at the most.
+    const val MostSamples = 4
+
+    compose val distanceField: IDistanceFieldSource = NoDistanceField
+    compose val punctualShadow: IPunctualShadowSource = NoPunctualShadows
+    compose val lightProfiles: ILightProfileSource = NoLightProfiles
+    compose val lightPictures: ILightPictureSource = NoLightPictures
+
+    /// What `LampVolume` reads, and what it read in the last frame.
+    [Format("rgba16f")] var red: RWTexture3D<float4>
+    [Format("rgba16f")] var green: RWTexture3D<float4>
+    [Format("rgba16f")] var blue: RWTexture3D<float4>
+    var redBefore: Texture3D
+    var greenBefore: Texture3D
+    var blueBefore: Texture3D
+    var volumeSampler: Sampler
+
+    /// What was drawn, how large that is, and what tells how far off a depth of it is: `Drawn`.
+    var depthBuffer: DepthTexture2D
+    var fullSize: int2
+    var depthScale: float2
+
+    /// How many cells there are, and from where to where in meters.
+    var size: int3
+    var near: float = 0.5f
+    var far: float = 96f
+
+    var inverseView: mat4
+    var viewBefore: mat4
+    var tanHalfFovBefore: float2 = float2(1f, 0.5625f)
+
+    /// How much of the last frame is kept; 0 without one.
+    var kept: float = 0f
+
+    /// Where in its cell a frame looks, and another number in each.
+    var jitter: float3
+    var turn: int = 0
+
+    var samples: int = 1
+
+    /// How near to a lamp there is nothing in the way.
+    var clearance: float = 0.05f
+
+    /// How rays go through the distance field.
+    var maxSteps: int = 32
+    var surfaceThreshold: float = 0.02f
+    var stepScale: float = 0.9f
+
+    // As `ClusteredShading` has them.
+    [PerFrame] var lights: Buffer<PunctualLight>
+    [PerFrame] var clusters: Buffer<uint>
+    [PerFrame] var lightWords: int = 1
+    [PerFrame] var tanHalfFov: float2 = float2(1f, 0.5625f)
+    [PerFrame] var nearPlane: float = 0.1f
+    [PerFrame] var farPlane: float = 1000f
+
+    [ComputeShader(8, 8, 1)]
+    func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
+        val cell = int3(int(id.x), int(id.y), int(id.z))
+
+        if (cell.x >= size.x || cell.y >= size.y || cell.z >= size.z) {
+            return
+        }
+
+        val positionVS = LampVolumeGrid.Point(cell, size, near, far, tanHalfFov, jitter)
+        // The past is that of the cell's middle: read where this frame looks, it would go astray with that.
+        val middle = LampVolumeGrid.Point(cell, size, near, far, tanHalfFov, float3(0f, 0f, 0f))
+        val before = Transform.WorldToView(viewBefore, Transform.ViewToWorld(inverseView, middle))
+        val was = LampVolumeGrid.Uvw(before, near, far, tanHalfFovBefore)
+        val depthBefore = FrameClusters.DepthOf(before)
+        // What was not in view then has no past, and is looked at more.
+        val hasPast = kept > 0f && depthBefore > near && depthBefore < far && was.x >= 0f && was.x <= 1f && was.y >= 0f && was.y <= 1f
+
+        // A cell with a surface in it, or right behind one, has the light of the place before that: it is read from
+        // there, and the other side of a wall may be bright. One farther behind is read by none, or past the edge of
+        // something small, as a lamp is, before which it is far brighter.
+        val depth = FrameClusters.DepthOf(positionVS)
+        val drawn = Drawn(positionVS)
+        val seenVS = depth - drawn < 1.5f * Thickness(depth) ? positionVS * (min(depth, drawn) / depth) : positionVS
+        var given = Choose(cell, Transform.ViewToWorld(inverseView, seenVS), seenVS, hasPast ? clamp(samples, 1, MostSamples) : MostSamples)
+
+        if (hasPast) {
+            given.red = lerp(given.red, redBefore.SampleLevel(volumeSampler, was, 0f), kept)
+            given.green = lerp(given.green, greenBefore.SampleLevel(volumeSampler, was, 0f), kept)
+            given.blue = lerp(given.blue, blueBefore.SampleLevel(volumeSampler, was, 0f), kept)
+        }
+
+        red.Store(cell, given.red)
+        green.Store(cell, given.green)
+        blue.Store(cell, given.blue)
+    }
+
+    /// How deep a cell is that is so far off.
+    func Thickness(depth: float): float => depth * (pow(far / near, 1f / float(size.z)) - 1f)
+
+    /// How far off what was drawn is that hides a place of the view, and a little less.
+    func Drawn(positionVS: float3): float {
+        val uv = saturate(FrameClusters.UvOf(positionVS, tanHalfFov))
+        val pixel = min(int2(int(uv.x * float(fullSize.x)), int((1f - uv.y) * float(fullSize.y))), fullSize - int2(1, 1))
+        val drawn = depthBuffer.Load(int3(pixel.x, pixel.y, 0))
+
+        if (drawn <= 0f) {
+            return 1e8f
+        }
+
+        val depth = depthScale.x / (drawn + depthScale.y)
+        return max(depth - max(0.05f, depth * 0.01f), depth * 0.5f)
+    }
+
+    /// The light of the lamps in one frame.
+    func Choose(cell: int3, world: float3, positionVS: float3, count: int): LampAir {
+        var air = LampAir.None()
+
+        // Light is not even over a cell with a lamp in it. A ball as large has three times as much on average as
+        // there is at its edge, and that is the most.
+        val depth = FrameClusters.DepthOf(positionVS)
+        val width = depth * tanHalfFov.y * 2f / float(size.y)
+        val reach = max(width, Thickness(depth)) * 0.5f
+        val look = Math.SafeNormalize(world - Transform.ViewToWorld(inverseView, float3(0f, 0f, 0f)))
+
+        val seed = Random.Combine(Random.Hash3(uint(cell.x), uint(cell.y), uint(cell.z)), uint(turn))
+        // As in `LampChoice`.
+        var left = (float4(0f, 1f, 2f, 3f) + Random.Float01(seed)) / float(count)
+        var chosen = int4(-1, -1, -1, -1)
+        var total = 0f
+
+        val first = FrameClusters.Of(positionVS, tanHalfFov, nearPlane, farPlane) * lightWords
+
+        for (word in 0 .. FrameClusters.MaxWords - 1) {
+            if (word >= lightWords) {
+                break
+            }
+
+            var bits = clusters[first + word]
+
+            for (turnOfBit in 0 .. 31) {
+                if (bits == 0u) {
+                    break
+                }
+
+                val index = word * 32 + firstbitlow(bits)
+                bits = bits & (bits - 1u)
+                val weight = ColorSpaces.Luminance(Given(lights[index], world, look, width, reach).light)
+
+                if (weight > 0f) {
+                    total += weight
+                    val share = weight / total
+
+                    for (k in 0 .. MostSamples - 1) {
+                        if (left[k] < share) {
+                            left[k] = left[k] / share
+                            chosen[k] = index
+                        } else {
+                            left[k] = (left[k] - share) / max(1f - share, 1e-6f)
+                        }
+
+                        left[k] = min(left[k], 0.999999f)
+                    }
+                }
+            }
+        }
+
+        if (total <= 0f) {
+            return air
+        }
+
+        for (k in 0 .. MostSamples - 1) {
+            if (k < count && chosen[k] >= 0) {
+                val lamp = lights[chosen[k]]
+                val given = Given(lamp, world, look, width, reach)
+                val seen = Seen(lamp, world, given.way, Random.Combine(seed, uint(k + 1))) * total / float(count)
+                // As much as the format holds, of all of them.
+                val light = min(given.light * (seen / max(ColorSpaces.Luminance(given.light), 1e-6f)), float3(60000f / float(count)))
+                val from = float4(given.way, 1f)
+                air.red += from * light.r
+                air.green += from * light.g
+                air.blue += from * light.b
+            }
+        }
+
+        return air
+    }
+
+    /// What a lamp gives with nothing in the way, and where from.
+    func Given(lamp: PunctualLight, world: float3, look: float3, across: float, reach: float): LampRay {
+        val sample = Lighting.Resolve(lamp, world, 1f, look)
+        val apart = lamp.position - world
+        val near = saturate(3f * dot(apart, apart) / max(reach * reach, 1e-6f))
+        var ray: LampRay
+        ray.way = sample.l
+        ray.light = sample.radiance * (lightProfiles.Share(lamp, sample.l) * near)
+
+        if (LightLooks.Picture(lamp) != 0u) {
+            // A cell is lit by all of a rectangle.
+            ray.light = ray.light * lightPictures.Color(lamp, world, sample.l, lamp.kind == LightKind.Rect ? LightPictureBlur.Whole : across)
+        }
+
+        return ray
+    }
+
+    func Seen(lamp: PunctualLight, world: float3, l: float3, seed: uint): float {
+        // It casts none.
+        if (lamp.shadowIndex < -1.5f) {
+            return 1f
+        }
+
+        // As in `LampChoice.Seen`: the field is coarse, and the atlas is not.
+        if (!distanceField.IsExactField() && lamp.shadowIndex >= 0f) {
+            return punctualShadow.Visibility(lamp, world, l, 1f)
+        }
+
+        val towards = LampPlaces.Any(lamp, world, seed) - world
+        // What is just before a surface would be met by the field of that.
+        val bias = distanceField.IsExactField() ? 0.001f : max(distanceField.BlurField(world), 0.1f)
+        return distanceField.ShadowField(world, towards, length(towards) - clearance, 1000000f, bias, maxSteps, surfaceThreshold, stepScale)
+    }
+}
+
+/// What one lamp gives, and where that comes from.
+struct LampRay {
+    var light: float3
+    var way: float3
+}
