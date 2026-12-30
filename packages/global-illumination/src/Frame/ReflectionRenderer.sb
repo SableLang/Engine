@@ -1,11 +1,12 @@
 module GlobalIllumination.Frame
 
+import Platform.Graphics
 import Rendering
 import Sable.Math.Geometry
 import Shaders
 
-/// Sends a ray from each pixel to where its surface mirrors it
-/// (`ReflectionAsset`).
+/// Sends a ray from each pixel to where its surface mirrors it, or from one in
+/// two each way (`ReflectionAsset`).
 ///
 /// A ray that meets nothing has the pictures of the rooms and of the sky
 /// (`SceneLighting`), as every surface has without this. So have rough surfaces,
@@ -16,6 +17,7 @@ public final class ReflectionRenderer: SceneRenderer {
 
     let resources: RenderResources
     let trace: ComputeRenderer
+    let upsample: ComputeRenderer
     let screen: ScreenBinding
 
     public init(_ resources: RenderResources, _ asset: ReflectionAsset, _ view: RenderView) {
@@ -24,12 +26,28 @@ public final class ReflectionRenderer: SceneRenderer {
         self.view = view
         trace = ComputeRenderer(resources, "ReflectionTrace")
         screen = ScreenBinding(trace, depth: asset.depth, normals: asset.normals, color: asset.color)
-        trace.writes = [asset.output]
-        trace.descriptors.bindings.append(ResourceBinding("reflections", .Resource(name: asset.output)))
+        upsample = ComputeRenderer(resources, "ReflectionUpsample")
         super.init()
     }
 
     public override fn unnamed() -> String => "The reflections"
+
+    fn halfName() -> String => "\(description()).Half"
+
+    // The nodes are named after this one, which has its name by now.
+    fn bind() {
+        let traced = asset.isHalf ? halfName() : asset.output
+        trace.name = description()
+        trace.writes = [traced]
+        trace.descriptors.bindings.append(ResourceBinding("reflections", .Resource(name: traced)))
+        upsample.name = "\(description()).Upsample"
+        upsample.reads = [asset.depth, asset.normals, traced]
+        upsample.writes = [asset.output]
+        upsample.descriptors.bindings = [
+            ResourceBinding("depthBuffer", .Resource(name: asset.depth)), ResourceBinding("normalBuffer", .Resource(name: asset.normals)),
+            ResourceBinding("traced", .Resource(name: traced)), ResourceBinding("reflections", .Resource(name: asset.output)),
+        ]
+    }
 
     public override fn build(_ compositor: GraphicsCompositor, _ frame: CompositorFrame) throws(FrameError) {
         guard let camera = view.camera, let inverse = camera.viewProjection.inverted() else {
@@ -41,24 +59,51 @@ public final class ReflectionRenderer: SceneRenderer {
             return
         }
 
+        if trace.writes.isEmpty {
+            bind()
+        }
+
         let size = try frame.textureSize(asset.depth, for: self)
+        let traced = asset.isHalf ? (size + .one) / 2 : size
         screen.set(camera, inverse, size, asset.screen, resources)
         TraceKeys(trace.shaderName).set(trace.parameters, asset.rays)
         trace.parameters.set(ReflectionKeys.size, size)
         trace.parameters.set(ReflectionKeys.roughness, asset.roughness)
         trace.parameters.set(ReflectionKeys.blend, asset.blend)
         trace.parameters.set(ReflectionKeys.unknownAlbedo, asset.unknownAlbedo)
-        let groups = (size + Int2(7, 7)) / 8
-        trace.groups = Int3(groups.x, groups.y, 1)
-        trace.name = description()
+        trace.parameters.set(ReflectionKeys.step, asset.isHalf ? 2 : 1)
+        trace.groups = groups(traced)
+        if asset.isHalf {
+            try frame.make(halfName(), traced, .Rgba16Float, TextureUsage.Storage | .Sampled, for: self)
+        }
+
         try trace.build(compositor, frame)
         degraded = trace.degraded
+        if asset.isHalf {
+            upsample.parameters.set(ReflectionKeys.upsampleInverse, inverse)
+            upsample.parameters.set(ReflectionKeys.upsampleSize, size)
+            upsample.parameters.set(ReflectionKeys.tracedSize, traced)
+            upsample.parameters.set(ReflectionKeys.tolerance, asset.tolerance)
+            upsample.groups = groups(size)
+            try upsample.build(compositor, frame)
+            degraded = degraded ?? upsample.degraded
+        }
+    }
+
+    fn groups(_ size: Int2) -> Int3 {
+        let across = (size + Int2(7, 7)) / 8
+        return Int3(across.x, across.y, 1)
     }
 }
 
 enum ReflectionKeys {
     static let size: ParameterKey<Int2> = ParameterKey("ReflectionTrace.size")
+    static let step: ParameterKey<I32> = ParameterKey("ReflectionTrace.step")
     static let roughness: ParameterKey<F32> = ParameterKey("ReflectionTrace.roughness")
     static let blend: ParameterKey<F32> = ParameterKey("ReflectionTrace.blend")
     static let unknownAlbedo: ParameterKey<F32> = ParameterKey("ReflectionTrace.unknownAlbedo")
+    static let upsampleInverse: ParameterKey<Matrix4x4> = ParameterKey("ReflectionUpsample.inverseViewProjection")
+    static let upsampleSize: ParameterKey<Int2> = ParameterKey("ReflectionUpsample.size")
+    static let tracedSize: ParameterKey<Int2> = ParameterKey("ReflectionUpsample.tracedSize")
+    static let tolerance: ParameterKey<F32> = ParameterKey("ReflectionUpsample.tolerance")
 }
