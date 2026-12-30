@@ -44,6 +44,9 @@ public final class TestHouse {
     // As they are: an instance of a field is larger, by what is about it.
     var boxes: (box: BoundingBox, color: Vector3)[] = []
 
+    // What moves, by the number of its cards.
+    var movers: [Int: (field: Int, object: RenderObjectId, baked: MeshDistanceField)] = [:]
+
     public static const side = 32
 
     // How far each ray may go, and when it has met something: as those of the
@@ -58,14 +61,15 @@ public final class TestHouse {
     // What rays see, which has no light on surfaces.
     public static const seen = "\(field), {kind: distance-fields/Probes, name: Probes}, {kind: global-illumination/Surfaces, name: Surfaces, stage: SurfaceCards, atlasSize: 0}"
 
-    public static fn surfaces(_ more: String = "") -> String => "{kind: global-illumination/Surfaces, name: Surfaces, stage: SurfaceCards, atlasSize: 128, rays: \(rays)\(more)}"
+    public static fn surfaces(_ more: String = "") -> String => "{kind: global-illumination/Surfaces, name: Surfaces, stage: SurfaceCards, movingStage: MovingSurfaceCards, atlasSize: 128, rays: \(rays)\(more)}"
 
     // What a document of these nodes says.
     public static fn document(_ nodes: String[], textures: String = "") -> String {
         return """
             stages:
               - {name: Opaque, draws: [Opaque], cull: None}
-              - {name: SurfaceCards, draws: [Opaque], cull: None, shader: SurfaceCardCapture, composesMaterials: true}
+              - {name: SurfaceCards, draws: [Opaque], omits: [Moves], cull: None, shader: SurfaceCardCapture, composesMaterials: true}
+              - {name: MovingSurfaceCards, draws: [Opaque, Moves], cull: None, shader: SurfaceCardCapture, composesMaterials: true}
             resources: [\(textures)]
             game:
               kind: Sequence
@@ -126,10 +130,10 @@ public final class TestHouse {
     /// Adds a box, and gives the number its cards are known by. Paths see a dull
     /// one that sends back as much as this.
     @discardable
-    public fn add(_ center: Vector3, half: Vector3, _ color: Vector3, metalness: F32 = 0, emissive: F32 = 0, texelsPerMetre: F32 = 8, resolution: Int = 24) throws -> Int {
+    public fn add(_ center: Vector3, half: Vector3, _ color: Vector3, metalness: F32 = 0, emissive: F32 = 0, texelsPerMetre: F32 = 8, resolution: Int = 24, moves: Bool = false) throws -> Int {
         let mesh = DistanceFieldShapes.box(half: half)
         let baked = try MeshDistanceFieldBaker.bake(vertices: mesh.vertices, indices: mesh.indices, settings: DistanceFieldBuildSettings(resolution: resolution))
-        _ = distances.add(DistanceFieldInstance(baked, position: center))
+        let field = distances.add(DistanceFieldInstance(baked, position: center))
         let sent = TestHouse.albedo(color, metalness: metalness)
         boxes.append((box: BoundingBox(center - half, center + half), color: sent))
         var corners: SurfaceVertex[] = []
@@ -151,14 +155,31 @@ public final class TestHouse {
         let bytes = corners[0...].bytes
         let buffer = try device.createBuffer(BufferDescription(size: bytes.count, usage: .Vertex, access: .HostUpload, name: "Box"))
         try device.write(buffer, offset: 0, bytes)
-        let id = setup.system.objects.add(RenderObject(BoundingSphere(center, half.length), stages: setup.system.stages(for: .Opaque), featureIndex: meshes.index))
+        let id = setup.system.objects.add(RenderObject(BoundingSphere(center, half.length), stages: setup.system.stages(for: moves ? [.Opaque, .Moves] : .Opaque), featureIndex: meshes.index))
         meshes.draws[id.index] = MeshDraw(vertexBuffer: buffer, count: corners.count)
         let features: (any MaterialFeature)[] = [MetalRoughnessFeature(baseColor: color, metalness: metalness, roughness: 1), EmissiveFeature(intensity: emissive)]
         materials.assign(id, MaterialCompiler.compile(MaterialDescriptor(features), indexesTextures: false).material!)
         transforms.world[id.index] = Matrix4x4(translation: center)
-        return cards.add([CubeFace.PositiveX, .NegativeX, .PositiveY, .NegativeY, .PositiveZ, .NegativeZ].map { facing in
-            card(facing, center, half, texelsPerMetre)
-        })
+        let sides = [CubeFace.PositiveX, .NegativeX, .PositiveY, .NegativeY, .PositiveZ, .NegativeZ].map { facing in
+            card(facing, moves ? .zero : center, half, texelsPerMetre)
+        }.toArray()
+
+        if !moves {
+            return cards.add(sides)
+        }
+
+        let known = cards.add(sides, at: center)
+        movers[known] = (field: field, object: id, baked: baked)
+        return known
+    }
+
+    /// Takes a box that moves elsewhere. Rays through boxes still see it where it was.
+    public fn move(_ box: Int, to center: Vector3, _ rotation: Quaternion) {
+        let (field, object, baked) = movers[box]!
+        distances.replace(field, DistanceFieldInstance(baked, position: center, rotation: rotation))
+        cards.move(box, to: center, rotation)
+        transforms.world[object.index] = Matrix4x4(rotation: rotation) * Matrix4x4(translation: center)
+        setup.system.objects[object].bounds = BoundingSphere(center, setup.system.objects[object].bounds.radius)
     }
 
     // One for a side, a little larger than it.
@@ -373,13 +394,13 @@ public final class TestHouse {
         )
         let cache = SurfaceCache(size, depthTolerance: 0.1)
         var origins: Int2[] = []
-        for (card, origin) in node.placed {
+        for ((card, origin), turn) in zip(node.placed, node.turns) {
             let id = cache.add(card)!
             origins.append(origin)
             for texel in SurfaceCache.texels(of: card) {
                 let at = Int(origin.y + texel.y) * Int(size.x) + Int(origin.x + texel.x)
                 if depths[at].x > 0 {
-                    let normal = (normals[at].xyz * 2 - .one).normalized()
+                    let normal = turn.transform((normals[at].xyz * 2 - .one).normalized())
                     cache.setSurface(id, texel, SurfaceTexel(albedo: albedos[at].xyz, normal: normal, depth: (1 - depths[at].x) * 2 * card.halfSize[card.axes.depth]))
                 }
             }

@@ -13,11 +13,15 @@ import Shaders
 /// (`SurfaceCacheAsset`): draws a few of its cards each frame, with the materials
 /// that are there, and lights some of their texels.
 ///
-/// What stands still is drawn, and what moves is not: it would stay where it
-/// was. Rays that meet something with no card find no light on it.
+/// The cards of what moves go with it, and are drawn apart from what stands
+/// still: neither has the other on it. The light on them is as old as that on any
+/// card, but for a quarter of the tiles of each frame, which are of what moves
+/// while something does. What has no card has only what the irradiance field
+/// knows of it.
 public final class SurfaceCacheRenderer: SceneRenderer {
     let resources: RenderResources
     let stage: RenderStage
+    let movingStage: RenderStage
 
     public let asset: SurfaceCacheAsset
     public let scene: SurfaceCacheScene
@@ -32,11 +36,17 @@ public final class SurfaceCacheRenderer: SceneRenderer {
     let fill: SurfaceCacheFill
     var places: SurfaceCardPlaces
     var version: Int = -1
+    var moves: Int = 0
     var published: Int = 0
 
     // The tiles of all cards that rays find, and whose turn it is.
     var tiles: SurfaceTile[] = []
     var cursor: Int = 0
+
+    // Those of them that are of what moves, and whether anything did.
+    var movingTiles: SurfaceTile[] = []
+    var movingCursor: Int = 0
+    var hasMoved: Bool = false
 
     // The cards of this frame, and a view for each, which are kept.
     var drawing: Int[] = []
@@ -47,10 +57,11 @@ public final class SurfaceCacheRenderer: SceneRenderer {
     var unsure: Set<Int> = Set()
     var effectCount: Int = 0
 
-    public init(_ resources: RenderResources, _ asset: SurfaceCacheAsset, _ stage: RenderStage, _ scene: SurfaceCacheScene, _ lighting: SceneLighting) throws(GraphicsError) {
+    public init(_ resources: RenderResources, _ asset: SurfaceCacheAsset, _ stage: RenderStage, moving movingStage: RenderStage? = none, _ scene: SurfaceCacheScene, _ lighting: SceneLighting) throws(GraphicsError) {
         self.resources = resources
         self.asset = asset
         self.stage = stage
+        self.movingStage = movingStage ?? stage
         self.scene = scene
         self.lighting = lighting
         // One without any still says so, in as little as there can be.
@@ -77,6 +88,9 @@ public final class SurfaceCacheRenderer: SceneRenderer {
     // Each card and where it is in the atlas.
     package var placed: (card: SurfaceCard, origin: Int2)[] => places.places.compactMap { $0.map { (card: $0.card, origin: $0.origin) } }
 
+    // How each was turned since it was drawn, in the same order.
+    package var turns: Quaternion[] => places.places.compactMap { $0.map { $0.card.rotation * $0.rotation.conjugate } }
+
     public override fn collect(_ compositor: GraphicsCompositor) {
         degraded = none
         drawing = []
@@ -93,7 +107,12 @@ public final class SurfaceCacheRenderer: SceneRenderer {
         if version != scene.version {
             version = scene.version
             places.update(scene)
+        } else if moves != scene.moves {
+            places.move(scene)
         }
+
+        hasMoved = moves != scene.moves
+        moves = scene.moves
 
         if places.leftOutCount > 0 {
             degraded = "the atlas has no room for \(places.leftOutCount) cards"
@@ -118,7 +137,7 @@ public final class SurfaceCacheRenderer: SceneRenderer {
             let card = places[number]
             view.viewProjection = SurfaceCardView.projection(card)
             view.position = SurfaceCardView.position(card)
-            compositor.use(view, stage)
+            compositor.use(view, stage(of: number))
         }
     }
 
@@ -137,7 +156,9 @@ public final class SurfaceCacheRenderer: SceneRenderer {
                 throw .Device(node: description(), reason: error.description())
             }
 
-            tiles = places.lit.flatMap { SurfaceTile.tiles(of: places[$0], I32($0)) }
+            let lit = places.lit
+            tiles = lit.flatMap { SurfaceTile.tiles(of: places[$0], I32($0)) }
+            movingTiles = lit.filter { places.isMoving($0) }.flatMap { SurfaceTile.tiles(of: places[$0], I32($0)) }.toArray()
         }
 
         if !drawing.isEmpty {
@@ -153,6 +174,8 @@ public final class SurfaceCacheRenderer: SceneRenderer {
             pass.sideEffect()
         }, { graph in try self.light(graph.commandList, composition) })
     }
+
+    fn stage(of number: Int) -> RenderStage => places.isMoving(number) ? movingStage : stage
 
     fn draw(_ system: RenderSystem, _ commands: any CommandList) throws {
         for one in texture.drawn {
@@ -171,11 +194,11 @@ public final class SurfaceCacheRenderer: SceneRenderer {
             context.viewport = Viewport(x: corner.x as F32, y: corner.y as F32, width: card.resolution.x as F32, height: card.resolution.y as F32)
             commands.setViewport(context.viewport)
             commands.setScissor(area)
-            try system.record(view, stage, context)
+            try system.record(view, stage(of: number), context)
             commands.endRenderPass()
             places.drew(number)
             drawnCount += 1
-            if system.leavesOut(view, stage) {
+            if system.leavesOut(view, stage(of: number)) {
                 unsure.insert(places.key(of: number))
             }
         }
@@ -189,7 +212,12 @@ public final class SurfaceCacheRenderer: SceneRenderer {
         var changed = new
         changed.append(contentsOf: drawing.filter { !new.contains($0) })
         var list = changed.flatMap { SurfaceTile.tiles(of: places[$0], I32($0)) }
-        let count = asset.tilesPerFrame.min(other: tiles.count)
+        let soon = hasMoved ? (asset.tilesPerFrame / 4).min(other: movingTiles.count) : 0
+        for index in 0..<soon {
+            list.append(movingTiles[(movingCursor + index) % movingTiles.count])
+        }
+
+        let count = (asset.tilesPerFrame - soon).min(other: tiles.count)
         for index in 0..<count {
             list.append(tiles[(cursor + index) % tiles.count])
         }
@@ -203,6 +231,7 @@ public final class SurfaceCacheRenderer: SceneRenderer {
             return
         }
 
+        movingCursor = movingTiles.isEmpty ? 0 : (movingCursor + soon) % movingTiles.count
         cursor = tiles.isEmpty ? 0 : (cursor + count) % tiles.count
         litTileCount = list.count
         places.light(new)
