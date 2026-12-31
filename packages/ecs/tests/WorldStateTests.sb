@@ -1,0 +1,216 @@
+module WorldStateTests
+
+import Ecs
+import Sable.Testing
+import TestComponents
+
+// Held, as a system's are: a world remembers of them which archetypes match.
+let everything = QueryDescription()
+let placed: QueryDescription = QueryDescription().withAll(Position.self)
+let named: QueryDescription = QueryDescription().withAll(Named.self)
+
+struct Chances {
+    var state: U32
+
+    mutating fn next(_ bound: Int) -> Int {
+        state ^= state << 13
+        state ^= state >> 17
+        state ^= state << 5
+        return Int(state) % bound
+    }
+}
+
+// Every entity in the order that systems go through them, with all it has.
+fn picture(_ world: World) -> String[] {
+    var lines: String[] = []
+    for archetype in world.archetypes {
+        lines.append(archetype.debugDescription())
+    }
+
+    for entity in world.entities() {
+        lines.append("\(entity) \(world.find(Position.self, of: entity)?.x ?? -1) \(world.find(Health.self, of: entity)?.value ?? -1) \(world.find(Flags.self, of: entity)?.value ?? 0) \(world.find(Named.self, of: entity)?.name ?? "") \(world.has(Frozen.self, on: entity))")
+    }
+
+    return lines
+}
+
+fn order(_ world: inout World) -> Entity[] {
+    var all: Entity[] = []
+    world.forEachChunk(everything) { chunk in all.append(contentsOf: chunk.entities) }
+    return all
+}
+
+// Does something to a world, the same for the same chances.
+fn play(_ world: inout World, _ chances: inout Chances, _ operations: Int) {
+    for _ in 0..<operations {
+        let all = world.entities()
+        let choice = chances.next(100)
+        let value = chances.next(1000)
+        if all.isEmpty || choice < 30 {
+            let entity = world.create(Health(I32(value)))
+            if value % 2 == 0 {
+                world.add(Position(F32(value), 0, 0), to: entity)
+            }
+
+            if value % 3 == 0 {
+                world.add(Named("n\(value)"), to: entity)
+            }
+
+            continue
+        }
+
+        let entity = all[chances.next(all.count)]
+        if choice < 45 {
+            world.destroy(entity)
+        } else if choice < 55 {
+            world.set(Health(I32(value)), on: entity)
+        } else if choice < 62 {
+            if world.has(Named.self, on: entity) {
+                world.set(Named("s\(value)"), on: entity)
+            }
+        } else if choice < 70 {
+            if world.has(Flags.self, on: entity) {
+                world.remove(Flags.self, from: entity)
+            } else {
+                world.add(Flags(U8(value % 250)), to: entity)
+            }
+        } else if choice < 76 {
+            if world.has(Named.self, on: entity) {
+                world.remove(Named.self, from: entity)
+            } else {
+                world.add(Named("a\(value)"), to: entity)
+            }
+        } else if choice < 82 {
+            if !world.has(Frozen.self, on: entity) {
+                world.add(Frozen(), to: entity)
+            }
+        } else if choice < 92 {
+            world.forEachChunk(placed) { chunk in
+                var positions = chunk.mutableValues(Position.self)
+                for row in 0..<positions.count {
+                    positions[row].x += 1
+                }
+            }
+        } else {
+            world.forEachChunk(named) { chunk in
+                var names = chunk.mutableValues(Named.self)
+                names[0] = Named("l\(value)")
+            }
+        }
+
+        _ = world.advanceVersion()
+    }
+}
+
+@test(tags: ["property"])
+fn itIsAsItWasAndGoesOnTheSame() {
+    forAll(Gen.number(in: 1...2_000_000_000), Gen.number(in: 0...60), Gen.number(in: 1...60), cases: 150) { seed, first, then in
+        var world = World()
+        var chances = Chances(state: U32(seed))
+        play(&world, &chances, first)
+        let (state, there, rows, before) = (world.save(), picture(world), order(&world), chances)
+        require(picture(world) == there)
+        play(&world, &chances, then)
+        let (after, last) = (picture(world), order(&world))
+        // Kept too, and gone back and forth between.
+        let later = world.save()
+        for _ in 0..<2 {
+            world.restore(state)
+            require(picture(world) == there && order(&world) == rows && world.entityCount == state.entityCount)
+            chances = before
+            play(&world, &chances, then)
+            require(picture(world) == after && order(&world) == last)
+            world.restore(state)
+            world.restore(later)
+            require(picture(world) == after && order(&world) == last)
+        }
+    }
+}
+
+@test
+fn manyChunksGoBackToo() {
+    var world = World()
+    let all = (0..<9000).map { world.create(Health(I32($0)), Position(0, 0, 0)) }.toArray()
+    let state = world.save()
+    for index in 0..<9000 where index % 10 != 0 {
+        world.destroy(all[index])
+    }
+
+    world.restore(state)
+    expect(world.entityCount == 9000 && order(&world) == all && world.archetype(of: all[0]).chunkCount > 5)
+    expect((0..<9000).allSatisfy { world.read(Health.self, of: all[$0]).value == I32($0) })
+    // It is not the state that is written after.
+    world.set(Health(-1), on: all[5000])
+    world.restore(state)
+    expect(world.read(Health.self, of: all[5000]).value == 5000)
+}
+
+fn changed<T: Component>(_ type: T.Type, _ world: inout World, since version: U64) -> Int {
+    var count = 0
+    world.forEachChunk(QueryDescription().withAll(type).withChanged(type), since: version) { chunk in count += chunk.count }
+    return count
+}
+
+@test
+fn whatGoingBackChangesHasChanged() {
+    var world = World()
+    let (first, second) = (world.create(Health(1)), world.create(Position(1, 0, 0)))
+    let sign = world.create(Named("a"))
+    let seen = world.version
+    _ = world.advanceVersion()
+    world.set(Position(2, 0, 0), on: second)
+    let state = world.save()
+    _ = world.advanceVersion()
+    world.set(Health(5), on: first)
+    world.set(Named("b"), on: sign)
+    let now = world.advanceVersion()
+
+    world.restore(state, seen: seen)
+    expect(world.version > now && changed(Health.self, &world, since: now) == 1 && changed(Named.self, &world, since: now) == 1)
+    // As it was not seen yet when it was saved.
+    expect(changed(Position.self, &world, since: now) == 1)
+
+    // Nothing was written since but what goes back.
+    let again = world.save()
+    let last = world.advanceVersion()
+    world.restore(again, seen: last)
+    expect(changed(Health.self, &world, since: last) == 0 && changed(Position.self, &world, since: last) == 0)
+    world.restore(again)
+    expect(changed(Health.self, &world, since: last) == 1)
+}
+
+@test
+fn oneThatOnlyWentIsBackAsAChange() {
+    var world = World()
+    _ = world.create(Health(1))
+    let last = world.create(Health(2))
+    let state = world.save()
+    world.destroy(last)
+    let now = world.advanceVersion()
+    world.restore(state, seen: now)
+    expect(changed(Health.self, &world, since: now) == 2 && world.read(Health.self, of: last).value == 2)
+}
+
+@test
+fn anObserverIsToldOnce() {
+    var world = World()
+    let entity = world.create(Health(1))
+    let state = world.save()
+    world.destroy(entity)
+    let told = Told()
+    world.observe { world, event in told.events.append("\(event) \(world.entityCount)") }
+    world.restore(state)
+    expect(told.events.count == 1 && told.events[0].contains("Restored") && told.events[0].hasSuffix("1"))
+}
+
+final class Told {
+    var events: String[] = []
+}
+
+@test
+fn aStateOfAnotherWorldIsRefused() {
+    expectPanic("the state is of world") {
+        var world = World()
+        world.restore(World().save())
+    }
+}
