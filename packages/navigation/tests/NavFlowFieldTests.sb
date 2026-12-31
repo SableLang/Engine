@@ -1,0 +1,197 @@
+module NavFlowFieldTests
+
+import Geometry.Navigation
+import Levels
+import Navigation
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn field(_ mesh: NavMesh, _ to: (F32, F32), _ filter: NavQueryFilter = NavQueryFilter()) -> NavFlowField {
+    let field = NavFlowField(mesh)
+    expect(field.begin(to: spot(mesh, to.0, to.1, filter), filter) == .Searching)
+    field.advance(.max)
+    expect(field.status == .Complete)
+    return field
+}
+
+// The way from there, with its corners.
+fn way(_ field: NavFlowField, _ from: (F32, F32), _ filter: NavQueryFilter = NavQueryFilter()) -> Found {
+    let start = spot(field.mesh, from.0, from.1, filter)
+    var polys: NavPolyRef[] = []
+    let status = field.path(from: start, into: &polys)
+    var corners = [start]
+    var funnel = NavFunnel(field.mesh, from: start.position, to: field.goal.position, along: polys[0...])
+    while let corner = funnel.next() {
+        corners.append(corner)
+    }
+
+    return Found(status: status, polys: polys, corners: corners)
+}
+
+@test(arguments: [("pillars80", 76 as F32), ("walls-tiled", 28)])
+fn itsWaysAreAsShortAsThoseOfASearch(_ name: String, _ far: F32) {
+    let mesh = mesh(name)
+    let field = field(mesh, (far, far))
+    expect(field.lookedAt <= mesh.polyCount)
+    var (ours, theirs) = (0 as F32, 0 as F32)
+    for x in 0..<8 {
+        for z in 0..<8 {
+            let from = (2 + x as F32 * far / 8, 2 + z as F32 * far / 8)
+            let (own, other) = (way(field, from), find(mesh, from, (far, far)))
+            if other.status == .Partial {
+                // On top of a wall.
+                expect(own.status == .Failed && own.polys.isEmpty)
+                continue
+            }
+
+            expect(own.status == .Complete && own.polys.first == other.polys.first && own.polys.last == other.polys.last)
+            expect(own.length <= other.length * 1.15 + 0.1, "\(from): \(own.length) and \(other.length)")
+            for index in 1..<own.polys.count {
+                expect(mesh.portal(from: own.polys[index - 1], to: own.polys[index]) != none)
+            }
+
+            let left = require(field.distance(from: spot(mesh, from.0, from.1)))
+            expect(left > own.length * 0.99 && left < own.length * 1.4 + 1, "\(from): \(left) and \(own.length)")
+            ours += own.length
+            theirs += other.length
+        }
+    }
+
+    expect(ours <= theirs * 1.005, "\(ours) and \(theirs)")
+}
+
+// All that matters to a lane is on which side of the straight way it is.
+@test
+fn whoKeepsToASideGoesHardlyFurther() {
+    let mesh = mesh("pillars80")
+    let field = field(mesh, (76, 76))
+    let start = spot(mesh, 4, 4)
+    let least = way(field, (4, 4)).length
+    var sides: F32[] = []
+    for lane in [-1 as F32, 1] {
+        var polys: NavPolyRef[] = []
+        expect(field.path(from: start, lane: lane, into: &polys) == .Complete)
+        var funnel = NavFunnel(mesh, from: start.position, to: field.goal.position, along: polys[0...])
+        var (at, length, side) = (start.position, 0 as F32, 0 as F32)
+        while let corner = funnel.next() {
+            length += (corner.position - at).length
+            at = corner.position
+            side += at.z - at.x
+        }
+
+        expect(length < least * 1.05, "\(length) and \(least)")
+        sides.append(side)
+    }
+
+    expect(sides[0] < sides[1] - 5, "\(sides)")
+}
+
+@test
+fn whatIsNearIsKnownFirst() {
+    let mesh = mesh("pillars80")
+    let field = NavFlowField(mesh)
+    var path: NavPolyRef[] = [.null]
+    expect(field.status == .Failed && field.path(from: spot(mesh, 4, 4), into: &path) == .Failed && path.isEmpty)
+    field.begin(to: spot(mesh, 4, 4))
+    expect(field.advance(20) == 20 && field.lookedAt == 20 && field.status == .Searching)
+    let polys = mesh.tiles.flatMap { tile in
+        (0..<tile.polyCount).map { tile.reference(to: $0) }
+    }
+
+    expect(polys.count { field.distance(from: NavLocation(.zero, $0)) != none } == 20)
+    expect(field.path(from: spot(mesh, 5, 6), into: &path) == .Complete)
+    expect(field.path(from: spot(mesh, 76, 76), into: &path) == .Searching && path.isEmpty)
+    expect(field.distance(from: spot(mesh, 76, 76)) == none)
+    while field.status == .Searching {
+        field.advance(20)
+    }
+
+    let slow = way(field, (76, 76))
+    expect(slow.status == .Complete && field.advance(20) == 0)
+    // It can be had for another place.
+    field.begin(to: spot(mesh, 76, 4))
+    expect(field.lookedAt == 0 && field.distance(from: spot(mesh, 4, 4)) == none)
+    field.advance(.max)
+    expect(way(field, (4, 4)).polys.last == spot(mesh, 76, 4).poly)
+    expect(field.begin(to: NavLocation(.zero, .null)) == .Failed && field.advance(1) == 0)
+}
+
+@test
+fn whoStandsAtTheGoalHasOnePolygon() {
+    let field = field(mesh("floor10"), (3, 3))
+    expect(way(field, (6, 6)).polys.count == 1 && field.distance(from: spot(field.mesh, 3, 7))! == 4)
+}
+
+@test
+fn whereNoWayIsNoneIsFound() {
+    let field = field(mesh("two-floors"), (25, 5))
+    expect(way(field, (5, 5)).status == .Failed && field.distance(from: spot(field.mesh, 5, 5)) == none)
+}
+
+@test
+fn itGoesRoundWhatIsCostlyOrShut() {
+    let mesh = mesh("divided-wet")
+    let dear = { (found: Found) in
+        found.polys.contains { mesh.area(of: $0) == 8 }
+    }
+
+    expect(dear(way(field(mesh, (16, 7)), (4, 7))))
+    var filter = NavQueryFilter()
+    filter.setCost(50, of: 8)
+    expect(!dear(way(field(mesh, (16, 7), filter), (4, 7), filter)))
+    for tile in mesh.tiles {
+        for index in 0..<tile.polyCount where mesh.area(of: tile.reference(to: index)) == 8 {
+            mesh.setFlags(.Disabled, of: tile.reference(to: index))
+        }
+    }
+
+    expect(!dear(way(field(mesh, (16, 7)), (4, 7))))
+}
+
+// Backwards it is the other way that counts.
+@test
+fn connectionsAreGoneOverAsTheyLead() {
+    let both = split([bridge()])
+    for (from, to) in [((5 as F32, 5 as F32), (21 as F32, 5 as F32)), ((21, 5), (5, 5))] {
+        let found = way(field(both, to), from)
+        expect(found.status == .Complete && found.polys == find(both, from, to).polys)
+        expect(found.polys.compactMap { both.connection($0)?.userId } == [42])
+        expect(field(both, to).distance(from: spot(both, from.0, from.1)) == 16)
+    }
+
+    let one = split([bridge(bidirectional: false)])
+    expect(way(field(one, (21, 5)), (5, 5)).status == .Complete)
+    let back = field(one, (5, 5))
+    expect(way(back, (21, 5)).status == .Failed && back.distance(from: spot(one, 21, 5)) == none)
+    // Not even the connection leads there.
+    expect(back.lookedAt == 1)
+    let jump = split([bridge(flags: .Jump)])
+    var filter = NavQueryFilter()
+    filter.excludes = [.Jump, .Disabled]
+    expect(way(field(jump, (21, 5), filter), (5, 5), filter).status == .Failed)
+}
+
+// What is left from a polygon is what is left from the best of its neighbors, where that is entered.
+@test
+fn whatIsLeftIsTheLeastOfAllWaysOut() {
+    let mesh = mesh("pillars80")
+    let field = field(mesh, (40, 41))
+    for tile in mesh.tiles {
+        for index in 0..<tile.polyCount {
+            let poly = tile.reference(to: index)
+            if poly == field.goal.poly || field.distance(from: NavLocation(.zero, poly)) == none {
+                continue
+            }
+
+            var (least, own): (F32, F32) = (.infinity, 0)
+            for link in mesh.links(of: poly) {
+                let left = require(field.distance(from: NavLocation(link.middle, link.neighbor)))
+                if left < least {
+                    (least, own) = (left, field.distance(from: NavLocation(link.middle, poly))!)
+                }
+            }
+
+            expect((least - own).abs() < 0.001, "\(index): \(own) and not \(least)")
+        }
+    }
+}

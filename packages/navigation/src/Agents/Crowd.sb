@@ -36,6 +36,12 @@ public final class Crowd {
     // Every so many updates an agent looks whether there is a straighter way.
     static const shortenEvery: U32 = 8
 
+    // After so many updates in which nobody asked for the way to a place it is forgotten.
+    static const forgetAfter: U32 = 600
+
+    // How many places there are such ways to at once; each takes memory for the whole mesh.
+    static const mostFields = 16
+
     /// What they walk on.
     public let mesh: NavMesh
 
@@ -43,7 +49,9 @@ public final class Crowd {
     public let paths: NavPathQueue
 
     /// Which polygons they can use; each agent says which of these is its own.
-    public var filters: NavQueryFilter[] = [NavQueryFilter()]
+    public var filters: NavQueryFilter[] = [NavQueryFilter()] {
+        didSet { places.removeAll(keepingCapacity: true) }
+    }
 
     /// How they get past each other.
     public var avoidance: LocalAvoidance = LocalAvoidance()
@@ -58,6 +66,11 @@ public final class Crowd {
     /// How many polygons are searched in an update, for all of them together. One
     /// takes about a tenth of a microsecond.
     public var searchBudget: Int = 256
+
+    /// From how many agents on that go to about one place the ways there are searched once for all
+    /// of them, by a `NavFlowField`, and not for each alone. It pays the sooner the more they are
+    /// spread out; `.max` for never.
+    public var sharedFrom: Int = 16
 
     /// How far from the mesh a place may be that is meant to be on it.
     public var reach: Vector3 = Vector3(2, 4, 2)
@@ -89,6 +102,14 @@ public final class Crowd {
     var wanted: Vector3[] = []
     var seconds: F32 = 0
     var found: NavPolyRef[] = []
+
+    // Where they are sent, and who asks for the way in an update.
+    var places: [CrowdPlace: CrowdWays] = [:]
+    var nextWays: U32 = 1
+    var asking: I32[] = []
+
+    // Whose fields are waited for, in the order they were asked for.
+    var awaited: CrowdPlace[] = []
 
     /// How many there are.
     public private(set) var count: Int = 0
@@ -276,7 +297,9 @@ public final class Crowd {
             recheck()
         }
 
-        paths.update(searchBudget)
+        // What many wait for goes first, though not all of it if others wait as well.
+        let shared = search(paths.pendingCount > 0 ? searchBudget / 2 : searchBudget)
+        paths.update(searchBudget - shared)
         plan()
         look()
         each(.Steer)
@@ -343,6 +366,7 @@ public final class Crowd {
     // The mesh has changed: whose way is not there any more needs another, and
     // who had none may have one now.
     fn recheck() {
+        places.removeAll(keepingCapacity: true)
         for slot in 0..<members.count where members[slot].isThere {
             match members[slot].state {
                 case .Blocked, .Failed => members[slot].state = .Requested
@@ -364,6 +388,7 @@ public final class Crowd {
 
     // Takes the paths that are found, and asks for those that are needed.
     fn plan() {
+        asking.removeAll(keepingCapacity: true)
         for slot in 0..<members.count where members[slot].isThere {
             if let request = members[slot].request {
                 if paths.state(of: request) == .Ready {
@@ -397,10 +422,104 @@ public final class Crowd {
                 members[slot].goal = goal
             }
 
-            let start = members[slot].corridor.location
-            members[slot].request = paths.submit(from: start, to: members[slot].goal, filter)
-            members[slot].requestStart = start.position
-            members[slot].requestGoal = members[slot].goal.position
+            asking.append(slot as I32)
+            count(slot)
+        }
+
+        // Only now it is known how many go where.
+        for slot in asking {
+            ask(Int(slot))
+        }
+
+        if updates % 64 == 0 {
+            forget()
+        }
+    }
+
+    // Has the place one goes to know of it.
+    fn count(_ slot: Int) {
+        if sharedFrom == .max {
+            return
+        }
+
+        let place = CrowdPlace(members[slot].goal, members[slot].settings.filter)
+        var ways = places[place] ?? CrowdWays(nextWays)
+        if ways.number == nextWays {
+            nextWays = nextWays &+ 1
+        }
+
+        // One that is sent there again and again is one.
+        if members[slot].askedNumber != ways.number {
+            members[slot].askedNumber = ways.number
+            ways.add(members[slot].corridor.position)
+        }
+
+        members[slot].asked = place
+        ways.lastAsked = updates
+        places[place] = ways
+    }
+
+    // Has one take the way that is known, or wait for it, or search for its own.
+    fn ask(_ slot: Int) {
+        let start = members[slot].corridor.location
+        members[slot].requestStart = start.position
+        members[slot].requestGoal = members[slot].goal.position
+        if sharedFrom < .max, let field = field(to: slot) {
+            match field.path(from: start, lane: places[members[slot].asked!]!.lane(from: start.position, to: field.goal.position), into: &found) {
+                case .Complete => {
+                    begin(slot, .Complete)
+                    return
+                }
+                case .Searching => {
+                    let place = members[slot].asked!
+                    if !awaited.contains(place) {
+                        awaited.append(place)
+                    }
+
+                    return
+                }
+                // There is no way. It goes as near as it can, which a search of its own finds.
+                case _ => { }
+            }
+        }
+
+        members[slot].request = paths.submit(from: start, to: members[slot].goal, filter(members[slot].settings))
+    }
+
+    // The ways to where one goes, if there are enough who go there.
+    fn field(to slot: Int) -> NavFlowField? {
+        guard let place = members[slot].asked, let ways = places[place] else {
+            return none
+        }
+
+        if ways.field != none || ways.asked < sharedFrom || fieldCount >= Crowd.mostFields {
+            return ways.field
+        }
+
+        let field = NavFlowField(mesh)
+        field.begin(to: members[slot].goal, filter(members[slot].settings))
+        places[place]!.field = field
+        return field
+    }
+
+    var fieldCount: Int => places.values.count { $0.field != none }
+
+    // Looks at so many polygons for those who wait for a field. Returns how many.
+    fn search(_ polygons: Int) -> Int {
+        var done = 0
+        for (index, place) in awaited.enumerated() {
+            // The same for each, and what one leaves is for those after it.
+            done += places[place]?.field?.advance((polygons - done) / (awaited.count - index)) ?? 0
+        }
+
+        // Who still waits says so again.
+        awaited.removeAll(keepingCapacity: true)
+        return done
+    }
+
+    fn forget() {
+        for (place, ways) in places where updates &- ways.lastAsked > Crowd.forgetAfter {
+            places[place] = none
         }
     }
 
@@ -457,7 +576,7 @@ public final class Crowd {
             }
 
             let slot = Int(body.slot)
-            goals.append(CrowdGoal(target: members[slot].target, hasArrived: members[slot].state == .Arrived))
+            goals.append(CrowdGoal(target: members[slot].target, hasArrived: members[slot].state == .Arrived, isBlocked: members[slot].state == .Blocked))
         }
     }
 
@@ -581,7 +700,8 @@ public final class Crowd {
     // Whether another stands where one goes, or beside who does.
     @inline(always)
     fn hasTaken(_ member: CrowdMember, _ other: Int) -> Bool {
-        return goals[other].hasArrived && NavGeometry.distance(goals[other].target, member.target) < member.settings.radius + grid.bodies[other].radius
+        // One that found no way there has the place only of others like it.
+        return (goals[other].hasArrived || (goals[other].isBlocked && member.isPartial)) && NavGeometry.distance(goals[other].target, member.target) < member.settings.radius + grid.bodies[other].radius
     }
 
     // Puts one on the connection that is next, once it is there.

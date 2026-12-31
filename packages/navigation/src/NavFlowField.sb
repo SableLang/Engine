@@ -1,0 +1,226 @@
+module Navigation
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// The ways to one place from everywhere: searched once, from there outwards, and then a path from
+/// any polygon costs no search. For many that go to one place, or to know how far each of them has
+/// to go. As with `NavMeshQuery` it can be searched a few polygons at a time, and what is near the
+/// place is known first. It knows nothing of the mesh as it is after a change: begin it anew then.
+///
+/// ```sable
+/// import Geometry.Navigation
+/// import Sable.Math.Geometry
+///
+/// let mesh = NavMesh(.single)
+/// try! mesh.add(NavMeshTileData(
+///     vertices: [Vector3(0, 0, 0), Vector3(4, 0, 0), Vector3(4, 0, 4), Vector3(0, 0, 4)],
+///     polys: [
+///         NavMeshPolyData(firstVertex: 0, vertexCount: 3, area: NavArea.walkable, flags: .Walk),
+///         NavMeshPolyData(firstVertex: 3, vertexCount: 3, area: NavArea.walkable, flags: .Walk),
+///     ], polyVertices: [0, 1, 2, 0, 2, 3], polyNeighbors: [-1, -1, 1, 0, -1, -1]))
+/// let reach = Vector3(1, 1, 1)
+/// let field = NavFlowField(mesh)
+/// field.begin(to: mesh.nearest(to: Vector3(1, 0, 3), within: reach)!)
+/// field.advance(.max)
+/// let from = mesh.nearest(to: Vector3(3, 0, 1), within: reach)!
+/// var path: NavPolyRef[] = []
+/// assert(field.path(from: from, into: &path) == .Complete && path.count == 2)
+/// assert(field.distance(from: from)! > 2.8)
+/// ```
+public final class NavFlowField {
+    /// What it searches.
+    public let mesh: NavMesh
+
+    /// `Searching` until every polygon one can come from is known, then `Complete`;
+    /// `Failed` if the place is not on the mesh.
+    public private(set) var status: NavPathStatus = .Failed
+
+    /// Where all ways lead.
+    public private(set) var goal: NavLocation = NavLocation(.zero, .null)
+
+    /// How many polygons it has looked at.
+    public private(set) var lookedAt: Int = 0
+
+    var filter: NavQueryFilter = NavQueryFilter()
+    var nodes: NavFlowNode[] = []
+    var table: NavNodeTable = NavNodeTable()
+    var open: PriorityQueue<NavOpenNode> = PriorityQueue()
+
+    // Those by connections, by the polygon they lead into.
+    var waysIn: [NavPolyRef: NavWayIn[]] = [:]
+
+    public init(_ mesh: NavMesh) {
+        self.mesh = mesh
+    }
+
+    /// Begins it for a place, instead of the one there was.
+    @discardable
+    public fn begin(to goal: NavLocation, _ filter: NavQueryFilter = NavQueryFilter()) -> NavPathStatus {
+        self.goal = goal
+        self.filter = filter
+        lookedAt = 0
+        nodes.removeAll(keepingCapacity: true)
+        table.clear()
+        open.removeAll(keepingCapacity: true)
+        waysIn.removeAll(keepingCapacity: true)
+        guard let tile = mesh.tile(of: goal.poly) else {
+            status = .Failed
+            return status
+        }
+
+        findWaysIn()
+        nodes.append(NavFlowNode(goal.poly, goal.position, crossing: filter.cost(of: tile.polys[goal.poly.poly].area), cost: 0))
+        _ = table.node(of: goal.poly, orAdd: 0)
+        open.push(NavOpenNode(total: 0, node: 0))
+        status = .Searching
+        return status
+    }
+
+    /// Looks at so many polygons more, if that many are left. Returns how many.
+    @discardable
+    public fn advance(_ count: Int) -> Int {
+        var done = 0
+        while status == .Searching && done < count {
+            guard let next = open.pop() else {
+                status = .Complete
+                break
+            }
+
+            // One that was found cheaper since is there twice.
+            if !nodes[Int(next.node)].isKnown {
+                nodes[Int(next.node)].isKnown = true
+                expand(nodes[Int(next.node)])
+                done += 1
+            }
+        }
+
+        lookedAt += done
+        return done
+    }
+
+    /// Puts the polygons from a place to the goal into `path`. `Searching` if that is not known yet,
+    /// and `Failed` if there is no way. Many who go together are to go beside each other, not all
+    /// round the same corner: with a `lane` from -1 to 1 a way keeps to that side of the straight one, if
+    /// it isn't more than 4% longer for it.
+    @discardable
+    public fn path(from start: NavLocation, lane: F32 = 0, into path: inout NavPolyRef[]) -> NavPathStatus {
+        path.removeAll(keepingCapacity: true)
+        guard let first = known(start.poly) else {
+            return status == .Searching ? .Searching : .Failed
+        }
+
+        var (node, place, before) = (first, start.position, NavPolyRef.null)
+        path.append(node.poly)
+        // How much more than the least it has cost. It may be so much of the way behind it, so that
+        // they don't all come together again for the rest.
+        let whole = node.left(from: place)
+        var spent: F32 = 0
+        // With each step less is left, so it comes to an end.
+        while node.poly != goal.poly && path.count <= nodes.count {
+            guard let tile = mesh.tile(of: node.poly) else {
+                break
+            }
+
+            var best: NavFlowNode? = none
+            var (least, position): (F32, Vector3) = (.infinity, place)
+            // Which way out is best depends on where one comes in.
+            for index in tile.polys[node.poly.poly].links {
+                let link = tile.links[index]
+                if link.neighbor != before, let other = known(link.neighbor) {
+                    let left = NavGeometry.distance(place, link.middle) * node.crossing + other.left(from: link.middle)
+                    if left < least {
+                        (least, position, best) = (left, link.middle, other)
+                    }
+                }
+            }
+
+            if lane != 0 {
+                // The one furthest to its side of the straight way.
+                var (furthest, chosen): (F32, F32) = (-.infinity, least)
+                let ahead = goal.position - place
+                let here = node.left(from: place)
+                let spare = ((whole - here) * 0.04 + 0.5) * lane.abs() - spent
+                for index in tile.polys[node.poly.poly].links {
+                    let link = tile.links[index]
+                    if link.neighbor != before, let other = known(link.neighbor) {
+                        let after = other.left(from: link.middle)
+                        let left = NavGeometry.distance(place, link.middle) * node.crossing + after
+                        // Never away from the goal.
+                        let aside = (ahead.x * (link.middle.z - place.z) - ahead.z * (link.middle.x - place.x)) * lane
+                        if left - least <= spare && after < here && aside > furthest {
+                            (furthest, chosen, position, best) = (aside, left, link.middle, other)
+                        }
+                    }
+                }
+
+                spent += chosen - least
+            }
+
+            guard let next = best else {
+                break
+            }
+
+            (before, node, place) = (node.poly, next, position)
+            path.append(node.poly)
+        }
+
+        if node.poly == goal.poly {
+            return .Complete
+        }
+
+        path.removeAll(keepingCapacity: true)
+        return .Failed
+    }
+
+    /// About how far it is from a place to the goal, in meters of what costs 1. None if there is no
+    /// way, or it is not known yet.
+    public fn distance(from start: NavLocation) -> F32? => known(start.poly).map { $0.left(from: start.position) }
+
+    @inline(always)
+    fn known(_ poly: NavPolyRef) -> NavFlowNode? {
+        let number = table.node(of: poly)
+        return number >= 0 && nodes[Int(number)].isKnown ? nodes[Int(number)] : none
+    }
+
+    // Has those that lead into one leave by it, if that is better.
+    fn expand(_ node: NavFlowNode) {
+        if let tile = mesh.tile(of: node.poly) {
+            for index in tile.polys[node.poly.poly].links where !tile.links[index].isOffMesh {
+                reach(tile.links[index].neighbor, tile.links[index].middle, node)
+            }
+        }
+
+        if !waysIn.isEmpty, let ways = waysIn[node.poly] {
+            for way in ways {
+                reach(way.from, way.place, node)
+            }
+        }
+    }
+
+    fn reach(_ poly: NavPolyRef, _ exit: Vector3, _ node: NavFlowNode) {
+        guard let other = mesh.tile(of: poly)?.polys[poly.poly], filter.passes(other) else {
+            return
+        }
+
+        let cost = node.left(from: exit)
+        let number = table.node(of: poly, orAdd: nodes.count as I32)
+        if Int(number) == nodes.count {
+            nodes.append(NavFlowNode(poly, exit, crossing: filter.cost(of: other.area), cost: cost))
+        } else if cost < nodes[Int(number)].cost && !nodes[Int(number)].isKnown {
+            nodes[Int(number)].cost = cost
+            nodes[Int(number)].exit = exit
+        } else {
+            return
+        }
+
+        open.push(NavOpenNode(total: cost, node: number))
+    }
+
+    // As the mesh links them: a polygon has no link to what only leads into it.
+    fn findWaysIn() {
+        for (from, into, place) in mesh.waysOverConnections() {
+            waysIn[into, default: []].append(NavWayIn(from: from, place: place))
+        }
+    }
+}
