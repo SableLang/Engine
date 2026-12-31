@@ -20,7 +20,8 @@ import Platform.Audio
 public final class AudioBus {
     unowned let mixer: AudioMixer
 
-    /// Its place among the mixer's.
+    /// Its number: no two that are there have the same, and one that is made later may have that
+    /// of one that was removed.
     public let index: Int
 
     public let name: String
@@ -28,6 +29,9 @@ public final class AudioBus {
     /// The bus that what it plays goes to: none for the master.
     @sideways
     public let parent: AudioBus?
+
+    /// Whether it was taken away (`AudioMixer.removeBus`).
+    public internal(set) var isRemoved: Bool = false
 
     /// How loud it is.
     public let gain: AudioKnob = AudioKnob("Gain", 1)
@@ -48,6 +52,10 @@ public final class AudioBus {
 
     let muted: Atomic<Bool> = Atomic(false)
     let resets: Atomic<Bool> = Atomic(false)
+
+    // Whether it is to go to silence for good, and whether it has.
+    let leaves: Atomic<Bool> = Atomic(false)
+    let isGone: Atomic<Bool> = Atomic(false)
     let loudest: AudioKnob = AudioKnob("Peak", 0)
     var fade: Fade? = none
 
@@ -74,6 +82,26 @@ public final class AudioBus {
 
     /// The furthest its samples went from silence in the last block.
     public var peak: F32 => loudest.value
+
+    // Itself, or the nearest above it that is still there.
+    var standing: AudioBus {
+        get {
+            var bus = self
+            while bus.isRemoved, let above = bus.parent {
+                bus = above
+            }
+
+            return bus
+        }
+    }
+
+    // Has nothing go to one that was removed.
+    fn forget(_ gone: AudioBus) {
+        sends.removeAll { $0.target === gone }
+        if key === gone {
+            key = none
+        }
+    }
 
     // ---- Its place in the mix ----
 
@@ -109,6 +137,10 @@ public final class AudioBus {
     /// here: that would have no end.
     @discardable
     public fn addSend(_ target: AudioBus, level: F32 = 1, preFader: Bool = false) throws(AudioError) -> AudioSend {
+        if isRemoved || target.isRemoved {
+            throw .Refused("A send from '\(name)' to '\(target.name)', and one of them was removed")
+        }
+
         if mixer.leads(from: target, to: self) {
             throw .Refused("A send from '\(name)' to '\(target.name)' would go round in a circle")
         }
@@ -134,6 +166,10 @@ public final class AudioBus {
     /// Has its effects listen to another bus: music's compressor to speech, so
     /// that it makes way. Not to one that this one leads to.
     public fn setKey(_ bus: AudioBus?) throws(AudioError) {
+        if isRemoved || bus?.isRemoved == true {
+            throw .Refused("'\(name)' can't listen to '\(bus?.name ?? "")': one of them was removed")
+        }
+
         if let bus, mixer.leads(from: self, to: bus) {
             throw .Refused("'\(name)' can't listen to '\(bus.name)', which is mixed after it")
         }
@@ -193,17 +229,21 @@ public final class AudioBus {
             unit.process(&block, key: step.key?.block)
         }
 
-        let to = isMuted ? 0 : gain.value * parameterGain.value
+        let isLast = leaves.load(ordering: .Acquire)
+        let to = isMuted || isLast ? 0 : gain.value * parameterGain.value
         let from = last ?? to
         last = to
         for send in step.sends {
             // Before the bus's own gain is on it.
-            let loud = send.level.value * send.parameterLevel.value * (send.isPreFader ? 1 : to)
+            let loud = isLast ? 0 : send.level.value * send.parameterLevel.value * (send.isPreFader ? 1 : to)
             send.target.block.add(block, from: send.last ?? loud, to: loud)
             send.last = loud
         }
 
         block.scale(from: from, to: to)
         loudest.value = block.peak
+        if isLast {
+            isGone.store(true, ordering: .Release)
+        }
     }
 }

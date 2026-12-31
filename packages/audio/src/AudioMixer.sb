@@ -30,12 +30,17 @@ public final class AudioMixer {
 
     let renderer: MixRenderer
 
+    // Every bus by its index, with those that were removed and are still to go to silence.
+    var slots: AudioBus?[] = []
+
     /// One of so many voices.
     public init(voices: Int = 64) {
         precondition(voices > 0, "AudioMixer: \(voices) voices")
         // As many more, for those that are on their way to silence.
         renderer = MixRenderer((0..<2 * voices).map { _ in Voice() }, MixPlan([], []))
-        buses.append(AudioBus(self, 0, "Master", none))
+        let master = AudioBus(self, 0, "Master", none)
+        buses.append(master)
+        slots.append(master)
         publish()
     }
 
@@ -52,14 +57,106 @@ public final class AudioMixer {
             throw .Refused("There is a bus '\(name)' already")
         }
 
-        let made = AudioBus(self, buses.count, name, parent ?? master)
+        if let parent, parent.isRemoved {
+            throw .Refused("The bus '\(parent.name)' that '\(name)' is to go to was removed")
+        }
+
+        let free = slots.firstIndex { $0 == none } ?? slots.count
+        let made = AudioBus(self, free, name, parent ?? master)
         if format.isValid {
             made.prepare(format, maxFrames)
         }
 
         buses.append(made)
+        if free == slots.count {
+            slots.append(made)
+        } else {
+            slots[free] = made
+        }
+
         publish()
         return made
+    }
+
+    /// Takes a bus away, with all that go to it: those of a level that is left. What plays on
+    /// them stops, and they go to silence over a block. False for the master, and for one that
+    /// was removed already.
+    ///
+    /// Its name is free at once. Sends to it, and what listens to it, are taken off with the
+    /// next `AudioEngine.update`. A sound that is still played on it is played on the one it
+    /// went to.
+    ///
+    /// ```sable
+    /// let mixer = AudioMixer()
+    /// let cave = try! mixer.createBus("Cave")
+    /// let bats = try! mixer.createBus("Bats", in: cave)
+    /// assert(mixer.removeBus(cave) && bats.isRemoved && mixer.buses.count == 1)
+    /// ```
+    @discardable
+    public fn removeBus(_ bus: AudioBus) -> Bool {
+        if bus === master || bus.isRemoved || bus.mixer !== self {
+            return false
+        }
+
+        // Each is after the one it goes to.
+        bus.isRemoved = true
+        for other in buses where other.parent?.isRemoved == true {
+            other.isRemoved = true
+        }
+
+        for voice in renderer.voices where voice.now.isAlive && slots[voice.control.bus]!.isRemoved {
+            voice.stop()
+        }
+
+        for other in buses where other.isRemoved {
+            other.leaves.store(true, ordering: .Release)
+        }
+
+        buses.removeAll { $0.isRemoved }
+        if !format.isValid {
+            collect(isRunning: false)
+        }
+
+        return true
+    }
+
+    // Lets go of the buses that were removed and are silent.
+    fn collect(isRunning: Bool) {
+        var hasChanged = false
+        for index in 0..<slots.count {
+            guard let bus = slots[index], bus.isRemoved, !isRunning || bus.isGone.load(ordering: .Acquire) else {
+                continue
+            }
+
+            // Another may have its number only once no sound has.
+            var isPlayed = false
+            for voice in renderer.voices where voice.now.isAlive && voice.control.bus == index {
+                if isRunning {
+                    isPlayed = true
+                } else {
+                    voice.state.store(VoiceState.Finished as U8)
+                }
+            }
+
+            if isPlayed {
+                continue
+            }
+
+            for voice in renderer.voices where voice.now.isAlive && voice.control.sendBus == index {
+                voice.change { $0.sendBus = -1 }
+            }
+
+            slots[index] = none
+            for other in slots {
+                other?.forget(bus)
+            }
+
+            hasChanged = true
+        }
+
+        if hasChanged {
+            publish()
+        }
     }
 
     // While nothing is rendered.
@@ -71,7 +168,7 @@ public final class AudioMixer {
 
     // Whether what one bus plays gets to another, by any way.
     fn leads(from: AudioBus, to: AudioBus) -> Bool {
-        var seen = Bool[](repeating: false, count: buses.count)
+        var seen = Bool[](repeating: false, count: slots.count)
         var left = [from.index]
         while let next = left.popLast() {
             if next == to.index {
@@ -80,7 +177,7 @@ public final class AudioMixer {
 
             if !seen[next] {
                 seen[next] = true
-                left.append(contentsOf: after(buses[next]))
+                left.append(contentsOf: after(slots[next]!))
             }
         }
 
@@ -94,24 +191,29 @@ public final class AudioMixer {
             after.append(parent.index)
         }
 
-        after.append(contentsOf: buses.filter { $0.key === bus }.map { $0.index })
+        for other in slots {
+            if let other, other.key === bus {
+                after.append(other.index)
+            }
+        }
+
         return after
     }
 
     // Gives the callback the buses as they are now.
     fn publish() {
-        let after = buses.map { after($0) }
-        var before = Int[](repeating: 0, count: buses.count)
+        let after = slots.map { $0.map { after($0) } ?? [] }
+        var before = Int[](repeating: 0, count: slots.count)
         for list in after {
             for bus in list {
                 before[bus] += 1
             }
         }
 
-        var ready = (0..<buses.count).filter { before[$0] == 0 }
+        var ready = (0..<slots.count).filter { before[$0] == 0 && slots[$0] != none }
         var steps: MixPlan.Step[] = []
         while let index = ready.popLast() {
-            let bus = buses[index]
+            let bus = slots[index]!
             steps.append(MixPlan.Step { bus: bus, effects: bus.effects, sends: bus.sends, key: bus.key })
             for next in after[index] {
                 before[next] -= 1
@@ -121,6 +223,6 @@ public final class AudioMixer {
             }
         }
 
-        renderer.plans.write(MixPlan(steps, buses))
+        renderer.plans.write(MixPlan(steps, slots))
     }
 }
