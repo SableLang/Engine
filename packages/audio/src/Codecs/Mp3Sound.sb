@@ -1,0 +1,138 @@
+module Audio.Codecs
+
+import Platform.Audio
+import Sable.Audio
+
+/// An MP3 file, whose blocks were found. Any number of decoders play it. A block that is damaged is
+/// silent, and what is between two that is none is passed over.
+///
+/// An encoder puts silence before a sound and after it, and most say how much. That is left out, so
+/// a loop goes round without a gap.
+///
+/// ```sable
+/// fn load(_ bytes: U8[]) throws(AudioCodecError) -> F64 {
+///     let sound = try Mp3Sound(bytes)
+///     return F64(sound.frames) / F64(sound.format.sampleRate)
+/// }
+/// ```
+@immutable
+public final class Mp3Sound: EncodedSound {
+    // How late a decoder is.
+    static const late: Int = 529
+
+    // How far back in the bytes a block may reach for some of its own.
+    static const reach: Int = 511
+
+    public let bytes: U8[]
+    public let format: AudioFormat
+    public let frames: Int
+
+    // Where each block is in the file, and which frame it begins at.
+    let blocks: Range<Int>[]
+    let begins: Int[]
+
+    public init(_ bytes: U8[]) throws(AudioCodecError) {
+        let end = SoundTags.begin(of: bytes)
+        var at = SoundTags.end(of: bytes)
+        guard let first = Mp3Sound.block(bytes, &at, end, like: none) else {
+            throw .Damaged("it is no MP3 file")
+        }
+
+        format = AudioFormat(sampleRate: first.sampleRate, channels: first.channels)
+        var blocks: Range<Int>[] = []
+        let gap = Mp3Sound.gap(bytes[at..<at + first.length], first)
+        if gap != none {
+            // It only tells of the file.
+            at += first.length
+        }
+
+        while let next = Mp3Sound.block(bytes, &at, end, like: first) {
+            blocks.append(at..<at + next.length)
+            at += next.length
+        }
+
+        let (before, after) = gap ?? (0, 0)
+        let skipped = before > 0 ? before + Mp3Sound.late : 0
+        begins = (0...blocks.count).map { $0 * first.samplesPerFrame - skipped }
+        frames = (blocks.count * first.samplesPerFrame - before - after).clamped(to: 0...begins.last!.max(other: 0))
+        self.blocks = blocks
+        self.bytes = bytes
+    }
+
+    public var kind: String => "Mp3"
+
+    public fn decoder() -> any AudioStreamDecoder {
+        var decoder = Mp3Decoder()
+        var last = -1
+        return BlockDecoder(format, frames: frames, begins, lead: lead) { block, samples in
+            if block != last + 1 {
+                decoder.reset()
+            }
+
+            last = block
+            do {
+                _ = try decoder.decode(self.bytes[self.blocks[block]], into: &samples)
+            } catch {
+                // It is silent.
+            }
+        }
+    }
+
+    // A block needs two before it for how it begins, and those what they reach back for.
+    fn lead(_ block: Int) -> Int {
+        var (first, reached) = ((block - 2).max(other: 0), 0)
+        while first > 0 && reached < Mp3Sound.reach {
+            first -= 1
+            // Without the header, the sum and the most there is of what a block says of itself.
+            reached += (blocks[first].count - 38).max(other: 1)
+        }
+
+        return first
+    }
+
+    // The next block at a place or after it, like the others. Where it isn't at once, only one that
+    // another follows is taken for one.
+    static fn block(_ bytes: U8[], _ at: inout Int, _ end: Int, like first: Mp3FrameHeader?) -> Mp3FrameHeader? {
+        let from = at
+        while at + 4 <= end {
+            if bytes[at] == 0xFF, let header = Mp3FrameHeader.read(bytes[at..<end]), header.length > 4, at + header.length <= end, first == none || isLike(header, first!) {
+                let next = at + header.length
+                if (first != none && at == from) || next == end {
+                    return header
+                }
+
+                if let after = Mp3FrameHeader.read(bytes[next..<end]), isLike(after, header) {
+                    return header
+                }
+            }
+
+            at += 1
+        }
+
+        return none
+    }
+
+    static fn isLike(_ one: Mp3FrameHeader, _ other: Mp3FrameHeader) -> Bool {
+        return one.sampleRate == other.sampleRate && one.channels == other.channels && one.samplesPerFrame == other.samplesPerFrame
+    }
+
+    // How much an encoder put before the sound and after it, if this is the block that says: as Xing
+    // had it, and LAME after it.
+    static fn gap(_ block: U8[:], _ header: Mp3FrameHeader) -> (Int, Int)? {
+        let bytes = block.toArray()
+        let at = 4 + (header.samplesPerFrame == 1152 ? (header.channels == 1 ? 17 : 32) : (header.channels == 1 ? 9 : 17))
+        if bytes.count < at + 8 || !(bytes[at..<at + 4] == "Xing".utf8.toArray()[0...] || bytes[at..<at + 4] == "Info".utf8.toArray()[0...]) {
+            return none
+        }
+
+        // How many blocks and bytes, a table of a hundred, and how good, each if it is there.
+        let flags = bytes[at + 7]
+        let encoder = at + 8 + ((flags & 1) != 0 ? 4 : 0) + ((flags & 2) != 0 ? 4 : 0) + ((flags & 4) != 0 ? 100 : 0) + ((flags & 8) != 0 ? 4 : 0)
+        if bytes.count < encoder + 24 || bytes[encoder] == 0 {
+            return (0, 0)
+        }
+
+        let packed = Int(bytes[encoder + 21]) << 16 | Int(bytes[encoder + 22]) << 8 | Int(bytes[encoder + 23])
+        return (packed >> 12, packed & 0xFFF)
+    }
+}

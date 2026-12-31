@@ -1,0 +1,115 @@
+module Audio.Codecs
+
+import Platform.Audio
+import Sable.Audio
+
+/// A FLAC file, whose blocks were found. Any number of decoders play it. A block that is damaged is
+/// silent, and one that is cut off is not there.
+///
+/// ```sable
+/// fn load(_ bytes: U8[]) throws(AudioCodecError) -> F64 {
+///     let sound = try FlacSound(bytes)
+///     return F64(sound.frames) / F64(sound.format.sampleRate)
+/// }
+/// ```
+@immutable
+public final class FlacSound: EncodedSound {
+    public let bytes: U8[]
+    public let format: AudioFormat
+    public let frames: Int
+
+    // Where each block is in the file, and which frame it begins at: of each one more than there
+    // are.
+    let starts: Int[]
+    let begins: Int[]
+
+    // A file of no block, to put one behind (Engine#86).
+    let head: U8[]
+
+    public init(_ bytes: U8[]) throws(AudioCodecError) {
+        let from = SoundTags.end(of: bytes)
+        let info: FlacStreamInfo
+        do {
+            info = try FlacFile(parsing: bytes[from...]).streamInfo
+        } catch {
+            throw .Damaged("it is no FLAC file, or \(error)")
+        }
+
+        format = AudioFormat(sampleRate: info.sampleRate, channels: info.channels)
+        if !format.isValid {
+            throw .Unsupported("FLAC as \(format)")
+        }
+
+        // Of the blocks of what is said of it only the first, with neither a length nor a sum.
+        var head = bytes[from..<from + 42].toArray()
+        head[4] = 0x80
+        head[21] = head[21] & 0xF0
+        for index in 22..<42 {
+            head[index] = 0
+        }
+
+        self.head = head
+        var at = from + 4
+        while true {
+            let isLast = (bytes[at] & 0x80) != 0
+            at += 4 + (Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3]))
+            if isLast {
+                break
+            }
+        }
+
+        let end = SoundTags.begin(of: bytes)
+        var (starts, begins): (Int[], Int[]) = ([], [])
+        var frame = 0
+        while at < end, let block = FlacBlock.read(bytes, at: at, end), block.isNumber(starts.count, frame) {
+            starts.append(at)
+            begins.append(frame)
+            frame += block.frames
+            // The next is where there is one that says it is.
+            at += block.length
+            while at < end {
+                if bytes[at] == 0xFF, let next = FlacBlock.read(bytes, at: at, end), next.isNumber(starts.count, frame) {
+                    break
+                }
+
+                at += 1
+            }
+        }
+
+        starts.append(at)
+        begins.append(frame)
+        self.bytes = bytes
+        if starts.count > 1 && FlacSound.samples(bytes, head, starts, starts.count - 2) == none {
+            starts.removeLast()
+            begins.removeLast()
+        }
+
+        self.starts = starts
+        self.begins = begins
+        // Of the last a part may be only there to fill it.
+        frames = info.totalFrames > 0 ? info.totalFrames.min(other: begins.last!) : begins.last!
+    }
+
+    public var kind: String => "Flac"
+
+    public fn decoder() -> any AudioStreamDecoder {
+        return BlockDecoder(format, frames: frames, begins, lead: { $0 }) { block, samples in
+            if let made = FlacSound.samples(self.bytes, self.head, self.starts, block) {
+                samples.append(contentsOf: made)
+            }
+        }
+    }
+
+    // Those of a block, if it is whole.
+    static fn samples(_ bytes: U8[], _ head: U8[], _ starts: Int[], _ block: Int) -> F32[]? {
+        var file = head
+        file.append(contentsOf: bytes[starts[block]..<starts[block + 1]])
+        do {
+            let made = try FlacFile(parsing: file[0...]).decode()
+            let scale = 1 / F32(I64(1) << I64(made.bitsPerSample - 1))
+            return made.samples.map { F32($0) * scale }
+        } catch {
+            return none
+        }
+    }
+}
