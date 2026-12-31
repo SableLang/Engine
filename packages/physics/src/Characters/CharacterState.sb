@@ -8,7 +8,8 @@ import Sable.Math.Geometry
 /// How a character moves right now. `PhysicsScene` adds it to each entity with
 /// a `CharacterMovement`; animation reads it, and the game writes the little
 /// that is its own: `mode` for one that flies, `immersion` and `current` for one in
-/// water, `going` for one on soft ground, and `velocity` for one that is thrown.
+/// water, `going` for one on soft ground, and `velocity` for one that is thrown. `gravity`
+/// and `wind` are what the `ForceArea`s that it is in say, or the game where there are none.
 ///
 /// ```sable
 /// import Engine.Players
@@ -48,11 +49,23 @@ public struct CharacterState: DefaultComponent {
     /// in snow.
     public var going: F32 = 1
 
+    /// Which way it falls and how hard, in how hard it falls elsewhere
+    /// (`CharacterMovement.gravity`): (0, -1, 0) is as ever, and zero floats. It stays
+    /// upright.
+    public var gravity: Vector3 = Vector3(0, -1, 0)
+
+    /// How fast the air goes about it, in m/s. On foot it leans into a storm and loses its
+    /// footing in a hurricane; what blows up harder than it weighs lifts it.
+    public var wind: Vector3 = .zero
+
     // How long it can still jump though it left the ground, and how long a
     // jump that was asked for is still wanted.
     package var edgeLeft: F32 = 0
     package var jumpLeft: F32 = 0
     package var holdsJump: Bool = false
+
+    // That it goes up by a jump and not by what lifts or throws it.
+    package var isJumping: Bool = false
 
     public init(mode: CharacterMoveMode = .Walking) {
         self.mode = mode
@@ -64,7 +77,7 @@ public struct CharacterState: DefaultComponent {
     public mutating fn advance(_ movement: CharacterMovement, _ intent: MoveIntent, on ground: CharacterGround, _ seconds: F32) {
         self.ground = ground
         isCrouching = movement.crouchHeight > 0 && intent.isHeld(.Crouch)
-        choose(movement)
+        choose(movement, seconds)
         jump(movement, intent, seconds)
         fall(movement, seconds)
         steer(movement, intent, seconds)
@@ -109,7 +122,28 @@ public struct CharacterState: DefaultComponent {
         return (1 - movement.footing.maximum(0) / (depth * current.length)).maximum(0)
     }
 
-    mutating fn choose(_ movement: CharacterMovement) {
+    // What pulls and blows at it, in m/s². Water carries it, and one that flies goes as it
+    // likes.
+    fn push(_ movement: CharacterMovement, _ seconds: F32) -> Vector3 {
+        if mode == .Flying || mode == .Swimming {
+            return .zero
+        }
+
+        let falls = gravity * -movement.gravity
+        if wind == .zero {
+            return falls
+        }
+
+        let past = wind - velocity
+        let speed = past.length
+        // Air weighs 1.2 kg/m³, and meets the capsule as if it were a board half as wide.
+        let area = movement.radius * (isCrouching ? movement.crouchHeight : movement.height)
+        let share = 0.6 * area * speed / movement.mass.maximum(1)
+        // Never faster than the wind.
+        return falls + past * share.minimum(1 / seconds)
+    }
+
+    mutating fn choose(_ movement: CharacterMovement, _ seconds: F32) {
         if mode == .Flying {
             return
         }
@@ -122,7 +156,7 @@ public struct CharacterState: DefaultComponent {
 
         // On its way up it has left the ground, though the ground is still near
         // enough to be touched.
-        mode = ground == .Solid && velocity.y <= 0 ? .Walking : .Falling
+        mode = ground == .Solid && velocity.y <= 0 && push(movement, seconds).y <= 0 ? .Walking : .Falling
     }
 
     mutating fn jump(_ movement: CharacterMovement, _ intent: MoveIntent, _ seconds: F32) {
@@ -142,12 +176,16 @@ public struct CharacterState: DefaultComponent {
         if jumpLeft > 0 && edgeLeft > 0 {
             velocity.y = movement.jumpSpeed
             mode = .Falling
+            isJumping = true
             edgeLeft = 0
             jumpLeft = 0
-        } else if !holds && velocity.y > movement.jumpCutSpeed {
+        } else if velocity.y <= movement.jumpCutSpeed {
+            isJumping = false
+        } else if !holds && isJumping {
             // Cut to a speed and not by a share of it, which would depend on how
             // long a step is.
             velocity.y = movement.jumpCutSpeed
+            isJumping = false
         }
     }
 
@@ -155,17 +193,20 @@ public struct CharacterState: DefaultComponent {
         match mode {
             // The controller keeps it on the ground.
             case .Walking => velocity.y = 0
-            case .Falling => velocity.y += movement.gravity * seconds
+            case .Falling => velocity.y += push(movement, seconds).y * seconds
             case .Flying  => { }
             case .Swimming => {
                 // Water carries as much as is in it, and all of it at the depth
                 // it floats at.
                 let lift = 1 - immersion / movement.floatDepth.maximum(0.001)
-                velocity.y += movement.gravity * lift * seconds
+                velocity.y -= movement.gravity * gravity.y * lift * seconds
                 velocity.y -= velocity.y * (movement.swimDrag * seconds).clamped(to: 0...1)
             }
         }
     }
+
+    // How much of its weight its feet hold sideways.
+    static let grip: F32 = 0.6
 
     mutating fn steer(_ movement: CharacterMovement, _ intent: MoveIntent, _ seconds: F32) {
         let speed = topSpeed(movement, intent)
@@ -176,8 +217,29 @@ public struct CharacterState: DefaultComponent {
 
         let isSwimming = mode == .Swimming
         // It is as fast in the water, and not over the ground.
-        let wanted = (isSwimming ? Self.direction(intent) : intent.worldDirection) * speed + Vector3(current.x, 0, current.y) * drift(movement)
-        let change = (isSwimming ? movement.swimAcceleration : mode == .Walking ? movement.acceleration : movement.airAcceleration) * seconds
+        var wanted = (isSwimming ? Self.direction(intent) : intent.worldDirection) * speed + Vector3(current.x, 0, current.y) * drift(movement)
+        var power = isSwimming ? movement.swimAcceleration : mode == .Walking ? movement.acceleration : movement.airAcceleration
+        var pushed = push(movement, seconds)
+        let up = pushed.y
+        pushed.y = 0
+        if mode == .Walking && pushed != .zero {
+            // Its feet hold it with what it weighs. What is left of that is what it walks
+            // with, and what is beyond takes it along.
+            let holds = Self.grip * (-up).maximum(0)
+            let strength = pushed.length
+            let share = holds > 0 ? (strength / holds).minimum(1) : 1
+            let way = pushed * (1 / strength)
+            wanted += way * (share * 0.5 * wanted.length)
+            power *= 1 - share
+            if intent.direction != .zero {
+                power = power.maximum(movement.airAcceleration)
+            }
+
+            pushed = way * (strength - holds).maximum(0)
+        }
+
+        velocity += pushed * seconds
+        let change = power * seconds
         let level = Self.moved(Vector3(velocity.x, 0, velocity.z), to: Vector3(wanted.x, 0, wanted.z), by: change)
         // A swimmer that doesn't ask to go up or down is left to the water.
         if isSwimming && wanted.y != 0 {

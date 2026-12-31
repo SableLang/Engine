@@ -195,6 +195,7 @@ struct CharacterSettingsOfOurs {
     float recovery;
     float predictive;
     uint32 layer;
+    uint32 yields;
 };
 
 struct CharacterStateOfOurs {
@@ -205,6 +206,8 @@ struct CharacterStateOfOurs {
     Triple groundVelocity;
     uint32 ground;
     uint32 groundBody;
+    // What it lost of its speed to characters that it pushes.
+    Triple given;
 };
 
 enum Phase : uint8 { Began, Continued, Ended };
@@ -961,9 +964,108 @@ struct Character final : public CharacterContactListener {
         }
     }
 
+    // How another character pushes this one, as a speed.
+    struct Shove {
+        const Character *from;
+        Vec3 speed;
+    };
+
+    Vec3 shoved(const Array<Shove> &by, const Character *besides) const {
+        Vec3 sum = Vec3::sZero();
+        for (const Shove &shove : by) {
+            if (shove.from != besides) {
+                sum += shove.speed;
+            }
+        }
+
+        return sum;
+    }
+
+    // Moves as fast as it wants to and as others push it. Two that meet go on as fast as
+    // their weights make of what each wants, and of how those behind push them. What each
+    // does to the other is known as it moves, and the other has it as that moves next.
+    template <class Move>
+    void push(float seconds, Move &&move) {
+        Array<Shove> by;
+        std::swap(by, incoming);
+        if (!yields) {
+            by.clear();
+        }
+
+        Vec3 wanted = body->GetLinearVelocity();
+        Vec3 before = Vec3(body->GetPosition());
+        body->SetLinearVelocity(wanted + shoved(by, nullptr));
+        move();
+        body->SetLinearVelocity(wanted);
+        used = by;
+        given = Vec3::sZero();
+        Vec3 up = body->GetUp();
+        Vec3 own = wanted - body->GetGroundVelocity();
+        Vec3 lost = wanted - (Vec3(body->GetPosition()) - before) / seconds;
+        for (const CharacterContact &contact : body->GetActiveContacts()) {
+            Body *met = world->body(contact.mBodyB.GetIndexAndSequenceNumber());
+            if (met == nullptr || !isCharacter(*met)) {
+                continue;
+            }
+
+            // One on another's head stands there.
+            Vec3 toward = -contact.mContactNormal;
+            toward -= up * toward.Dot(up);
+            if (toward.LengthSq() < 0.5f) {
+                continue;
+            }
+
+            toward = toward.Normalized();
+            Character *other = reinterpret_cast<Character *>(met->GetUserData());
+            float speed = (wanted + shoved(by, other)).Dot(toward) - (other->body->GetLinearVelocity() + other->shoved(other->used, this)).Dot(toward);
+            // Not only those that touch: they move one after the other, and as the second is
+            // done there is a step between them. Those that would meet in the next.
+            if (contact.mDistance - max(speed, 0.0f) * seconds > 0.05f) {
+                continue;
+            }
+
+            if (speed > 0 && other->yields) {
+                float share = body->GetMass() / (body->GetMass() + other->body->GetMass());
+                other->take({this, toward * (speed * share)});
+            }
+
+            // Who leans on somebody still wants to go as fast.
+            float gives = min(lost.Dot(toward), own.Dot(toward));
+            if (gives > 0) {
+                given += toward * gives;
+                lost -= toward * gives;
+                own -= toward * gives;
+            }
+        }
+    }
+
+    // The last of each, should this one not be moved for a while. They touch in several
+    // points, and push once.
+    void take(const Shove &shove) {
+        for (Shove &known : incoming) {
+            if (known.from == shove.from) {
+                known = shove;
+                return;
+            }
+        }
+
+        incoming.push_back(shove);
+    }
+
+    void forget(const Character *other) {
+        for (Array<Shove> *shoves : {&incoming, &used}) {
+            shoves->erase(std::remove_if(shoves->begin(), shoves->end(), [&](const Shove &shove) { return shove.from == other; }), shoves->end());
+        }
+    }
+
     World *world;
     ObjectLayer layer;
     Ref<CharacterVirtual> body;
+    bool yields = true;
+    Vec3 given = Vec3::sZero();
+
+    // Since it last moved, and what it last moved by.
+    Array<Shove> incoming, used;
 };
 
 Vec3 upOf(const Body &body) { return reinterpret_cast<const Character *>(body.GetUserData())->body->GetUp(); }
@@ -1046,6 +1148,30 @@ void tune(World *world, BodyID id, const Tuning &tuning) {
 }
 
 thread_local Array<uint8> saved;
+
+// By who pushes as the how manieth of the world's characters.
+void saveShoves(World *world, StateRecorder &to, const Array<Character::Shove> &shoves) {
+    to.Write(uint32(shoves.size()));
+    for (const Character::Shove &shove : shoves) {
+        to.Write(uint32(std::find(world->characters.begin(), world->characters.end(), shove.from) - world->characters.begin()));
+        to.Write(shove.speed);
+    }
+}
+
+void restoreShoves(World *world, Recorder &from, Array<Character::Shove> &shoves) {
+    shoves.clear();
+    uint32 count = 0;
+    from.Read(count);
+    for (uint32 i = 0; i < count && !from.IsFailed(); i++) {
+        uint32 place = 0;
+        Vec3 speed = Vec3::sZero();
+        from.Read(place);
+        from.Read(speed);
+        if (place < world->characters.size()) {
+            shoves.push_back({world->characters[place], speed});
+        }
+    }
+}
 
 // How stiff a constraint turns is by where its bodies were as it was worked out, so it is
 // kept and not worked out again. By their fields, as what is between them is anything.
@@ -1262,6 +1388,9 @@ int64 engine_physics_world_save(World *world) {
     eachSpring(world, [&](const SpringSettings &spring) { saveSpring(to, spring); });
     for (const Character *character : world->characters) {
         character->body->SaveState(to);
+        to.Write(character->given);
+        saveShoves(world, to, character->incoming);
+        saveShoves(world, to, character->used);
     }
 
     world->events.save(to);
@@ -1296,6 +1425,9 @@ uint32 engine_physics_world_restore(World *world, const uint8 *bytes, int64 coun
 
     for (Character *character : world->characters) {
         character->body->RestoreState(from);
+        from.Read(character->given);
+        restoreShoves(world, from, character->incoming);
+        restoreShoves(world, from, character->used);
     }
 
     world->events.restore(from);
@@ -1620,6 +1752,7 @@ Character *engine_physics_character_create(World *world, const CharacterSettings
     Character *character = new Character();
     character->world = world;
     character->layer = layerOf(given->layer, true);
+    character->yields = given->yields != 0;
     character->body = new CharacterVirtual(&settings, in(given->position), in(given->rotation), reinterpret_cast<uint64>(character), &world->system);
     character->body->SetListener(character);
     world->characters.push_back(character);
@@ -1631,6 +1764,10 @@ void engine_physics_character_destroy(Character *character) {
     Body *body = world->body(character->body->GetInnerBodyID().GetIndexAndSequenceNumber());
     AABox place = body != nullptr ? body->GetWorldSpaceBounds() : AABox();
     world->characters.erase(std::find(world->characters.begin(), world->characters.end(), character));
+    for (Character *other : world->characters) {
+        other->forget(character);
+    }
+
     delete character;
     if (place.IsValid()) {
         world->wakeAround(place);
@@ -1644,9 +1781,11 @@ void engine_physics_character_weigh(Character *character, float mass) { characte
 
 void engine_physics_character_push(Character *character, float maxPush) { character->body->SetMaxStrength(maxPush); }
 
+void engine_physics_character_yield(Character *character, uint32 yields) { character->yields = yields != 0; }
+
 void engine_physics_character_read(Character *character, CharacterStateOfOurs *into) {
     const CharacterVirtual &body = *character->body;
-    *into = {out(Vec3(body.GetPosition())), out(body.GetRotation()), out(body.GetLinearVelocity()), out(body.GetGroundNormal()), out(body.GetGroundVelocity()), uint32(body.GetGroundState()), body.GetGroundBodyID().GetIndexAndSequenceNumber()};
+    *into = {out(Vec3(body.GetPosition())), out(body.GetRotation()), out(body.GetLinearVelocity()), out(body.GetGroundNormal()), out(body.GetGroundVelocity()), uint32(body.GetGroundState()), body.GetGroundBodyID().GetIndexAndSequenceNumber(), out(character->given)};
 }
 
 void engine_physics_character_position(Character *character, Triple position) { character->body->SetPosition(in(position)); }
@@ -1662,8 +1801,10 @@ void engine_physics_character_update(Character *character, float seconds, Triple
     CharacterVirtual::ExtendedUpdateSettings settings;
     settings.mWalkStairsStepUp = in(stepUp);
     settings.mStickToFloorStepDown = in(stickDown);
-    character->body->ExtendedUpdate(seconds, system.GetGravity(), settings, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
-    character->stop();
+    character->push(seconds, [&]() {
+        character->body->ExtendedUpdate(seconds, system.GetGravity(), settings, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
+        character->stop();
+    });
 }
 
 Triple engine_physics_character_cancel(Character *character, Triple wanted) { return out(character->body->CancelVelocityTowardsSteepSlopes(in(wanted))); }
