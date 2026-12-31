@@ -1,0 +1,189 @@
+module Navigation
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+// What a `NavFlowField` has found: a search from a place outwards. It may be kept to some blocks of
+// a `NavOverview`, and go on once more of them are opened.
+final class NavFlowSearch {
+    let mesh: NavMesh
+    var status: NavPathStatus = .Failed
+    var goal: NavLocation = NavLocation(.zero, .null)
+    var lookedAt: Int = 0
+    var filter: NavQueryFilter = NavQueryFilter()
+    var nodes: NavFlowNode[] = []
+    var table: NavNodeTable = NavNodeTable()
+    var open: PriorityQueue<NavOpenNode> = PriorityQueue()
+
+    // Those by connections, by the polygon they lead into.
+    var waysIn: [NavPolyRef: NavWayIn[]] = [:]
+
+    // If it is to keep to blocks, of what, and by number which.
+    var overview: NavOverview? = none
+    var isOpen: Bool[] = []
+    var opened: Int[] = []
+
+    // Whether it keeps in mind what it came to in blocks that aren't open, and that.
+    var remembers: Bool = false
+    var closed: (poly: NavPolyRef, exit: Vector3, cost: F32)[] = []
+
+    init(_ mesh: NavMesh) {
+        self.mesh = mesh
+    }
+
+    // Begins it for all of the mesh.
+    fn begin(to goal: NavLocation, _ filter: NavQueryFilter) {
+        overview = none
+        waysIn = NavFlowSearch.waysIn(of: mesh)
+        start(goal, filter)
+    }
+
+    // Begins it for one block, that of the place, and those that are opened later.
+    fn begin(to goal: NavLocation, by overview: NavOverview) {
+        self.overview = overview
+        for block in opened {
+            isOpen[block] = false
+        }
+
+        opened.removeAll(keepingCapacity: true)
+        waysIn = overview.waysIn
+        start(goal, overview.filter)
+        openBlock(overview.block(of: goal.poly))
+    }
+
+    fn start(_ goal: NavLocation, _ filter: NavQueryFilter) {
+        self.goal = goal
+        self.filter = filter
+        lookedAt = 0
+        closed.removeAll(keepingCapacity: true)
+        nodes.removeAll(keepingCapacity: true)
+        table.clear()
+        open.removeAll(keepingCapacity: true)
+        guard let tile = mesh.tile(of: goal.poly) else {
+            status = .Failed
+            return
+        }
+
+        nodes.append(NavFlowNode(goal.poly, goal.position, crossing: filter.cost(of: tile.polys[goal.poly.poly].area), cost: 0))
+        _ = table.node(of: goal.poly, orAdd: 0)
+        open.push(NavOpenNode(total: 0, node: 0))
+        status = .Searching
+    }
+
+    @inline(always)
+    fn isOpen(_ block: Int) -> Bool => block >= 0 && block < isOpen.count && isOpen[block]
+
+    fn openBlock(_ block: Int) {
+        if block < 0 || isOpen(block) {
+            return
+        }
+
+        while isOpen.count <= block {
+            isOpen.append(false)
+        }
+
+        isOpen[block] = true
+        opened.append(block)
+    }
+
+    // Goes on into the blocks that were opened since.
+    fn resume() {
+        let waiting = closed
+        closed.removeAll(keepingCapacity: true)
+        for (poly, exit, cost) in waiting {
+            if !isOpen(overview?.block(of: poly) ?? -1) {
+                closed.append((poly: poly, exit: exit, cost: cost))
+            } else if let tile = mesh.tile(of: poly) {
+                reach(poly, exit, cost, filter.cost(of: tile.polys[poly.poly].area))
+            }
+        }
+
+        if !open.isEmpty {
+            status = .Searching
+        }
+    }
+
+    // Looks at so many polygons more, if that many are left. Returns how many.
+    fn advance(_ count: Int) -> Int {
+        var done = 0
+        while status == .Searching && done < count {
+            guard let next = open.pop() else {
+                status = .Complete
+                break
+            }
+
+            // One that was found cheaper since is there twice.
+            if next.total <= nodes[Int(next.node)].cost {
+                nodes[Int(next.node)].isKnown = true
+                expand(nodes[Int(next.node)])
+                done += 1
+            }
+        }
+
+        lookedAt += done
+        return done
+    }
+
+    @inline(always)
+    fn known(_ poly: NavPolyRef) -> NavFlowNode? {
+        let number = table.node(of: poly)
+        return number >= 0 && nodes[Int(number)].isKnown ? nodes[Int(number)] : none
+    }
+
+    // Has those that lead into one leave by it, if that is better.
+    fn expand(_ node: NavFlowNode) {
+        if let tile = mesh.tile(of: node.poly) {
+            for index in tile.polys[node.poly.poly].links where !tile.links[index].isOffMesh {
+                reach(tile.links[index].neighbor, tile.links[index].middle, node)
+            }
+        }
+
+        if !waysIn.isEmpty, let ways = waysIn[node.poly] {
+            for way in ways {
+                reach(way.from, way.place, node)
+            }
+        }
+    }
+
+    fn reach(_ poly: NavPolyRef, _ exit: Vector3, _ node: NavFlowNode) {
+        guard let other = mesh.tile(of: poly)?.polys[poly.poly], filter.passes(other) else {
+            return
+        }
+
+        let cost = node.left(from: exit)
+        if let overview, !isOpen(overview.block(of: poly)) {
+            if remembers {
+                closed.append((poly: poly, exit: exit, cost: cost))
+            }
+
+            return
+        }
+
+        reach(poly, exit, cost, filter.cost(of: other.area))
+    }
+
+    fn reach(_ poly: NavPolyRef, _ exit: Vector3, _ cost: F32, _ crossing: F32) {
+        let number = table.node(of: poly, orAdd: nodes.count as I32)
+        if Int(number) == nodes.count {
+            nodes.append(NavFlowNode(poly, exit, crossing: crossing, cost: cost))
+        } else if cost < nodes[Int(number)].cost {
+            // One that is known, too, when more has been opened since.
+            nodes[Int(number)].cost = cost
+            nodes[Int(number)].exit = exit
+        } else {
+            return
+        }
+
+        open.push(NavOpenNode(total: cost, node: number))
+    }
+
+    // As the mesh links them: a polygon has no link to what only leads into it.
+    static fn waysIn(of mesh: NavMesh) -> [NavPolyRef: NavWayIn[]] {
+        var ways: [NavPolyRef: NavWayIn[]] = [:]
+        for (from, into, place) in mesh.waysOverConnections() {
+            ways[into, default: []].append(NavWayIn(from: from, place: place))
+        }
+
+        return ways
+    }
+}
