@@ -1,0 +1,330 @@
+module NavOverviewTests
+
+import Geometry.Navigation
+import Levels
+import Navigation
+import Navigation.Agents
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A town: so many meters wide, blocks of houses with streets between, some of them shut.
+fn bakeTown(_ size: Int) -> NavMeshBakeResult {
+    var vertices = [Vector3(0, 0, 0), Vector3(0, 0, size as F32), Vector3(size as F32, 0, size as F32), Vector3(size as F32, 0, 0)]
+    var indices = [0, 1, 2, 0, 2, 3]
+    var seed: U32 = 7
+    for x in 0..<size / 20 {
+        for z in 0..<size / 20 {
+            seed = seed &* 1664525 &+ 1013904223
+            let (w, d) = (8 + (seed >> 8) % 9, 8 + (seed >> 16) % 14)
+            let (x0, z0) = ((x * 20 + 3) as F32, (z * 20 + 3) as F32)
+            let (x1, z1) = (x0 + w as F32, z0 + d as F32)
+            let first = vertices.count
+            for y in [0 as F32, 6] {
+                vertices.append(contentsOf: [Vector3(x0, y, z0), Vector3(x0, y, z1), Vector3(x1, y, z1), Vector3(x1, y, z0)])
+            }
+
+            for face in [[4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+                for corner in [0, 1, 2, 0, 2, 3] {
+                    indices.append(first + face[corner])
+                }
+            }
+        }
+    }
+
+    return try! NavMeshBaker.bakeTiles(vertices: vertices[0...], indices: indices[0...], settings: NavMeshBuildSettings(cellSize: 0.5), degree: 0)
+}
+
+// Baked once: that takes far longer than the tests.
+let small: NavMeshBakeResult = bakeTown(400)
+let large: NavMeshBakeResult = bakeTown(800)
+
+fn town(_ size: Int) -> NavMesh => try! NavMesh(size == 400 ? small : large)
+
+fn length(_ mesh: NavMesh, _ start: NavLocation, _ end: NavLocation, _ path: NavPolyRef[]) -> F32 {
+    var funnel = NavFunnel(mesh, from: start.position, to: end.position, along: path[0...])
+    var (length, at) = (0 as F32, start.position)
+    while let corner = funnel.next() {
+        length += (corner.position - at).length
+        at = corner.position
+    }
+
+    return length
+}
+
+// Places in the streets, the same each time.
+fn pairs(_ mesh: NavMesh, _ size: Int, _ count: Int) -> (NavLocation, NavLocation)[] {
+    var seed: U32 = 3
+    let street = {
+        seed = seed &* 1664525 &+ 1013904223
+        return (Int(seed >> 12) % (size / 20)) as F32 * 20 + 1.5
+    }
+
+    return (0..<count).map { _ in (spot(mesh, street(), street()), spot(mesh, street(), street())) }.toArray()
+}
+
+fn query(_ mesh: NavMesh, _ overview: NavOverview?) -> NavMeshQuery {
+    let query = NavMeshQuery(mesh)
+    if let overview {
+        query.overviews = [overview]
+    }
+
+    return query
+}
+
+@test
+fn aLongWayIsFoundWithLessToLookAt() {
+    let mesh = town(800)
+    let overview = NavOverview(mesh, blockSize: 2)
+    expect(overview.blockCount > 40 && overview.lookedAt == overview.blockCount && overview.gateCount > overview.blockCount)
+    let (afar, plain) = (query(mesh, overview), query(mesh, none))
+    var (looked, all, ours, theirs) = (0, 0, 0 as F32, 0 as F32)
+    for (start, end) in pairs(mesh, 800, 40) {
+        var path: NavPolyRef[] = []
+        expect(plain.findPath(from: start, to: end, into: &path) == .Complete)
+        let least = length(mesh, start, end, path)
+        expect(afar.findPath(from: start, to: end, into: &path) == .Complete)
+        expect(path.first == start.poly && path.last == end.poly)
+        let own = length(mesh, start, end, path)
+        expect(own <= least * 1.1 + 0.1, "\(own) and \(least)")
+        (looked, all) = (looked + afar.lookedAt, all + plain.lookedAt)
+        (ours, theirs) = (ours + own, theirs + least)
+    }
+
+    expect(looked * 3 < all * 2 && ours < theirs * 1.02, "\(looked) of \(all), \(ours) and \(theirs)")
+}
+
+@test
+fn whatIsNearOrForAnotherIsSearchedAsEver() {
+    let mesh = town(400)
+    let (afar, plain) = (query(mesh, NavOverview(mesh, blockSize: 2)), query(mesh, none))
+    var other = NavQueryFilter()
+    other.setCost(2, of: 5)
+    for (to, filter) in [((41.5 as F32, 61.5 as F32), NavQueryFilter()), ((381.5, 361.5), other)] {
+        let (start, end) = (spot(mesh, 1.5, 1.5), spot(mesh, to.0, to.1))
+        var (one, two): (NavPolyRef[], NavPolyRef[]) = ([], [])
+        afar.findPath(from: start, to: end, filter, into: &one)
+        plain.findPath(from: start, to: end, filter, into: &two)
+        expect(one == two && afar.lookedAt == plain.lookedAt)
+    }
+}
+
+// On a roof, which nobody gets to: without it all of the town is looked at.
+@test
+fn whereNoWayIsOneGetsNear() {
+    let mesh = town(400)
+    let (afar, plain) = (query(mesh, NavOverview(mesh, blockSize: 2)), query(mesh, none))
+    let start = spot(mesh, 1.5, 1.5)
+    let roof = require(mesh.nearest(to: Vector3(327, 6, 327), within: Vector3(2, 1, 2)))
+    var path: NavPolyRef[] = []
+    expect(plain.findPath(from: start, to: roof, into: &path) == .Partial)
+    let all = plain.lookedAt
+    expect(afar.findPath(from: start, to: roof, into: &path) == .Partial)
+    let last = require(mesh.nearest(on: path[path.count - 1], to: roof.position))
+    expect((last - roof.position).length < 12, "\((last - roof.position).length)")
+    expect(afar.lookedAt < all, "\(afar.lookedAt) of \(all)")
+}
+
+// What it knows after a change is what one knows that is new.
+fn expectSame(_ mesh: NavMesh, _ overview: NavOverview, _ size: Int) {
+    let new = NavOverview(mesh, blockSize: 2)
+    expect(overview.isCurrent && overview.gateCount == new.gateCount)
+    let (one, other) = (query(mesh, overview), query(mesh, new))
+    for (from, to) in pairs(try! NavMesh(small), size, 30) {
+        // A tile may be gone.
+        let reach = Vector3(0.5, 1, 0.5)
+        guard let start = mesh.nearest(to: from.position, within: reach), let end = mesh.nearest(to: to.position, within: reach) else {
+            continue
+        }
+
+        var (own, path): (NavPolyRef[], NavPolyRef[]) = ([], [])
+        expect(one.findPath(from: start, to: end, into: &own) == other.findPath(from: start, to: end, into: &path))
+        expect(own == path && one.lookedAt == other.lookedAt)
+    }
+}
+
+@test
+fn whatChangedIsLookedAtAgainAndNothingElse() {
+    let mesh = town(400)
+    let overview = NavOverview(mesh, blockSize: 2)
+    // Not at a border: only that block. Shut for all of its street.
+    let doors = mesh.tiles.flatMap { tile in
+        (0..<tile.polyCount).map { tile.reference(to: $0) }.filter { poly in
+            mesh.corners(of: poly).allSatisfy { $0.x > 78 && $0.x < 84 && $0.z > 85 && $0.z < 145 }
+        }
+    }.toArray()
+
+    require(!doors.isEmpty)
+    for flags in [NavPolyFlags.Disabled, .Walk] {
+        for door in doors {
+            mesh.setFlags(flags, of: door)
+        }
+
+        expect(!overview.isCurrent)
+        overview.refresh()
+        expect(overview.lookedAt < 12, "\(overview.lookedAt)")
+        expectSame(mesh, overview, 400)
+    }
+
+    // A tile that is replaced, one that is gone, and one that comes again.
+    let tile = mesh.tile(4, 6)!.data
+    try! mesh.add(tile)
+    overview.refresh()
+    expect(overview.lookedAt < 12, "\(overview.lookedAt)")
+    expectSame(mesh, overview, 400)
+    mesh.remove(4, 6)
+    overview.refresh()
+    expectSame(mesh, overview, 400)
+    try! mesh.add(tile)
+    overview.refresh()
+    expectSame(mesh, overview, 400)
+    let looked = overview.lookedAt
+    overview.refresh()
+    expect(overview.lookedAt == looked)
+}
+
+// What its neighbors know of it changes, too.
+@test
+fn aDoorBetweenTwoBlocksIsBothTheirs() {
+    let mesh = town(400)
+    let overview = NavOverview(mesh, blockSize: 2)
+    let doors = mesh.tiles.flatMap { tile in
+        (0..<tile.polyCount).map { tile.reference(to: $0) }.filter { poly in
+            mesh.links(of: poly).contains { link in
+                let place = mesh.place(of: mesh.corners(of: link.neighbor).reduce(Vector3.zero) { $0 + $1 } / mesh.corners(of: link.neighbor).count as F32)
+                return place.x / 2 != Int(tile.data.x) / 2 || place.z / 2 != Int(tile.data.z) / 2
+            }
+        }
+    }.toArray()
+
+    require(doors.count > 40)
+    for index in 0..<30 {
+        mesh.setFlags(.Disabled, of: doors[index * doors.count / 30])
+        overview.refresh()
+        expectSame(mesh, overview, 400)
+    }
+}
+
+@test
+fn anOldOneIsNotGoneBy() {
+    let mesh = town(400)
+    let afar = query(mesh, NavOverview(mesh, blockSize: 2))
+    mesh.remove(4, 6)
+    let (start, end) = (spot(mesh, 1.5, 1.5), spot(mesh, 381.5, 361.5))
+    var (one, two): (NavPolyRef[], NavPolyRef[]) = ([], [])
+    expect(afar.findPath(from: start, to: end, into: &one) == .Complete)
+    query(mesh, none).findPath(from: start, to: end, into: &two)
+    expect(one == two)
+}
+
+// Two islands 45 m apart with a line from one to the other.
+@test
+fn aConnectionToAnotherBlockIsAGate() {
+    for isBothWays in [true, false] {
+        let baked = level("far-tiled")
+        let line = NavOffMeshConnectionData(start: Vector3(5, 0, 5), end: Vector3(55, 0, 5), radius: 2, bidirectional: isBothWays, area: NavArea.walkable, flags: .Walk, userId: 7)
+        let home = baked.params.tileCoordinates(of: line.start)
+        let mesh = try! NavMesh(NavMeshBakeResult(params: baked.params, tiles: baked.tiles.map { Int($0.x) == home.x && Int($0.z) == home.z ? connected($0, [line]) : $0 }))
+        let overview = NavOverview(mesh, blockSize: 1)
+        let afar = query(mesh, overview)
+        let (start, end) = (spot(mesh, 2, 2), spot(mesh, 58, 8))
+        var path: NavPolyRef[] = []
+        expect(afar.findPath(from: start, to: end, into: &path) == .Complete)
+        expect(path.compactMap { mesh.connection($0)?.userId } == [7])
+        expect(afar.findPath(from: end, to: start, into: &path) == (isBothWays ? .Complete : .Partial))
+        // Where it ends is shut, which is in no block beside this one.
+        let landing = mesh.links(of: path.compactMap { mesh.connection($0) == none ? none : $0 }.first ?? mesh.tile(home.x, home.z)!.reference(to: mesh.tile(home.x, home.z)!.polyCount)).map { $0.neighbor }.toArray()
+        for poly in landing where mesh.corners(of: poly)[0].x > 40 {
+            mesh.setFlags(.Disabled, of: poly)
+        }
+
+        overview.refresh()
+        expect(afar.findPath(from: start, to: end, into: &path) == .Partial)
+    }
+}
+
+// A swamp between here and there, with a way round it.
+@test
+fn whatIsHardToWalkOnIsGoneRound() {
+    var tiles = small.tiles
+    for index in 0..<tiles.count where tiles[index].x == 6 && tiles[index].z < 6 {
+        let tile = tiles[index]
+        tiles[index] = NavMeshTileData(
+            x: tile.x,
+            z: tile.z,
+            vertices: tile.vertices,
+            polys: tile.polys.map { NavMeshPolyData(firstVertex: $0.firstVertex, vertexCount: $0.vertexCount, area: 5, flags: $0.flags) }.toArray(),
+            polyVertices: tile.polyVertices,
+            polyNeighbors: tile.polyNeighbors,
+            detail: tile.detail,
+            detailVertices: tile.detailVertices,
+            detailTriangles: tile.detailTriangles,
+            offMeshConnections: tile.offMeshConnections,
+        )
+    }
+
+    let mesh = try! NavMesh(NavMeshBakeResult(params: small.params, tiles: tiles))
+    var filter = NavQueryFilter()
+    filter.setCost(20, of: 5)
+    let afar = query(mesh, NavOverview(mesh, filter, blockSize: 2))
+    var path: NavPolyRef[] = []
+    for filter in [filter, NavQueryFilter()] {
+        expect(afar.findPath(from: spot(mesh, 1.5, 1.5), to: spot(mesh, 381.5, 1.5), filter, into: &path) == .Complete)
+        expect(path.contains { mesh.area(of: $0) == 5 } == (filter.cost(of: 5) == 1))
+    }
+}
+
+// A line across the town ends where nobody can walk now, in a block that is not looked at for it.
+@test
+fn aConnectionThatEndsBehindAShutDoorIsNoWay() {
+    let line = NavOffMeshConnectionData(start: Vector3(1.5, 0, 1.5), end: Vector3(381.5, 0, 361.5), radius: 1, bidirectional: true, area: NavArea.walkable, flags: .Walk, userId: 7)
+    let home = small.params.tileCoordinates(of: line.start)
+    let mesh = try! NavMesh(NavMeshBakeResult(params: small.params, tiles: small.tiles.map { Int($0.x) == home.x && Int($0.z) == home.z ? connected($0, [line]) : $0 }))
+    let overview = NavOverview(mesh, blockSize: 2)
+    let (afar, plain) = (query(mesh, overview), query(mesh, none))
+    let (start, end) = (spot(mesh, 1.5, 1.5), spot(mesh, 381.5, 381.5))
+    var path: NavPolyRef[] = []
+    expect(afar.findPath(from: start, to: end, into: &path) == .Complete)
+    expect(path.contains { mesh.connection($0) != none })
+    mesh.setFlags(.Disabled, of: spot(mesh, 381.5, 361.5).poly)
+    overview.refresh()
+    expect(plain.findPath(from: start, to: end, into: &path) == .Complete)
+    expect(afar.findPath(from: start, to: end, into: &path) == .Complete)
+    expect(!path.contains { mesh.connection($0) != none })
+}
+
+@test
+fn aCrowdSetsOutSoonerWithOne() {
+    let mesh = town(800)
+    var waited: Int[] = []
+    for isAfar in [true, false] {
+        let crowd = Crowd(mesh)
+        if isAfar {
+            crowd.paths.overviews = crowd.filters.map { NavOverview(mesh, $0, blockSize: 2) }.toArray()
+        }
+
+        let agents = pairs(mesh, 800, 12).map { (start, end) in
+            let agent = require(crowd.add(at: start.position))
+            crowd.send(agent, to: end)
+            return agent
+        }.toArray()
+
+        var updates = 0
+        while updates < 1000 && agents.contains(where: { crowd.state(of: $0)!.state != .Following }) {
+            crowd.update(1.0 / 60)
+            updates += 1
+        }
+
+        waited.append(updates)
+        // Its queue looks at what has changed by itself.
+        mesh.setFlags(.Walk, of: spot(mesh, 1.5, 1.5).poly)
+        crowd.update(1.0 / 60)
+        crowd.send(agents[0], to: Vector3(1.5, 0, 1.5))
+        for _ in 0..<3 {
+            crowd.update(1.0 / 60)
+        }
+
+        expect(!isAfar || crowd.paths.overviews[0].isCurrent)
+    }
+
+    expect(waited[0] * 4 < waited[1] * 3, "\(waited)")
+}

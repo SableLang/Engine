@@ -1,0 +1,321 @@
+module Navigation
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// A large mesh from afar: blocks of tiles, the gates between them, and what it costs from each gate
+/// of a block to each other. A `NavMeshQuery` that has one finds out by it which blocks a long way
+/// goes through, and looks at the polygons of those alone. It is for one filter, and a mesh that has
+/// changed since needs a `refresh`, which looks only at the blocks where it did.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let mesh = NavMesh(.single)
+/// let query = NavMeshQuery(mesh)
+/// query.overviews = [NavOverview(mesh)]
+/// assert(query.overviews[0].isCurrent && query.overviews[0].blockCount == 0)
+/// ```
+public final class NavOverview {
+    // About how far gates between the same two parts are from each other.
+    static const apart: F32 = 40
+
+    /// What it is of.
+    public let mesh: NavMesh
+
+    /// Whose ways it knows.
+    public let filter: NavQueryFilter
+
+    /// How many tiles a block is wide and deep. Small ones make for less to look at on a way, and for
+    /// more gates: of 18 m tiles 4 do well, of 30 m ones 2.
+    public let blockSize: Int
+
+    /// How many threads look at the blocks; 0 for as many as there are.
+    public var threads: Int
+
+    /// How many blocks the last refresh looked at.
+    public private(set) var lookedAt: Int = 0
+
+    var version: U64 = 0
+    var blocks: NavBlock[] = []
+    var numbers: [NavTilePlace: Int] = [:]
+
+    // The block of each slot of the mesh, or -1.
+    var blockOfSlot: I32[] = []
+
+    // By slot, which part of its block each polygon is in; -1 for one that is not walked on.
+    var parts: I32[][] = []
+
+    // Those by connections, as a `NavFlowField` needs them.
+    var waysIn: [NavPolyRef: NavWayIn[]] = [:]
+
+    public init(_ mesh: NavMesh, _ filter: NavQueryFilter = NavQueryFilter(), blockSize: Int = 4, threads: Int = 0) {
+        precondition(blockSize > 0, "a block has a tile")
+        self.mesh = mesh
+        self.filter = filter
+        self.blockSize = blockSize
+        self.threads = threads
+        look()
+    }
+
+    /// Whether it knows the mesh as it is.
+    public var isCurrent: Bool => version == mesh.version
+
+    /// How many blocks it has.
+    public var blockCount: Int => blocks.count
+
+    /// How many gates there are between them, those that go both ways counted twice.
+    public var gateCount: Int => blocks.reduce(0) { $0 + $1.exits.count }
+
+    /// Looks at the blocks that have changed. No search may be under way that goes by it.
+    public fn refresh() {
+        if !isCurrent {
+            look()
+        }
+    }
+
+    // Whether a way from one to the other is long enough to ask for.
+    fn isFar(_ start: NavPolyRef, _ end: NavPolyRef) -> Bool {
+        let (one, other) = (block(of: start), block(of: end))
+        guard one >= 0, other >= 0 else {
+            return false
+        }
+
+        let (from, to) = (blocks[one].place, blocks[other].place)
+        return (from.x - to.x).abs() > 1 || (from.z - to.z).abs() > 1
+    }
+
+    @inline(always)
+    fn block(of poly: NavPolyRef) -> Int => poly.slot < blockOfSlot.count ? Int(blockOfSlot[poly.slot]) : -1
+
+    fn look() {
+        version = mesh.version
+        let changed = sort()
+        waysIn = NavFlowField.waysIn(of: mesh)
+        while parts.count < mesh.slots.count {
+            parts.append([])
+        }
+
+        for number in changed {
+            part(number)
+        }
+
+        // The gates to a block are its neighbors' to know, too.
+        var isStale = Bool[](repeating: false, count: blocks.count)
+        for number in changed {
+            isStale[number] = true
+            for side in NavMesh.sides {
+                if let beside = numbers[NavTilePlace(x: blocks[number].place.x + side.x, z: blocks[number].place.z + side.z)] {
+                    isStale[beside] = true
+                }
+            }
+        }
+
+        var needsCosts = Bool[](repeating: false, count: blocks.count)
+        for number in changed {
+            needsCosts[number] = true
+        }
+
+        var hasOthers = Bool[](repeating: false, count: blocks.count)
+        for number in 0..<blocks.count where isStale[number] {
+            let exits = exits(of: number)
+            hasOthers[number] = exits.count != blocks[number].exits.count || (0..<exits.count).contains { !exits[$0].isSame(as: blocks[number].exits[$0]) }
+            if hasOthers[number] {
+                blocks[number].exits = exits
+                needsCosts[number] = true
+            }
+        }
+
+        number(hasOthers, &needsCosts)
+        let stale = (0..<blocks.count).filter { needsCosts[$0] }.toArray()
+        lookedAt = stale.count
+        var costs = F32[][](repeating: [], count: stale.count)
+        unsafe {
+            // Each works out its own, and only reads the rest.
+            Runtime.share(self)
+            costs.parallelModifyChunks(of: 1, degree: threads) { chunk in
+                chunk[0] = self.costs(of: stale[chunk.startIndex])
+            }
+        }
+
+        for (index, number) in stale.enumerated() {
+            blocks[number].costs = costs[index]
+        }
+    }
+
+    static fn floor(_ value: Int, _ size: Int) -> Int => value >= 0 ? value / size : -((size - 1 - value) / size)
+
+    // Has each tile in its block. Returns the blocks whose tiles are not what they were.
+    fn sort() -> Int[] {
+        for number in 0..<blocks.count {
+            blocks[number].slots.removeAll(keepingCapacity: true)
+        }
+
+        blockOfSlot = I32[](repeating: -1, count: mesh.slots.count)
+        for (slot, tile) in mesh.slots.enumerated() {
+            guard let tile else {
+                continue
+            }
+
+            let place = NavTilePlace(x: NavOverview.floor(Int(tile.data.x), blockSize), z: NavOverview.floor(Int(tile.data.z), blockSize))
+            let number = numbers[place] ?? blocks.count
+            if number == blocks.count {
+                numbers[place] = number
+                blocks.append(NavBlock(place))
+            }
+
+            blockOfSlot[slot] = number as I32
+            blocks[number].slots.append(slot as I32)
+        }
+
+        var changed: Int[] = []
+        for number in 0..<blocks.count {
+            var stamp: U64 = 1
+            for slot in blocks[number].slots {
+                let tile = mesh.slots[Int(slot)]!
+                stamp = (stamp ^ ((tile.salt as U64) << 32 | tile.revision as U64)) &* 0x9e37_79b9_7f4a_7c15
+                stamp = stamp ^ (stamp >> 29)
+            }
+
+            if stamp != blocks[number].stamp {
+                blocks[number].stamp = stamp
+                changed.append(number)
+            }
+        }
+
+        return changed
+    }
+
+    // Has each polygon of a block know which part of it it is in: from all of one part one gets to
+    // all of it, without leaving the block and over no connection.
+    fn part(_ number: Int) {
+        for slot in blocks[number].slots {
+            parts[Int(slot)] = I32[](repeating: -1, count: mesh.slots[Int(slot)]!.polys.count)
+        }
+
+        var next: I32 = 0
+        var open: NavPolyRef[] = []
+        for slot in blocks[number].slots {
+            let first = mesh.slots[Int(slot)]!
+            for poly in 0..<first.polys.count where parts[Int(slot)][poly] < 0 && filter.passes(first.polys[poly]) {
+                parts[Int(slot)][poly] = next
+                open.append(first.reference(to: poly))
+                while let at = open.popLast(), let tile = mesh.tile(of: at) {
+                    for index in tile.polys[at.poly].links where !tile.links[index].isOffMesh {
+                        let other = tile.links[index].neighbor
+                        if block(of: other) == number, parts[other.slot][other.poly] < 0, let found = mesh.tile(of: other), filter.passes(found.polys[other.poly]) {
+                            parts[other.slot][other.poly] = next
+                            open.append(other)
+                        }
+                    }
+                }
+
+                next += 1
+            }
+        }
+    }
+
+    // The ways out of a block. Of all between the same two parts one is as good as another, so
+    // there are only a few, far from each other.
+    fn exits(of number: Int) -> NavGate[] {
+        var found: NavExit[] = []
+        var exits: NavGate[] = []
+        for slot in blocks[number].slots {
+            let tile = mesh.slots[Int(slot)]!
+            for poly in 0..<tile.polys.count where parts[Int(slot)][poly] >= 0 {
+                for index in tile.polys[poly].links {
+                    let link = tile.links[index]
+                    let block = block(of: link.neighbor)
+                    if block < 0 || block == number {
+                        continue
+                    }
+
+                    let gate = NavGate(from: tile.reference(to: poly), into: link.neighbor, place: link.middle, block: block)
+                    if link.isOffMesh {
+                        // Whether one can walk where it ends that block has to know: this one is
+                        // not looked at again if it changes.
+                        exits.append(gate)
+                    } else if parts[link.neighbor.slot][link.neighbor.poly] >= 0 {
+                        // Borders go along x or z.
+                        let isAlongX = (link.left.x - link.right.x).abs() > (link.left.z - link.right.z).abs()
+                        found.append(NavExit(gate: gate, from: parts[Int(slot)][poly], into: parts[link.neighbor.slot][link.neighbor.poly], along: isAlongX ? link.middle.x : link.middle.z))
+                    }
+                }
+            }
+        }
+
+        let sorted = found.sorted()
+        var first = 0
+        while first < sorted.count {
+            var last = first
+            while last + 1 < sorted.count && sorted[last + 1].isLike(sorted[first]) {
+                last += 1
+            }
+
+            // The middle of each stretch of them.
+            let span = sorted[last].along - sorted[first].along
+            let count = ((span / NavOverview.apart).floor() as Int) + 1
+            var at = first
+            for index in 0..<count {
+                let middle = sorted[first].along + span * (index as F32 + 0.5) / count as F32
+                while at < last && (sorted[at + 1].along - middle).abs() <= (sorted[at].along - middle).abs() {
+                    at += 1
+                }
+
+                if exits.last?.isSame(as: sorted[at].gate) != true {
+                    exits.append(sorted[at].gate)
+                }
+            }
+
+            first = last + 1
+        }
+
+        return exits
+    }
+
+    // Numbers the gates, and has each block know those into it. One that has others than before
+    // needs its costs anew.
+    fn number(_ hasOthers: Bool[], _ needsCosts: inout Bool[]) {
+        let before = blocks.map { $0.entries }.toArray()
+        var total: I32 = 0
+        for number in 0..<blocks.count {
+            blocks[number].entries.removeAll(keepingCapacity: true)
+            blocks[number].first = total
+            total += blocks[number].exits.count as I32
+        }
+
+        for number in 0..<blocks.count {
+            for exit in 0..<blocks[number].exits.count {
+                let into = Int(blocks[number].exits[exit].block)
+                blocks[number].exits[exit].entry = blocks[into].entries.count as I32
+                blocks[into].entries.append((block: number as I32, exit: exit as I32))
+            }
+        }
+
+        for number in 0..<blocks.count where !needsCosts[number] {
+            let now = blocks[number].entries
+            needsCosts[number] = now.count != before[number].count || (0..<now.count).contains { now[$0].block != before[number][$0].block || now[$0].exit != before[number][$0].exit || hasOthers[Int(now[$0].block)] }
+        }
+    }
+
+    fn costs(of number: Int) -> F32[] {
+        let block = blocks[number]
+        let search = NavBlockSearch(self)
+        var costs: F32[] = []
+        costs.reserveCapacity(block.entries.count * block.exits.count)
+        for entry in block.entries {
+            let gate = blocks[Int(entry.block)].exits[Int(entry.exit)]
+            let isOpen = mesh.contains(gate.into, filter)
+            if isOpen {
+                search.search(from: NavLocation(gate.place, gate.into))
+            }
+
+            for exit in block.exits {
+                costs.append(!isOpen ? .infinity : search.cost(to: NavLocation(exit.place, exit.from)))
+            }
+        }
+
+        return costs
+    }
+}
