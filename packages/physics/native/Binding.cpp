@@ -22,6 +22,7 @@
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/GroupFilter.h>
+#include <Jolt/Physics/Collision/PhysicsMaterialSimple.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
@@ -112,6 +113,8 @@ struct BodyState {
 
 struct Contact {
     uint8 phase;
+    // Of the first and the second.
+    uint8 surfaces[2];
     uint32 first;
     uint32 second;
     Triple position;
@@ -147,6 +150,7 @@ struct Hit {
     Triple normal;
     // The fraction of a cast, the depth of an overlap.
     float amount;
+    uint8 surface;
 };
 
 struct ConstraintSettingsOfOurs {
@@ -210,6 +214,7 @@ struct CharacterStateOfOurs {
     uint32 groundBody;
     // What it lost of its speed to characters that it pushes.
     Triple given;
+    uint32 groundSurface;
 };
 
 enum Phase : uint8 { Began, Continued, Ended };
@@ -259,6 +264,60 @@ const Shape *keep(const Shape *shape) {
     shape->AddRef();
     return shape;
 }
+
+// ----------------------------------------------------------------- The surfaces
+
+// What a triangle is of is a number, and what that means the game says. Jolt has a material
+// for each and saves it with the shape: the number is the red of its color.
+RefConst<PhysicsMaterial> materialOf(uint8 surface) { return new PhysicsMaterialSimple("", Color(surface, 0, 0)); }
+
+uint8 surfaceOf(const PhysicsMaterial *material) { return material == nullptr || material == PhysicsMaterial::sDefault ? 0 : material->GetDebugColor().r; }
+
+// Each surface once, and which of them each triangle has. Nothing where all are the plain one.
+void listSurfaces(const uint8 *surfaces, int64 count, PhysicsMaterialList &materials, Array<uint8> &places) {
+    if (std::all_of(surfaces, surfaces + count, [](uint8 surface) { return surface == 0; })) {
+        return;
+    }
+
+    int known[256];
+    std::fill(std::begin(known), std::end(known), -1);
+    places.reserve(size_t(count));
+    for (int64 i = 0; i < count; i++) {
+        int &place = known[surfaces[i]];
+        if (place < 0) {
+            place = int(materials.size());
+            materials.push_back(materialOf(surfaces[i]));
+        }
+
+        places.push_back(uint8(place));
+    }
+}
+
+bool hasSurfaces(const Shape *shape) {
+    switch (shape->GetSubType()) {
+        case EShapeSubType::Mesh: return !static_cast<const MeshShape *>(shape)->GetMaterialList().empty();
+        case EShapeSubType::HeightField: return !static_cast<const HeightFieldShape *>(shape)->GetMaterialList().empty();
+        case EShapeSubType::StaticCompound: {
+            const CompoundShape::SubShapes &parts = static_cast<const CompoundShape *>(shape)->GetSubShapes();
+            return std::any_of(parts.begin(), parts.end(), [](const CompoundShape::SubShape &part) { return hasSurfaces(part.mShape); });
+        }
+        case EShapeSubType::RotatedTranslated:
+        case EShapeSubType::Scaled:
+        case EShapeSubType::OffsetCenterOfMass: return hasSurfaces(static_cast<const DecoratedShape *>(shape)->GetInnerShape());
+        default: return false;
+    }
+}
+
+// Triangles that lie level touch as one, unless they may be of different surfaces.
+bool hasSurfaces(const Body &body) { return !body.GetUseManifoldReduction(); }
+
+uint8 surfaceOf(const Body &body, SubShapeID part) { return hasSurfaces(body) ? surfaceOf(body.GetShape()->GetMaterial(part)) : 0; }
+
+// Below zero where it is as the body says.
+struct Surface {
+    float friction = -1;
+    float restitution = -1;
+};
 
 // ------------------------------------------------------------------- The layers
 
@@ -358,11 +417,13 @@ public:
 
     void OnContactAdded(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &settings) override {
         carry(first, second, manifold, settings);
+        rub(first, second, manifold, settings);
         touch(Began, first, second, manifold);
     }
 
     void OnContactPersisted(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &settings) override {
         carry(first, second, manifold, settings);
+        rub(first, second, manifold, settings);
         touch(Continued, first, second, manifold);
     }
 
@@ -377,7 +438,7 @@ public:
             return;
         }
 
-        contacts.push_back({Ended, first, second, {0, 0, 0}, {0, 0, 0}, 0, 0, pair.GetSubShapeID1().GetValue(), pair.GetSubShapeID2().GetValue()});
+        contacts.push_back({Ended, {0, 0}, first, second, {0, 0, 0}, {0, 0, 0}, 0, 0, pair.GetSubShapeID1().GetValue(), pair.GetSubShapeID2().GetValue()});
     }
 
     void OnBodyActivated(const BodyID &body, uint64) override {
@@ -436,8 +497,23 @@ public:
     Array<Trigger> triggers;
     Array<uint32> woke;
     Array<uint32> slept;
+    // As the game says when it makes the world.
+    Surface surfaces[256];
 
 private:
+    // As Jolt has it for two bodies, but of what they touch each other with.
+    void rub(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &settings) const {
+        const Surface &a = surfaces[surfaceOf(first, manifold.mSubShapeID1)];
+        const Surface &b = surfaces[surfaceOf(second, manifold.mSubShapeID2)];
+        if (a.friction >= 0 || b.friction >= 0) {
+            settings.mCombinedFriction = sqrt((a.friction >= 0 ? a.friction : first.GetFriction()) * (b.friction >= 0 ? b.friction : second.GetFriction()));
+        }
+
+        if (a.restitution >= 0 || b.restitution >= 0) {
+            settings.mCombinedRestitution = max(a.restitution >= 0 ? a.restitution : first.GetRestitution(), b.restitution >= 0 ? b.restitution : second.GetRestitution());
+        }
+    }
+
     // What a character stands on carries it, as the character sees to itself. Its
     // body gives way to nothing, and would hold a boat down that rises under it.
     static void carry(const Body &first, const Body &second, const ContactManifold &manifold, ContactSettings &settings) {
@@ -473,7 +549,7 @@ private:
         RVec3 point = manifold.GetWorldSpaceContactPointOn1(0);
         // Before the solver has had its say: how hard they meet.
         float speed = (first.GetPointVelocity(point) - second.GetPointVelocity(point)).Dot(manifold.mWorldSpaceNormal);
-        Contact contact = {phase, a, b, out(Vec3(point)), out(manifold.mWorldSpaceNormal), manifold.mPenetrationDepth, speed, manifold.mSubShapeID1.GetValue(), manifold.mSubShapeID2.GetValue()};
+        Contact contact = {phase, {surfaceOf(first, manifold.mSubShapeID1), surfaceOf(second, manifold.mSubShapeID2)}, a, b, out(Vec3(point)), out(manifold.mWorldSpaceNormal), manifold.mPenetrationDepth, speed, manifold.mSubShapeID1.GetValue(), manifold.mSubShapeID2.GetValue()};
         std::lock_guard<std::mutex> hold(gate);
         contacts.push_back(contact);
     }
@@ -580,7 +656,12 @@ struct World {
         RVec3 point = ray.GetPointOnRay(result.mFraction);
         Body *struck = body(result.mBodyID.GetIndexAndSequenceNumber());
         Vec3 normal = struck != nullptr ? struck->GetWorldSpaceSurfaceNormal(result.mSubShapeID2, point) : Vec3::sZero();
-        return {result.mBodyID.GetIndexAndSequenceNumber(), out(Vec3(point)), out(normal), result.mFraction};
+        return {result.mBodyID.GetIndexAndSequenceNumber(), out(Vec3(point)), out(normal), result.mFraction, surfaceAt(result.mBodyID, result.mSubShapeID2)};
+    }
+
+    uint8 surfaceAt(BodyID id, SubShapeID part) {
+        const Body *struck = system.GetBodyLockInterfaceNoLock().TryGetBody(id);
+        return struck != nullptr ? surfaceOf(*struck, part) : uint8(0);
     }
 
     Layers layers;
@@ -624,6 +705,7 @@ BodyCreationSettings settingsOf(const BodySettings &given) {
     settings.mAngularVelocity = in(given.angularVelocity);
     settings.mAllowedDOFs = EAllowedDOFs(given.freedom);
     settings.mIsSensor = given.sensor != 0;
+    settings.mUseManifoldReduction = !hasSurfaces(given.shape);
     settings.mAllowSleeping = given.sleeping != 0;
     settings.mFriction = given.friction;
     settings.mRestitution = given.restitution;
@@ -1246,7 +1328,7 @@ void engine_physics_shape_bounds(const Shape *shape, Triple *corners) {
 }
 
 // Jolt's, and in the lowest bits how this file writes it.
-uint32 engine_physics_shape_version() { return (JPH_VERSION_MAJOR << 24) | (JPH_VERSION_MINOR << 16) | (JPH_VERSION_PATCH << 8) | 1; }
+uint32 engine_physics_shape_version() { return (JPH_VERSION_MAJOR << 24) | (JPH_VERSION_MINOR << 16) | (JPH_VERSION_PATCH << 8) | 2; }
 
 int64 engine_physics_shape_save(const Shape *shape) {
     Recorder to;
@@ -1307,7 +1389,7 @@ const Shape *engine_physics_hull(const Triple *points, int64 count, float convex
     return finish(ConvexHullShapeSettings(given, convexRadius).Create());
 }
 
-const Shape *engine_physics_mesh(const Triple *vertices, int64 vertexCount, const int32 *indices, int64 indexCount) {
+const Shape *engine_physics_mesh(const Triple *vertices, int64 vertexCount, const int32 *indices, int64 indexCount, const uint8 *surfaces, int64 surfaceCount) {
     start();
     VertexList places;
     places.reserve(size_t(vertexCount));
@@ -1315,20 +1397,26 @@ const Shape *engine_physics_mesh(const Triple *vertices, int64 vertexCount, cons
         places.push_back(Float3(vertices[i].x, vertices[i].y, vertices[i].z));
     }
 
+    // None, or one a triangle.
+    PhysicsMaterialList materials;
+    Array<uint8> each;
+    listSurfaces(surfaces, surfaceCount, materials, each);
     IndexedTriangleList triangles;
     triangles.reserve(size_t(indexCount / 3));
     for (int64 i = 0; i + 2 < indexCount; i += 3) {
-        triangles.push_back(IndexedTriangle(uint32(indices[i]), uint32(indices[i + 1]), uint32(indices[i + 2]), 0));
+        triangles.push_back(IndexedTriangle(uint32(indices[i]), uint32(indices[i + 1]), uint32(indices[i + 2]), each.empty() ? 0 : each[size_t(i / 3)]));
     }
 
-    return finish(MeshShapeSettings(std::move(places), std::move(triangles)).Create());
+    return finish(MeshShapeSettings(std::move(places), std::move(triangles), std::move(materials)).Create());
 }
 
-const Shape *engine_physics_height_field(const float *heights, uint32 side, Triple offset, Triple scale, uint32 block) {
+const Shape *engine_physics_height_field(const float *heights, uint32 side, Triple offset, Triple scale, uint32 block, const uint8 *surfaces, int64 surfaceCount) {
     start();
     HeightFieldShapeSettings settings(heights, in(offset), in(scale), side);
     settings.mBlockSize = block;
     settings.mBitsPerSample = 8;
+    // None, or one a quad.
+    listSurfaces(surfaces, surfaceCount, settings.mMaterials, settings.mMaterialIndices);
     return finish(settings.Create());
 }
 
@@ -1457,6 +1545,9 @@ uint32 engine_physics_world_restore(World *world, const uint8 *bytes, int64 coun
     world->events.restore(from);
     return from.IsFailed() ? 0 : 1;
 }
+
+// Before anything is in it.
+void engine_physics_world_surface(World *world, uint32 surface, float friction, float restitution) { world->events.surfaces[surface & 255] = {friction, restitution}; }
 
 void engine_physics_world_optimize(World *world) { world->system.OptimizeBroadPhase(); }
 
@@ -1612,7 +1703,10 @@ void engine_physics_body_damping(World *world, uint32 id, float linear, float an
     }
 }
 
-void engine_physics_body_shape(World *world, uint32 id, const Shape *shape, uint32 updatesMass) { world->bodies().SetShape(BodyID(id), shape, updatesMass != 0, EActivation::Activate); }
+void engine_physics_body_shape(World *world, uint32 id, const Shape *shape, uint32 updatesMass) {
+    world->bodies().SetShape(BodyID(id), shape, updatesMass != 0, EActivation::Activate);
+    world->bodies().SetUseManifoldReduction(BodyID(id), !hasSurfaces(shape));
+}
 
 // 0 is what the shape weighs.
 void engine_physics_body_weigh(World *world, uint32 id, float mass) {
@@ -1704,7 +1798,7 @@ int64 engine_physics_overlap(World *world, const Shape *shape, Triple position, 
     world->system.GetNarrowPhaseQueryNoLock().CollideShape(shape, Vec3::sReplicate(1), place, CollideShapeSettings(), in(position), all, {}, LayerMask(*filter), Others(*filter));
     world->hits.clear();
     for (const CollideShapeResult &result : all.mHits) {
-        world->hits.push_back({result.mBodyID2.GetIndexAndSequenceNumber(), out(in(position) + result.mContactPointOn1), direction(result.mPenetrationAxis, 1), result.mPenetrationDepth});
+        world->hits.push_back({result.mBodyID2.GetIndexAndSequenceNumber(), out(in(position) + result.mContactPointOn1), direction(result.mPenetrationAxis, 1), result.mPenetrationDepth, world->surfaceAt(result.mBodyID2, result.mSubShapeID2)});
     }
 
     std::stable_sort(world->hits.begin(), world->hits.end(), [](const Hit &a, const Hit &b) { return a.body < b.body; });
@@ -1723,7 +1817,7 @@ uint32 engine_physics_cast(World *world, const Shape *shape, Triple position, Tu
     }
 
     const ShapeCastResult &result = closest.mHit;
-    *into = {result.mBodyID2.GetIndexAndSequenceNumber(), out(in(position) + result.mContactPointOn2), direction(result.mPenetrationAxis, -1), result.mFraction};
+    *into = {result.mBodyID2.GetIndexAndSequenceNumber(), out(in(position) + result.mContactPointOn2), direction(result.mPenetrationAxis, -1), result.mFraction, world->surfaceAt(result.mBodyID2, result.mSubShapeID2)};
     return 1;
 }
 
@@ -1848,7 +1942,7 @@ void engine_physics_character_yield(Character *character, uint32 yields) { chara
 
 void engine_physics_character_read(Character *character, CharacterStateOfOurs *into) {
     const CharacterVirtual &body = *character->body;
-    *into = {out(Vec3(body.GetPosition())), out(body.GetRotation()), out(body.GetLinearVelocity()), out(body.GetGroundNormal()), out(body.GetGroundVelocity()), uint32(body.GetGroundState()), body.GetGroundBodyID().GetIndexAndSequenceNumber(), out(character->given)};
+    *into = {out(Vec3(body.GetPosition())), out(body.GetRotation()), out(body.GetLinearVelocity()), out(body.GetGroundNormal()), out(body.GetGroundVelocity()), uint32(body.GetGroundState()), body.GetGroundBodyID().GetIndexAndSequenceNumber(), out(character->given), character->world->surfaceAt(body.GetGroundBodyID(), body.GetGroundSubShapeID())};
 }
 
 void engine_physics_character_position(Character *character, Triple position) { character->body->SetPosition(in(position)); }
