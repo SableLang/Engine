@@ -1,0 +1,293 @@
+module Audio
+
+import Audio.Spatial
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The rooms of a world and what joins them. A sound in another room than who listens is heard from
+/// the door it comes in by, as far away as the way through all doors is long, and the more muffled
+/// the more it turns: a quarter of a turn leaves half. With no way at all it is behind a wall: where it is, and held back as much as
+/// `AudioEngine.occlusion` holds anything back.
+///
+/// ```sable
+/// import Audio.Spatial
+/// import Sable.Math.Geometry
+///
+/// // Two rooms side by side, with a door between them at their far end.
+/// let rooms = AudioRooms()
+/// rooms.add(AudioRoom(extent: Vector3(5, 2, 5)), at: Vector3(-5, 0, 0))
+/// rooms.add(AudioRoom(extent: Vector3(5, 2, 5)), at: Vector3(5, 0, 0))
+/// rooms.add(AudioPortal(), at: Vector3(0, 0, -4), rotation: Quaternion(axis: .unitY, angle: F32.pi / 2))
+/// rooms.update(AudioListenerSet(AudioListener(position: Vector3(-3, 0, 0))))
+/// let path = rooms.path(from: Vector3(3, 0, 0), to: 0)!
+/// assert(path.heardAt.z < -3 && path.muffled > 0.2)
+/// ```
+public final class AudioRooms {
+    // Where no room is.
+    static const outside: Int = -1
+
+    // How often a way is pulled straight.
+    static const pulls: Int = 4
+
+    var added: PlacedRoom[] = []
+    var synced: PlacedRoom[] = []
+    var addedPortals: PlacedPortal[] = []
+    var syncedPortals: PlacedPortal[] = []
+    var nextNumber: Int = 1
+
+    // All of them, once they were looked at together, and of each portal the rooms it joins.
+    var rooms: PlacedRoom[] = []
+    var portals: PlacedPortal[] = []
+    var sides: (Int, Int)[] = []
+
+    // For each listener: where it is and in which room, and how far each portal is from it and which
+    // portal is next on the way, or none if it is the last.
+    var ears: (position: Vector3, room: Int)[] = []
+    var distances: F32[][] = []
+    var following: Int?[][] = []
+
+    // The ways' own.
+    var chain: Int[] = []
+    var points: Vector3[] = []
+
+    public init() { }
+
+    /// Whether there are none.
+    public var isEmpty: Bool => added.isEmpty && synced.isEmpty
+
+    /// Adds a room, and gives the number it is removed by.
+    @discardable
+    public fn add(_ room: AudioRoom, at center: Vector3, rotation: Quaternion = .identity) -> Int {
+        added.append(PlacedRoom(number: nextNumber, room: room, center: center, rotation: rotation))
+        nextNumber += 1
+        return nextNumber - 1
+    }
+
+    /// Adds a portal, and gives the number it is removed or opened by.
+    @discardable
+    public fn add(_ portal: AudioPortal, at center: Vector3, rotation: Quaternion = .identity) -> Int {
+        addedPortals.append(PlacedPortal(number: nextNumber, portal: portal, center: center, rotation: rotation))
+        nextNumber += 1
+        return nextNumber - 1
+    }
+
+    /// Removes a room or a portal, or says that it isn't there.
+    @discardable
+    public fn remove(_ number: Int) -> Bool {
+        let before = added.count + addedPortals.count
+        added.removeAll { $0.number == number }
+        addedPortals.removeAll { $0.number == number }
+        return added.count + addedPortals.count < before
+    }
+
+    /// Opens a portal so far, from 0 to 1, or says that it isn't there.
+    @discardable
+    public fn open(_ number: Int, _ openness: F32) -> Bool {
+        guard let index = addedPortals.firstIndex(where: { $0.number == number }) else {
+            return false
+        }
+
+        addedPortals[index].portal.openness = openness
+        return true
+    }
+
+    /// Forgets those of `sync`, to be told of them anew.
+    public fn beginSync() {
+        synced.removeAll(keepingCapacity: true)
+        syncedPortals.removeAll(keepingCapacity: true)
+    }
+
+    /// Says where a room is now.
+    public fn sync(_ room: AudioRoom, at center: Vector3, rotation: Quaternion = .identity) {
+        synced.append(PlacedRoom(number: 0, room: room, center: center, rotation: rotation))
+    }
+
+    /// Says where a portal is now, and how far open.
+    public fn sync(_ portal: AudioPortal, at center: Vector3, rotation: Quaternion = .identity) {
+        syncedPortals.append(PlacedPortal(number: 0, portal: portal, center: center, rotation: rotation))
+    }
+
+    /// Finds the ways to those who listen. `AudioEngine.update` calls it.
+    public fn update(_ listeners: AudioListenerSet) {
+        join()
+        ears.removeAll(keepingCapacity: true)
+        if rooms.isEmpty {
+            return
+        }
+
+        for index in 0..<listeners.count {
+            ears.append((listeners[index].position, room(at: listeners[index].position)))
+            if distances.count <= index {
+                distances.append([])
+                following.append([])
+            }
+
+            reach(index)
+        }
+    }
+
+    // Finds what each portal joins, if any of them has changed.
+    fn join() {
+        let isNew = rooms.count != added.count + synced.count || portals.count != addedPortals.count + syncedPortals.count
+        if !isNew && AudioRooms.isSame(rooms, added, synced) && AudioRooms.isSame(portals, addedPortals, syncedPortals) {
+            return
+        }
+
+        rooms = added
+        rooms.append(contentsOf: synced)
+        portals = addedPortals
+        portals.append(contentsOf: syncedPortals)
+        sides = portals.map { placed in
+            let front = placed.rotation.transform(Vector3(0, 0, placed.portal.depth))
+            return (room(at: placed.center + front), room(at: placed.center - front))
+        }
+    }
+
+    static fn isSame<T: Equatable>(_ all: T[], _ first: T[], _ rest: T[]) -> Bool {
+        return (0..<all.count).allSatisfy { all[$0] == ($0 < first.count ? first[$0] : rest[$0 - first.count]) }
+    }
+
+    // The room that somewhere is in: the smallest of several.
+    fn room(at place: Vector3) -> Int {
+        var (found, least) = (AudioRooms.outside, F32.infinity)
+        for (index, placed) in rooms.enumerated() {
+            let size = placed.room.extent.x * placed.room.extent.y * placed.room.extent.z
+            if size < least && placed.room.contains(place, center: placed.center, rotation: placed.rotation) {
+                (found, least) = (index, size)
+            }
+        }
+
+        return found
+    }
+
+    fn touches(_ portal: Int, _ room: Int) -> Bool => sides[portal].0 == room || sides[portal].1 == room
+
+    fn isOpen(_ portal: Int) -> Bool => portals[portal].portal.openness > 0 && sides[portal].0 != sides[portal].1
+
+    // How far each portal is from a listener, from the middle of one to that of the next, by the
+    // shortest way (Dijkstra's).
+    fn reach(_ ear: Int) {
+        var (far, next) = (F32[](repeating: .infinity, count: portals.count), Int?[](repeating: none, count: portals.count))
+        var isDone = Bool[](repeating: false, count: portals.count)
+        for portal in 0..<portals.count where isOpen(portal) && touches(portal, ears[ear].room) {
+            far[portal] = (portals[portal].center - ears[ear].position).length
+        }
+
+        while true {
+            var (nearest, least) = (-1, F32.infinity)
+            for portal in 0..<portals.count where !isDone[portal] && far[portal] < least {
+                (nearest, least) = (portal, far[portal])
+            }
+
+            if nearest < 0 {
+                break
+            }
+
+            isDone[nearest] = true
+            for portal in 0..<portals.count where !isDone[portal] && isOpen(portal) && (touches(portal, sides[nearest].0) || touches(portal, sides[nearest].1)) {
+                let away = least + (portals[portal].center - portals[nearest].center).length
+                if away < far[portal] {
+                    (far[portal], next[portal]) = (away, nearest)
+                }
+            }
+        }
+
+        (distances[ear], following[ear]) = (far, next)
+    }
+
+    // The ways to all who listen, and how much is held back on the best of them.
+    fn paths(from place: Vector3) -> (paths: SoundPath?[4], muffled: F32) {
+        var (paths, least): (SoundPath?[4], F32) = ([none, none, none, none], ears.isEmpty || rooms.isEmpty ? 0 : 1)
+        for index in 0..<ears.count {
+            paths[index] = path(from: place, to: index)
+            least = least.minimum(paths[index]?.muffled ?? 0)
+        }
+
+        return (paths, least)
+    }
+
+    /// The way from somewhere to one of those who listen, as they were at the last update. None if it
+    /// is straight, both being in one room.
+    public fn path(from place: Vector3, to listener: Int) -> SoundPath? {
+        if rooms.isEmpty || listener >= ears.count {
+            return none
+        }
+
+        let (ear, own) = ears[listener]
+        let room = room(at: place)
+        if room == own {
+            return none
+        }
+
+        var (first, least) = (none as Int?, F32.infinity)
+        for portal in 0..<portals.count where touches(portal, room) && distances[listener][portal] < .infinity {
+            let away = distances[listener][portal] + (portals[portal].center - place).length
+            if away < least {
+                (first, least) = (portal, away)
+            }
+        }
+
+        if first == none {
+            return SoundPath(heardAt: place, leavesTo: ear, muffled: 1)
+        }
+
+        chain.removeAll(keepingCapacity: true)
+        points.removeAll(keepingCapacity: true)
+        points.append(place)
+        while let portal = first {
+            chain.append(portal)
+            points.append(portals[portal].center)
+            first = following[listener][portal]
+        }
+
+        points.append(ear)
+        // Each goes to where the way between those beside it is the shortest.
+        for _ in 0..<(chain.count == 1 ? 1 : AudioRooms.pulls) {
+            for (index, portal) in chain.enumerated() {
+                let placed = portals[portal]
+                points[index + 1] = placed.portal.crossing(from: points[index], to: points[index + 2], center: placed.center, rotation: placed.rotation)
+            }
+        }
+
+        var (length, turned, open) = (0 as F32, 0 as F32, 1 as F32)
+        for portal in chain {
+            open *= portals[portal].portal.openness.clamped(to: 0...1)
+        }
+
+        var before: Vector3? = none
+        for index in 1..<points.count {
+            let leg = points[index] - points[index - 1]
+            let long = leg.length
+            length += long
+            if long > 0.0001 {
+                if let before {
+                    turned += F32.acos(before.dot(leg / long).clamped(to: -1...1))
+                }
+
+                before = leg / long
+            }
+        }
+
+        let last = points[points.count - 2] - ear
+        // In the door itself it is wherever the way goes on from there.
+        let toward = last.length > 0.0001 ? last / last.length : -(before ?? .unitZ)
+        // Each quarter of a turn leaves half of it.
+        return SoundPath(heardAt: ear + toward * length, leavesTo: points[1], last: last.length, muffled: 1 - F32.pow(2, -2 * turned / F32.pi) * open)
+    }
+}
+
+@derive(Equatable)
+struct PlacedRoom {
+    let number: Int
+    let room: AudioRoom
+    let center: Vector3
+    let rotation: Quaternion
+}
+
+@derive(Equatable)
+struct PlacedPortal {
+    let number: Int
+    var portal: AudioPortal
+    let center: Vector3
+    let rotation: Quaternion
+}
