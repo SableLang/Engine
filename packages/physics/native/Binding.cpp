@@ -215,6 +215,7 @@ struct CharacterStateOfOurs {
     // What it lost of its speed to characters that it pushes.
     Triple given;
     uint32 groundSurface;
+    Triple up;
 };
 
 enum Phase : uint8 { Began, Continued, Ended };
@@ -1498,6 +1499,7 @@ int64 engine_physics_world_save(World *world) {
     eachSpring(world, [&](const SpringSettings &spring) { saveSpring(to, spring); });
     for (const Character *character : world->characters) {
         character->body->SaveState(to);
+        to.Write(character->body->GetUp());
         to.Write(character->given);
         saveShoves(world, to, character->incoming);
         saveShoves(world, to, character->used);
@@ -1537,6 +1539,9 @@ uint32 engine_physics_world_restore(World *world, const uint8 *bytes, int64 coun
 
     for (Character *character : world->characters) {
         character->body->RestoreState(from);
+        Vec3 up = Vec3::sAxisY();
+        from.Read(up);
+        character->body->SetUp(up);
         from.Read(character->given);
         restoreShoves(world, from, character->incoming);
         restoreShoves(world, from, character->used);
@@ -1942,12 +1947,18 @@ void engine_physics_character_yield(Character *character, uint32 yields) { chara
 
 void engine_physics_character_read(Character *character, CharacterStateOfOurs *into) {
     const CharacterVirtual &body = *character->body;
-    *into = {out(Vec3(body.GetPosition())), out(body.GetRotation()), out(body.GetLinearVelocity()), out(body.GetGroundNormal()), out(body.GetGroundVelocity()), uint32(body.GetGroundState()), body.GetGroundBodyID().GetIndexAndSequenceNumber(), out(character->given), character->world->surfaceAt(body.GetGroundBodyID(), body.GetGroundSubShapeID())};
+    *into = {out(Vec3(body.GetPosition())), out(body.GetRotation()), out(body.GetLinearVelocity()), out(body.GetGroundNormal()), out(body.GetGroundVelocity()), uint32(body.GetGroundState()), body.GetGroundBodyID().GetIndexAndSequenceNumber(), out(character->given), character->world->surfaceAt(body.GetGroundBodyID(), body.GetGroundSubShapeID()), out(body.GetUp())};
 }
 
 void engine_physics_character_position(Character *character, Triple position) { character->body->SetPosition(in(position)); }
 
 void engine_physics_character_rotation(Character *character, Turn rotation) { character->body->SetRotation(in(rotation)); }
+
+// About its middle, and which way is up to it.
+void engine_physics_character_stand(Character *character, Triple up, Turn rotation) {
+    character->body->SetUp(in(up));
+    character->body->SetRotation(in(rotation));
+}
 
 void engine_physics_character_velocity(Character *character, Triple velocity) { character->body->SetLinearVelocity(in(velocity)); }
 
@@ -1958,8 +1969,19 @@ void engine_physics_character_update(Character *character, float seconds, Triple
     CharacterVirtual::ExtendedUpdateSettings settings;
     settings.mWalkStairsStepUp = in(stepUp);
     settings.mStickToFloorStepDown = in(stickDown);
+    // It weighs on what is under its own feet.
+    Vec3 up = character->body->GetUp();
+    Vec3 falls = up == Vec3::sAxisY() ? system.GetGravity() : up * -system.GetGravity().Length();
     character->push(seconds, [&]() {
-        character->body->ExtendedUpdate(seconds, system.GetGravity(), settings, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
+        bool stood = character->body->IsSupported();
+        RVec3 before = character->body->GetPosition();
+        character->body->ExtendedUpdate(seconds, falls, settings, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
+        // Jolt has one that moved up at all leave the ground, and along a way that is not an
+        // axis rounding does that: by less than 2 cm/s it still stands.
+        if (up != Vec3::sAxisY() && stood && !character->body->IsSupported() && Vec3(character->body->GetPosition() - before).Dot(up) <= 0.02f * seconds) {
+            character->body->StickToFloor(settings.mStickToFloorStepDown, system.GetDefaultBroadPhaseLayerFilter(character->layer), system.GetDefaultLayerFilter(character->layer), {}, {}, character->world->scratch);
+        }
+
         character->stop();
     });
 }
