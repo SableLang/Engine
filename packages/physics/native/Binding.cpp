@@ -98,6 +98,8 @@ struct BodySettings {
     uint32 freedom;
     uint32 sensor;
     uint32 sleeping;
+    // Whether one that is static can be made to move.
+    uint32 movable;
 };
 
 struct BodyState {
@@ -591,6 +593,24 @@ struct World {
 
     // In the order they were made.
     Array<Character *> characters;
+
+    // Which bodies are who is decided here and not by Jolt, which can't be put back to
+    // where it was with that: what is made again after a world is put back is to be who it
+    // was. One that was let go of is taken first, the last before the others, and each is
+    // another than those that had its place.
+    BodyID nextBody() {
+        if (!freed.empty()) {
+            BodyID last(freed.back());
+            freed.pop_back();
+            return BodyID(last.GetIndex(), uint8(last.GetSequenceNumber() + 1));
+        }
+
+        // None where there is no room, and then Jolt has none either.
+        return places < system.GetMaxBodies() ? BodyID(places++, 1) : BodyID();
+    }
+
+    Array<uint32> freed;
+    uint32 places = 0;
 };
 
 EMotionType motionOf(uint32 motion) { return motion == 0 ? EMotionType::Static : motion == 1 ? EMotionType::Kinematic : EMotionType::Dynamic; }
@@ -612,7 +632,7 @@ BodyCreationSettings settingsOf(const BodySettings &given) {
     settings.mGravityFactor = given.gravityFactor;
     settings.mMotionQuality = given.continuous != 0 ? EMotionQuality::LinearCast : EMotionQuality::Discrete;
     // A body that may be made to move later has to have been made for it.
-    settings.mAllowDynamicOrKinematic = given.motion == 0 && !given.shape->MustBeStatic();
+    settings.mAllowDynamicOrKinematic = given.motion == 0 && given.movable != 0;
     if (given.mass > 0) {
         settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
         settings.mMassPropertiesOverride.mMass = given.mass;
@@ -1376,6 +1396,8 @@ uint32 engine_physics_world_step(World *world, float seconds, int32 collisionSte
 int64 engine_physics_world_save(World *world) {
     Recorder to;
     to.Write(uint32(world->characters.size()));
+    to.Write(world->places);
+    to.Write(world->freed);
     BodyIDVector all;
     world->system.GetBodies(all);
     to.Write(uint32(all.size()));
@@ -1407,6 +1429,8 @@ uint32 engine_physics_world_restore(World *world, const uint8 *bytes, int64 coun
         return 0;
     }
 
+    from.Read(world->places);
+    from.Read(world->freed);
     uint32 bodies = 0;
     from.Read(bodies);
     for (uint32 i = 0; i < bodies && !from.IsFailed(); i++) {
@@ -1468,7 +1492,8 @@ int64 engine_physics_bodies_create(World *world, const BodySettings *settings, i
     Array<BodyID> awake;
     int64 made = 0;
     for (; made < count; made++) {
-        Body *body = bodies.CreateBody(settingsOf(settings[made]));
+        BodyID id = world->nextBody();
+        Body *body = id.IsInvalid() ? nullptr : bodies.CreateBodyWithID(id, settingsOf(settings[made]));
         if (body == nullptr) {
             break;
         }
@@ -1509,6 +1534,13 @@ void engine_physics_bodies_destroy(World *world, const uint32 *ids, int64 count)
     }
 
     world->bodies().DestroyBodies(all.data(), int(count));
+    world->freed.insert(world->freed.end(), ids, ids + count);
+}
+
+// One that was there as the world was saved, with all of it that isn't in what was saved.
+void engine_physics_body_revive(World *world, const BodySettings *settings, uint32 id) {
+    world->bodies().CreateBodyWithID(BodyID(id), settingsOf(*settings));
+    world->bodies().AddBody(BodyID(id), EActivation::DontActivate);
 }
 
 void engine_physics_bodies_read(World *world, const uint32 *ids, int64 count, BodyState *into) {
@@ -1716,6 +1748,22 @@ Constraint *engine_physics_constraint_create(World *world, const ConstraintSetti
 
 void engine_physics_constraint_destroy(World *world, Constraint *constraint) { world->system.RemoveConstraint(constraint); }
 
+// In the order that they are solved in, by the number each was given.
+void engine_physics_constraints_read(World *world, uint32 *into) {
+    for (const Ref<Constraint> &constraint : world->system.GetConstraints()) {
+        *into++ = uint32(constraint->GetUserData());
+    }
+}
+
+void engine_physics_constraint_number(Constraint *constraint, uint32 number) { constraint->SetUserData(number); }
+
+void engine_physics_constraints_order(World *world, Constraint **all, int64 count) {
+    // They are held by that meanwhile.
+    Constraints kept = world->system.GetConstraints();
+    world->system.RemoveConstraints(all, int(count));
+    world->system.AddConstraints(all, int(count));
+}
+
 void engine_physics_constraint_enable(Constraint *constraint, uint32 enabled) { constraint->SetEnabled(enabled != 0); }
 
 void engine_physics_constraint_axes(Constraint *constraint, const JointAxesOfOurs *axes) {
@@ -1749,6 +1797,7 @@ Character *engine_physics_character_create(World *world, const CharacterSettings
     // characters.
     settings.mInnerBodyShape = given->shape;
     settings.mInnerBodyLayer = ObjectLayer(layerOf(given->layer, true) | characterBit);
+    settings.mInnerBodyIDOverride = world->nextBody();
     Character *character = new Character();
     character->world = world;
     character->layer = layerOf(given->layer, true);
@@ -1761,7 +1810,8 @@ Character *engine_physics_character_create(World *world, const CharacterSettings
 
 void engine_physics_character_destroy(Character *character) {
     World *world = character->world;
-    Body *body = world->body(character->body->GetInnerBodyID().GetIndexAndSequenceNumber());
+    uint32 id = character->body->GetInnerBodyID().GetIndexAndSequenceNumber();
+    Body *body = world->body(id);
     AABox place = body != nullptr ? body->GetWorldSpaceBounds() : AABox();
     world->characters.erase(std::find(world->characters.begin(), world->characters.end(), character));
     for (Character *other : world->characters) {
@@ -1769,6 +1819,10 @@ void engine_physics_character_destroy(Character *character) {
     }
 
     delete character;
+    if (body != nullptr) {
+        world->freed.push_back(id);
+    }
+
     if (place.IsValid()) {
         world->wakeAround(place);
     }

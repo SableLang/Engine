@@ -6,7 +6,7 @@ import Sable.Math.Geometry
 extension PhysicsWorld {
     /// All of it as it is now, to `restore` later: where everything is and how fast it goes,
     /// what touches what, who sleeps, how bodies are tuned, and the characters. The same
-    /// steps after it end the same to the bit.
+    /// steps after it end the same to the bit, also where bodies are made and taken away.
     ///
     /// ```sable
     /// import Sable.Math.Geometry
@@ -36,7 +36,9 @@ extension PhysicsWorld {
             bytes: bytes,
             slots: slots,
             pairs: pairs,
-            constraints: savedConstraints,
+            constraints: constraints,
+            freeConstraints: freeConstraints,
+            order: order,
             controllerCount: controllerCount,
             gravity: gravity,
             contacts: contacts,
@@ -49,44 +51,41 @@ extension PhysicsWorld {
         }
     }
 
-    /// Goes back to what it was, or changes nothing and says so. It can't where a body, a
-    /// character or a constraint was made since or is gone, or a shape is: who shoots in a
-    /// game that goes back keeps the shots ready, asleep and out of the way.
+    /// Goes back to what it was, or changes nothing and says so. What was made since is gone,
+    /// and what was taken away is there again under the handle that it had. So is whatever is
+    /// made after it, if it is made in the same order: a shot that is fired again is the same.
+    ///
+    /// It can't where a character was made since or is gone, which are the game's own, or
+    /// where a shape is gone.
     ///
     /// `contacts`, `triggers`, `woken`, `slept` and `broken` are those of the step before it again.
     public fn restore(_ state: PhysicsWorldState) -> Bool {
-        if !isSame(state) {
+        if !canRestore(state) {
             return false
         }
 
         gravity = state.gravity
-        for (place, before) in state.slots.enumerated() where !before.handle.isNothing {
-            restore(slots[place], before)
-        }
-
         for (key, _) in pairs where state.pairs[key] == none {
             collide(key)
+        }
+
+        takeWhatCameSince(state)
+        for (place, before) in state.slots.enumerated() where !before.handle.isNothing {
+            if place < slots.count && slots[place].handle == before.handle {
+                restore(slots[place], before)
+            } else {
+                revive(before)
+            }
         }
 
         for (key, pair) in state.pairs {
             set(pair, key)
         }
 
-        for (place, before) in state.constraints.enumerated() where before.isThere && constraints[place].isEnabled != before.isEnabled {
-            unsafe {
-                joltEnableConstraint(constraints[place].native, before.isEnabled ? 1 : 0)
-            }
-
-            constraints[place].isEnabled = before.isEnabled
-        }
-
-        for (place, before) in state.constraints.enumerated() where before.isThere {
-            constraints[place].isBroken = before.isBroken
-            if let axes = before.axes, axes != constraints[place].axes {
-                tune(place, axes)
-            }
-        }
-
+        restoreConstraints(state)
+        // How many hold each and how many it goes through, too.
+        slots = state.slots
+        bodyCount = slots.reduce(0) { $0 + ($1.handle.isNothing ? 0 : 1) }
         let isDone = state.bytes.withPointer { from in
             unsafe {
                 return joltRestoreWorld(self.native, from, state.bytes.count)
@@ -102,32 +101,143 @@ extension PhysicsWorld {
         return true
     }
 
-    var savedConstraints: SavedConstraint[] => constraints.map { SavedConstraint { generation: $0.generation, isThere: !$0.native.isNull, isEnabled: $0.isEnabled, isBroken: $0.isBroken, axes: $0.axes } }
+    var order: U32[] {
+        get {
+            if constraintCount == 0 {
+                return []
+            }
 
-    // Whether it has the bodies and constraints that it had, and their shapes.
-    fn isSame(_ state: PhysicsWorldState) -> Bool {
+            var places = U32[](repeating: 0, count: constraintCount)
+            places.withMutablePointer { into in
+                unsafe {
+                    joltReadConstraints(self.native, into)
+                }
+            }
+
+            return places
+        }
+    }
+
+    // Whether it has the characters that it had, and the shapes.
+    fn canRestore(_ state: PhysicsWorldState) -> Bool {
         if controllerCount != state.controllerCount {
             return false
         }
 
         for place in 0..<slots.count.max(other: state.slots.count) {
-            let now = place < slots.count ? slots[place].handle : .nothing
+            let now = place < slots.count ? slots[place] : Slot()
             let before = place < state.slots.count ? state.slots[place] : Slot()
-            if now != before.handle || (!now.isNothing && !shapes.contains(before.shape)) {
-                return false
-            }
-        }
-
-        let there = savedConstraints
-        for place in 0..<there.count.max(other: state.constraints.count) {
-            let now = place < there.count && there[place].isThere ? there[place].generation as Int : -1
-            let before = place < state.constraints.count && state.constraints[place].isThere ? state.constraints[place].generation as Int : -1
-            if now != before {
+            if (now.isCharacter || before.isCharacter) && now.handle != before.handle || (!before.handle.isNothing && !shapes.contains(before.shape)) {
                 return false
             }
         }
 
         return true
+    }
+
+    // The constraints and then the bodies that weren't there. Who that wakes is asleep again
+    // after.
+    fn takeWhatCameSince(_ state: PhysicsWorldState) {
+        for (place, slot) in constraints.enumerated() where !slot.native.isNull && !isThere(place, state) {
+            unsafe {
+                joltDestroyConstraint(native, slot.native)
+            }
+
+            constraints[place].native = .null
+        }
+
+        var gone: BodyHandle[] = []
+        for (place, slot) in slots.enumerated() where !slot.handle.isNothing && (place >= state.slots.count || state.slots[place].handle != slot.handle) {
+            gone.append(slot.handle)
+            slots[place] = Slot()
+        }
+
+        if !gone.isEmpty {
+            gone.withPointer { all in
+                unsafe {
+                    joltDestroyBodies(self.native, all.cast(to: U32.self), gone.count)
+                }
+            }
+        }
+    }
+
+    // Whether the constraint at a place was there already.
+    fn isThere(_ place: Int, _ state: PhysicsWorldState) -> Bool => place < state.constraints.count && !state.constraints[place].native.isNull && state.constraints[place].generation == constraints[place].generation
+
+    // A body that was taken away. Where it is and what it weighs comes after.
+    fn revive(_ before: Slot) {
+        var description = BodyDescription(before.shape, motion: before.motion)
+        (description.layer, description.userData, description.isSensor) = (before.layer, before.userData, before.isSensor)
+        (description.freedom, description.allowsSleeping) = (before.freedom, before.allowsSleeping)
+        var settings = description.settings(shapes.native(before.shape), canMove: before.canMove)
+        Memory.withPointer(to: &settings) { given in
+            unsafe {
+                joltReviveBody(self.native, given, before.handle.value)
+            }
+        }
+
+        let place = before.handle.place
+        if place >= slots.count {
+            slots.append(repeating: Slot(), count: place + 1 - slots.count)
+        }
+
+        slots[place] = before
+        // As 'set' counts it again.
+        slots[place].pairs = 0
+    }
+
+    // Once all bodies are there. What drives a constraint and how it held comes after.
+    fn restoreConstraints(_ state: PhysicsWorldState) {
+        var all = state.constraints
+        for (place, before) in state.constraints.enumerated() where !before.native.isNull {
+            let isKept = place < constraints.count && !constraints[place].native.isNull
+            if isKept {
+                all[place].native = constraints[place].native
+            } else if let making = before.making {
+                put(before.first, making.first)
+                if let second = making.second {
+                    put(before.second, second)
+                }
+
+                all[place].native = make(making)
+                unsafe {
+                    joltNumberConstraint(all[place].native, place as U32)
+                }
+            }
+
+            if !isKept || constraints[place].isEnabled != before.isEnabled {
+                unsafe {
+                    joltEnableConstraint(all[place].native, before.isEnabled ? 1 : 0)
+                }
+            }
+        }
+
+        let known = constraints
+        constraints = all
+        freeConstraints = state.freeConstraints
+        constraintCount = state.order.count
+        breakableCount = all.reduce(0) { $0 + (!$1.native.isNull && $1.canBreak ? 1 : 0) }
+        for (place, before) in all.enumerated() where !before.native.isNull {
+            if let axes = before.axes, place >= known.count || known[place].native != before.native || known[place].axes != axes {
+                tune(place, axes)
+            }
+        }
+
+        // They are solved one after the other, and end otherwise in another order.
+        if order != state.order {
+            var natives = state.order.map { all[$0 as Int].native }
+            natives.withMutablePointer { given in
+                unsafe {
+                    joltOrderConstraints(self.native, given, state.order.count)
+                }
+            }
+        }
+    }
+
+    fn put(_ body: BodyHandle, _ state: BodyState) {
+        unsafe {
+            joltPlace(native, body.value, state.position, state.rotation, 0)
+        }
     }
 
     // What a body was made into since. How it moves and what it weighs comes after.
