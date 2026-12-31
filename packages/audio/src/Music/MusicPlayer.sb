@@ -35,10 +35,15 @@ public final class MusicPlayer: AudioController {
     var waiting: WaitingSegment? = none
     var isReleased: Bool = false
 
-    // The last frame that was told of, and the last beat, bar and marker.
+    // What rings out of what plays, or will, and of what did.
+    var ringing: RingingSegment? = none
+    var tails: VoiceHandle[] = []
+
+    // The last frame that was told of, the last that was told of ahead of time, and what was to
+    // come then.
     var told: Int = 0
-    var beat: Int = -1
-    var bar: Int = -1
+    var foreseen: Int = 0
+    var foreseenTurn: MusicTurn? = none
 
     /// The bus it is played on, or the master.
     public let bus: AudioBus?
@@ -51,6 +56,34 @@ public final class MusicPlayer: AudioController {
 
     /// Is told of what happens, on the game's thread.
     public var listener: ((MusicEvent) -> ())? = none
+
+    /// How many seconds ahead `cueListener` is told of what happens.
+    public var foresight: F32 = 0
+
+    /// Is told of what will happen in the next `foresight` seconds, on the game's thread: once,
+    /// and again from where the music goes on otherwise than it was to. Of what comes sooner than
+    /// it was asked for it isn't told, but `listener` is.
+    ///
+    /// ```sable
+    /// import Audio
+    /// import Platform.Audio
+    /// import Platform.Audio.Null
+    ///
+    /// let engine = try! AudioEngine.open([NullAudioBackend()])
+    /// let music = MusicPlayer(engine)
+    /// music.add(MusicSegment("Explore", AudioClip(F32[](repeating: 0.1, count: 96000), .mono48k)))
+    /// var beats: Int[] = []
+    /// music.foresight = 0.6
+    /// music.cueListener = { cue in
+    ///     if case .Beat(_) = cue.event {
+    ///         beats.append(cue.frame)
+    ///     }
+    /// }
+    ///
+    /// music.play("Explore")
+    /// assert(beats == [24000])
+    /// ```
+    public var cueListener: ((MusicCue) -> ())? = none
 
     /// One of an engine, which keeps it until it is closed.
     public init(_ engine: AudioEngine, on bus: AudioBus? = none) {
@@ -100,7 +133,8 @@ public final class MusicPlayer: AudioController {
 
     // ---- What is to be ----
 
-    /// Plays a segment from now on. Says whether there is one of that name.
+    /// Plays a segment from now on. Says whether there is one of that name. If nothing plays yet,
+    /// what leads into it is heard first, and it is `queued` until then.
     @discardable
     public fn play(_ name: String) -> Bool => go(to: name, .Immediate)
 
@@ -119,6 +153,7 @@ public final class MusicPlayer: AudioController {
 
         queue(segment, quantize, isAsked: true)
         update(at: now)
+        foresee()
         return true
     }
 
@@ -138,6 +173,7 @@ public final class MusicPlayer: AudioController {
             timeEnd()
         }
 
+        foresee()
         return true
     }
 
@@ -151,6 +187,13 @@ public final class MusicPlayer: AudioController {
             timeEnd()
             update(at: now)
         }
+
+        if quantize == .Immediate {
+            silence(tails)
+            tails.removeAll()
+        }
+
+        foresee()
     }
 
     /// Plays a clip over the music, on the beat.
@@ -186,20 +229,52 @@ public final class MusicPlayer: AudioController {
             frame = frame.min(other: end).max(other: now)
         }
 
+        if playing == none {
+            frame += segment.leadFrames(at: transport.sampleRate)
+        }
+
         let loops = segment.loops != 0 || segment.sustains
         waiting = WaitingSegment(segment, quantize, isAsked: isAsked)
         waiting!.frame = frame
         waiting!.voices = segment.stems.map { start($0, at: frame, loops: loops) }
+        waiting!.leads = segment.leadIn.map { lead($0, until: frame) }
         timeEnd()
     }
 
     fn cancel() {
-        for voice in waiting?.voices ?? [] {
-            engine.stop(voice)
+        if let waiting {
+            silence(waiting.voices)
+            silence(waiting.leads)
         }
 
         waiting = none
     }
+
+    // Plays what is to be through at a frame, or the last of it.
+    fn lead(_ stem: MusicStem, until frame: Int) -> VoiceHandle {
+        let missing = stem.frames(at: transport.sampleRate) - (frame - now)
+        if missing <= 0 {
+            return start(stem, at: now - missing, loops: false)
+        }
+
+        if frame <= now {
+            return .nothing
+        }
+
+        // From the middle of a sound, which would be heard as a click.
+        let gain = Decibels.gain(of: stem.decibels)
+        var settings = PlaybackSettings(gain: crossfade > 0 ? 0 : gain)
+        (settings.bus, settings.priority) = (stem.bus ?? bus, .max)
+        let voice = engine.play(ClipSampleProvider(stem.clip, from: missing * stem.clip.format.sampleRate / transport.sampleRate), settings)
+        if crossfade > 0 {
+            engine.fade(voice, to: gain, over: crossfade)
+        }
+
+        return voice
+    }
+
+    // How many frames before it is heard something is handed over.
+    var ahead: Int => Int(MusicPlayer.lead.maximum(foresight) * F32(transport.sampleRate))
 
     // Has the mixer end what plays where it is to, or not at all.
     fn timeEnd() {
@@ -207,20 +282,25 @@ public final class MusicPlayer: AudioController {
             return
         }
 
+        // What rings out goes on where it is cut off.
+        let rings = ringFrame(playing) != none
+        let over = rings ? 0 : crossfade
         var end = waiting?.frame
         if end == none && (playing.isLast || playing.segment.loops != 0 || playing.segment.sustains) {
             // With nothing to follow it is gone by then, or its first beat would
             // be heard once more.
-            end = playing.end.map { ($0 - Int(crossfade * F32(transport.sampleRate))).max(other: now) }
+            end = playing.end.map { ($0 - Int(over * F32(transport.sampleRate))).max(other: now) }
         }
 
         for voice in playing.voices {
             if let end {
-                engine.end(voice, at: end, over: crossfade)
+                engine.end(voice, at: end, over: over)
             } else {
                 engine.cancelEnd(voice)
             }
         }
+
+        ring()
     }
 
     public fn update(_ engine: AudioEngine, seconds: F32) {
@@ -229,6 +309,9 @@ public final class MusicPlayer: AudioController {
             followOn(playing)
             consider()
         }
+
+        ring()
+        foresee()
     }
 
     // Does what was to happen until a frame.
@@ -243,7 +326,9 @@ public final class MusicPlayer: AudioController {
                     // The game stood still for longer than it was looked ahead.
                     queue(next, .Immediate, isAsked: false)
                 } else {
+                    leave()
                     playing = none
+                    foreseenTurn = none
                     listener?(.Ended)
                 }
             } else {
@@ -256,17 +341,15 @@ public final class MusicPlayer: AudioController {
 
     fn begin(_ next: WaitingSegment, at frame: Int) {
         let segment = next.segment
-        let frames = segment.frames(at: transport.sampleRate)
+        leave()
         waiting = none
         isReleased = false
         var begun = PlayingSegment(segment, next.voices)
-        if segment.loops >= 0 && frames > 0 && !segment.sustains {
-            begun.end = frame + frames * (segment.loops + 1)
-        }
-
+        begun.end = segment.end(from: frame, at: transport.sampleRate)
         playing = begun
-        transport.start(at: frame, MusicTempoMap(segment.tempo, segment.changes, sampleRate: transport.sampleRate), length: frames)
-        (told, beat, bar) = (frame - 1, -1, -1)
+        transport = transport.started(segment, at: frame)
+        told = frame - 1
+        foreseenTurn = turn
         timeEnd()
         listener?(.Started(segment.name))
     }
@@ -277,7 +360,7 @@ public final class MusicPlayer: AudioController {
             return
         }
 
-        if end - now <= Int(MusicPlayer.lead * F32(transport.sampleRate)) {
+        if end - now <= ahead + next.leadFrames(at: transport.sampleRate) {
             queue(next, .Segment, isAsked: false)
         }
     }
@@ -299,40 +382,179 @@ public final class MusicPlayer: AudioController {
         }
     }
 
+    // ---- What rings out ----
+
+    // The frame that what plays is left at, if that is known and a pass is through then.
+    fn ringFrame(_ playing: PlayingSegment) -> Int? {
+        guard !playing.segment.ringOut.isEmpty, let frame = waiting?.frame ?? playing.end, transport.isThrough(at: frame) else {
+            return none
+        }
+
+        return frame
+    }
+
+    // Has the mixer play what rings out at that frame, shortly before, and not at another.
+    fn ring() {
+        guard let playing else {
+            return
+        }
+
+        let frame = ringFrame(playing)
+        if let ringing, frame != ringing.frame {
+            silence(ringing.voices)
+            self.ringing = none
+        }
+
+        if ringing == none, let frame, frame >= now, frame - now <= ahead {
+            ringing = RingingSegment(frame: frame, voices: playing.segment.ringOut.map { start($0, at: frame, loops: false) })
+        }
+    }
+
+    // What rings is what is left of a segment from now on.
+    fn leave() {
+        tails.removeAll { !engine.isPlaying($0) }
+        tails.append(contentsOf: ringing?.voices ?? [])
+        ringing = none
+    }
+
+    fn silence(_ voices: VoiceHandle[]) {
+        for voice in voices {
+            engine.stop(voice)
+        }
+    }
+
+    // ---- What is told ----
+
     // Tells of every beat, bar and marker until a frame.
     fn tell(until frame: Int) {
-        guard let listener, let playing, frame > told else {
+        guard let playing, frame > told else {
             return
         }
 
-        let (firstBeat, lastBeat) = (beat + 1, transport.beat(at: frame))
-        let (firstBar, lastBar) = (bar + 1, transport.bar(at: frame))
-        let (from, until) = (told, frame)
-        (told, beat, bar) = (frame, lastBeat, lastBar)
-        for index in firstBeat..<(lastBeat + 1).max(other: firstBeat) {
-            listener(.Beat(index))
-        }
-
-        for index in firstBar..<(lastBar + 1).max(other: firstBar) {
-            listener(.Bar(index))
-        }
-
-        if playing.segment.markers.isEmpty {
-            return
-        }
-
-        for pass in transport.pass(at: from.max(other: transport.origin))...transport.pass(at: until) {
-            for marker in playing.segment.markers {
-                let (whole, rest) = (Int(marker.beat), marker.beat - F32(Int(marker.beat)))
-                let (first, second) = (transport.map.frame(ofBeat: whole), transport.map.frame(ofBeat: whole + 1))
-                let within = first + Int(F32(second - first) * rest)
-                let place = transport.origin + pass * transport.length + within
-                if place > from && place <= until && (transport.length == 0 || within < transport.length) {
-                    listener(.Marker(marker.name))
-                }
+        let from = told
+        told = frame
+        if let listener {
+            for (event, _) in MusicPlayer.events(of: playing.segment, transport, after: from, until: frame) {
+                listener(event)
             }
         }
     }
+
+    // Every beat, bar and marker after a frame and until another, as they come.
+    static fn events(of segment: MusicSegment, _ transport: MusicTransport, after from: Int, until: Int) -> (event: MusicEvent, frame: Int)[] {
+        var found: (event: MusicEvent, frame: Int)[] = []
+        let first = (from + 1).max(other: transport.origin)
+        if until < first {
+            return found
+        }
+
+        var frame = transport.next(.Beat, from: first)
+        while frame <= until {
+            found.append((event: .Beat(transport.beat(at: frame)), frame: frame))
+            frame = transport.next(.Beat, from: frame + 1)
+        }
+
+        frame = transport.next(.Bar, from: first)
+        while frame <= until {
+            found.append((event: .Bar(transport.bar(at: frame)), frame: frame))
+            frame = transport.next(.Bar, from: frame + 1)
+        }
+
+        if !segment.markers.isEmpty {
+            for pass in transport.pass(at: first)...transport.pass(at: until) {
+                for marker in segment.markers {
+                    let (whole, rest) = (Int(marker.beat), marker.beat - F32(Int(marker.beat)))
+                    let (start, end) = (transport.map.frame(ofBeat: whole), transport.map.frame(ofBeat: whole + 1))
+                    let within = start + Int(F32(end - start) * rest)
+                    let place = transport.origin + pass * transport.length + within
+                    if place >= first && place <= until && (transport.length == 0 || within < transport.length) {
+                        found.append((event: .Marker(marker.name), frame: place))
+                    }
+                }
+            }
+        }
+
+        // Those at one frame stay in this order.
+        found.sort { $0.frame < $1.frame }
+        return found
+    }
+
+    // Tells of what is to come, once of each unless other music is to come meanwhile.
+    fn foresee() {
+        let turn = turn
+        if turn != foreseenTurn {
+            for changed in [turn, foreseenTurn] {
+                if let changed {
+                    foreseen = foreseen.min(other: changed.frame - 1)
+                }
+            }
+
+            foreseenTurn = turn
+        }
+
+        let now = now
+        foreseen = foreseen.max(other: now)
+        let horizon = now + Int(foresight * F32(transport.sampleRate))
+        guard let cueListener, horizon > foreseen else {
+            return
+        }
+
+        let from = foreseen
+        var found: (event: MusicEvent, frame: Int)[] = []
+        // Until where it is known what there is.
+        var known = horizon
+        if let playing {
+            found = MusicPlayer.events(of: playing.segment, transport, after: from, until: turn.map { horizon.min(other: $0.frame - 1) } ?? horizon)
+        }
+
+        if let turn, turn.frame <= horizon {
+            if let waiting {
+                if turn.frame > from {
+                    found.append((event: .Started(waiting.segment.name), frame: turn.frame))
+                }
+
+                if let end = waiting.segment.end(from: turn.frame, at: transport.sampleRate) {
+                    known = known.min(other: end - 1)
+                }
+
+                found.append(contentsOf: MusicPlayer.events(of: waiting.segment, transport.started(waiting.segment, at: turn.frame), after: from.max(other: turn.frame - 1), until: known))
+            } else if playing!.isLast || self[playing!.segment.next] == none {
+                if turn.frame > from {
+                    found.append((event: .Ended, frame: turn.frame))
+                }
+            } else {
+                known = turn.frame - 1
+            }
+        }
+
+        foreseen = known.max(other: from)
+        for (event, frame) in found {
+            cueListener(MusicCue(event, at: frame, in: F32(frame - now) / F32(transport.sampleRate)))
+        }
+    }
+
+    // Where the music goes over into other music or silence next, if that is known.
+    var turn: MusicTurn? {
+        get {
+            if let waiting {
+                return waiting.frame.map { MusicTurn(frame: $0, name: waiting.segment.name) }
+            }
+
+            return playing?.end.map { MusicTurn(frame: $0, name: "") }
+        }
+    }
+}
+
+// What rings out, or will.
+struct RingingSegment {
+    let frame: Int
+    let voices: VoiceHandle[]
+}
+
+@derive(Equatable)
+struct MusicTurn {
+    let frame: Int
+    let name: String
 }
 
 struct PlayingSegment {
@@ -359,6 +581,7 @@ struct WaitingSegment {
     // None while what plays is held.
     var frame: Int? = none
     var voices: VoiceHandle[] = []
+    var leads: VoiceHandle[] = []
 
     init(_ segment: MusicSegment, _ quantize: MusicQuantize, isAsked: Bool) {
         self.segment = segment
