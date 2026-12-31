@@ -1,10 +1,15 @@
 module EntityLinkTests
 
+import CameraRig
 import Ecs
 import Engine
+import Engine.Cameras
+import Engine.Players
+import Sable.Math.Geometry
 import Sable.Serialize
 import Sable.Serialize.Json
 import Sable.Testing
+import TestBehaviors
 import TestComponents
 
 let components: ComponentRegistry = TestRegistry.components
@@ -103,4 +108,118 @@ fn aFileThatNamesOneItHasNotIsRefused() throws {
     let error = expectThrows(SceneError.self) { _ = try cut.instantiate(in: &world, components) }
     expect(error?.description() == "a value of 'Tether' names entity 2, and there are 2" && world.entityCount == 0)
     expectThrows(SerializeError.self) { _ = try Json.decode(EntityLink.self, from: "-2") }
+}
+
+// A hero, and a camera below it that follows them, with a group of the two.
+fn makeShot(in world: inout World) -> Entity {
+    let hero = Hierarchy.createTransform(in: &world)
+    let shot = VirtualCameras.create(targets: CameraTargets(both: hero), in: &world)
+    Hierarchy.setParent(of: shot, to: hero, in: &world)
+    world.add(HardLockBody(), to: shot)
+    world.add(CameraGroup([CameraGroupMember(shot, weight: 2), CameraGroupMember(hero)]), to: hero)
+    return hero
+}
+
+// Whether the camera is where the hero is put, and the group is of them.
+fn expectFollows(_ made: Entity[], in world: inout World) {
+    let (hero, shot) = (made[0], made[1])
+    let targets = world.read(CameraTargets.self, of: shot)
+    expect(targets.follow.entity == hero && targets.lookAt.entity == hero)
+    expect(world.read(CameraGroup.self, of: hero).members.map { $0.subject.entity } == [shot, hero])
+}
+
+@test
+fn aCameraInAFileFollowsAnEntityOfTheFile() throws {
+    var editor = World()
+    let content = try SceneContent.capture([makeShot(in: &editor)], in: editor, components)
+    let read = try Json.decode(SceneContent.self, from: try Json.encode(content))
+    let rig = CameraRig()
+    _ = rig.place(.zero)
+    let made = try read.instantiate(in: &rig.world, components)
+    expectFollows(made, in: &rig.world)
+    rig.put(made[0], to: Vector3(4, 0, 2))
+    rig.tick()
+    expect(near(rig.read(made[1]).position, Vector3(4, 0, 2)))
+}
+
+@test
+fn aCameraInAPrefabFollowsItsOwnInstances() {
+    var world = World()
+    let prefab = Prefab.capture(makeShot(in: &world), in: world)
+    for _ in 0..<2 {
+        expectFollows(prefab.instantiate(in: &world), in: &world)
+    }
+}
+
+@test
+fn aPlayerInAPrefabPlaysAndSeesByItsOwn() {
+    var world = World()
+    let player = Player.create(in: &world)
+    let (pawn, shot) = (Hierarchy.createTransform(in: &world), VirtualCameras.create(in: &world))
+    let root = Hierarchy.createTransform(in: &world)
+    for part in [player, pawn, shot] {
+        if !world.has(LocalTransform.self, on: part) {
+            world.add(LocalTransform.identity, to: part)
+        }
+
+        Hierarchy.setParent(of: part, to: root, in: &world)
+    }
+
+    Player.possess(pawn, with: player, in: &world)
+    Player.bindCamera(shot, to: player, in: &world)
+    let made = Prefab.capture(root, in: world).instantiate(in: &world)
+    let own = made.filter { world.has(PlayerController.self, on: $0) }[0]
+    let played = world.read(Possessing.self, of: own).pawn
+    expect(made.contains(played) && world.read(PossessedBy.self, of: played).controller == own)
+    expect(made.contains(world.read(ViewTarget.self, of: own).shot) && world.read(ViewTarget.self, of: player).shot == shot)
+}
+
+// One that looks at its child, and at one that is no part of it.
+fn makeLookout(_ stranger: Entity, _ behaviors: BehaviorStore, in world: inout World) -> Entity {
+    let root = Hierarchy.createTransform(in: &world)
+    let child = Hierarchy.createTransform(in: &world)
+    Hierarchy.setParent(of: child, to: root, in: &world)
+    let lookout = behaviors.add(Lookout(), to: root, in: &world)
+    lookout.post = EntityLink(child)
+    lookout.relief = EntityLink(root)
+    lookout.round = [EntityLink(root), EntityLink(), EntityLink(stranger)]
+    lookout.signs = ["child": EntityLink(child)]
+    return root
+}
+
+fn expectLooks(_ made: Entity[], stranger: Entity, _ behaviors: BehaviorStore, in world: World) {
+    let lookout = behaviors.find(Lookout.self, on: made[0], in: world)!
+    expect(lookout.post.entity == made[1] && lookout.relief?.entity == made[0] && lookout.signs["child"]?.entity == made[1])
+    expect(lookout.round.map { $0.entity } == [made[0], .null, stranger])
+}
+
+@test
+fn aBehaviorNamesThoseOfItsFileOrItsPrefab() throws {
+    var world = World()
+    let behaviors = BehaviorStore(for: world)
+    let stranger = Hierarchy.createTransform(in: &world)
+    let root = makeLookout(stranger, behaviors, in: &world)
+    let content = try SceneContent.capture([root], in: world, components)
+    let read = try Json.decode(SceneContent.self, from: try Json.encode(content))
+    // What isn't in a file is nobody there, and to a prefab it is who it was.
+    expectLooks(try read.instantiate(in: &world, components, behaviors: behaviors), stranger: .null, behaviors, in: world)
+    let prefab = Prefab.capture(root, in: world)
+    for _ in 0..<2 {
+        expectLooks(prefab.instantiate(in: &world, behaviors: behaviors), stranger: stranger, behaviors, in: world)
+    }
+}
+
+@test
+fn aBehaviorThatNamesOneItsFileHasNotIsRefused() throws {
+    var editor = World()
+    let store = BehaviorStore(for: editor)
+    var content = try SceneContent.capture([makeLookout(.null, store, in: &editor)], in: editor, components)
+    let alone = Hierarchy.createTransform(in: &editor)
+    let behaviors = content.behaviors
+    content = try .capture([alone], in: editor, components)
+    content.behaviors = behaviors
+    var world = World()
+    let into = BehaviorStore(for: world)
+    let error = expectThrows(SceneError.self) { _ = try content.instantiate(in: &world, components, behaviors: into) }
+    expect(error?.description() == "a value of 'TestLookout' names entity 1, and there are 1" && world.entityCount == 0)
 }
