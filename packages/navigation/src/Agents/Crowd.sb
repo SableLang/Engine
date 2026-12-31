@@ -67,6 +67,14 @@ public final class Crowd {
     // Those of the entities.
     package var movers: CrowdStranger[] = []
 
+    /// Connections that are not for everybody at once, by what they were baked with: doors, ladders.
+    public var links: [U32: CrowdLink] = [:]
+
+    // Those of the entities, which go first.
+    package var entityLinks: [U32: CrowdLink] = [:]
+    var uses: [U32: CrowdLinkUse] = [:]
+    var line: I32[] = []
+
     /// How many polygons are searched in an update, for all of them together. One
     /// takes about a tenth of a microsecond.
     public var searchBudget: Int = 256
@@ -201,6 +209,7 @@ public final class Crowd {
         cancel(slot)
         let place = members[slot].corridor.location
         members[slot].corridor.reset(place)
+        members[slot].leadsTo = none
         members[slot].target = place.position
         members[slot].goal = place
         members[slot].state = .None
@@ -216,8 +225,10 @@ public final class Crowd {
 
         cancel(slot)
         members[slot].corridor.reset(place)
+        members[slot].leadsTo = none
         members[slot].velocity = .zero
         members[slot].crossing = none
+        members[slot].waits = none
         if members[slot].state != .None {
             members[slot].state = .Requested
         }
@@ -272,7 +283,13 @@ public final class Crowd {
             target: members[slot].target,
             state: members[slot].state,
             crossing: crossing,
+            waitsAt: members[slot].waits.map { $0.userId },
         )
+    }
+
+    /// Those who stand before a connection, in the order they go.
+    public fn waiting(at userId: U32) -> CrowdAgent[] {
+        return waiting().filter { members[Int($0)].waits!.userId == userId }.map { CrowdAgent(Int($0), members[Int($0)].generation) }.toArray()
     }
 
     /// The polygons ahead of one.
@@ -309,6 +326,7 @@ public final class Crowd {
         let shared = search(paths.pendingCount > 0 ? searchBudget / 2 : searchBudget)
         paths.update(searchBudget - shared)
         plan()
+        admit()
         look()
         each(.Steer)
         for _ in 0..<Crowd.separations {
@@ -398,6 +416,11 @@ public final class Crowd {
     fn plan() {
         asking.removeAll(keepingCapacity: true)
         for slot in 0..<members.count where members[slot].isThere {
+            if members[slot].hasLeft {
+                members[slot].hasLeft = false
+                cancel(slot)
+            }
+
             if let request = members[slot].request {
                 if paths.state(of: request) == .Ready {
                     begin(slot, paths.take(request, into: &found) ?? .Failed)
@@ -553,6 +576,7 @@ public final class Crowd {
         members[slot].corridor.follow(found, from: members[slot].requestStart, to: end)
         members[slot].corridor.move(to: position, mesh, filter(members[slot].settings))
         members[slot].isPartial = status != .Complete
+        members[slot].leadsTo = goal
         members[slot].state = isOld ? .Requested : .Following
     }
 
@@ -588,7 +612,7 @@ public final class Crowd {
             }
 
             let slot = Int(body.slot)
-            goals.append(CrowdGoal(target: members[slot].target, hasArrived: members[slot].state == .Arrived, isBlocked: members[slot].state == .Blocked))
+            goals.append(CrowdGoal(target: members[slot].target, hasArrived: members[slot].state == .Arrived, isBlocked: members[slot].state == .Blocked, waits: members[slot].waits))
         }
     }
 
@@ -610,6 +634,115 @@ public final class Crowd {
         return nearest <= near ? 1 : nearest <= near * 4 ? 2 : nearest <= near * 16 ? 4 : 8
     }
 
+    fn link(_ userId: U32) -> CrowdLink? => entityLinks[userId] ?? links[userId]
+
+    // The slots of all who wait, in the order they go. Of one line that is the one in which they
+    // stand, as nobody gets past those before it. Of the lines at both ends of a connection the one
+    // goes next whose first has waited longer.
+    fn waiting() -> I32[] {
+        var slots = (0..<members.count).filter { members[$0].isThere && members[$0].waits != none }.map { $0 as I32 }.toArray()
+        slots.sort {
+            let (one, other) = (members[Int($0)].waits!, members[Int($1)].waits!)
+            if one.userId != other.userId {
+                return one.userId < other.userId
+            }
+
+            return one.isBack == other.isBack ? one.isBefore(other, $0, $1) : other.isBack
+        }
+
+        var (turns, latest): (U32[], U32) = ([], 0)
+        for (index, slot) in slots.enumerated() {
+            let own = members[Int(slot)].waits!
+            let isFirst = index == 0 || !own.isInLine(with: members[Int(slots[index - 1])].waits!)
+            latest = isFirst ? own.since : latest.max(other: own.since)
+            turns.append(latest)
+        }
+
+        return (0..<slots.count).sorted { turns[$0] == turns[$1] ? $0 < $1 : turns[$0] < turns[$1] }.map { slots[$0] }.toArray()
+    }
+
+    // Has those go over connections whose turn it is.
+    fn admit() {
+        if links.isEmpty && entityLinks.isEmpty {
+            return
+        }
+
+        uses.removeAll(keepingCapacity: true)
+        for slot in 0..<members.count where members[slot].isThere {
+            if let crossing = members[slot].crossing {
+                var use = uses[crossing.userId] ?? CrowdLinkUse()
+                use.add(isBack: members[slot].isCrossingBack)
+                uses[crossing.userId] = use
+            }
+        }
+
+        line = waiting()
+        for slot in line {
+            let waits = members[Int(slot)].waits!
+            var use = uses[waits.userId] ?? CrowdLinkUse()
+            // One that had its turn has it still, as nobody after it goes first.
+            let mayCross = link(waits.userId).map { use.hasRoom($0, isBack: waits.isBack) } ?? true
+            members[Int(slot)].waits!.mayCross = mayCross
+            if mayCross {
+                use.add(isBack: waits.isBack)
+            } else {
+                use.isHeld = true
+            }
+
+            uses[waits.userId] = use
+        }
+    }
+
+    // Whether one is to stand in the line before a connection. It has it take its place there.
+    fn queue(_ member: inout CrowdMember, _ slot: Int) -> Bool {
+        guard isOnItsWay(member), !(links.isEmpty && entityLinks.isEmpty), let (poly, start) = member.corridor.nextConnection(mesh), let connection = mesh.connection(poly), link(connection.userId) != none else {
+            member.waits = none
+            return false
+        }
+
+        let isBack = NavGeometry.distanceSquared(start, connection.end) < NavGeometry.distanceSquared(start, connection.start)
+        var own = CrowdWait(connection.userId, isBack: isBack, since: updates)
+        if let waits = member.waits, waits.userId == own.userId, waits.isBack == isBack {
+            own = waits
+        }
+
+        own.left = NavGeometry.distance(member.corridor.position, start)
+
+        // Before it, or behind somebody who is in the line.
+        var isInLine = own.left <= reach(member)
+        for index in 0..<member.neighbors.count where !isInLine {
+            let other = Int(member.neighbors.indices[index])
+            if let ahead = goals[other].waits, ahead.isInLine(with: own), ahead.isBefore(own, grid.bodies[other].slot, slot as I32) {
+                let near = (member.settings.radius + grid.bodies[other].radius) * 1.3
+                isInLine = member.neighbors.distances[index] < near * near
+            }
+        }
+
+        if member.waits == none && !isInLine {
+            return false
+        }
+
+        member.waits = own
+        return isInLine && !own.mayCross
+    }
+
+    // Whether what it walks leads to about where it is to go. Who follows what moves always waits for a
+    // better way, and would never get over a connection otherwise.
+    fn isOnItsWay(_ member: CrowdMember) -> Bool {
+        if member.state != .Requested {
+            return member.state == .Following
+        }
+
+        guard let last = member.leadsTo, let next = member.corridor.nextConnection(mesh) else {
+            return false
+        }
+
+        return NavGeometry.distance(last, member.goal.position) < 2 && mesh.contains(next.connection, filter(member.settings))
+    }
+
+    // From how far one steps onto a connection.
+    fn reach(_ member: CrowdMember) -> F32 => member.settings.radius.maximum(0.25)
+
     fn steer(_ member: inout CrowdMember, _ slot: Int) {
         member.owed += seconds
         // Not all of them in the same.
@@ -619,7 +752,7 @@ public final class Crowd {
             return
         }
 
-        if member.crossing != none || (member.state == .Following && cross(&member)) {
+        if member.crossing != none || (isOnItsWay(member) && cross(&member)) {
             carry(&member)
             return
         }
@@ -630,7 +763,8 @@ public final class Crowd {
         member.neighbors = grid.nearest(to: own, within: range(settings.radius))
         // While it waits for another way it goes on along its own.
         var wanted = Vector3.zero
-        if member.state == .Following || member.state == .Requested {
+        let stands = queue(&member, slot)
+        if !stands && (member.state == .Following || member.state == .Requested) {
             wanted = desired(&member, slot)
         }
 
@@ -782,14 +916,26 @@ public final class Crowd {
     // Puts one on the connection that is next, once it is there.
     fn cross(_ member: inout CrowdMember) -> Bool {
         let start = member.corridor.position
-        guard let poly = member.corridor.cross(mesh, reach: member.settings.radius.maximum(0.25)), let connection = mesh.connection(poly) else {
+        var link: CrowdLink? = none
+        if !(links.isEmpty && entityLinks.isEmpty), let next = member.corridor.nextConnection(mesh), let connection = mesh.connection(next.connection) {
+            link = self.link(connection.userId)
+            // Only when it is its turn.
+            if link != none && member.waits?.mayCross != true {
+                return false
+            }
+        }
+
+        guard let poly = member.corridor.cross(mesh, reach: reach(member)), let connection = mesh.connection(poly) else {
             return false
         }
 
         let end = member.corridor.position
         member.crossing = CrowdCrossing(userId: connection.userId, start: start, end: end, progress: 0)
-        member.crossingSeconds = ((end - start).length / member.settings.maxSpeed.maximum(0.01)).maximum(0.05)
+        member.crossingSeconds = ((end - start).length / (link?.speed ?? member.settings.maxSpeed).maximum(0.01)).maximum(0.05)
+        member.isCrossingBack = NavGeometry.distanceSquared(end, connection.start) < NavGeometry.distanceSquared(end, connection.end)
+        member.waits = none
         member.crossingLeft = member.crossingSeconds
+        member.hasLeft = true
         return true
     }
 
