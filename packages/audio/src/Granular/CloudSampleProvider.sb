@@ -1,0 +1,119 @@
+module Audio.Granular
+
+import Audio
+import Audio.Signal
+import Platform.Audio
+import Sable.Math
+
+/// Plays grains of a recording, as many and from wherever its settings say, until its voice is
+/// stopped.
+///
+/// ```sable
+/// import Platform.Audio
+///
+/// let wind = CloudSampleProvider(GrainRecording(AudioClip(F32[](repeating: 0.5, count: 48000), .mono48k)))
+/// wind.settings.speed = 0.1
+/// var room = F32[](repeating: 0, count: 4800)
+/// assert(wind.read(&room, frames: 4800) == 4800 && (room[4000] - 0.5).abs() < 0.001)
+/// ```
+public final class CloudSampleProvider: AudioSampleProvider {
+    /// No more than so many sound at once. One that would be more is left out.
+    public static const most: Int = 64
+
+    let recording: GrainRecording
+    let handoff: Handoff<CloudSettings>
+
+    // The callback's.
+    var grains: Grain[] = Grain[](repeating: Grain(), count: CloudSampleProvider.most)
+    var now: CloudSettings
+    var random: SeededRandomNumberGenerator
+    var place: F64
+    var untilNext: F64 = 0
+
+    /// How it cuts its grains. Those that already sound stay as they are. Set by one thread.
+    public var settings: CloudSettings {
+        didSet {
+            handoff.write(settings)
+        }
+    }
+
+    /// The same seed scatters them the same.
+    public init(_ recording: GrainRecording, _ settings: CloudSettings = CloudSettings(), seed: U64 = 0) {
+        self.recording = recording
+        self.settings = settings
+        handoff = Handoff(settings)
+        now = settings
+        random = SeededRandomNumberGenerator(seed: seed)
+        place = F64(settings.position) * F64(recording.format.sampleRate)
+    }
+
+    public var format: AudioFormat => recording.format
+
+    public fn read(_ destination: inout F32[:], frames: Int) -> Int {
+        if handoff.take() {
+            let before = now.position
+            now = handoff.value
+            if now.position != before {
+                place = F64(now.position) * F64(format.sampleRate)
+            }
+
+            // It doesn't wait for one that was to be long after.
+            untilNext = untilNext.minimum(spacing)
+        }
+
+        for index in 0..<frames * format.channels {
+            destination[index] = 0
+        }
+
+        var done = 0
+        while done < frames {
+            if untilNext < 0.5 {
+                begin()
+            }
+
+            let count = Int(untilNext + 0.5).clamped(to: 1...(frames - done))
+            for index in 0..<grains.count where grains[index].left > 0 {
+                let run = grains[index].left.min(other: count)
+                let grain = grains[index]
+                recording.add(to: &destination, at: done, run, from: grain.position, grain.rate, window: grain.window, grain.step, gain: grain.gain)
+                grains[index].position += grain.rate * F64(run)
+                grains[index].window += grain.step * F64(run)
+                grains[index].left -= run
+            }
+
+            place += F64(now.speed) * F64(count)
+            if recording.frames > 0 && (place < 0 || place >= F64(recording.frames)) {
+                place -= F64(recording.frames) * (place / F64(recording.frames)).floor()
+            }
+
+            untilNext -= F64(count)
+            done += count
+        }
+
+        return frames
+    }
+
+    // Begins a grain, and says when the next does.
+    fn begin() {
+        let rate = F64(format.sampleRate)
+        untilNext += spacing * (1 + F64(now.spacingJitter.clamped(to: 0...1)) * between())
+        guard now.density > 0, let free = (grains.firstIndex { $0.left == 0 }) else {
+            return
+        }
+
+        var grain = Grain()
+        grain.left = Int(F64(now.length) * rate + 0.5).clamped(to: 2...format.sampleRate * 10)
+        grain.step = 1 / F64(grain.left)
+        grain.position = place + F64(now.positionJitter) * rate * between()
+        grain.rate = F64(now.pitch) * .pow(2, F64(now.pitchJitter) * between() / 12)
+        // Those of different places add up as noise does, not as one sound: the more there are, the
+        // less loud each. Two that overlap by half are the recording as it is.
+        grain.gain = 1 / (0.375 * now.overlap).maximum(1).squareRoot()
+        grains[free] = grain
+    }
+
+    // How many frames there are from one to the next. With none it only looks again.
+    var spacing: F64 => F64(format.sampleRate) / (now.density > 0 ? F64(now.density) : 100)
+
+    fn between() -> F64 => .random(in: (-1 as F64)...1, using: &random)
+}

@@ -1,0 +1,142 @@
+module Audio.Granular
+
+import Audio.Parameters
+import Audio.Signal
+import Sable.Math
+
+/// A recording of something that turns faster and faster, or slower and slower, cut into its
+/// cycles: an engine that is brought up from idle to its limit. `SweepSampleProvider` plays it as
+/// fast as a game says.
+///
+/// It is told how often a second its sound repeats at each time, in hertz. For an engine of four
+/// strokes that is its turns a second and, for how it sounds, best its firings: turns a minute / 60
+/// x cylinders / 2. That may be off by some percent, for where a cycle ends is found in the samples.
+///
+/// ```sable
+/// import Audio
+/// import Audio.Parameters
+/// import Platform.Audio
+/// import Sable.Math
+///
+/// // From 100 to 200 hertz, over two seconds.
+/// var (phase, samples) = (0 as F32, F32[]())
+/// for index in 0..<96000 {
+///     phase += (100 + F32(index) / 960) / 48000
+///     samples.append(F32.sin(2 * F32.pi * phase))
+/// }
+/// let curve = AudioCurve([AudioCurvePoint(0, 100), AudioCurvePoint(2, 200)])
+/// let sweep = GrainSweep(GrainRecording(AudioClip(samples, .mono48k)), frequency: curve)
+/// assert((sweep.cycles - 298).abs() <= 2 && sweep.range.lowerBound >= 100)
+/// ```
+@immutable
+public final class GrainSweep {
+    let recording: GrainRecording
+
+    // The frame each cycle begins at, and how often a second it repeats there.
+    let marks: F64[]
+    let frequencies: F32[]
+    let rises: Bool
+
+    /// From how slow to how fast it goes, in hertz.
+    public let range: ClosedRange<F32>
+
+    /// Cuts a recording by how often it repeats, in hertz, at each second of it. That may only rise
+    /// or only fall, and the recording has to be at least three cycles long.
+    public init(_ recording: GrainRecording, frequency: AudioCurve) {
+        self.recording = recording
+        let rate = F64(recording.format.sampleRate)
+        let often = { (at: F64) in frequency.value(at: F32(at / rate)) }
+        // One channel of all.
+        let (channels, stride) = (recording.format.channels, recording.frames + 2 * GrainRecording.around)
+        var mixed = recording.samples[0..<stride].toArray()
+        for channel in 1..<channels.max(other: 1) {
+            for index in 0..<stride {
+                mixed[index] += recording.samples[channel * stride + index]
+            }
+        }
+
+        var (marks, frequencies): (F64[], F32[]) = ([], [])
+        var at = rate / F64(often(0))
+        while true {
+            let hertz = often(at)
+            precondition(hertz > 0, "GrainSweep: \(hertz) hertz at \(at / rate) seconds")
+            let period = rate / F64(hertz)
+            // A grain is a cycle to either side.
+            if at + period > F64(recording.frames) {
+                break
+            }
+
+            marks.append(at)
+            frequencies.append(hertz)
+            at += GrainSweep.cycle(mixed[0...], from: at, about: period)
+        }
+
+        precondition(marks.count >= 2, "GrainSweep: \(marks.count) cycles in \(recording.seconds) seconds")
+        rises = frequencies.last! >= frequencies[0]
+        for index in 1..<frequencies.count {
+            precondition(rises ? frequencies[index] >= frequencies[index - 1] : frequencies[index] <= frequencies[index - 1], "GrainSweep: the frequency both rises and falls")
+        }
+
+        range = frequencies[0].minimum(frequencies.last!)...frequencies[0].maximum(frequencies.last!)
+        self.marks = marks
+        self.frequencies = frequencies
+    }
+
+    /// How many cycles it has.
+    public var cycles: Int => marks.count
+
+    // How long the cycle at a frame is that should be about so long: after how many frames the
+    // recording is the most like it is there.
+    static fn cycle(_ samples: F32[:], from at: F64, about period: F64) -> F64 {
+        let length = Int(period)
+        let start = Int(at) + GrainRecording.around - length / 2
+        let (first, last) = (Int(period * 0.85), Int(period * 1.15) + 1)
+        if start < 0 || start + last + 1 + length > samples.count {
+            return period
+        }
+
+        let like = { (lag: Int) in
+            let energy = Samples.dot(samples, start + lag, samples, start + lag, length)
+            return energy > 0 ? Samples.dot(samples, start, samples, start + lag, length) / energy.squareRoot() : 0
+        }
+
+        var (best, most) = (0, 0 as F32)
+        for lag in first...last {
+            let much = like(lag)
+            if much > most {
+                (best, most) = (lag, much)
+            }
+        }
+
+        // Nothing that repeats.
+        if best <= first || best >= last {
+            return period
+        }
+
+        // Where the top is of the curve through it and those beside it.
+        let (before, after) = (like(best - 1), like(best + 1))
+        let bend = before - 2 * most + after
+        return F64(best) + (bend < 0 ? F64(0.5 * (before - after) / bend) : 0)
+    }
+
+    // The cycle that repeats the most nearly as often as is asked.
+    fn cycle(at hertz: F32) -> Int {
+        var (low, high) = (0, frequencies.count - 1)
+        while low < high {
+            let middle = (low + high) / 2
+            if rises ? frequencies[middle] < hertz : frequencies[middle] > hertz {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low > 0 && (frequencies[low - 1] - hertz).abs() < (frequencies[low] - hertz).abs() ? low - 1 : low
+    }
+
+    // How many frames the cycle has.
+    fn length(of cycle: Int) -> F64 {
+        let first = cycle.min(other: marks.count - 2)
+        return marks[first + 1] - marks[first]
+    }
+}

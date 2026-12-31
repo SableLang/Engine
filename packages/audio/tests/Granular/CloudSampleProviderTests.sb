@@ -1,0 +1,149 @@
+module CloudSampleProviderTests
+
+import Audio
+import Audio.Granular
+import AudioTestData
+import Platform.Audio
+import Sable.Testing
+
+fn read(_ provider: any AudioSampleProvider, _ frames: Int, by step: Int = 512) -> F32[] {
+    var made = F32[](repeating: 9, count: frames * provider.format.channels)
+    var done = 0
+    while done < frames {
+        let count = step.min(other: frames - done)
+        expect(provider.read(&made[done * provider.format.channels..<(done + count) * provider.format.channels], frames: count) == count)
+        done += count
+    }
+
+    return made
+}
+
+// How often a second it goes up through silence.
+fn hertz(_ samples: F32[:]) -> F32 {
+    let list = samples.toArray()
+    let ups = (1..<list.count).filter { list[$0 - 1] < 0 && list[$0] >= 0 }
+    return F32(ups.count - 1) * 48000 / F32(ups.last! - ups.first!)
+}
+
+fn off(_ one: F32[:], _ other: F32[:]) -> F32 => zip(one, other).map { ($0.0 - $0.1).abs() }.max() ?? 0
+
+@test
+fn asItIsAtFirstItGivesTheRecording() {
+    let clip = tone(300, 24000, 0.5)
+    let made = read(CloudSampleProvider(GrainRecording(clip)), 20000)
+    // Once the first has faded in.
+    expect(made[0] == 0 && off(made[1200...], clip.samples()[1200..<20000]) < 0.0001)
+}
+
+@test
+fn eachChannelIsItsOwn() {
+    var samples: F32[] = []
+    for value in sine(300, 9600, 0.5) {
+        samples.append(value)
+        samples.append(0.25)
+    }
+
+    let made = read(CloudSampleProvider(GrainRecording(AudioClip(samples, .stereo48k))), 9000)
+    expect(off(made[2400...], samples[2400..<18000]) < 0.0001)
+}
+
+@test
+fn howItIsReadDoesNotMatter() {
+    var settings = CloudSettings()
+    (settings.positionJitter, settings.pitchJitter, settings.spacingJitter, settings.speed) = (0.02, 3, 0.7, 0.3)
+    let recording = GrainRecording(tone(300))
+    let one = read(CloudSampleProvider(recording, settings, seed: 3), 9600, by: 9600)
+    expect(off(one[0...], read(CloudSampleProvider(recording, settings, seed: 3), 9600, by: 77)[0...]) < 0.0001)
+    expect(off(one[0...], read(CloudSampleProvider(recording, settings, seed: 4), 9600)[0...]) > 0.1)
+}
+
+@test
+fn slowerIsNotLowerNorHigherFaster() {
+    var settings = CloudSettings()
+    settings.pitch = 2
+    let high = read(CloudSampleProvider(GrainRecording(tone(400)), settings), 40000)
+    expect(near(hertz(high[2400...]), 800, 8))
+
+    // What it is at after two seconds is what was at a half.
+    var levels = F32[](repeating: 0.1, count: 24000)
+    levels.append(contentsOf: F32[](repeating: 0.5, count: 24000))
+    settings = CloudSettings()
+    settings.speed = 0.25
+    let slow = read(CloudSampleProvider(GrainRecording(AudioClip(levels, .mono48k))), 24000 + 4800)
+    expect(near(slow[20000], 0.1) && near(slow[27000], 0.5))
+    let slower = read(CloudSampleProvider(GrainRecording(AudioClip(levels, .mono48k)), settings), 110000)
+    expect(near(slower[27000], 0.1) && near(slower[90000], 0.1) && near(slower[100000], 0.5))
+}
+
+@test
+fn itStandsStillAndGoesWhereItIsSent() {
+    // Each tenth of a second is louder than the last.
+    let clip = AudioClip((0..<48000).map { F32($0 / 4800) * 0.1 }.toArray(), .mono48k)
+    var settings = CloudSettings()
+    (settings.speed, settings.position) = (0, 0.32)
+    let cloud = CloudSampleProvider(GrainRecording(clip), settings)
+    expect(near(read(cloud, 48000).last!, 0.3))
+    cloud.settings.position = 0.72
+    expect(near(read(cloud, 4800).last!, 0.7))
+    // Another setting doesn't send it back.
+    cloud.settings.speed = 1
+    _ = read(cloud, 9600)
+    cloud.settings.pitch = 0.99
+    expect(near(read(cloud, 2400).last!, 0.9))
+    // And past the end is the beginning.
+    expect(near(read(cloud, 9600).last!, 0.1))
+    cloud.settings.speed = -1
+    expect(near(read(cloud, 12000).last!, 0.9))
+}
+
+// Many of different places are as loud as few, if not to the sample.
+@test
+fn manyAreNotLouder() {
+    var state: U32 = 1
+    let noise = (0..<48000).map { _ in
+        state = state &* 1664525 &+ 1013904223
+        return F32(state >> 8) / 8388608 - 1
+    }.toArray()
+
+    let recording = GrainRecording(AudioClip(noise, .mono48k))
+    let loud = { (samples: F32[:]) in
+        (samples.reduce(0 as F32) { $0 + $1 * $1 } / F32(samples.count)).squareRoot()
+    }
+
+    var settings = CloudSettings()
+    (settings.length, settings.positionJitter) = (0.05, 0.4)
+    var heard: F32[] = []
+    for density in [80 as F32, 400, 1000] {
+        settings.density = density
+        heard.append(loud(read(CloudSampleProvider(recording, settings), 48000)[4800...]))
+    }
+
+    expect(heard.allSatisfy { near($0 / loud(noise[0...]), 1, 0.12) }, "\(heard)")
+}
+
+@test
+fn withNoneItIsSilentAndBeginsAgain() {
+    var settings = CloudSettings()
+    settings.density = 0
+    let cloud = CloudSampleProvider(GrainRecording(steady(0.5)), settings)
+    expect(peak(read(cloud, 4800)) == 0)
+    // Nor does it wait for one that is long after.
+    cloud.settings.density = 0.01
+    _ = read(cloud, 4800)
+    cloud.settings.density = 40
+    expect(near(read(cloud, 4800).last!, 0.5))
+    // More than there may be, and of no length: still sound of some kind.
+    (cloud.settings.density, cloud.settings.length) = (100000, 1)
+    expect(peak(read(cloud, 4800)).isFinite)
+    cloud.settings.length = 0
+    expect(peak(read(cloud, 4800)).isFinite)
+    expect(peak(read(CloudSampleProvider(GrainRecording(steady(frames: 0))), 480)) == 0)
+}
+
+@test
+fn anEnginePlaysItAsAnySound() throws {
+    let rig = try Rig()
+    let voice = rig.engine.play(CloudSampleProvider(GrainRecording(steady(0.5, frames: 9600))))
+    let heard = rig.render(96000)
+    expect(near(heard[4800], 0.5) && rig.engine.isPlaying(voice))
+}
