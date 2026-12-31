@@ -59,12 +59,12 @@ public final class Crowd {
     /// How they get past each other.
     public var avoidance: LocalAvoidance = LocalAvoidance()
 
-    /// What moves among them and is none of them: a player, a cart. They go round it, and it round
-    /// nobody. To be kept up by the game, before each update; `NavigationMover`s come on top.
-    public var strangers: CrowdBody[] = []
+    /// What moves among them and is none of them: a player, a cart. To be kept up by the game,
+    /// before each update; `NavigationMover`s come on top.
+    public var strangers: CrowdStranger[] = []
 
     // Those of the entities.
-    package var movers: CrowdBody[] = []
+    package var movers: CrowdStranger[] = []
 
     /// How many polygons are searched in an update, for all of them together. One
     /// takes about a tenth of a microsecond.
@@ -566,11 +566,14 @@ public final class Crowd {
         }
 
         var strangest: F32 = 0
+        grid.strangers.removeAll(keepingCapacity: true)
         for index in 0..<strangers.count + movers.count {
-            var body = index < strangers.count ? strangers[index] : movers[index - strangers.count]
-            (body.slot, body.yields, body.desired) = (-1, false, body.velocity)
+            let stranger = index < strangers.count ? strangers[index] : movers[index - strangers.count]
+            var body = stranger.body(at: 0)
+            body.slot = -1 - index as I32
             unsorted.append(body)
-            strangest = strangest.maximum(body.radius)
+            grid.strangers.append(stranger)
+            strangest = strangest.maximum(stranger.radius + stranger.half.length)
         }
 
         grid.build(unsorted, cell: range(widest) + strangest)
@@ -630,13 +633,33 @@ public final class Crowd {
         }
 
         member.desired = wanted
+        if settings.avoids && wanted != .zero && !grid.strangers.isEmpty {
+            wanted = around(member, wanted)
+        }
+
         if settings.avoids && wanted != .zero && member.neighbors.count > 0 {
-            var others: CrowdBody[..8] = []
+            var others: CrowdBody[..24] = []
             for index in 0..<member.neighbors.count {
                 // It goes up to those who stand where it goes, not round them.
                 let other = Int(member.neighbors.indices[index])
-                if !hasTaken(member, other) {
-                    others.append(grid.bodies[other])
+                if hasTaken(member, other) {
+                    continue
+                }
+
+                let body = grid.bodies[other]
+                if body.slot >= 0 {
+                    others.append(body)
+                    continue
+                }
+
+                // The nearest of a long one, and its ends, so that it doesn't turn to the longer way.
+                let stranger = grid.stranger(body)
+                let along = stranger.along(own.position)
+                others.append(stranger.body(at: along))
+                if stranger.half != .zero {
+                    for end in [-1 as F32, 1] where end != along {
+                        others.append(stranger.body(at: end))
+                    }
                 }
             }
 
@@ -654,6 +677,44 @@ public final class Crowd {
         let most = settings.maxAcceleration * member.owed
         member.velocity = length <= most ? wanted : member.velocity + change * (most / length)
         member.wanted = member.corridor.position + member.velocity * member.owed
+    }
+
+    // What one wants if something long is in its way, which it can't see the ends of in what it would
+    // hit first: to get past on the side by which it is the shorter way.
+    fn around(_ member: CrowdMember, _ wanted: Vector3) -> Vector3 {
+        for index in 0..<member.neighbors.count {
+            let body = grid.bodies[Int(member.neighbors.indices[index])]
+            if body.slot >= 0 || grid.stranger(body).half == .zero {
+                continue
+            }
+
+            let stranger = grid.stranger(body)
+            let (from, speed) = (member.corridor.position, wanted.length)
+            let to = from + wanted * (member.ahead / speed)
+            let distance = body.radius + member.settings.radius
+            if !stranger.isInWay(from: from, to: to, distance) {
+                continue
+            }
+
+            var (least, best) = (F32.infinity, to)
+            for side in [-1 as F32, 1] {
+                let corner = stranger.corner(on: side, from: from, distance + 0.1, member.settings.maxSpeed)
+                var length = NavGeometry.distance(from, corner) + NavGeometry.distance(corner, to)
+                // Not between it and a wall, unless there is no other way.
+                if mesh.raycast(from: member.corridor.location, to: corner, filter(member.settings))?.didHit ?? true {
+                    length += 1000
+                }
+
+                if length < least {
+                    (least, best) = (length, corner)
+                }
+            }
+
+            let way = Vector3(best.x - from.x, 0, best.z - from.z)
+            return way.length < 1e-3 ? wanted : way * (speed / way.length)
+        }
+
+        return wanted
     }
 
     // Where one would go if it were alone. It may see that it is there.
@@ -712,7 +773,8 @@ public final class Crowd {
     @inline(always)
     fn hasTaken(_ member: CrowdMember, _ other: Int) -> Bool {
         // One that found no way there has the place only of others like it.
-        return (goals[other].hasArrived || (goals[other].isBlocked && member.isPartial)) && NavGeometry.distance(goals[other].target, member.target) < member.settings.radius + grid.bodies[other].radius
+        let target = grid.bodies[other].slot < 0 ? grid.stranger(grid.bodies[other]).nearest(to: member.target) : goals[other].target
+        return (goals[other].hasArrived || (goals[other].isBlocked && member.isPartial)) && NavGeometry.distance(target, member.target) < member.settings.radius + grid.bodies[other].radius
     }
 
     // Puts one on the connection that is next, once it is there.
@@ -763,7 +825,14 @@ public final class Crowd {
         var count: F32 = 0
         for index in 0..<member.neighbors.count {
             let other = Int(member.neighbors.indices[index])
-            let away = Vector3(member.wanted.x - wanted[other].x, 0, member.wanted.z - wanted[other].z)
+            var place = wanted[other]
+            if grid.bodies[other].slot < 0 {
+                var stranger = grid.stranger(grid.bodies[other])
+                (stranger.position, stranger.half) = (place, stranger.half + stranger.halfVelocity * seconds)
+                place = stranger.nearest(to: member.wanted)
+            }
+
+            let away = Vector3(member.wanted.x - place.x, 0, member.wanted.z - place.z)
             let radii = member.settings.radius + grid.bodies[other].radius
             let distance = away.length
             if distance >= radii {
