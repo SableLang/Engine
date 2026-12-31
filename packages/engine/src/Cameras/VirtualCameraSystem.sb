@@ -2,6 +2,7 @@ module Engine.Cameras
 
 import Ecs
 import Engine
+import Engine.Players
 import Sable.Math.Geometry
 
 @query(none: [CameraShot.self])
@@ -60,6 +61,7 @@ struct Bounding {
 
 @query
 struct Targeted {
+    let entity: Entity
     let targets: CameraTargets
     var shot: CameraShot
 }
@@ -154,6 +156,12 @@ struct Looking {
     var shot: CameraShot
 }
 
+// Who doesn't stand upright.
+@query
+struct Stood {
+    let stance: Stance
+}
+
 @query
 struct Turned {
     let aim: PovAim
@@ -213,7 +221,7 @@ public final class VirtualCameraSystem {
     /// How much wider than high the picture is that shots are framed for.
     public var aspectRatio: F32 = 16.0 / 9
 
-    /// Which way is up, as long as 1.
+    /// Which way is up, as long as 1. To a shot of somebody with a `Stance` it is so in that.
     public var up: Vector3 = .up
 
     /// What `CameraOcclusion` asks; without it nothing is in the way.
@@ -231,17 +239,18 @@ public final class VirtualCameraSystem {
 
     public init() { }
 
-    fn update(_ unstaged: Query<Unstaged>, _ untargeted: Query<Untargeted>, _ staged: Query<Staged>, _ bodyless: Query<Bodyless>, _ aimless: Query<Aimless>, _ following: Query<Following>, _ framing: Query<Framing>, _ orbiting: Query<Orbiting>, _ locked: Query<Locked>, _ drawn: Query<Drawn>, _ riding: Query<Riding>, _ confined: Query<Confined>, _ occluded: Query<Occluded>, _ composing: Query<Composing>, _ looking: Query<Looking>, _ turned: Query<Turned>, _ matching: Query<Matching>, _ trembling: Query<Trembling>, _ listening: Query<Listening>, _ grouped: Query<Grouped>, _ sharing: Query<Sharing>, _ aiming: Query<Aiming>, _ bounding: Query<Bounding>, _ targeted: Query<Targeted>, _ leading: Query<Leading>, _ fitting: Query<Fitting>, _ focusing: Query<Focusing>, _ standing: Query<Standing>, _ hung: Query<Hung>, _ placed: Query<Placed>, _ time: GameTime, _ commands: inout CommandBuffer) {
+    fn update(_ unstaged: Query<Unstaged>, _ untargeted: Query<Untargeted>, _ staged: Query<Staged>, _ bodyless: Query<Bodyless>, _ aimless: Query<Aimless>, _ following: Query<Following>, _ framing: Query<Framing>, _ orbiting: Query<Orbiting>, _ locked: Query<Locked>, _ drawn: Query<Drawn>, _ riding: Query<Riding>, _ confined: Query<Confined>, _ occluded: Query<Occluded>, _ composing: Query<Composing>, _ looking: Query<Looking>, _ turned: Query<Turned>, _ matching: Query<Matching>, _ trembling: Query<Trembling>, _ listening: Query<Listening>, _ grouped: Query<Grouped>, _ sharing: Query<Sharing>, _ aiming: Query<Aiming>, _ bounding: Query<Bounding>, _ targeted: Query<Targeted>, _ leading: Query<Leading>, _ fitting: Query<Fitting>, _ focusing: Query<Focusing>, _ standing: Query<Standing>, _ hung: Query<Hung>, _ placed: Query<Placed>, _ stood: Query<Stood>, _ time: GameTime, _ commands: inout CommandBuffer) {
         attach(unstaged, untargeted, &commands)
         let step = CameraStep(seconds: time.deltaSeconds, up: up, aspectRatio: aspectRatio)
         let places = WorldPlaces(standing: standing, hung: hung, placed: placed)
         unscaledSeconds += F64(time.unscaledDeltaSeconds)
         impulses.advance(by: step.seconds)
         shakes.advance(by: step.seconds)
-        occluded.forEach { _, occlusion, shot in occlusion.restore(&shot, step.up) }
+        occluded.forEach { _, occlusion, shot in occlusion.restore(&shot, shot.stance.transform(step.up)) }
         VirtualCameraSystem.begin(staged, bodyless, aimless, places)
 
         share(sharing, aiming)
+        stand(targeted, stood, aimless, places)
         lead(grouped, targeted, leading, places, step)
         move(following, framing, orbiting, locked, drawn, riding, places, step)
         hold(aimless, confined, occluded, bounding, fitting, places, step)
@@ -253,14 +262,38 @@ public final class VirtualCameraSystem {
     // Each stage is a function of its own: all of them in one are more than the
     // compiler optimizes.
 
+    // How what each is of stands, for the angles and the ways up of its shot.
+    @inline(never)
+    fn stand(_ targeted: Query<Targeted>, _ stood: Query<Stood>, _ aimless: Query<Aimless>, _ places: WorldPlaces) {
+        if stood.entityCount == 0 {
+            return
+        }
+
+        targeted.forEach { camera, targets, shot in
+            let entity = targets.follow.isNull ? targets.lookAt.entity : targets.follow.entity
+            guard let place = stood.place(of: entity), let subject = places.subject(entity) else {
+                return
+            }
+
+            // It turns with the steps of the game, and what is drawn of it between them.
+            let stance = stood.read(Stance.self, at: place)
+            shot.stance = (stance.rotation * Quaternion(from: stance.up, to: subject.rotation.transform(.up))).normalized()
+            // Its body has it look straight ahead until its aim first turns it.
+            if !shot.hasHistory && aimless.place(of: camera) == none {
+                shot.rotation = shot.stance
+            }
+        }
+    }
+
     // What they are of, and how far ahead of it they are to go.
     @inline(never)
     fn lead(_ grouped: Query<Grouped>, _ targeted: Query<Targeted>, _ leading: Query<Leading>, _ places: WorldPlaces, _ step: CameraStep) {
         gather(grouped, places)
         (asked, answer) = (.null, none)
-        targeted.forEach { targets, shot in shot.target = subject(targets.lookAt.entity, places)?.position ?? shot.target }
+        targeted.forEach { _, targets, shot in shot.target = subject(targets.lookAt.entity, places)?.position ?? shot.target }
         leading.forEach { targets, lead, shot in
-            lead.follow(&shot, subject(targets.follow.entity, places), subject(targets.lookAt.entity, places), step)
+            let own = step.standing(shot.stance)
+            lead.follow(&shot, subject(targets.follow.entity, places), subject(targets.lookAt.entity, places), own)
         }
     }
 
@@ -269,19 +302,22 @@ public final class VirtualCameraSystem {
     fn move(_ following: Query<Following>, _ framing: Query<Framing>, _ orbiting: Query<Orbiting>, _ locked: Query<Locked>, _ drawn: Query<Drawn>, _ riding: Query<Riding>, _ places: WorldPlaces, _ step: CameraStep) {
         following.forEach { targets, body, shot in
             if let subject = subject(targets.follow.entity, places) {
-                body.place(&shot, subject.moved(by: shot.bodyLead), step)
+                let own = step.standing(shot.stance)
+                body.place(&shot, subject.moved(by: shot.bodyLead), own)
             }
         }
 
         framing.forEach { targets, body, shot in
             if let subject = subject(targets.follow.entity, places) {
-                body.place(&shot, subject.moved(by: shot.bodyLead), step)
+                let own = step.standing(shot.stance)
+                body.place(&shot, subject.moved(by: shot.bodyLead), own)
             }
         }
 
         orbiting.forEach { targets, body, shot in
             if let subject = subject(targets.follow.entity, places) {
-                body.place(&shot, subject.moved(by: shot.bodyLead), step)
+                let own = step.standing(shot.stance)
+                body.place(&shot, subject.moved(by: shot.bodyLead), own)
             }
         }
 
@@ -301,7 +337,8 @@ public final class VirtualCameraSystem {
     fn hold(_ aimless: Query<Aimless>, _ confined: Query<Confined>, _ occluded: Query<Occluded>, _ bounding: Query<Bounding>, _ fitting: Query<Fitting>, _ places: WorldPlaces, _ step: CameraStep) {
         fitting.forEach { entity, targets, framing, shot in
             if let group = groups[targets.follow.entity], !group.isEmpty {
-                framing.go(&shot, group, balls, looking: VirtualCameraSystem.way(of: shot, to: group, turns: aimless.place(of: entity) == none, step), step)
+                let own = step.standing(shot.stance)
+                framing.go(&shot, group, balls, looking: VirtualCameraSystem.way(of: shot, to: group, turns: aimless.place(of: entity) == none, own), own)
             }
         }
 
@@ -316,14 +353,16 @@ public final class VirtualCameraSystem {
         if let obstacles {
             occluded.forEach { targets, occlusion, shot in
                 if let subject = subject(targets.lookAt.isNull ? targets.follow.entity : targets.lookAt.entity, places) {
-                    occlusion.avoid(&shot, subject.position, obstacles, step)
+                    let own = step.standing(shot.stance)
+                    occlusion.avoid(&shot, subject.position, obstacles, own)
                 }
             }
         }
 
         fitting.forEach { entity, targets, framing, shot in
             if let group = groups[targets.follow.entity], !group.isEmpty {
-                framing.see(&shot, group, balls, looking: VirtualCameraSystem.way(of: shot, to: group, turns: aimless.place(of: entity) == none, step), step)
+                let own = step.standing(shot.stance)
+                framing.see(&shot, group, balls, looking: VirtualCameraSystem.way(of: shot, to: group, turns: aimless.place(of: entity) == none, own), own)
             }
         }
     }
@@ -333,17 +372,23 @@ public final class VirtualCameraSystem {
     fn aim(_ composing: Query<Composing>, _ looking: Query<Looking>, _ turned: Query<Turned>, _ matching: Query<Matching>, _ focusing: Query<Focusing>, _ places: WorldPlaces, _ step: CameraStep) {
         composing.forEach { targets, aim, shot in
             if let subject = subject(targets.lookAt.entity, places) {
-                aim.turn(&shot, subject.moved(by: shot.aimLead), step)
+                let own = step.standing(shot.stance)
+                aim.turn(&shot, subject.moved(by: shot.aimLead), own)
             }
         }
 
         looking.forEach { targets, aim, shot in
             if let subject = subject(targets.lookAt.entity, places) {
-                aim.turn(&shot, subject.moved(by: shot.aimLead), step)
+                let own = step.standing(shot.stance)
+                aim.turn(&shot, subject.moved(by: shot.aimLead), own)
             }
         }
 
-        turned.forEach { aim, shot in aim.turn(&shot, step) }
+        turned.forEach { aim, shot in
+            let own = step.standing(shot.stance)
+            aim.turn(&shot, own)
+        }
+
         matching.forEach { targets, aim, shot in
             if let subject = subject(targets.follow.isNull ? targets.lookAt.entity : targets.follow.entity, places) {
                 step.turn(&shot, to: subject.rotation, damping: aim.damping)
@@ -381,7 +426,7 @@ public final class VirtualCameraSystem {
             world.query(Following.self), world.query(Framing.self), world.query(Orbiting.self), world.query(Locked.self), world.query(Drawn.self), world.query(Riding.self),
             world.query(Confined.self), world.query(Occluded.self), world.query(Composing.self), world.query(Looking.self), world.query(Turned.self), world.query(Matching.self),
             world.query(Trembling.self), world.query(Listening.self),
-            world.query(Grouped.self), world.query(Sharing.self), world.query(Aiming.self), world.query(Bounding.self), world.query(Targeted.self), world.query(Leading.self), world.query(Fitting.self), world.query(Focusing.self), world.query(Standing.self), world.query(Hung.self), world.query(Placed.self), time, &commands,
+            world.query(Grouped.self), world.query(Sharing.self), world.query(Aiming.self), world.query(Bounding.self), world.query(Targeted.self), world.query(Leading.self), world.query(Fitting.self), world.query(Focusing.self), world.query(Standing.self), world.query(Hung.self), world.query(Placed.self), world.query(Stood.self), time, &commands,
         )
         _ = world.advanceVersion()
     }
@@ -465,7 +510,7 @@ public final class VirtualCameraSystem {
             shot.lens = camera.lens
             shot.shakePosition = .zero
             shot.shakeRotation = .identity
-            (shot.bodyLead, shot.aimLead, shot.spun) = (.zero, .zero, 0)
+            (shot.bodyLead, shot.aimLead, shot.spun, shot.stance) = (.zero, .zero, 0, .identity)
             if !shot.hasHistory {
                 shot.rotation = .identity
             }
