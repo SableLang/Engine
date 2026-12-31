@@ -1,5 +1,6 @@
 module Navigation.Agents
 
+import Navigation
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -22,6 +23,10 @@ public struct LocalAvoidance: Sendable {
     /// How many seconds ahead it looks.
     public var horizon: F32 = 2.5
 
+    /// How many seconds before it gets to a wall it minds that: less than with others, as it goes on
+    /// along one it touches. 0 for not at all.
+    public var wallHorizon: F32 = 0.5
+
     /// How many speeds it tries, up to the greatest: eight ways each.
     public var rings: Int = 3
 
@@ -43,8 +48,9 @@ public struct LocalAvoidance: Sendable {
 
     public init() { }
 
-    /// The best velocity on the ground.
-    public fn velocity(of body: CrowdBody, wanting desired: Vector3, maxSpeed: F32, among others: CrowdBody[:]) -> Vector3 {
+    /// The best velocity on the ground. Walls are minded as others are, but only those it would get to
+    /// within so many seconds: until it is to turn anyway.
+    public fn velocity(of body: CrowdBody, wanting desired: Vector3, maxSpeed: F32, among others: CrowdBody[:], walls: NavWall[:] = [], until: F32 = .infinity) -> Vector3 {
         if others.isEmpty || maxSpeed <= 0 {
             return desired
         }
@@ -56,18 +62,18 @@ public struct LocalAvoidance: Sendable {
         let length = (heading.x * heading.x + heading.z * heading.z).squareRoot()
         let (x, z) = length > 1e-3 ? (heading.x / length, heading.z / length) : (1, 0)
         var best = desired
-        var least = cost(Lanes(repeating: desired.x), Lanes(repeating: desired.z), body, desired, maxSpeed, others)[0]
+        var least = cost(Lanes(repeating: desired.x), Lanes(repeating: desired.z), body, desired, maxSpeed, others, walls, until)[0]
         let count = rings.max(other: 1)
         for ring in 1...count {
             // Every other ring is turned by half a step.
             let speed = maxSpeed * ring as F32 / count as F32
-            attempt(x * speed, z * speed, .zero, isTurned: ring % 2 == 0, &best, &least, body, desired, maxSpeed, others)
+            attempt(x * speed, z * speed, .zero, isTurned: ring % 2 == 0, &best, &least, body, desired, maxSpeed, others, walls, until)
         }
 
         var reach = maxSpeed / count as F32
         for _ in 0..<refinements {
             reach *= 0.5
-            attempt(x * reach, z * reach, best, isTurned: false, &best, &least, body, desired, maxSpeed, others)
+            attempt(x * reach, z * reach, best, isTurned: false, &best, &least, body, desired, maxSpeed, others, walls, until)
         }
 
         return best
@@ -86,12 +92,14 @@ public struct LocalAvoidance: Sendable {
         _ desired: Vector3,
         _ maxSpeed: F32,
         _ others: CrowdBody[:],
+        _ walls: NavWall[:],
+        _ until: F32,
     ) {
         let cosines = isTurned ? Lanes([0.92387953, 0.38268343, -0.38268343, -0.92387953, -0.92387953, -0.38268343, 0.38268343, 0.92387953]) : Lanes([1, 0.70710678, 0, -0.70710678, -1, -0.70710678, 0, 0.70710678])
         let sines = isTurned ? Lanes([0.38268343, 0.92387953, 0.92387953, 0.38268343, -0.38268343, -0.92387953, -0.92387953, -0.38268343]) : Lanes([0, 0.70710678, 1, 0.70710678, 0, -0.70710678, -1, -0.70710678])
         let candidateX = cosines * x - sines * z + middle.x
         let candidateZ = sines * x + cosines * z + middle.z
-        let costs = cost(candidateX, candidateZ, body, desired, maxSpeed, others)
+        let costs = cost(candidateX, candidateZ, body, desired, maxSpeed, others, walls, until)
         if costs.reduceMin() >= least {
             return
         }
@@ -107,7 +115,7 @@ public struct LocalAvoidance: Sendable {
     }
 
     @inline(always)
-    fn cost(_ x: Lanes, _ z: Lanes, _ body: CrowdBody, _ desired: Vector3, _ maxSpeed: F32, _ others: CrowdBody[:]) -> Lanes {
+    fn cost(_ x: Lanes, _ z: Lanes, _ body: CrowdBody, _ desired: Vector3, _ maxSpeed: F32, _ others: CrowdBody[:], _ walls: NavWall[:], _ until: F32) -> Lanes {
         let zero = Lanes(repeating: 0)
         let one = Lanes(repeating: 1)
         var soonest = Lanes(repeating: horizon)
@@ -145,6 +153,25 @@ public struct LocalAvoidance: Sendable {
             let isInside = enter.lanesLess(than: zero) & exit.lanesGreater(than: zero)
             let time = Lanes.select(isInside, enter * -0.5, enter)
             soonest = .select(hits & time.lanesGreaterOrEqual(to: zero), soonest.min(time), soonest)
+        }
+
+        for wall in walls where wallHorizon > 0 {
+            // When it is on the line, and how far along.
+            let (toX, toZ) = (wall.from.x - body.position.x, wall.from.z - body.position.z)
+            let (alongX, alongZ) = (wall.to.x - wall.from.x, wall.to.z - wall.from.z)
+            let inside = toX * alongZ - toZ * alongX
+            if inside < -0.001 {
+                // It is behind it.
+                continue
+            }
+
+            // More than 0 for who leaves the ground there.
+            let leaves = x * alongZ - z * alongX
+            let divisor = leaves.max(Lanes(repeating: 1e-6))
+            let time = (Lanes(repeating: inside) / divisor).max(zero)
+            let part = (x * -toZ + z * toX) / divisor
+            let hits = leaves.lanesGreater(than: Lanes(repeating: 1e-6)) & part.lanesGreaterOrEqual(to: zero) & one.lanesGreaterOrEqual(to: part) & time.lanesLess(than: Lanes(repeating: until.minimum(wallHorizon)))
+            soonest = .select(hits, soonest.min(time * (horizon / wallHorizon)), soonest)
         }
 
         let (wantedX, wantedZ) = (x - desired.x, z - desired.z)
