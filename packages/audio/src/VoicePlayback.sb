@@ -59,11 +59,15 @@ final class VoicePlayback {
     var air: VoiceFilter = VoiceFilter(.LowPass)
     var head: HeadModel? = none
 
+    // What a room gives back of it, if it is of those that have it. Its memory is kept for the next.
+    var echo: RoomEcho? = none
+    var hasEcho: Bool = false
+
     init() { }
 
     // ---- The game's, while the voice is free ----
 
-    fn begin(_ source: any AudioSampleProvider, on output: AudioFormat) {
+    fn begin(_ source: any AudioSampleProvider, on output: AudioFormat, echoes: Bool) {
         self.source = source
         let format = source.format
         channels = format.channels
@@ -83,13 +87,21 @@ final class VoicePlayback {
         high.reset()
         air.reset()
         (left, right) = VoicePlayback.folded(format)
+        hasEcho = echoes
         prepare(output)
         head?.reset()
+        if echoes {
+            echo!.reset()
+        }
     }
 
     fn prepare(_ output: AudioFormat) {
         if self.output != output || (head == none && output.channels == 2) {
             head = output.channels == 2 ? HeadModel(sampleRate: output.sampleRate) : none
+        }
+
+        if hasEcho && echo?.sampleRate != output.sampleRate {
+            echo = RoomEcho(sampleRate: output.sampleRate)
         }
 
         self.output = output
@@ -154,10 +166,14 @@ final class VoicePlayback {
         // How many channels it is brought down to, and how many it is played on.
         let inWorld = control.isSpatial && from.usesHead
         let folded = control.isSpatial || channels == 1 || output.channels == 1 ? 1 : channels == output.channels ? channels : 2
-        let sounding = inWorld ? 2 : control.field != none ? output.channels : folded
-        if inWorld {
+        let sounding = inWorld ? 2 : control.field != none || hasEcho ? output.channels : folded
+        // What it is itself, where all it is on each channel is put together with what comes back.
+        let direct = inWorld ? SIMD<F32, 8>(repeating: (target * target).reduceAdd().squareRoot()) : target
+        if hasEcho {
+            target = SIMD(repeating: 1)
+        } else if inWorld {
             // The head says where it is, and the speakers only how loud.
-            target = SIMD(repeating: (target * target).reduceAdd().squareRoot())
+            target = direct
         } else if control.field != none {
             // How loud each is by its direction, `turn` says.
             target = SIMD(repeating: 1)
@@ -201,15 +217,27 @@ final class VoicePlayback {
                 if inWorld {
                     head!.process(from.scratch.samples, count: count, azimuth: place.azimuth, elevation: place.elevation, into: &from.heard)
                 }
+
+                if hasEcho {
+                    echo!.hear(from.scratch.samples, count)
+                }
+
+                if hasEcho && inWorld {
+                    echo!.process(count: count, control, from.ears, on: from.speakers, direct: direct, into: &from.heard, isPlaced: true)
+                } else if hasEcho {
+                    echo!.process(count: count, control, from.ears, on: from.speakers, direct: direct, into: &from.scratch, isPlaced: false)
+                }
             }
         }
 
+        // What still comes back of it is waited for.
+        let isDone = made < count && (!hasEcho || silent || echo!.isOver(after: count - made))
         var report = VoiceReport()
         report.spatial = place
         report.played = played
         report.loudest = loudest
         voice.reports.write(report)
-        var sound = VoiceSound(isOver: state == .Stopping || made < count || left == 0, inWorld: inWorld, channels: silent ? 0 : sounding, offset: offset, frames: count, from: first, to: target)
+        var sound = VoiceSound(isOver: state == .Stopping || isDone || left == 0, inWorld: inWorld, channels: silent ? 0 : sounding, offset: offset, frames: count, from: first, to: target)
         sound.hold = state == .Playing && left < 1 ? (control.endFrame - frame - offset).clamped(to: 0...count) : 0
         return sound
     }

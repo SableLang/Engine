@@ -1,0 +1,117 @@
+module Audio
+
+import Audio.Signal
+import Audio.Spatial
+import Sable.Math
+
+// What the six walls of a room give back of a sound, once each: later than the sound itself, less
+// loud, and from where it is mirrored in them. By that an ear tells how large a room is and where in
+// it something is. What goes to and fro longer is a reverb's.
+struct RoomEcho {
+    // Later than that nothing is given back, in seconds. It is some 85 meters more than straight.
+    static const longest: F32 = 0.25
+
+    let sampleRate: Int
+    var line: DelayLine
+
+    // How late each is, in frames, and how loud on each of the device's channels.
+    var delays: F32[6] = [0, 0, 0, 0, 0, 0]
+    var gains: SIMD<F32, 8>[6] = [.zero, .zero, .zero, .zero, .zero, .zero]
+
+    // How loud the sound itself was, once it was played.
+    var direct: SIMD<F32, 8>? = none
+
+    // For how many frames there is still something to come once the sound is over.
+    var left: Int? = none
+
+    init(sampleRate: Int) {
+        self.sampleRate = sampleRate
+        // And a block, which is heard as a whole first.
+        line = DelayLine(Int(RoomEcho.longest * F32(sampleRate)) + 4096)
+    }
+
+    mutating fn reset() {
+        line.clear()
+        gains = [.zero, .zero, .zero, .zero, .zero, .zero]
+        (direct, left) = (none, none)
+    }
+
+    // Takes the next of the sound itself.
+    mutating fn hear(_ samples: F32[:], _ count: Int) {
+        for index in 0..<count {
+            line.push(samples[index])
+        }
+    }
+
+    // Puts what was heard last on each channel of a block, with all that comes back of it. If it is
+    // placed, the block has the sound itself already as each channel has it.
+    mutating fn process(count: Int, _ control: VoiceControl, _ ears: AudioListenerSet, on speakers: SpeakerRing, direct to: SIMD<F32, 8>, into block: inout AudioBlock, isPlaced: Bool) {
+        let from = direct ?? to
+        direct = to
+        var (late, loud) = (delays, gains)
+        let starts = delays
+        let first = gains
+        for wall in 0..<6 {
+            (late[wall], loud[wall]) = wanted(wall, control, ears, speakers, count)
+            if first[wall] == .zero {
+                // Nobody hears it jump.
+                delays[wall] = late[wall]
+            } else if (late[wall] - starts[wall]).abs() > F32(count) / 2 {
+                // Too far to go without it being heard as another tone: it goes to silence first.
+                (late[wall], loud[wall]) = (starts[wall], .zero)
+            }
+        }
+
+        let begins = delays
+        let channels = speakers.channels
+        for index in 0..<count {
+            let along = F32(index) / F32(count)
+            let own = from + (to - from) * along
+            // Since when each was heard.
+            let since = count - 1 - index
+            let sample = line.read(since)
+            var made = SIMD<F32, 8>.zero
+            for wall in 0..<6 where first[wall] != .zero || loud[wall] != .zero {
+                let back = begins[wall] + (late[wall] - begins[wall]) * along
+                made += (first[wall] + (loud[wall] - first[wall]) * along) * line.read(back + F32(since))
+            }
+
+            for channel in 0..<channels {
+                let at = block.start(channel) + index
+                block.samples[at] = (isPlaced ? block.samples[at] : sample) * own[channel] + made[channel]
+            }
+        }
+
+        (delays, gains) = (late, loud)
+    }
+
+    // How late and how loud what a wall gives back is to be.
+    fn wanted(_ wall: Int, _ control: VoiceControl, _ ears: AudioListenerSet, _ speakers: SpeakerRing, _ count: Int) -> (F32, SIMD<F32, 8>) {
+        guard let walls = control.walls, walls.ear < ears.count else {
+            return (0, .zero)
+        }
+
+        let listener = ears[walls.ear]
+        let given = Spatializer.evaluate(walls.mirror(control.spatial, in: wall), for: listener, on: speakers)
+        let further = given.distance - (control.spatial.position - listener.position).length
+        let late = (further / control.spatial.speedOfSound.maximum(1) * F32(sampleRate)).maximum(0)
+        if late > (RoomEcho.longest * F32(sampleRate)).minimum(F32(line.length - count - 2)) {
+            return (0, .zero)
+        }
+
+        return (late, given.gains * (walls.reflection * ears.weight(walls.ear)))
+    }
+
+    // Whether nothing more is to come, so many frames after the last there was of the sound.
+    mutating fn isOver(after frames: Int) -> Bool {
+        var latest = left ?? 0
+        if left == none {
+            for wall in 0..<6 where gains[wall] != .zero {
+                latest = latest.max(other: Int(delays[wall]) + 2)
+            }
+        }
+
+        left = latest - frames
+        return latest <= frames
+    }
+}
