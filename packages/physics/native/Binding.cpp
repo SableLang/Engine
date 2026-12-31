@@ -656,6 +656,81 @@ void anchored(Settings &settings, const ConstraintSettingsOfOurs &given, bool is
 
 using Axis = SixDOFConstraintSettings::EAxis;
 
+// How hard two bodies held at a point are to turn against each other about an axis through
+// it. Jolt counts how hard each turns about its own middle alone, and so has a spring or a
+// motor of so many swings a second far too soft for a door, whose middle goes round too.
+// 0 for two that can't be turned.
+float inertiaAbout(const Body &first, const Body &second, Vec3 axis, RVec3 at) {
+    const Body *bodies[] = {&first, &second};
+    Vec3 turned = Vec3::sZero(), moved = Vec3::sZero();
+    Mat44 gives = Mat44::sZero();
+    float alone = 0;
+    int free = 0;
+    for (const Body *body : bodies) {
+        if (!body->IsDynamic()) {
+            continue;
+        }
+
+        free++;
+        Vec3 arm = Vec3(at - body->GetCenterOfMassPosition());
+        float inverseMass = body->GetMotionProperties()->GetInverseMass();
+        Mat44 inverse = body->GetInverseInertia();
+        Vec3 turn = inverse.Multiply3x3(axis);
+        turned += turn;
+        moved += turn.Cross(arm);
+        Mat44 cross = Mat44::sCrossProduct(arm);
+        gives = gives + Mat44::sScale(inverseMass) - cross.Multiply3x3(inverse.Multiply3x3(cross));
+        if (axis.Dot(turn) > 0 && inverseMass > 0) {
+            alone = 1 / axis.Dot(turn) + arm.Cross(axis).LengthSq() / inverseMass;
+        }
+    }
+
+    // About what stays where it is.
+    if (free < 2) {
+        return alone;
+    }
+
+    // Two that are free recoil: how they give at the point is taken from how they turn.
+    gives.SetColumn4(3, Vec4(0, 0, 0, 1));
+    Mat44 holds;
+    float give = axis.Dot(turned);
+    if (holds.SetInversed3x3(gives)) {
+        give = max(give - moved.Dot(holds.Multiply3x3(moved)), give * 1.0e-3f);
+    }
+
+    return give > 0 ? 1 / give : 0;
+}
+
+SpringSettings swinging(float frequency, float damping, float inertia) {
+    if (frequency <= 0 || inertia <= 0) {
+        return SpringSettings(ESpringMode::FrequencyAndDamping, frequency, damping);
+    }
+
+    float speed = 2 * JPH_PI * frequency;
+    return SpringSettings(ESpringMode::StiffnessAndDamping, inertia * speed * speed, 2 * inertia * damping * speed);
+}
+
+// Has what turns two bodies be as strong as they are heavy now.
+void stiffen(Constraint *constraint, const JointAxesOfOurs &axes, float frequency, float damping) {
+    if (constraint->GetSubType() == EConstraintSubType::Hinge) {
+        HingeConstraint *hinge = static_cast<HingeConstraint *>(constraint);
+        const Body &body = *hinge->GetBody1();
+        float inertia = inertiaAbout(body, *hinge->GetBody2(), body.GetRotation() * hinge->GetLocalSpaceHingeAxis1(), body.GetCenterOfMassTransform() * hinge->GetLocalSpacePoint1());
+        MotorSettings usual;
+        hinge->GetMotorSettings().mSpringSettings = swinging(usual.mSpringSettings.mFrequency, usual.mSpringSettings.mDamping, inertia);
+        hinge->SetLimitsSpringSettings(swinging(frequency, damping, inertia));
+    } else if (constraint->GetSubType() == EConstraintSubType::SixDOF) {
+        SixDOFConstraint *joint = static_cast<SixDOFConstraint *>(constraint);
+        // One that can also move isn't held at a point.
+        bool isHeld = joint->IsFixedAxis(Axis::TranslationX) && joint->IsFixedAxis(Axis::TranslationY) && joint->IsFixedAxis(Axis::TranslationZ);
+        RMat44 place = joint->GetBody2()->GetCenterOfMassTransform() * joint->GetConstraintToBody2Matrix();
+        for (int i = Axis::RotationX; i < Axis::Num; i++) {
+            float inertia = isHeld ? inertiaAbout(*joint->GetBody1(), *joint->GetBody2(), place.GetColumn3(i - Axis::RotationX), place.GetTranslation()) : 0;
+            joint->GetMotorSettings(Axis(i)).mSpringSettings = swinging(axes.each[i].motorFrequency, axes.each[i].motorDamping, inertia);
+        }
+    }
+}
+
 // All that can be changed of one that is made.
 void tune(SixDOFConstraint *joint, const JointAxesOfOurs &axes) {
     const JointAxisOfOurs *each = axes.each;
@@ -972,6 +1047,38 @@ void tune(World *world, BodyID id, const Tuning &tuning) {
 
 thread_local Array<uint8> saved;
 
+// How stiff a constraint turns is by where its bodies were as it was worked out, so it is
+// kept and not worked out again. By their fields, as what is between them is anything.
+void saveSpring(StateRecorder &to, const SpringSettings &spring) {
+    to.Write(uint32(spring.mMode));
+    to.Write(spring.mFrequency);
+    to.Write(spring.mDamping);
+}
+
+void restoreSpring(StateRecorder &from, SpringSettings &spring) {
+    uint32 mode = 0;
+    from.Read(mode);
+    spring.mMode = ESpringMode(mode);
+    from.Read(spring.mFrequency);
+    from.Read(spring.mDamping);
+}
+
+template <class Do>
+void eachSpring(World *world, Do &&use) {
+    for (Ref<Constraint> &constraint : world->system.GetConstraints()) {
+        if (constraint->GetSubType() == EConstraintSubType::Hinge) {
+            HingeConstraint *hinge = static_cast<HingeConstraint *>(constraint.GetPtr());
+            use(hinge->GetMotorSettings().mSpringSettings);
+            use(hinge->GetLimitsSpringSettings());
+        } else if (constraint->GetSubType() == EConstraintSubType::SixDOF) {
+            SixDOFConstraint *joint = static_cast<SixDOFConstraint *>(constraint.GetPtr());
+            for (int i = Axis::RotationX; i < Axis::Num; i++) {
+                use(joint->GetMotorSettings(Axis(i)).mSpringSettings);
+            }
+        }
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -1152,6 +1259,7 @@ int64 engine_physics_world_save(World *world) {
     }
 
     world->system.SaveState(to);
+    eachSpring(world, [&](const SpringSettings &spring) { saveSpring(to, spring); });
     for (const Character *character : world->characters) {
         character->body->SaveState(to);
     }
@@ -1183,6 +1291,8 @@ uint32 engine_physics_world_restore(World *world, const uint8 *bytes, int64 coun
     if (!world->system.RestoreState(from)) {
         return 0;
     }
+
+    eachSpring(world, [&](SpringSettings &spring) { restoreSpring(from, spring); });
 
     for (Character *character : world->characters) {
         character->body->RestoreState(from);
@@ -1466,6 +1576,7 @@ Constraint *engine_physics_constraint_create(World *world, const ConstraintSetti
     Body &second = settings->second == nobody ? Body::sFixedToWorld : *world->body(settings->second);
     Constraint *constraint = build(*settings, *axes, first, second);
     drive(constraint, settings->motor, settings->motorTarget);
+    stiffen(constraint, *axes, settings->frequency, settings->damping);
     // The world's own reference keeps it, until it is removed.
     world->system.AddConstraint(constraint);
     return constraint;
@@ -1475,7 +1586,12 @@ void engine_physics_constraint_destroy(World *world, Constraint *constraint) { w
 
 void engine_physics_constraint_enable(Constraint *constraint, uint32 enabled) { constraint->SetEnabled(enabled != 0); }
 
-void engine_physics_constraint_axes(Constraint *constraint, const JointAxesOfOurs *axes) { tune(static_cast<SixDOFConstraint *>(constraint), *axes); }
+void engine_physics_constraint_axes(Constraint *constraint, const JointAxesOfOurs *axes) {
+    tune(static_cast<SixDOFConstraint *>(constraint), *axes);
+    stiffen(constraint, *axes, 0, 0);
+}
+
+void engine_physics_constraint_stiffen(Constraint *constraint, const JointAxesOfOurs *axes, float frequency, float damping) { stiffen(constraint, *axes, frequency, damping); }
 
 // A force and a torque, of a part of a step that took so long.
 void engine_physics_constraint_strain(const Constraint *constraint, float seconds, float *into) {
