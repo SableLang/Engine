@@ -1784,7 +1784,8 @@ void engine_physics_constraint_motor(Constraint *constraint, uint32 motor, float
 
 // --------------------------------------------------------------- The characters
 
-Character *engine_physics_character_create(World *world, const CharacterSettingsOfOurs *given) {
+// With the body that is asked for, or with none.
+static Character *characterOf(World *world, const CharacterSettingsOfOurs *given, BodyID id, bool hasBody) {
     CharacterVirtualSettings settings;
     settings.mShape = given->shape;
     settings.mUp = in(given->up);
@@ -1795,9 +1796,9 @@ Character *engine_physics_character_create(World *world, const CharacterSettings
     settings.mPredictiveContactDistance = given->predictive;
     // What the rest of the world meets: rays, sensors, other bodies and other
     // characters.
-    settings.mInnerBodyShape = given->shape;
+    settings.mInnerBodyShape = hasBody ? given->shape : nullptr;
     settings.mInnerBodyLayer = ObjectLayer(layerOf(given->layer, true) | characterBit);
-    settings.mInnerBodyIDOverride = world->nextBody();
+    settings.mInnerBodyIDOverride = id;
     Character *character = new Character();
     character->world = world;
     character->layer = layerOf(given->layer, true);
@@ -1807,6 +1808,14 @@ Character *engine_physics_character_create(World *world, const CharacterSettings
     world->characters.push_back(character);
     return character;
 }
+
+Character *engine_physics_character_create(World *world, const CharacterSettingsOfOurs *given) { return characterOf(world, given, world->nextBody(), true); }
+
+// One that left, under the body that it had. The world is put back to where it was after.
+Character *engine_physics_character_revive(World *world, const CharacterSettingsOfOurs *given, uint32 id) { return characterOf(world, given, BodyID(id), !BodyID(id).IsInvalid()); }
+
+// All there are, in the order in which they are saved.
+void engine_physics_characters_order(World *world, Character *const *all, int64 count) { world->characters.assign(all, all + count); }
 
 void engine_physics_character_destroy(Character *character) {
     World *world = character->world;

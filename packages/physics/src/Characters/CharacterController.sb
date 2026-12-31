@@ -32,25 +32,31 @@ import Sable.Math.Geometry
 /// assert(character.ground == .Solid)
 /// assert((character.position.x - 3).abs() < 0.1)
 /// ```
-public final class CharacterController {
+public final class CharacterController: WorldCharacter {
     public let world: PhysicsWorld
-    let native: RawPtr<U8>
+    package private(set) var native: RawPtr<U8>
 
     /// What the world has of it, for as long as it is there. It is nothing where the
     /// world had no room for one more body, and then nothing meets the character
     /// but what it walks into.
     public let body: BodyHandle
 
+    // Which it is of all that its world ever had.
+    var birth: Int = 0
+
     // As it was after it was last told anything, and how often its world had been put back.
     var known: JoltCharacterState = JoltCharacterState()
     var seen: Int = 0
     var ownShape: ShapeId
 
-    let up: Vector3
-    let stickDistance: F32
+    // As it was made, for what doesn't change.
+    let made: CharacterDescription
 
     /// Its shape. `change(to:)` gives it another.
-    public var shape: ShapeId => world.contains(body) ? world.shape(of: body) : ownShape
+    public var shape: ShapeId => isInWorld && !body.isNothing ? world.shape(of: body) : ownShape
+
+    /// Whether it is in its world, as it is until it leaves.
+    public var isInWorld: Bool => !native.isNull
 
     /// The highest stair it climbs without jumping.
     public var stepHeight: F32
@@ -59,19 +65,23 @@ public final class CharacterController {
     /// again right away.
     public var maxSlope: F32 {
         didSet {
-            unsafe {
-                joltSetCharacterSlope(native, maxSlope)
-            }
+            if isInWorld {
+                unsafe {
+                    joltSetCharacterSlope(native, maxSlope)
+                }
 
-            refresh()
+                refresh()
+            }
         }
     }
 
     /// In kilograms: how it weighs on what it stands on.
     public var mass: F32 {
         didSet {
-            unsafe {
-                joltWeighCharacter(native, mass)
+            if isInWorld {
+                unsafe {
+                    joltWeighCharacter(native, mass)
+                }
             }
         }
     }
@@ -79,8 +89,10 @@ public final class CharacterController {
     /// The most force it pushes bodies with, in newtons.
     public var maxPush: F32 {
         didSet {
-            unsafe {
-                joltSetCharacterPush(native, maxPush)
+            if isInWorld {
+                unsafe {
+                    joltSetCharacterPush(native, maxPush)
+                }
             }
         }
     }
@@ -89,8 +101,10 @@ public final class CharacterController {
     /// a wall to them, such as a guard in a doorway.
     public var yields: Bool {
         didSet {
-            unsafe {
-                joltSetCharacterYields(native, yields ? 1 : 0)
+            if isInWorld {
+                unsafe {
+                    joltSetCharacterYields(native, yields ? 1 : 0)
+                }
             }
         }
     }
@@ -100,9 +114,8 @@ public final class CharacterController {
         precondition(world.layers.contains(description.layer), "the world has \(world.layers.count) layers, and \(description.layer.index) isn't one")
         self.world = world
         ownShape = description.shape
-        up = description.up.normalized()
         stepHeight = description.stepHeight
-        stickDistance = description.stickDistance
+        made = description
         maxSlope = description.maxSlope
         mass = description.mass
         maxPush = description.maxPush
@@ -115,14 +128,60 @@ public final class CharacterController {
         }
 
         body = BodyHandle(value: unsafe { joltCharacterBody(native) })
-        world.keepCharacter(body, description.shape, description.layer)
+        birth = world.keepCharacter(self, body, description.shape, description.layer)
         read()
     }
 
     deinit {
-        world.letGoOfCharacter(body)
+        leave()
+        world.forgetCharacter(birth)
+    }
+
+    /// Takes it out of its world, as letting go of it does. From then on it is where it was last,
+    /// and doesn't move. It comes back only as its world is put back to when it was there, by
+    /// `PhysicsWorld.restore`, and leaves as that goes back to before it was made.
+    ///
+    /// ```sable
+    /// import Physics
+    /// import Physics.Characters
+    ///
+    /// let world = PhysicsWorld()
+    /// let capsule = try! world.shapes.capsule(halfHeight: 0.6, radius: 0.3)
+    /// let character = CharacterController(in: world, CharacterDescription(capsule))
+    /// let before = world.save()
+    /// character.leave()
+    /// assert(!character.isInWorld && world.characterCount == 0)
+    /// assert(world.restore(before) && character.isInWorld)
+    /// ```
+    public fn leave() {
+        if !isInWorld {
+            return
+        }
+
+        ownShape = shape
+        _ = state
+        world.letGoOfCharacter(birth, body)
         unsafe {
             joltDestroyCharacter(native)
+        }
+
+        native = .null
+    }
+
+    package fn comeBack() {
+        // As the world has its body again by now.
+        if !body.isNothing {
+            ownShape = world.shape(of: body)
+        }
+
+        var again = made
+        (again.shape, again.position, again.rotation) = (ownShape, known.position, known.rotation)
+        (again.maxSlope, again.mass, again.maxPush, again.yields) = (maxSlope, mass, maxPush, yields)
+        var settings = again.settings(world.shapes.native(ownShape))
+        native = Memory.withPointer(to: &settings) { given in
+            unsafe {
+                return joltReviveCharacter(self.world.native, given, self.body.value)
+            }
         }
     }
 
@@ -131,22 +190,26 @@ public final class CharacterController {
     public var position: Vector3 {
         get => state.position
         set {
-            unsafe {
-                joltSetCharacterPosition(native, newValue)
-            }
+            if isInWorld {
+                unsafe {
+                    joltSetCharacterPosition(native, newValue)
+                }
 
-            refresh()
+                refresh()
+            }
         }
     }
 
     public var rotation: Quaternion {
         get => state.rotation
         set {
-            unsafe {
-                joltSetCharacterRotation(native, newValue)
-            }
+            if isInWorld {
+                unsafe {
+                    joltSetCharacterRotation(native, newValue)
+                }
 
-            read()
+                read()
+            }
         }
     }
 
@@ -154,11 +217,13 @@ public final class CharacterController {
     public var velocity: Vector3 {
         get => state.velocity
         set {
-            unsafe {
-                joltSetCharacterVelocity(native, newValue)
-            }
+            if isInWorld {
+                unsafe {
+                    joltSetCharacterVelocity(native, newValue)
+                }
 
-            known.velocity = newValue
+                known.velocity = newValue
+            }
         }
     }
 
@@ -187,8 +252,13 @@ public final class CharacterController {
     /// up what isn't too high and down what isn't too deep.
     public fn move(_ seconds: F32) {
         precondition(seconds > 0 && seconds.isFinite, "a character can't move for \(seconds) seconds")
+        if !isInWorld {
+            return
+        }
+
+        let up = made.up.normalized()
         unsafe {
-            joltUpdateCharacter(native, seconds, up * stepHeight, up * -stickDistance)
+            joltUpdateCharacter(native, seconds, up * stepHeight, up * -made.stickDistance)
         }
 
         read()
@@ -196,11 +266,15 @@ public final class CharacterController {
 
     /// A velocity without what goes into a slope that is too steep. Without
     /// this a character that walks at one hangs on it and doesn't slide down.
-    public fn alongSlopes(_ velocity: Vector3) -> Vector3 => unsafe { joltCancelTowardsSteep(native, velocity) }
+    public fn alongSlopes(_ velocity: Vector3) -> Vector3 => isInWorld ? unsafe { joltCancelTowardsSteep(native, velocity) } : velocity
 
     /// Gives it another shape, such as a lower one to crouch, if there is room
     /// for it. The middle stays where it is.
     public fn change(to shape: ShapeId, maxDepth: F32 = 0.01) -> Bool {
+        if !isInWorld {
+            return false
+        }
+
         let changed = unsafe { joltSetCharacterShape(native, world.shapes.native(shape), maxDepth) } != 0
         if changed {
             ownShape = shape
@@ -214,6 +288,10 @@ public final class CharacterController {
     // The same with the middle moved, for one whose feet are to stay. It goes
     // back if there is no room.
     package fn change(to shape: ShapeId, by offset: Vector3) -> Bool {
+        if !isInWorld {
+            return false
+        }
+
         let before = state.position
         unsafe {
             joltSetCharacterPosition(native, before + offset)
@@ -232,6 +310,10 @@ public final class CharacterController {
 
     /// Looks again at what it touches, for when something was moved under it.
     public fn refresh() {
+        if !isInWorld {
+            return
+        }
+
         unsafe {
             joltRefreshCharacter(native)
         }
@@ -241,7 +323,7 @@ public final class CharacterController {
 
     var state: JoltCharacterState {
         get {
-            if seen != world.restoredCount {
+            if isInWorld && seen != world.restoredCount {
                 read()
             }
 
