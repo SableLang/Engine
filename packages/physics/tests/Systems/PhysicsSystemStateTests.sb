@@ -1,0 +1,172 @@
+module PhysicsSystemStateTests
+
+import Ecs
+import Engine
+import Engine.Players
+import Physics
+import Physics.Characters
+import Physics.Systems
+import Sable.Math.Geometry
+import Sable.Testing
+
+let second: F32 = 1.0 / 60
+
+// What the entities had, in a world of its own.
+@noncopy
+struct Kept {
+    var copies: World = World()
+    var of: [Entity: Entity] = [:]
+
+    init() { }
+
+    mutating fn take(_ world: World) {
+        for entity in world.entities() {
+            let copy = copies.create()
+            copies.addComponents(to: copy, from: world, of: entity)
+            of[entity] = copy
+        }
+    }
+
+    fn give(back world: inout World) {
+        for entity in world.entities() where of[entity] == none || world.archetype(of: entity).signature != copies.archetype(of: of[entity]!).signature {
+            world.destroy(entity)
+        }
+
+        for entity in of.keys.toArray().sorted() {
+            if !world.isAlive(entity) {
+                expect(world.recreate(entity, in: world.emptyArchetype))
+                world.addComponents(to: entity, from: copies, of: of[entity]!)
+            } else {
+                world.copyComponents(to: entity, from: copies, of: of[entity]!)
+            }
+        }
+    }
+}
+
+// A yard with somebody who walks into things, a door that breaks, a lift and a wind.
+@noncopy
+struct Yard {
+    var world: World = World()
+    let bodies: PhysicsSystem
+    let areas: ForceAreaSystem
+    let joints: JointSystem
+    let people: CharacterSystem
+    var crates: Entity[] = []
+    let person: Entity
+    let lift: Entity
+    let door: Entity
+    let lamp: Entity
+    let wind: Entity
+    var step: Int = 0
+
+    init() {
+        var settings = PhysicsWorldSettings()
+        settings.threads = 0
+        let physics = PhysicsWorld(settings)
+        bodies = PhysicsSystem(physics)
+        areas = ForceAreaSystem(bodies)
+        joints = JointSystem(bodies)
+        people = CharacterSystem(bodies)
+        let box = try! physics.shapes.box(0.4)
+        _ = world.create(LocalTransform(position: Vector3(0, -1, 0)), Collider(try! physics.shapes.box(Vector3(30, 1, 30))))
+        for index in 0..<8 {
+            crates.append(world.create(LocalTransform(position: Vector3((index % 2) as F32 * 0.3, 0.5 + index as F32 * 0.85, -2)), Collider(box), RigidBody(), LinearVelocity(.zero)))
+        }
+
+        lift = world.create(LocalTransform(position: Vector3(4, 0, 0)), Collider(box), RigidBody(.Kinematic))
+        crates.append(world.create(LocalTransform(position: Vector3(4, 1, 0)), Collider(box), RigidBody()))
+        door = world.create(LocalTransform(position: Vector3(-3, 2, 0)), Collider(box), RigidBody(), LinearVelocity(.zero))
+        var hinge = Joint(.Hinge(minimum: -3, maximum: 3))
+        (hinge.anchor, hinge.axis, hinge.breakForce) = (Vector3(-1, 0, 0), .unitZ, 600)
+        world.add(hinge, to: door)
+        lamp = world.create(LocalTransform(position: Vector3(8, 3, 0)), Collider(box), RigidBody(), Joint(.Point))
+        // It falls asleep in the wind.
+        var heavy = RigidBody()
+        heavy.mass = 900
+        crates.append(world.create(LocalTransform(position: Vector3(-3, 0.4, 1.2)), Collider(box), heavy))
+        wind = world.create(LocalTransform(position: Vector3(-3, 1, 0)), Collider(try! physics.shapes.box(2), isSensor: true), ForceArea(.Wind(velocity: Vector3(0, 0, 12), gusts: 0.5)))
+        person = world.create(LocalTransform(position: Vector3(0, 0, 1)), CharacterMovement(), MoveIntent())
+    }
+
+    // The same in the same step, whenever that is done.
+    mutating fn run(_ steps: Int) -> U64[] {
+        var digests: U64[] = []
+        for _ in 0..<steps {
+            world.set(LocalTransform(position: Vector3(4, (step % 100) as F32 * 0.02, 0)), on: lift)
+            world.set(MoveIntent(direction: Vector2(0, step % 80 < 60 ? 1 : -1), buttons: step % 50 < 20 ? .Crouch : .None), on: person)
+            if step == 70 {
+                _ = world.create(LocalTransform(position: Vector3(0, 6, -2)), Collider(try! bodies.world.shapes.sphere(0.5)), RigidBody())
+            }
+
+            if step == 80 {
+                world.destroy(crates[1])
+                world.set(RigidBody(.Static), on: crates[2])
+                world.remove(LinearVelocity.self, from: crates[3])
+                world.set(LinearVelocity(Vector3(0, 6, 0)), on: crates[4])
+            }
+
+            if step == 90 {
+                world.modify(RigidBody.self, of: door) { $0.mass = 400 }
+            }
+
+            // It is more than the hinge holds.
+            if step == 95 {
+                world.set(LinearVelocity(Vector3(0, 40, 0)), on: door)
+                world.remove(Joint.self, from: lamp)
+                world.set(ForceArea(.Wind(velocity: Vector3(0, 0, -9), gusts: 0)), on: wind)
+            }
+
+            areas.apply(in: &world)
+            joints.apply(in: &world)
+            bodies.apply(in: &world, second)
+            people.apply(in: &world, second)
+            step += 1
+            digests.append(bodies.world.save().digest)
+        }
+
+        return digests
+    }
+
+    fn places() -> LocalTransform[] => world.entities().map { world.read(LocalTransform.self, of: $0) }
+}
+
+@test(arguments: [40, 65, 75, 88])
+fn aGameThatGoesBackIsTheSameAgain(_ step: Int) {
+    var yard = Yard()
+    _ = yard.run(step)
+    let before = yard.bodies.save()
+    var kept = Kept()
+    kept.take(yard.world)
+    let digest = yard.bodies.world.save().digest
+    let there = yard.places()
+    let once = yard.run(60)
+    let (after, broken) = (yard.places(), yard.world.has(BrokenJoint.self, on: yard.door))
+    expect(broken)
+    for _ in 0..<2 {
+        expect(yard.bodies.restore(before))
+        kept.give(back: &yard.world)
+        yard.step = step
+        expect(yard.places() == there && yard.bodies.world.save().digest == digest && before.world.digest == digest)
+        let again = yard.run(60)
+        let same = (0..<60).filter { again[$0] == once[$0] }.count
+        expect(same == 60, "\(same)")
+        expect(yard.places() == after && yard.world.has(BrokenJoint.self, on: yard.door) == broken)
+    }
+}
+
+@test
+fn whereSomebodyCameOrWentItIsRefusedAndNothingChanges() {
+    var yard = Yard()
+    _ = yard.run(20)
+    let before = yard.bodies.save()
+    let another = yard.world.create(LocalTransform(position: Vector3(9, 0, 9)), CharacterMovement())
+    _ = yard.run(1)
+    let there = yard.bodies.world.save().digest
+    expect(!yard.bodies.restore(before) && yard.bodies.world.save().digest == there)
+    yard.world.destroy(another)
+    _ = yard.run(1)
+    expect(yard.bodies.restore(before) && yard.bodies.world.save().digest == before.world.digest)
+    yard.world.destroy(yard.person)
+    yard.people.apply(in: &yard.world, second)
+    expect(!yard.bodies.restore(before))
+}
