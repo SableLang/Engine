@@ -23,6 +23,7 @@
 | `tools/check-layout.py` | fails on a package, a dependency or a shader's import `layout.toml` does not allow, and on a native file name outside the packages with `files = true` |
 | `tools/check-alone.py` | builds and tests the core without any feature, a server without a GPU type, and each optional package with only what it declares |
 | `tools/members.py` | the packages a change reaches, as options for `sable test` |
+| `tools/shares.py` | divides packages into shares for several runners, as CI does for the coverage |
 | `tools/check-type-files.py` | fails on a type used outside the file of another type it is declared in |
 | `tools/check-spelling.py` | fails on a spelling that is not the US one, in names, comments and text; `--fix` writes it. Its words are in `tools/spelling.txt`, what is left alone in `tools/spelling-exceptions.txt` |
 | `tools/check-coverage.py` | fails when a package's tests cover too little of it |
