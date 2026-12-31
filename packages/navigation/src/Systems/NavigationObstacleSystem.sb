@@ -29,7 +29,9 @@ struct Vanishing {
 
 /// Has the entities with a `NavigationObstacle` be in the way on a mesh: it builds
 /// the tiles under them again, a few in each frame. The mesh is one that the cache
-/// baked, which keeps the voxels of the level for this. Obstacles are where their
+/// baked, which keeps the voxels of the level for this. They are built on another
+/// thread and come into the mesh in the next frame, however long that takes, so that
+/// a game goes the same way each time. Obstacles are where their
 /// `WorldTransform` says.
 ///
 /// ```sable
@@ -47,15 +49,28 @@ struct Vanishing {
 /// let place = Vector3(7, 0, 7)
 /// let crate = world.create(NavigationObstacle(.Box(Vector3(1, 1, 1))), WorldTransform(Matrix4x4(translation: place)))
 /// system.apply(in: &world, 1.0 / 60)
+/// system.finish()
 /// assert(mesh.nearest(to: place, within: Vector3(0.5, 1, 0.5)) == none)
 /// world.destroy(crate)
 /// system.apply(in: &world, 1.0 / 60)
+/// system.finish()
 /// assert(mesh.nearest(to: place, within: Vector3(0.5, 1, 0.5)) != none)
 /// ```
 @system(.Update, before: [NavigationSystem.self])
 public final class NavigationObstacleSystem {
-    public let cache: NavTileCache
+    /// What builds the tiles. To ask for it waits for those that are being built.
+    public var cache: NavTileCache {
+        get {
+            finish()
+            return tiles
+        }
+    }
+
     public let mesh: NavMesh
+
+    /// Whether another thread builds them. If not, this one does, and they are in the mesh
+    /// in the same frame.
+    public var isInBackground: Bool = true
 
     /// How many tiles are built in a frame, at most: the fewer, the later the last
     /// of many obstacles is in the way.
@@ -68,19 +83,29 @@ public final class NavigationObstacleSystem {
     /// How many obstacles had a shape that is none, or an area that is none.
     public private(set) var refused: Int = 0
 
+    let tiles: NavTileCache
+    var work: NavigationTileWork? = none
     var entries: NavigationObstacleEntry[] = []
     var free: I32[] = []
     var frame: U32 = 0
 
     public init(_ cache: NavTileCache, _ mesh: NavMesh, clearance: F32 = NavMeshBuildSettings().agentHeight) {
         precondition(cache.params == mesh.params, "the mesh is not of this cache")
-        self.cache = cache
+        tiles = cache
         self.mesh = mesh
         self.clearance = clearance
     }
 
-    /// How many tiles are still to be built.
-    public var pendingTiles: Int => cache.pendingTiles
+    /// How many tiles are still to come into the mesh.
+    public private(set) var pendingTiles: Int = 0
+
+    /// Has the tiles that are being built come into the mesh now, not in the next frame.
+    public fn finish() {
+        if let work {
+            self.work = none
+            put(work.take())
+        }
+    }
 
     /// Does what it does in a frame, outside of a loop.
     public fn apply(in world: inout World, _ seconds: F32) {
@@ -95,6 +120,7 @@ public final class NavigationObstacleSystem {
     }
 
     fn step(_ appearing: Query<Appearing>, _ standing: Query<Standing>, _ vanishing: Query<Vanishing>, _ commands: inout CommandBuffer, _ seconds: F32) {
+        finish()
         frame = frame &+ 1
         var copies = 0
         standing.forEach { entity, obstacle, transform, state in
@@ -157,19 +183,34 @@ public final class NavigationObstacleSystem {
             }
         }
 
-        if cache.pendingTiles > 0 {
-            for tile in cache.update(maxTiles: tilesPerFrame) {
-                // The cache makes none that do not fit together.
-                try! mesh.apply(tile)
-            }
+        pendingTiles = tiles.pendingTiles
+        if pendingTiles == 0 || tilesPerFrame <= 0 {
+            return
         }
+
+        if isInBackground {
+            let work = NavigationTileWork(tiles, tilesPerFrame)
+            self.work = work
+            work.start()
+        } else {
+            put(tiles.update(maxTiles: tilesPerFrame))
+        }
+    }
+
+    fn put(_ updates: NavTileUpdate[]) {
+        for tile in updates {
+            // The cache makes none that do not fit together.
+            try! mesh.apply(tile)
+        }
+
+        pendingTiles = tiles.pendingTiles
     }
 
     fn put(_ entry: Int, _ obstacle: NavigationObstacle, _ matrix: Matrix4x4) {
         let (corners, bottom, top) = obstacle.shape.footprint(under: matrix)
         do {
             let volume = try NavAreaVolume.convex(footprint: corners[0...], minimumY: bottom - clearance, maximumY: top, area: obstacle.area)
-            entries[entry].handle = try cache.addObstacle(volume)
+            entries[entry].handle = try tiles.addObstacle(volume)
         } catch {
             refused += 1
         }
@@ -177,7 +218,7 @@ public final class NavigationObstacleSystem {
 
     fn take(_ entry: Int) {
         if let handle = entries[entry].handle {
-            _ = cache.removeObstacle(handle)
+            _ = tiles.removeObstacle(handle)
             entries[entry].handle = none
         }
     }
