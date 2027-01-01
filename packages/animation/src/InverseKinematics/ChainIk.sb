@@ -1,0 +1,218 @@
+module Animation.InverseKinematics
+
+import Animation
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Bends a chain of any number of bones so that its tip is where it is wanted:
+/// a spine that leans, a tail, a tentacle. Bones keep their lengths and joints
+/// their limits, so what is out of reach is pointed at. (Damped least squares:
+/// all joints turn at once, by as little as takes the tip there, so that each
+/// has a part in it.) For an arm or a leg `TwoBoneIk` is exact, and quicker.
+///
+/// ```sable
+/// import Animation
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: (0..<5).map { SkeletonJoint(name: "Tail\($0)", parent: $0 - 1, inverseBindPose: Matrix4x4(translation: Vector3(0, -F32($0), 0))) }))
+/// var pose = SkeletonPose(skeleton)
+/// var model = pose.modelSpace()
+/// assert(ChainIk.bend(skeleton, &pose.joints, &model, ChainTarget(root: 0, tip: 4, position: Vector3(2, 2, 0))))
+/// assert(pose.modelSpace()[4].translation.nearEqual(Vector3(2, 2, 0), tolerance: 0.002))
+/// ```
+public enum ChainIk {
+    // How far a joint turns in one pass at most, in radians.
+    static const step: F32 = 0.5
+
+    /// Bends the chain, where `model` has the pose's joints already. It has
+    /// them afterwards too. Not done, and the pose left as it was, where the tip
+    /// does not hang below the root.
+    @discardable
+    public static fn bend(_ skeleton: Skeleton, _ pose: inout Transform[:], _ model: inout Transform[:], _ target: ChainTarget) -> Bool {
+        let (root, tip) = (target.root, target.tip)
+        if root == tip || !skeleton.isJoint(tip, within: root) {
+            return false
+        }
+
+        let weight = saturate(target.weight)
+        let start = model[tip].translation
+        let goal = reachable(skeleton, model[..<model.count], target, start.lerp(to: target.position, by: weight))
+        if weight <= 0 || start.distance(to: goal) <= target.tolerance {
+            return true
+        }
+
+        if isAlong(skeleton, model[..<model.count], root, tip, goal) {
+            buckle(skeleton, &pose, &model, target)
+        }
+
+        for pass in 0..<target.passes {
+            let from = model[tip].translation
+            let way = goal - from
+            if way.length <= target.tolerance {
+                break
+            }
+
+            // A joint at its limit takes a share of the turn and does not turn:
+            // one after another the rest make up for it.
+            if skeleton.hasLimits && pass % 2 == 1 {
+                descend(skeleton, &pose, &model, root, tip, goal)
+                continue
+            }
+
+            let pull = ChainIk.pull(skeleton, model[..<model.count], root, tip, way)
+            // From the tip up, as what is above a joint is where it was.
+            var joint = tip
+            while joint != root {
+                joint = skeleton.parents[joint]
+                let axis = (from - model[joint].translation).cross(pull)
+                let angle = axis.length
+                if angle > 0.0000001 {
+                    turn(skeleton, &pose, &model, joint, tip, by: Quaternion(axis: axis / angle, angle: angle.minimum(step)))
+                }
+            }
+        }
+
+        if let pole = target.pole {
+            bulge(skeleton, &pose, &model, root, tip, towards: pole)
+        }
+
+        skeleton.updateModelSpace(pose[..<pose.count], from: root, into: &model)
+        return true
+    }
+
+    // Each joint in its turn points the tip at the goal, from the tip up.
+    static fn descend(_ skeleton: Skeleton, _ pose: inout Transform[:], _ model: inout Transform[:], _ root: Int, _ tip: Int, _ goal: Vector3) {
+        var joint = tip
+        while joint != root {
+            joint = skeleton.parents[joint]
+            let (from, to) = (model[tip].translation - model[joint].translation, goal - model[joint].translation)
+            if from.length > 0.00001 && to.length > 0.00001 {
+                turn(skeleton, &pose, &model, joint, tip, by: Quaternion(from: from.normalized(), to: to.normalized()))
+            }
+        }
+    }
+
+    // What each joint's way to the tip is crossed with for its turn, so that
+    // together they take the tip along `way` and none turns more than it has
+    // to: (J Jᵀ + d)⁻¹ way, where a joint's part of J Jᵀ is |r|² - r rᵀ.
+    static fn pull(_ skeleton: Skeleton, _ model: Transform[:], _ root: Int, _ tip: Int, _ way: Vector3) -> Vector3 {
+        var (x, y, z) = (Vector3.zero, Vector3.zero, Vector3.zero)
+        var joint = tip
+        while joint != root {
+            joint = skeleton.parents[joint]
+            let r = model[tip].translation - model[joint].translation
+            let squared = r.lengthSquared
+            x += Vector3(squared, 0, 0) - r * r.x
+            y += Vector3(0, squared, 0) - r * r.y
+            z += Vector3(0, 0, squared) - r * r.z
+        }
+
+        // A little more than there is, as a straight chain gives nothing along
+        // itself.
+        let damping = (x.x + y.y + z.z) * 0.0001 + 0.0000000001
+        x.x += damping
+        y.y += damping
+        z.z += damping
+        let (first, second, third) = (y.cross(z), z.cross(x), x.cross(y))
+        return (first * way.x + second * way.y + third * way.z) / x.dot(first)
+    }
+
+    // A place no farther from the root than the chain is long.
+    static fn reachable(_ skeleton: Skeleton, _ model: Transform[:], _ target: ChainTarget, _ place: Vector3) -> Vector3 {
+        var length: F32 = 0
+        var joint = target.tip
+        while joint != target.root {
+            let parent = skeleton.parents[joint]
+            length += model[joint].translation.distance(to: model[parent].translation)
+            joint = parent
+        }
+
+        let way = place - model[target.root].translation
+        return way.length > length ? model[target.root].translation + way * (length / way.length) : place
+    }
+
+    // Whether every joint has the tip and the goal in one line, so that none
+    // knows which way to turn.
+    static fn isAlong(_ skeleton: Skeleton, _ model: Transform[:], _ root: Int, _ tip: Int, _ goal: Vector3) -> Bool {
+        var joint = tip
+        while joint != root {
+            joint = skeleton.parents[joint]
+            let (from, to) = (model[tip].translation - model[joint].translation, goal - model[joint].translation)
+            if from.cross(to).length > 0.001 * from.length * to.length {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Bends a straight chain a little, towards the pole or always to the same
+    // side: each joint on, and the root back by half of it all.
+    static fn buckle(_ skeleton: Skeleton, _ pose: inout Transform[:], _ model: inout Transform[:], _ target: ChainTarget) {
+        let whole = model[target.tip].translation - model[target.root].translation
+        let direction = whole.length > 0.00001 ? whole.normalized() : .up
+        let side = target.pole.flatMap { TwoBoneIk.across($0 - model[target.root].translation, direction) } ?? direction.cross(direction.y.abs() > 0.99 ? .forward : .up).normalized()
+        let axis = side.cross(direction).normalized()
+        let angle: F32 = 0.2
+        var count: F32 = 0
+        var joint = skeleton.parents[target.tip]
+        while joint != target.root {
+            turn(skeleton, &pose, &model, joint, target.tip, by: Quaternion(axis: axis, angle: angle))
+            count += 1
+            joint = skeleton.parents[joint]
+        }
+
+        turn(skeleton, &pose, &model, target.root, target.tip, by: Quaternion(axis: axis, angle: -angle * (count + 1) / 2))
+    }
+
+    // Turns the chain about the line from its root to its tip, until what of it
+    // is beside that line is on the side of the pole.
+    static fn bulge(_ skeleton: Skeleton, _ pose: inout Transform[:], _ model: inout Transform[:], _ root: Int, _ tip: Int, towards pole: Vector3) {
+        let start = model[root].translation
+        let whole = model[tip].translation - start
+        if whole.length <= 0.00001 {
+            return
+        }
+
+        let direction = whole.normalized()
+        var beside = Vector3.zero
+        var joint = skeleton.parents[tip]
+        while joint != root {
+            let way = model[joint].translation - start
+            beside += way - direction * way.dot(direction)
+            joint = skeleton.parents[joint]
+        }
+
+        guard let wanted = TwoBoneIk.across(pole - start, direction), beside.length > 0.001 * whole.length else {
+            return
+        }
+
+        let angle = F32.atan2(beside.cross(wanted).dot(direction), beside.dot(wanted))
+        turn(skeleton, &pose, &model, root, tip, by: Quaternion(axis: direction, angle: angle))
+    }
+
+    // Turns a joint in the model as far as its limit lets it, and takes along
+    // what of the chain is below it.
+    static fn turn(_ skeleton: Skeleton, _ pose: inout Transform[:], _ model: inout Transform[:], _ joint: Int, _ tip: Int, by turn: Quaternion) {
+        let parent = skeleton.parents[joint]
+        let above = parent < 0 ? .identity : model[parent].rotation
+        let before = model[joint].rotation
+        var local = (before * turn * above.conjugate).normalized()
+        if let held = skeleton.limit(of: joint).clamped(local, bind: skeleton.bindPose[joint].rotation) {
+            local = held
+        }
+
+        pose[joint].rotation = local
+        let after = (local * above).normalized()
+        let turned = before.conjugate * after
+        let center = model[joint].translation
+        model[joint].rotation = after
+        var other = tip
+        while other != joint {
+            model[other].translation = center + turned.transform(model[other].translation - center)
+            model[other].rotation = (model[other].rotation * turned).normalized()
+            other = skeleton.parents[other]
+        }
+    }
+}
