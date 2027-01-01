@@ -1,0 +1,200 @@
+module Animation.Motions
+
+import Animation
+
+// The motions of a blend tree that have the same markers, one after another,
+// and so are held together by them: at any moment all are as far from one
+// marker to the next. They may begin with another one, and have the markers
+// several times over in a pass, as a run of two strides has beside a walk of
+// one.
+//
+// From marker to marker it takes as long as the mean of the motions does, so
+// that one that plays alone plays as it was authored. No change of how much
+// there is of each moves any of them: what was crossed is crossed once.
+struct SyncGroup: Sendable {
+    // By the number of the motion: none for one that only goes along.
+    let members: SyncMember?[]
+
+    // How many markers it is until they come again, and until every motion is
+    // where it was.
+    let markers: Int
+    let period: Int
+
+    let motions: (any Motion)[]
+
+    // None unless two of them fit.
+    static fn of(_ motions: (any Motion)[]) -> SyncGroup? {
+        let tracks = motions.map { $0.sync }
+        guard let names = tracks.compactMap({ $0 }).first(where: { !$0.names.isEmpty })?.names else {
+            return none
+        }
+
+        let markers = (1...names.count).first { shift in names.count % shift == 0 && fits(names, names[..<shift].toArray(), from: 0) }!
+        let pattern = names[..<markers].toArray()
+        var members: SyncMember?[] = []
+        var period = 1
+        for track in tracks {
+            guard let track, !track.names.isEmpty, track.names.count % markers == 0, let first = (0..<track.names.count).first(where: { fits(track.names, pattern, from: $0) }) else {
+                members.append(none)
+                continue
+            }
+
+            let rounds = track.names.count / markers
+            period = period / divisor(period, rounds) * rounds
+            members.append(SyncMember(track: track, first: first, rounds: rounds))
+        }
+
+        if members.count(where: { $0 != none }) < 2 {
+            return none
+        }
+
+        return SyncGroup(members: members, markers: markers, period: period * markers, motions: motions)
+    }
+
+    // Whether the names are the pattern over and over, from one of them on.
+    static fn fits(_ names: String[], _ pattern: String[], from first: Int) -> Bool {
+        return (0..<names.count).allSatisfy { names[(first + $0) % names.count] == pattern[$0 % pattern.count] }
+    }
+
+    static fn divisor(_ one: Int, _ other: Int) -> Int => other == 0 ? one : divisor(other, one % other)
+
+    // How much of a motion's pass a pass of the tree is.
+    fn share(_ index: Int) -> F32 => 1 / F32(members[index]?.rounds ?? 1)
+
+    var synced: Int[] => members.indices.filter { members[$0] != none }
+
+    // What the character of a context plays of a tree, which has to loop, and
+    // of which so much is each motion.
+    fn step(_ context: MotionContext, for tree: AnyObject, _ weights: F32[:]) -> SyncStep? {
+        if context.step.wrap != .Loop {
+            return none
+        }
+
+        // How long a pass of each is, as far as it counts. Where none of them
+        // is seen they go on evenly.
+        var lengths = context.scratch.takeWeights(members.count)
+        let isSeen = members.indices.contains { members[$0] != none && weights[$0] >= MotionBlend.least }
+        var total: F32 = 0
+        for index in members.indices where members[index] != none {
+            let weight = !isSeen ? 1 : weights[index] >= MotionBlend.least ? weights[index] : 0
+            lengths[index] = weight * motions[index].length(context.parameters, context.scratch)
+            total += weight
+        }
+
+        for index in lengths.indices {
+            lengths[index] /= total
+        }
+
+        let position = context.scratch.state(of: tree) { SyncPosition() }
+        let taken = advance(position, context.step, lengths[0...], weights)
+        context.scratch.give(lengths)
+        return taken
+    }
+
+    fn advance(_ position: SyncPosition, _ step: PlaybackStep, _ lengths: F32[:], _ weights: F32[:]) -> SyncStep {
+        if step.isFirst || (position.phase - step.start).abs() > 0.0001 {
+            begin(position, at: step.start - step.start.rounded(.Down), weights)
+        }
+
+        let (marker, fraction) = (position.marker, position.fraction)
+        let passes = step.end - step.start
+        let whole = passes.rounded(.TowardZero)
+        position.marker += Int(whole) * markers
+        if passes > whole {
+            goOn(position, by: (passes - whole) * seconds(lengths), lengths)
+        } else if passes < whole {
+            goBack(position, by: (whole - passes) * seconds(lengths), lengths)
+        }
+
+        let taken = SyncStep(fromMarker: marker, fromFraction: fraction, toMarker: position.marker, toFraction: position.fraction)
+        position.marker = SyncGroup.wrapped(position.marker, period)
+        position.phase = step.phase
+        return taken
+    }
+
+    // Where the motion is that there is most of.
+    fn begin(_ position: SyncPosition, at phase: F32, _ weights: F32[:]) {
+        var heaviest: Int? = none
+        for index in members.indices where members[index] != none {
+            if heaviest == none || weights[index] > weights[heaviest!] {
+                heaviest = index
+            }
+        }
+
+        let member = members[heaviest!]!
+        let (number, fraction) = member.track.find(phase / F32(member.rounds))
+        position.marker = SyncGroup.wrapped(number - member.first, period)
+        position.fraction = fraction
+    }
+
+    static fn wrapped(_ number: Int, _ count: Int) -> Int {
+        let over = number % count
+        return over < 0 ? over + count : over
+    }
+
+    // How long it is until all the markers come again.
+    fn seconds(_ lengths: F32[:]) -> F32 {
+        var sum: F32 = 0
+        for index in members.indices {
+            if let member = members[index] {
+                sum += lengths[index] / F32(member.rounds)
+            }
+        }
+
+        return sum
+    }
+
+    // How long it is from a marker to the next.
+    fn seconds(after marker: Int, _ lengths: F32[:]) -> F32 {
+        var sum: F32 = 0
+        for index in members.indices {
+            if let member = members[index] {
+                sum += lengths[index] * member.track.stretch(member.first + marker)
+            }
+        }
+
+        return sum
+    }
+
+    fn goOn(_ position: SyncPosition, by seconds: F32, _ lengths: F32[:]) {
+        var left = seconds
+        while true {
+            let stretch = self.seconds(after: position.marker, lengths)
+            let ahead = stretch * (1 - position.fraction)
+            if left < ahead {
+                position.fraction = (position.fraction + left / stretch).minimum(1)
+                return
+            }
+
+            left -= ahead
+            position.marker += 1
+            position.fraction = 0
+        }
+    }
+
+    fn goBack(_ position: SyncPosition, by seconds: F32, _ lengths: F32[:]) {
+        var left = seconds
+        while true {
+            let stretch = self.seconds(after: position.marker, lengths)
+            let behind = stretch * position.fraction
+            if left < behind {
+                position.fraction = (position.fraction - left / stretch).maximum(0)
+                return
+            }
+
+            left -= behind
+            position.marker -= 1
+            position.fraction = 1
+        }
+    }
+
+    // What one of the motions plays of it.
+    fn context(_ context: MotionContext, of index: Int, _ step: SyncStep) -> MotionContext {
+        guard let member = members[index] else {
+            return context
+        }
+
+        let (start, end) = (member.track.place(member.first + step.fromMarker, step.fromFraction), member.track.place(member.first + step.toMarker, step.toFraction))
+        return context.playing(WrapMode.Loop.step(from: start - start.rounded(.Down), by: end - start, isFirst: context.step.isFirst), 1)
+    }
+}
