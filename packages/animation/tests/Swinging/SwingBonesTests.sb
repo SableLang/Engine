@@ -1,0 +1,377 @@
+module SwingBonesTests
+
+import Animation
+import Animation.Motions
+import Animation.Playback
+import Animation.Shapes
+import Animation.Swinging
+import Ecs
+import Engine
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestRigs
+
+/// A head, and so many bones of hair that hang from it, each so long.
+fn hair(_ bones: Int = 3, _ length: F32 = 0.2) -> Skeleton {
+    var joints = [Joint("Head", -1, .zero)]
+    for index in 0..<bones {
+        joints.append(Joint("Hair\(index)", index, index == 0 ? Vector3(0, 0, 0.1) : Vector3(0, -length, 0)))
+    }
+
+    return rig("Hair", joints)
+}
+
+/// One character with such hair.
+final class Head {
+    let skeleton: Skeleton
+    let swing: SwingBones
+    var pose: Transform[]
+    var model: Transform[]
+
+    init(_ chain: SwingChain, bones: Int = 3) {
+        skeleton = hair(bones)
+        swing = SwingBones([chain])
+        pose = skeleton.bindPose
+        model = pose
+    }
+
+    fn step(_ seconds: F32, turned: Quaternion = .identity) {
+        pose[0...].copy(from: skeleton.bindPose[0...])
+        pose[0].rotation = turned
+        swing.process(PoseContext(skeleton, AnimationParameters(), MotionOutput(), seconds: seconds), &pose, &model)
+        skeleton.computeModelSpace(pose[0...], into: &model)
+    }
+
+    /// Where a joint is in the world.
+    fn joint(_ number: Int) -> Vector3 => swing.place.transformPosition(model[number].translation)
+
+    /// Where the last bone ends.
+    var end: Vector3 => swing.place.transformPosition(model[model.count - 1].transformPosition(Vector3(0, -0.2, 0)))
+
+    /// How far the end is from where it would hang.
+    var off: Vector3 => end - swing.place.transformPosition(Vector3(0, -0.2 * F32(model.count - 1), 0.1))
+}
+
+fn springy(_ frequency: F32 = 2, _ damping: F32 = 0.3) -> SwingChain => SwingChain(root: 1, tip: 3, frequency: frequency, damping: damping)
+
+@test
+fn atRestItIsAsTheAnimationHasIt() {
+    let head = Head(springy())
+    for _ in 0..<30 {
+        head.step(1.0 / 60)
+    }
+
+    expect(head.off.length < 0.0001)
+    for joint in 1..<4 {
+        expect(head.pose[joint].nearEqual(head.skeleton.bindPose[joint], tolerance: 0.0001))
+    }
+}
+
+@test
+fn itIsLeftBehindGoesPastAndComesToRest() {
+    let head = Head(springy())
+    head.step(1.0 / 60)
+    var (behind, past): (F32, F32) = (0, 0)
+    for frame in 0..<240 {
+        // A third of a second at three meters a second, and then it stands.
+        if frame < 20 {
+            head.swing.place.translation.x += 0.05
+        }
+
+        head.step(1.0 / 60)
+        behind = behind.minimum(head.off.x)
+        past = past.maximum(head.off.x)
+        for joint in 2..<4 {
+            expect((head.joint(joint).distance(to: head.joint(joint - 1)) - 0.2).abs() < 0.0005, "\(frame)")
+        }
+    }
+
+    expect(behind < -0.1 && past > 0.05, "\(behind) \(past)")
+    expect(head.off.length < 0.002, "\(head.off)")
+}
+
+@test
+fn withEnoughDampingItDoesNotGoPast() {
+    // Of more than one, the last are thrown by those before them.
+    var chain = SwingChain(root: 1, tip: 1, damping: 1)
+    chain.end = Vector3(0, -0.2, 0)
+    let head = Head(chain, bones: 1)
+    head.swing.wind = Vector3(-60, 0, 0)
+    for _ in 0..<120 {
+        head.step(1.0 / 60)
+    }
+
+    expect(head.off.x < -0.03, "\(head.off)")
+    head.swing.wind = .zero
+    var past: F32 = 0
+    for _ in 0..<120 {
+        head.step(1.0 / 60)
+        past = past.maximum(head.off.x)
+    }
+
+    expect(past < 0.0001 && head.off.length < 0.002, "\(past) \(head.off)")
+}
+
+// Ten centimeters to the side and back, as a walk has them.
+@test(arguments: [20, 30, 120, 240])
+fn atAnyFrameRateItSwingsAlike(_ rate: Int) {
+    fn swung(_ rate: Int) -> Vector3[] {
+        let head = Head(springy())
+        head.step(1.0 / 60)
+        var seen: Vector3[] = []
+        for frame in 1...rate * 2 {
+            head.swing.place.translation.x = 0.1 * F32.sin(F32(frame) / F32(rate) * 2 * .pi)
+            head.step(1 / F32(rate))
+            if frame % (rate / 10) == 0 {
+                seen.append(head.off)
+            }
+        }
+
+        return seen
+    }
+
+    let (one, other) = (swung(60), swung(rate))
+    expect(one.contains(where: { $0.x.abs() > 0.05 }))
+    for index in 0..<one.count {
+        expect(one[index].distance(to: other[index]) < 0.03, "\(index): \(one[index]) \(other[index])")
+    }
+}
+
+@test
+fn aRopeSwingsAsAPendulumDoes() {
+    var chain = SwingChain.rope(root: 1, tip: 1)
+    chain.drag = 0
+    chain.end = Vector3(0, -0.2, 0)
+    let head = Head(chain, bones: 1)
+    head.step(1.0 / 60)
+    // A nudge, and then it is left alone.
+    head.swing.place.translation.x = 0.02
+    var (last, crossed): (F32, Int[]) = (-1, [])
+    for frame in 0..<600 {
+        head.step(1.0 / 60)
+        if last < 0 && head.off.x >= 0 {
+            crossed.append(frame)
+        }
+
+        last = head.off.x
+    }
+
+    // 2 pi by the root of 0.2 by 9.81: 0.897 seconds.
+    let period = F32(crossed.last! - crossed[0]) / F32(crossed.count - 1) / 60
+    expect((period - 0.897).abs() < 0.02, "\(period)")
+}
+
+@test
+fn aRopeLeansInTheWind() {
+    var chain = SwingChain.rope(root: 1, tip: 1)
+    chain.drag = 2
+    chain.end = Vector3(0, -0.2, 0)
+    let head = Head(chain, bones: 1)
+    head.swing.wind = Vector3(1, 0, 0)
+    for _ in 0..<300 {
+        head.step(1.0 / 60)
+    }
+
+    // The wind's 2 beside 9.81.
+    expect((head.end.x / 0.2 - 2 / Vector2(2, 9.81).length).abs() < 0.005, "\(head.end)")
+    expect((head.end - head.joint(1)).length > 0.1999)
+}
+
+@test
+fn aRopeHangsDownHoweverItsHolderIsTurned() {
+    let head = Head(.rope(root: 1, tip: 3))
+    let turned = Quaternion(axis: .unitZ, angle: 1.2)
+    head.swing.chains[0].drag = 2
+    for _ in 0..<900 {
+        head.step(1.0 / 60, turned: turned)
+    }
+
+    let down = (head.end - head.joint(1)).normalized()
+    expect(down.y < -0.995, "\(down)")
+    // A spring goes along.
+    let stiff = Head(springy(20, 1))
+    for _ in 0..<60 {
+        stiff.step(1.0 / 60, turned: turned)
+    }
+
+    expect((stiff.end - stiff.joint(1)).normalized().nearEqual(turned.transform(Vector3(0, -1, 0)), tolerance: 0.01))
+}
+
+@test
+fn theWindHoldsItAside() {
+    let head = Head(springy())
+    head.swing.chains[0].drag = 2
+    head.swing.wind = Vector3(0, 0, 8)
+    for _ in 0..<600 {
+        head.step(1.0 / 60)
+    }
+
+    expect(head.off.z > 0.05 && head.off.x.abs() < 0.0001)
+    // Who runs with it has none.
+    for _ in 0..<600 {
+        head.swing.place.translation.z += 8.0 / 60
+        head.step(1.0 / 60)
+    }
+
+    expect(head.off.length < 0.01, "\(head.off)")
+}
+
+@test
+fn itTurnsNoFurtherThanItMay() {
+    var chain = springy(0.5)
+    chain.maxAngle = 0.3
+    let head = Head(chain)
+    head.step(1.0 / 60)
+    var most: F32 = 0
+    for _ in 0..<60 {
+        head.swing.place.translation.x += 0.2
+        head.step(1.0 / 60)
+        for joint in 1..<4 {
+            most = most.maximum(head.pose[joint].rotation.angle)
+        }
+    }
+
+    expect(most < 0.302 && most > 0.29, "\(most)")
+}
+
+@test
+fn itStaysOutOfTheBody() {
+    let chain = SwingChain.rope(root: 1, tip: 3)
+    let head = Head(chain)
+    // A shoulder that the hair would fall through.
+    let shapes = try! ProxyShapeSet("Body", [
+        ProxyShape("skull", .Sphere, .sphere(0.3), joint: 0),
+        ProxyShape("shoulder", .Sphere, .sphere(0.15), joint: 0, Transform(translation: Vector3(0.02, -0.45, 0.08))),
+    ])
+    head.swing.shapes = ProxyShapes(shapes)
+    head.swing.solidShapes = [1, 7]
+    head.swing.place.translation = Vector3(5, 1, 0)
+    head.step(1.0 / 60)
+    for frame in 0..<300 {
+        head.step(1.0 / 60)
+        if frame > 30 {
+            for end in [head.joint(2), head.joint(3), head.end] {
+                let middle = head.swing.place.transformPosition(Vector3(0.02, -0.45, 0.08))
+                expect(end.distance(to: middle) > 0.169, "\(frame): \(end.distance(to: middle))")
+            }
+        }
+    }
+
+    // It lies on it, beside where it would hang.
+    expect(head.off.length > 0.05)
+    // And presses on it with no speed that it would leave with.
+    let lay = head.end
+    head.swing.solidShapes = []
+    head.step(1.0 / 60)
+    expect(head.end.distance(to: lay) < 0.02, "\(head.end.distance(to: lay))")
+}
+
+@test
+fn howTheLastJointIsTurnedMakesNoDifference() {
+    // How far the tip's bone turns in the world.
+    fn turned(_ rest: Quaternion) -> Quaternion {
+        let skeleton = rig("Tail", [Joint("Root", -1, .zero), Joint("Tail", 0, Vector3(0, -0.2, 0)), Joint("Tip", 1, Vector3(0, -0.2, 0), rest)])
+        let swing = SwingBones([SwingChain(root: 1, tip: 2)])
+        var (pose, model) = (skeleton.bindPose, skeleton.bindPose)
+        for _ in 0..<4 {
+            pose[0...].copy(from: skeleton.bindPose[0...])
+            swing.process(PoseContext(skeleton, AnimationParameters(), MotionOutput(), seconds: 1.0 / 60), &pose, &model)
+            swing.place.translation.x += 0.05
+        }
+
+        return rest.conjugate * pose[2].rotation * pose[1].rotation
+    }
+
+    let (plain, other) = (turned(.identity), turned(Quaternion(axis: .unitZ, angle: 1.5)))
+    expect(plain.angle > 0.1 && (plain.conjugate * other).angle < 0.001, "\(plain) \(other)")
+}
+
+@test
+fn whoIsPutElsewhereHasNothingSwing() {
+    let head = Head(springy())
+    head.step(1.0 / 60)
+    head.swing.place.translation = Vector3(10, 0, 0)
+    head.step(1.0 / 60)
+    expect(head.off.length < 0.0001)
+    head.swing.place.translation.x += 1
+    head.step(1.0 / 60)
+    expect(head.off.length > 0.1)
+    head.swing.reset()
+    head.step(1.0 / 60)
+    expect(head.off.length < 0.0001)
+}
+
+@test
+fn whenNoTimePassesItStaysAsItIs() {
+    let head = Head(springy())
+    head.step(1.0 / 60)
+    head.swing.place.translation.x = 0.2
+    head.step(1.0 / 60)
+    let (end, bent) = (head.end, head.pose[2].rotation)
+    expect(head.off.x < -0.05)
+    for _ in 0..<5 {
+        head.step(0)
+    }
+
+    expect(head.end.nearEqual(end, tolerance: 0.0001) && head.pose[2].rotation.nearEqual(bent, tolerance: 0.0001))
+}
+
+@test
+fn byHalfItIsHalfwayThere() {
+    let (whole, half, no) = (Head(springy()), Head(springy()), Head(springy()))
+    half.swing.weight = 0.5
+    no.swing.weight = 0
+    for head in [whole, half, no] {
+        head.step(1.0 / 60)
+        head.swing.place.translation.x = 0.1
+        head.step(1.0 / 60)
+    }
+
+    let angle = whole.pose[1].rotation.angle
+    expect(angle > 0.1 && (half.pose[1].rotation.angle - angle / 2).abs() < 0.001 && no.pose[1].rotation.angle == 0)
+}
+
+@test
+fn aChainThatIsNoneIsLeftAlone() {
+    let skeleton = branching()
+    let swing = SwingBones([SwingChain(root: 2, tip: 5), SwingChain(root: 0, tip: 9), SwingChain(root: -1, tip: 2), SwingChain(root: 0, tip: 0)])
+    var (pose, model) = (skeleton.bindPose, skeleton.bindPose)
+    for _ in 0..<3 {
+        swing.place.translation.x += 0.1
+        swing.process(PoseContext(skeleton, AnimationParameters(), MotionOutput(), seconds: 0.02), &pose, &model)
+    }
+
+    expect(pose == skeleton.bindPose)
+}
+
+@test
+fn itsSizeInTheWorldCounts() {
+    let head = Head(springy())
+    head.swing.place.scale = Vector3(2, 2, 2)
+    head.step(1.0 / 60)
+    for _ in 0..<20 {
+        head.swing.place.translation.x += 0.1
+        head.step(1.0 / 60)
+    }
+
+    expect((head.joint(3).distance(to: head.joint(2)) - 0.4).abs() < 0.001 && head.off.x < -0.1)
+}
+
+@test
+fn theSystemSaysWhereItIs() {
+    var loop = EngineLoop()
+    loop.add(SwingBonesSystem())
+    loop.add(AnimationSystem())
+    let animator = Animator(hair())
+    let swing = SwingBones([springy()])
+    animator.processors.append(swing)
+    let turned = Quaternion(axis: .up, angle: 0.5)
+    let entity = Hierarchy.createTransform(LocalTransform(Transform(translation: Vector3(1, 2, 3), rotation: turned, scale: Vector3(2, 2, 2))), in: &loop.world)
+    loop.world.add(AnimatorComponent(animator), to: entity)
+    for _ in 0..<3 {
+        loop.frame(.milliseconds(16))
+    }
+
+    expect(swing.place.nearEqual(Transform(translation: Vector3(1, 2, 3), rotation: turned, scale: Vector3(2, 2, 2)), tolerance: 0.0001), "\(swing.place)")
+}

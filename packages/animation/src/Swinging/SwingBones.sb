@@ -1,0 +1,299 @@
+module Animation.Swinging
+
+import Animation
+import Animation.Playback
+import Animation.Shapes
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Lets chains of joints swing as the character moves: the end of each bone
+/// has a weight, and a spring that takes it back to where the animation has it.
+/// The springs are worked out exactly and not step by step, so it swings alike
+/// at any frame rate, and the stiffest does not burst.
+///
+/// ```sable
+/// import Animation
+/// import Animation.Playback
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: (0..<4).map { SkeletonJoint(name: "Hair\($0)", parent: $0 - 1, inverseBindPose: Matrix4x4(translation: Vector3(0, F32($0), 0))) }))
+/// let animator = Animator(skeleton)
+/// let hair = SwingBones([SwingChain(root: 1, tip: 3)])
+/// animator.processors.append(hair)
+/// animator.update(0.016)
+/// assert(animator.pose[1].rotation.nearEqual(.identity))
+/// // It is left behind by one who sets off.
+/// hair.place.translation.x = 0.2
+/// animator.update(0.016)
+/// assert(animator.pose[1].rotation.transform(Vector3(0, -1, 0)).x < -0.05)
+/// ```
+///
+/// Add it to an animator's `processors`, after what bends the joints that it
+/// hangs on, and a `SwingBonesSystem` to the loop.
+public final class SwingBones: PoseProcessor {
+    // No step is longer, as the bones above move within it, and no update has
+    // more of them.
+    static const step: F32 = 1.0 / 60
+    static const mostSteps = 8
+
+    // How often it is held to its length and out of the shapes in a step.
+    static const passes = 3
+
+    var swinging: SwingBone[][]
+    var wasSeen: Bool = false
+    var lastPlace: Transform = .identity
+    var anchors: Transform[]
+    var solids: ProxyShapePose[] = []
+
+    /// What swings. Of two chains the one that hangs on the other comes later.
+    public var chains: SwingChain[] {
+        didSet {
+            reset()
+        }
+    }
+
+    /// Where the character is in the world, as `SwingBonesSystem` has it.
+    public var place: Transform = .identity
+
+    /// How the air moves there, in meters a second.
+    public var wind: Vector3 = .zero
+
+    /// How much of it is seen, of 0...1. With 0 it is not worked out.
+    public var weight: F32 = 1
+
+    /// The body, if the chains are to stay out of it, where the animation has
+    /// it.
+    public var shapes: ProxyShapes? = none
+
+    /// The numbers of those in the shapes' active set that they stay out of.
+    /// Not the one a chain hangs from: it begins within that.
+    public var solidShapes: Int[] = []
+
+    /// Faster than so many meters a second it was not moved but put elsewhere,
+    /// and nothing swings for it.
+    public var fastest: F32 = 100
+
+    public init(_ chains: SwingChain[]) {
+        self.chains = chains
+        swinging = []
+        anchors = []
+    }
+
+    /// Has everything hang still where the next pose has it: for one that was
+    /// put elsewhere.
+    public fn reset() {
+        wasSeen = false
+        swinging.removeAll(keepingCapacity: true)
+    }
+
+    public fn process(_ context: PoseContext, _ pose: inout Transform[:], _ model: inout Transform[:]) {
+        let weight = saturate(weight)
+        if weight <= 0 {
+            reset()
+            return
+        }
+
+        let (skeleton, seconds) = (context.skeleton, context.seconds.abs())
+        if swinging.count != chains.count {
+            swinging = chains.map { SwingBones.bones(of: $0, skeleton) }.toArray()
+            anchors = Transform[](repeating: .identity, count: chains.count)
+            wasSeen = false
+        }
+
+        if wasSeen && lastPlace.translation.distance(to: place.translation) > fastest * seconds.maximum(SwingBones.step) {
+            wasSeen = false
+        }
+
+        findSolids(skeleton, pose, &model)
+        let steps = wasSeen && seconds > 0 ? (seconds / SwingBones.step - 0.01).rounded(.Up).maximum(1).minimum(F32(SwingBones.mostSteps)) : 0
+        for index in 0..<chains.count {
+            if swinging[index].isEmpty {
+                continue
+            }
+
+            let anchor = SwingBones.parent(of: chains[index].root, skeleton, pose[..<pose.count]) * place
+            if !wasSeen {
+                hang(&swinging[index], chains[index], anchor, pose[..<pose.count])
+            } else if steps == 0 {
+                carry(&swinging[index], chains[index], anchor, pose[..<pose.count], none, place)
+            } else {
+                let chain = chains[index]
+                let step = SwingStep(frequency: chain.frequency, damping: chain.damping, drag: chain.drag, seconds: seconds / steps)
+                for number in 1...(steps as Int) {
+                    let share = F32(number) / steps
+                    carry(&swinging[index], chain, anchors[index].lerp(to: anchor, by: share), pose[..<pose.count], step, lastPlace.lerp(to: place, by: share))
+                }
+            }
+
+            anchors[index] = anchor
+            var above = anchor.rotation
+            for bone in swinging[index] {
+                let turned = (bone.rotation * above.conjugate).normalized()
+                pose[bone.joint].rotation = weight < 1 ? pose[bone.joint].rotation.slerp(to: turned, by: weight) : turned
+                above = bone.rotation
+            }
+        }
+
+        lastPlace = place
+        wasSeen = true
+    }
+
+    // None where the tip does not hang below the root.
+    static fn bones(of chain: SwingChain, _ skeleton: Skeleton) -> SwingBone[] {
+        let joints = 0..<skeleton.jointCount
+        if !joints.contains(chain.root) || !joints.contains(chain.tip) || (chain.tip != chain.root && !skeleton.isJoint(chain.tip, within: chain.root)) {
+            return []
+        }
+
+        var bones = [SwingBone(chain.tip)]
+        while bones.last!.joint != chain.root {
+            bones.append(SwingBone(skeleton.parents[bones.last!.joint]))
+        }
+
+        bones.reverse()
+        return bones
+    }
+
+    static fn parent(of joint: Int, _ skeleton: Skeleton, _ pose: Transform[:]) -> Transform {
+        var place = Transform.identity
+        var above = skeleton.parents[joint]
+        while above >= 0 {
+            place = place * pose[above]
+            above = skeleton.parents[above]
+        }
+
+        return place
+    }
+
+    fn findSolids(_ skeleton: Skeleton, _ pose: Transform[:], _ model: inout Transform[:]) {
+        solids.removeAll(keepingCapacity: true)
+        guard let shapes, !solidShapes.isEmpty else {
+            return
+        }
+
+        skeleton.computeModelSpace(pose, into: &model)
+        // Whoever else asks for them has another pose in mind.
+        shapes.poseChanged()
+        for index in solidShapes {
+            if index >= 0 && index < shapes.active.count, let solid = shapes.pose(at: index, model[..<model.count]) {
+                solids.append(solid)
+            }
+        }
+
+        shapes.poseChanged()
+    }
+
+    // Where a bone ends in its joint's own space.
+    static fn end(of bones: SwingBone[:], _ index: Int, _ chain: SwingChain, _ pose: Transform[:]) -> Vector3 {
+        if index + 1 < bones.count {
+            return pose[bones[index + 1].joint].translation
+        }
+
+        let tip = pose[bones[index].joint]
+        return chain.end ?? tip.rotation.conjugate.transform(tip.translation)
+    }
+
+    fn hang(_ bones: inout SwingBone[], _ chain: SwingChain, _ anchor: Transform, _ pose: Transform[:]) {
+        var above = anchor
+        for index in 0..<bones.count {
+            above = pose[bones[index].joint] * above
+            bones[index].head = above.translation
+            bones[index].aim = above.transformPosition(SwingBones.end(of: bones[0...], index, chain, pose))
+            bones[index].end = bones[index].aim
+            bones[index].speed = .zero
+            bones[index].rotation = above.rotation
+        }
+    }
+
+    // One step from the root outwards. Without one each bone keeps its way.
+    fn carry(_ bones: inout SwingBone[], _ chain: SwingChain, _ anchor: Transform, _ pose: Transform[:], _ step: SwingStep?, _ place: Transform) {
+        var above = anchor
+        for index in 0..<bones.count {
+            var bone = bones[index]
+            var rest = pose[bone.joint] * above
+            let (head, aim) = (rest.translation, rest.transformPosition(SwingBones.end(of: bones[0...], index, chain, pose)))
+            let along = aim - head
+            let length = along.length
+            if length <= 0.00001 {
+                // No bone to turn: a joint with nothing below it.
+                (bone.head, bone.aim, bone.end, bone.rotation) = (head, aim, aim, rest.rotation)
+                bones[index] = bone
+                above = rest
+                continue
+            }
+
+            let ahead = along * (1 / length)
+            var way = (bone.end - bone.head).normalized()
+            if let step {
+                // As the place it springs back to sees it, which goes evenly.
+                let (aimSpeed, headSpeed) = ((aim - bone.aim) * (1 / step.seconds), (head - bone.head) * (1 / step.seconds))
+                let push = Vector3(0, -chain.gravity, 0) + (wind - aimSpeed) * chain.drag
+                let (off, speed) = (bone.end - bone.aim, bone.speed - aimSpeed)
+                var end = aim + step.place(off, speed, push)
+                var next = step.speed(off, speed, push) + aimSpeed
+                way = held(end - head, ahead, chain.maxAngle)
+                end = head + way * length
+                if !solids.isEmpty {
+                    for _ in 0..<SwingBones.passes {
+                        guard let normal = pushed(&end, place, chain.radius) else {
+                            break
+                        }
+
+                        next -= normal * (next - headSpeed).dot(normal).minimum(0)
+                        way = held(end - head, ahead, chain.maxAngle)
+                        end = head + way * length
+                    }
+                }
+
+                // A bone is not pulled longer.
+                next -= way * (next - headSpeed).dot(way)
+                bone.speed = next
+            }
+
+            bone.end = head + way * length
+            (bone.head, bone.aim) = (head, aim)
+            bone.rotation = (rest.rotation * Quaternion(from: ahead, to: way)).normalized()
+            rest.rotation = bone.rotation
+            bones[index] = bone
+            above = rest
+        }
+    }
+
+    // The way to somewhere, and no further from another than it may be.
+    fn held(_ to: Vector3, _ ahead: Vector3, _ most: F32?) -> Vector3 {
+        let length = to.length
+        let way = length > 0.00001 ? to * (1 / length) : ahead
+        guard let most, most < .pi, way.dot(ahead) < F32.cos(most.maximum(0)) else {
+            return way
+        }
+
+        let turn = Quaternion(from: ahead, to: way)
+        return Quaternion(axis: turn.axis, angle: most.maximum(0)).transform(ahead).normalized()
+    }
+
+    // Out of the solids. The way out of the last it was within, if of any.
+    fn pushed(_ point: inout Vector3, _ place: Transform, _ radius: F32) -> Vector3? {
+        var found: Vector3? = none
+        for solid in solids {
+            var there = solid
+            there.transform = solid.transform * place
+            let scale = there.transform.scale
+            // Far from it, as most are.
+            let reach = (solid.size.reach(solid.kind) * scale).length + radius
+            if (point - there.transform.translation).lengthSquared > reach * reach {
+                continue
+            }
+
+            let sample = there.sample(there.project(point).point)
+            let normal = there.transform.rotation.transform(ShapeGeometry.divided(sample.normal, scale)).normalized()
+            let depth = radius - (point - there.toModel(sample.position)).dot(normal)
+            if depth > 0.00001 {
+                point += normal * depth
+                found = normal
+            }
+        }
+
+        return found
+    }
+}
