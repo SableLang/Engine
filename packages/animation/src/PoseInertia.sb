@@ -1,0 +1,177 @@
+module Animation
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Lets one motion take over from another at once without a jump: what the
+/// character showed goes on by its own momentum, and dies away over the new
+/// motion. Of two motions only the new one is played, and a limb that was
+/// swung keeps its speed, which a cross-fade takes from it.
+///
+/// It is given every pose, as it has to know how fast each joint moves. How
+/// far the old pose is from the new one goes to nothing by a polynomial of the
+/// fifth degree, which begins with the speed there was and ends at rest. It
+/// swings no further out than 0.082 times that speed times the duration.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let inertia = PoseInertia(jointCount: 1)
+/// var pose = [Transform(translation: .unitX)]
+/// _ = inertia.follow(&pose, seconds: 0.1)
+/// inertia.begin(over: 0.2)
+/// // The new motion is elsewhere, and is reached in the 0.2 seconds.
+/// pose = [Transform(translation: .zero)]
+/// _ = inertia.follow(&pose, seconds: 0.1)
+/// assert(pose[0].translation == .unitX && inertia.isSettling)
+/// for _ in 0..<3 {
+///     pose = [Transform(translation: .zero)]
+///     _ = inertia.follow(&pose, seconds: 0.1)
+/// }
+/// assert(pose[0].translation == .zero && !inertia.isSettling)
+/// ```
+public final class PoseInertia {
+    // The last two poses that were seen, and the time between them.
+    var shown: Transform[]
+    var before: Transform[]
+    var gap: F32 = 0
+    var seen: Int = 0
+
+    // What the old is from the new where the new one began, and how fast that
+    // changes. The second is known a frame later, when the new has moved too.
+    var offsets: JointOffset[]
+    var speeds: JointOffset[]
+    var knowsSpeeds: Bool = false
+    var elapsed: F32 = 0
+    var duration: F32 = 0
+
+    // What was asked for and has not begun.
+    var asked: F32? = none
+
+    // How the root went, a second, and how it did when the new motion began.
+    var pace: RootPace = RootPace()
+    var oldPace: RootPace = RootPace()
+
+    /// Whether something is left of an old motion.
+    public private(set) var isSettling: Bool = false
+
+    /// For poses of so many joints, none seen yet.
+    public init(jointCount: Int) {
+        shown = Transform[](repeating: .identity, count: jointCount)
+        before = shown
+        offsets = JointOffset[](repeating: JointOffset(), count: jointCount)
+        speeds = offsets
+    }
+
+    /// The next pose is of another motion: what was shown dies away in so many
+    /// seconds. One that has not yet died away is part of what was shown. With
+    /// no pose seen, or no time given, the new motion is there at once.
+    public fn begin(over seconds: F32) {
+        if seen == 0 || seconds <= 0 {
+            stop()
+            return
+        }
+
+        asked = seconds
+    }
+
+    /// The next pose is shown as it is, and has no speed from those before.
+    public fn stop() {
+        asked = none
+        seen = 0
+        isSettling = false
+    }
+
+    /// The pose so many seconds after the last, with what is left of the old
+    /// one put onto it, and the root's movement in that time likewise.
+    public fn follow(_ pose: inout Transform[:], _ motion: RootMotionDelta = .zero, seconds given: F32) -> RootMotionDelta {
+        let seconds = given.abs()
+        var moved = motion
+        if let asked {
+            self.asked = none
+            start(&pose, over: asked, seconds)
+        } else if isSettling {
+            settle(&pose, seconds)
+        }
+
+        if isSettling {
+            moved = motion.lerp(to: oldPace.delta(in: seconds), by: PoseInertia.place(at: elapsed / duration))
+        }
+
+        remember(pose, moved, seconds)
+        return moved
+    }
+
+    // How much is left of where it was, and of how fast it went, a duration
+    // long. Both are flat at the end up to their third derivative.
+    static fn place(at time: F32) -> F32 {
+        let left = 1 - saturate(time)
+        return left * left * left * left * (1 + 4 * saturate(time))
+    }
+
+    static fn speed(at time: F32) -> F32 {
+        let left = 1 - saturate(time)
+        return left * left * left * left * saturate(time)
+    }
+
+    // How far the last step goes on in so many seconds, in steps. After a
+    // hitch no further than two: nobody knows where it would have gone.
+    fn steps(in seconds: F32) -> F32 => seen < 2 || gap <= 0 ? 0 : (seconds / gap).minimum(2)
+
+    // The old motion goes one frame further by itself.
+    fn start(_ pose: inout Transform[:], over duration: F32, _ seconds: F32) {
+        let steps = steps(in: seconds)
+        for joint in 0..<pose.count {
+            let old = JointOffset.goingOn(from: before[joint], past: shown[joint], steps)
+            offsets[joint] = JointOffset(of: old, from: pose[joint])
+            pose[joint] = old
+        }
+
+        self.duration = duration
+        elapsed = 0
+        knowsSpeeds = false
+        oldPace = pace
+        isSettling = true
+    }
+
+    fn settle(_ pose: inout Transform[:], _ seconds: F32) {
+        if !knowsSpeeds && seconds > 0 {
+            // Had the old one gone on for this frame too, it would be so much
+            // further from the new one, or nearer.
+            let steps = steps(in: seconds)
+            for joint in 0..<pose.count {
+                let old = JointOffset.goingOn(from: before[joint], past: shown[joint], steps)
+                let next = JointOffset(of: old, from: pose[joint]).near(offsets[joint])
+                speeds[joint] = (next - offsets[joint]) * (1 / seconds)
+            }
+
+            knowsSpeeds = true
+        }
+
+        elapsed += seconds
+        if elapsed >= duration {
+            isSettling = false
+            return
+        }
+
+        let place = PoseInertia.place(at: elapsed / duration)
+        let speed = knowsSpeeds ? PoseInertia.speed(at: elapsed / duration) * duration : 0
+        for joint in 0..<pose.count {
+            pose[joint] = (offsets[joint] * place + speeds[joint] * speed).onto(pose[joint])
+        }
+    }
+
+    // Where no time has gone by, the last pose is only put right.
+    fn remember(_ pose: Transform[:], _ motion: RootMotionDelta, _ seconds: F32) {
+        if seconds > 0 || seen == 0 {
+            (shown, before) = (before, shown)
+            gap = seconds
+            seen = seen == 0 ? 1 : 2
+        }
+
+        shown[0...].copy(from: pose[..<shown.count])
+        if seconds > 0 {
+            pace = RootPace(motion, in: seconds)
+        }
+    }
+}
