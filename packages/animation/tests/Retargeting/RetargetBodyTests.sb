@@ -1,6 +1,7 @@
 module RetargetBodyTests
 
 import Animation
+import Animation.InverseKinematics
 import Animation.Retargeting
 import BodySkeletons
 import Sable.Math
@@ -121,6 +122,23 @@ fn aLimbWithTwistJointsBetweenGoesWhereTheOtherDoes() {
             expect(place.distance(to: wanted) < 0.001, "\(name): \(place) for \(wanted)")
         }
     }
+}
+
+@test
+fn twistJointsStayAsTheyAreBoundWhereALimbReaches() {
+    // A longer shin, so that the knee has to bend for the foot to stand.
+    let plain = skeleton("Hips @ 0 1 0\n  L_Thigh\n    L_Shin @ 0 -0.4 0\n      L_Foot @ 0 -0.4 0")
+    let wound = skeleton("Hips @ 0 1 0\n  L_Thigh\n    L_ThighTwist @ 0 -0.2 0\n      L_Shin @ 0 -0.2 0\n        L_Foot @ 0 -0.55 0")
+    var (source, pose) = (plain.bindPose, wound.bindPose)
+    source[1].rotation = Quaternion(axis: .unitX, angle: 0.7)
+    source[2].rotation = Quaternion(axis: .unitX, angle: -1.1)
+    SkeletonRetarget(mapped(plain, wound)).apply(source[0...], to: &pose)
+    expect(pose[2] == wound.bindPose[2])
+    var (one, other) = (source, pose)
+    plain.computeModelSpace(source[0...], into: &one)
+    wound.computeModelSpace(pose[0...], into: &other)
+    let (way, wanted) = (other[4].translation - Vector3(0, 0.05, 0), one[3].translation - Vector3(0, 0.2, 0))
+    expect(way.distance(to: wanted) < 0.001, "\(way) for \(wanted)")
 }
 
 @test
@@ -276,4 +294,64 @@ fn aFootStandsByHowItsLegIsMapped() {
     plain.mapChain(("thigh_l", "foot_l"), to: ("thigh_l", "foot_l"), reach: .Ground)
     chained.mapChain(("thigh_l", "foot_l"), to: ("thigh_l", "foot_l"), reach: .Ground)
     expect(foot(chained).nearEqual(foot(plain), tolerance: 0.0001) && !foot(chained).nearEqual(foot(map), tolerance: 0.05), "\(foot(chained)) \(foot(plain)) \(foot(map))")
+}
+
+/// A body whose hands are at two places, and one of broader shoulders that does the same.
+fn together(_ left: Vector3, _ right: Vector3, _ change: (inout RetargetMap) -> Void = { _ in }) -> (source: Transform[], target: Transform[], hands: (Int, Int)) {
+    let broad = unreal.replacing("clavicle_l @ -0.05", with: "clavicle_l @ -0.2").replacing("clavicle_r @ 0.05", with: "clavicle_r @ 0.2")
+    let (source, target) = (skeleton(unreal), skeleton(broad))
+    let (from, to) = (BodyParts(of: source), BodyParts(of: target))
+    var pose = SkeletonPose(source)
+    var model = pose.modelSpace()
+    for (limb, place) in [(from.leftArm!, left), (from.rightArm!, right)] {
+        TwoBoneIk.bend(source, &pose.joints, &model, TwoBoneTarget(root: limb.upper, middle: limb.lower, tip: limb.end, position: place, pole: Vector3(0, -5, 0)))
+    }
+
+    var map = mapped(source, target)
+    change(&map)
+    var result = SkeletonPose(target)
+    SkeletonRetarget(map).apply(pose.joints[0...], to: &result.joints)
+    return (pose.modelSpace(), result.modelSpace(), (to.leftArm!.end, to.rightArm!.end))
+}
+
+@test
+fn handsThatTouchStillDo() {
+    let (left, right) = (Vector3(-0.05, 1.05, 0.3), Vector3(0.05, 1.05, 0.3))
+    let (source, target, hands) = together(left, right)
+    expect(source[hands.0].translation.distance(to: left) < 0.001)
+    let gap = target[hands.1].translation - target[hands.0].translation
+    expect(gap.distance(to: right - left) < 0.002, "\(gap)")
+    // Halfway between where each would be by itself.
+    let (_, alone, _) = together(left, right) { $0.touch(RetargetTouch(hands.0, hands.1, near: 0, far: 0)) }
+    let apart = alone[hands.1].translation - alone[hands.0].translation
+    expect(apart.length > 0.3)
+    let (middle, other) = (target[hands.0].translation + target[hands.1].translation, alone[hands.0].translation + alone[hands.1].translation)
+    expect(middle.distance(to: other) < 0.004)
+    // Turned as they were.
+    expect(target[hands.0].rotation.sameRotation(as: alone[hands.0].rotation, tolerance: 0.0001))
+}
+
+@test
+fn handsFarApartGoEachItsWay() {
+    let (left, right) = (Vector3(-0.3, 1.05, 0.3), Vector3(0.3, 1.05, 0.3))
+    let (_, target, hands) = together(left, right)
+    let (_, alone, _) = together(left, right) { $0.touch(RetargetTouch(hands.1, hands.0, near: 0, far: 0)) }
+    expect(target[hands.0] == alone[hands.0] && target[hands.1] == alone[hands.1])
+}
+
+@test
+fn aHandKeepsToAThing() {
+    // To the hip, which stays: the hand comes all the way.
+    let source = skeleton(unreal)
+    let hip = SkeletonPose(source).modelSpace()[source.joint(named: "thigh_l")!].translation
+    let (_, target, hands) = together(hip + Vector3(-0.08, 0.05, 0), Vector3(0.6, 1.1, 0)) { $0.mapTouch("hand_l", "thigh_l", scale: 1) }
+    let other = target[source.joint(named: "thigh_l")!].translation
+    expect((target[hands.0].translation - other).distance(to: Vector3(-0.08, 0.05, 0)) < 0.002, "\(target[hands.0].translation - other)")
+    // With no name there is nothing, nor for a joint that nothing moves.
+    let (_, lost, _) = together(hip, hip) { map in
+        map.mapTouch("hand_l", "tail")
+        map.touch(RetargetTouch(0, hands.0))
+    }
+
+    expect(lost[hands.0].translation.length > 0)
 }

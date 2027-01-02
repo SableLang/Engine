@@ -34,6 +34,9 @@ public final class SkeletonRetarget {
 
     // How long the target's chains are for the source's.
     let chainScales: F32[]
+
+    // How long the source's chain is of each that touches: 0 for one that does not.
+    let touchLengths: F32[]
     var sourceModel: Transform[]
     var targetModel: Transform[]
 
@@ -55,6 +58,14 @@ public final class SkeletonRetarget {
         chainScales = map.chains.map { chain in
             let length = SkeletonRetarget.length(map.source, from, chain.sourceFirst, chain.sourceLast)
             return length > 0.0001 ? SkeletonRetarget.length(map.target, to, chain.targetFirst, chain.targetLast) / length : 1
+        }.toArray()
+
+        touchLengths = map.touches.map { touch -> F32 in
+            guard let chain = map.chains.first(where: { $0.targetLast == touch.joint }), map.sourceJoints[touch.joint] >= 0 && map.sourceJoints[touch.other] >= 0 else {
+                return 0
+            }
+
+            return SkeletonRetarget.length(map.source, from, chain.sourceFirst, chain.sourceLast)
         }.toArray()
 
         translationScale = 1
@@ -104,40 +115,81 @@ public final class SkeletonRetarget {
                 turn = (other < 0 ? .identity : self.turn(of: other)).nlerp(to: turn, by: share)
             }
 
+            // What one grows by, each does that follows it.
+            let (bind, now) = (map.source.bindPose[followed].scale, source[followed].scale)
+            let grown = Vector3(SkeletonRetarget.ratio(now.x, bind.x), SkeletonRetarget.ratio(now.y, bind.y), SkeletonRetarget.ratio(now.z, bind.z))
             let rotation = targetBind[joint].rotation * map.leads[joint] * turn
             if mode == .RotationAndTranslation {
                 let way = (sourceModel[followed].translation - sourceBind[followed].translation) * translationScale
-                targetModel[joint] = Transform(translation: targetBind[joint].translation + way, rotation: rotation, scale: targetBind[joint].scale)
+                targetModel[joint] = Transform(translation: targetBind[joint].translation + way, rotation: rotation, scale: targetBind[joint].scale * grown)
                 pose[joint] = targetModel[joint] * parent.inverted()
                 continue
             }
 
             let bound = target.bindPose[joint]
-            pose[joint] = Transform(translation: bound.translation, rotation: rotation * parent.rotation.conjugate, scale: bound.scale)
+            pose[joint] = Transform(translation: bound.translation, rotation: rotation * parent.rotation.conjugate, scale: bound.scale * grown)
             targetModel[joint] = pose[joint] * parent
         }
 
         for index in 0..<chainScales.count {
             reach(index, &pose)
         }
+
+        for (index, touch) in map.touches.enumerated() {
+            if touchLengths[index] > 0.0001 {
+                hold(touch, touchLengths[index], &pose)
+            }
+        }
+    }
+
+    static fn ratio(_ one: F32, _ other: F32) -> F32 => other.abs() > 0.000001 ? one / other : 1
+
+    // Takes what is together in the animation as near to each other.
+    fn hold(_ touch: RetargetTouch, _ length: F32, _ pose: inout Transform[:]) {
+        let gap = sourceModel[map.sourceJoints[touch.other]].translation - sourceModel[map.sourceJoints[touch.joint]].translation
+        let weight = touch.weight(of: gap.length / length)
+        guard weight > 0, let one = map.chains.firstIndex(where: { $0.targetLast == touch.joint }) else {
+            return
+        }
+
+        let (here, there) = (targetModel[touch.joint].translation, targetModel[touch.other].translation)
+        let off = (there - here - gap * (touch.scale ?? chainScales[one])) * weight
+        guard let other = map.chains.firstIndex(where: { $0.targetLast == touch.other }) else {
+            bend(one, to: here + off, &pose)
+            return
+        }
+
+        bend(one, to: here + off * 0.5, &pose)
+        bend(other, to: there - off * 0.5, &pose)
     }
 
     fn turn(of joint: Int) -> Quaternion => (sourceBind[joint].rotation.conjugate * sourceModel[joint].rotation).normalized()
 
     // Takes the end of a chain to where it is to be, turned as it is.
     fn reach(_ index: Int, _ pose: inout Transform[:]) {
-        let (chain, skeleton) = (map.chains[index], map.target)
+        let chain = map.chains[index]
         let (first, last) = (chain.targetFirst, chain.targetLast)
         if chain.reach == .None || first == last {
             return
         }
 
-        let (there, rotation) = (sourceModel[chain.sourceLast].translation, targetModel[last].rotation)
+        let there = sourceModel[chain.sourceLast].translation
         let goal = match chain.reach {
             case .Limb => targetModel[first].translation + (there - sourceModel[chain.sourceFirst].translation) * chainScales[index]
             case _     => targetBind[last].translation + (there - (map.stances[last] ?? sourceBind[chain.sourceLast].translation)) * translationScale
         }
 
+        bend(index, to: goal, &pose)
+    }
+
+    fn bend(_ index: Int, to goal: Vector3, _ pose: inout Transform[:]) {
+        let (chain, skeleton) = (map.chains[index], map.target)
+        let (first, last) = (chain.targetFirst, chain.targetLast)
+        if first == last {
+            return
+        }
+
+        let rotation = targetModel[last].rotation
         let middle = chain.targetMiddle ?? skeleton.parents[last]
         if chain.targetMiddle != none || skeleton.parents[middle] == first {
             TwoBoneIk.bend(skeleton, &pose, &targetModel, TwoBoneTarget(root: first, middle: middle, tip: last, position: goal, rotation: rotation, rotationWeight: 1))
@@ -189,8 +241,20 @@ public final class SkeletonRetarget {
                         channels[next].positions.append(pose[joint].translation)
                     }
 
+                    channels[next].scales.append(pose[joint].scale)
+
                     next += 1
                 }
+            }
+        }
+
+        // Few clips have any scales.
+        for index in 0..<channels.count {
+            let bound = map.target.bindPose[map.target.joint(named: channels[index].target)!].scale
+            if channels[index].scales.allSatisfy({ $0.distance(to: bound) < 0.0001 }) {
+                channels[index].scales = []
+            } else {
+                channels[index].scaleTimes = times
             }
         }
 
