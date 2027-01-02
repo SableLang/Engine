@@ -42,7 +42,7 @@ transforms, scenes, cameras with their blends and shakes, players and splines, d
 `ray-tracing`, which has rays traced by the hardware in place of the distance field, where the device can;
 `many-lights`, which lights what is drawn by a few lamps for each pixel, chosen by chance, with a ray to each, so that hundreds may cast shadows, in fog too;
 `global-illumination`, which keeps on surfaces how they light each other, gathers light at probes on the screen and has what is mirrored, on this side and on the device;
-`animation`, which has skeletons, clips, blend trees, state machines and layers, retargeting, inverse kinematics, hair and tails that swing, move sets and constraints, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer;
+`animation`, which has skeletons, clips, blend trees, state machines and layers, motion matching, retargeting, inverse kinematics, hair and tails that swing, move sets and constraints, all of it into poses, and `animation-renderer`, which gives their bones and blend shapes to the renderer;
 `app`, which starts a game and runs its frames, with or without anything that draws them, so a server is this and a platform without windows;
 `audio`, which so far has voices, buses, effects, spatial sound, streaming, events, music, their records, an ECS system and a mix that a tool can turn;
 `video`, which reads WebM and Matroska files and plays their pictures in step with their sound, of themselves only those that aren't compressed, `video-av1`, which decodes AV1 for it by dav1d, and `video-renderer`, which shows them over the screen, in a material or in an interface;
