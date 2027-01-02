@@ -6,7 +6,9 @@ import Sable.Math.Geometry
 
 /// Bends a limb of two bones so that its tip is where it is wanted: a hand on a
 /// rail, a foot on a step. Bones keep their lengths, so a place out of reach is
-/// pointed at.
+/// pointed at, and joints keep their limits: where one stops the limb, the other
+/// makes up for it as far as it can, and the limb bends to another side than it is
+/// to, by a quarter turn at the most.
 ///
 /// ```sable
 /// import Animation
@@ -54,30 +56,121 @@ public enum TwoBoneIk {
 
         let above = skeleton.parents[root] < 0 ? .identity : model[skeleton.parents[root]]
         if weight > 0 {
-            guard let turn = turns(model[root].translation, model[middle].translation, model[tip].translation, target) else {
+            guard var (upper, lower) = rotations(skeleton, model[..<model.count], target) else {
                 return false
             }
 
-            let turnedRoot = model[root].rotation * turn.upper
-            let turnedMiddle = model[middle].rotation * turn.lower
-            pose[root].rotation = pose[root].rotation.nlerp(to: turnedRoot * above.rotation.conjugate, by: weight)
-            pose[middle].rotation = pose[middle].rotation.nlerp(to: turnedMiddle * turnedRoot.conjugate, by: weight)
+            if skeleton.hasLimits, let held = within(skeleton, &pose, &model, target, upper, lower) {
+                (upper, lower) = held
+            }
+
+            pose[root].rotation = pose[root].rotation.nlerp(to: upper, by: weight)
+            pose[middle].rotation = pose[middle].rotation.nlerp(to: lower, by: weight)
         }
 
         if rotationWeight > 0 {
             let holder = pose[middle] * (pose[root] * above)
-            pose[tip].rotation = pose[tip].rotation.nlerp(to: target.rotation * holder.rotation.conjugate, by: rotationWeight)
+            let turned = (target.rotation * holder.rotation.conjugate).normalized()
+            let held = skeleton.limit(of: tip).clamped(turned, bind: skeleton.bindPose[tip].rotation)
+            pose[tip].rotation = pose[tip].rotation.nlerp(to: held ?? turned, by: rotationWeight)
         }
 
         skeleton.updateModelSpace(pose, from: weight > 0 ? root : tip, into: &model)
         return true
     }
 
+    // The turns of both bones as far as their joints go, and then as near to the
+    // place as they get: none where nothing stops them. The pose stays as it is,
+    // as it is by the weight that it goes there; the model does not.
+    static fn within(_ skeleton: Skeleton, _ pose: inout Transform[:], _ model: inout Transform[:], _ target: TwoBoneTarget, _ upper: Quaternion, _ lower: Quaternion) -> (upper: Quaternion, lower: Quaternion)? {
+        let (root, middle) = (target.root, target.middle)
+        let heldUpper = skeleton.limit(of: root).clamped(upper.normalized(), bind: skeleton.bindPose[root].rotation)
+        let heldLower = skeleton.limit(of: middle).clamped(lower.normalized(), bind: skeleton.bindPose[middle].rotation)
+        if heldUpper == none && heldLower == none {
+            return none
+        }
+
+        // How far the middle joint bends is how long the limb is, whichever side
+        // it bends to: as near to that as it does.
+        var aim = target
+        if let heldLower {
+            let start = model[root].translation
+            let knee = Transform(translation: pose[middle].translation, rotation: heldLower, scale: pose[middle].scale)
+            let (length, way) = ((pose[target.tip] * knee * model[root]).translation.distance(to: start), target.position - start)
+            if way.length > small {
+                aim.position = start + way * (length / way.length)
+            }
+        }
+
+        if let found = beside(skeleton, model[..<model.count], aim) {
+            return found
+        }
+
+        let before = (pose[root].rotation, pose[middle].rotation)
+        pose[root].rotation = heldUpper ?? upper
+        pose[middle].rotation = heldLower ?? lower
+        skeleton.updateModelSpace(pose, from: root, into: &model)
+        ChainIk.bend(skeleton, &pose, &model, ChainTarget(root: root, tip: target.tip, position: target.position))
+        let found = (pose[root].rotation, pose[middle].rotation)
+        (pose[root].rotation, pose[middle].rotation) = before
+        return found
+    }
+
+    // The bend that is nearest to the wanted one and that both joints do.
+    static fn beside(_ skeleton: Skeleton, _ model: Transform[:], _ target: TwoBoneTarget) -> (upper: Quaternion, lower: Quaternion)? {
+        if let found = rotations(skeleton, model, target), isWithin(skeleton, target, found) {
+            return found
+        }
+
+        let step: F32 = .pi / 18
+        for count in 1...9 {
+            for side in 0..<2 {
+                let sign: F32 = side == 0 ? 1 : -1
+                guard var found = rotations(skeleton, model, target, around: F32(count) * step * sign), isWithin(skeleton, target, found) else {
+                    continue
+                }
+
+                // As near as it is allowed, so that it does not go in steps.
+                var (bad, good) = (F32(count - 1) * step, F32(count) * step)
+                for _ in 0..<6 {
+                    let half = (bad + good) / 2
+                    if let nearer = rotations(skeleton, model, target, around: half * sign), isWithin(skeleton, target, nearer) {
+                        (found, good) = (nearer, half)
+                    } else {
+                        bad = half
+                    }
+                }
+
+                return found
+            }
+        }
+
+        return none
+    }
+
+    static fn isWithin(_ skeleton: Skeleton, _ target: TwoBoneTarget, _ rotations: (upper: Quaternion, lower: Quaternion)) -> Bool {
+        let (root, middle) = (target.root, target.middle)
+        return skeleton.limit(of: root).clamped(rotations.upper, bind: skeleton.bindPose[root].rotation) == none && skeleton.limit(of: middle).clamped(rotations.lower, bind: skeleton.bindPose[middle].rotation) == none
+    }
+
+    // What both joints are to be turned by in their parents, with the bend
+    // turned about the line to the place.
+    static fn rotations(_ skeleton: Skeleton, _ model: Transform[:], _ target: TwoBoneTarget, around: F32 = 0) -> (upper: Quaternion, lower: Quaternion)? {
+        let (root, middle) = (model[target.root], model[target.middle])
+        guard let turn = turns(root.translation, middle.translation, model[target.tip].translation, target, around) else {
+            return none
+        }
+
+        let above = skeleton.parents[target.root] < 0 ? .identity : model[skeleton.parents[target.root]].rotation
+        let upper = root.rotation * turn.upper
+        return ((upper * above.conjugate).normalized(), (middle.rotation * turn.lower * upper.conjugate).normalized())
+    }
+
     // How each bone turns, in the model's space: from the triangle the limb is
     // to the one it is to be, the plane it bends in with it. (Vixen's changes
     // the triangle's angles about the axis of the new plane, which misses the
     // place where the limb was bent in another.)
-    static fn turns(_ root: Vector3, _ middle: Vector3, _ tip: Vector3, _ target: TwoBoneTarget) -> (upper: Quaternion, lower: Quaternion)? {
+    static fn turns(_ root: Vector3, _ middle: Vector3, _ tip: Vector3, _ target: TwoBoneTarget, _ around: F32) -> (upper: Quaternion, lower: Quaternion)? {
         let (upper, lower, toTip) = (middle - root, tip - middle, tip - root)
         let (upperLength, lowerLength) = (upper.length, lower.length)
         if upperLength <= small || lowerLength <= small {
@@ -94,8 +187,12 @@ public enum TwoBoneIk {
         // Square to the way there: towards the pole, or as the limb bent
         // before, taken along.
         let swing = toTip.length > small ? Quaternion(from: toTip.normalized(), to: direction) : .identity
-        guard let side = target.pole.flatMap({ across($0 - root, direction) }) ?? across(swing.transform(upper), direction) else {
+        guard var side = target.pole.flatMap({ across($0 - root, direction) }) ?? across(swing.transform(upper), direction) else {
             return none
+        }
+
+        if around != 0 {
+            side = Quaternion(axis: direction, angle: around).transform(side)
         }
 
         let cosine = ((upperLength * upperLength + reach * reach - lowerLength * lowerLength) / (2 * upperLength * reach)).maximum(-1).minimum(1)
