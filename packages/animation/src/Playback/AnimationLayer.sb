@@ -80,6 +80,11 @@ public final class AnimationLayer {
     // Whether the last update played it.
     var wasSeen: Bool = false
 
+    // How the character moved, if that is kept; how long what the old one did takes to
+    // die away, once one was given that takes over at once.
+    var inertia: PoseInertia? = none
+    var handover: F32? = none
+
     // Room for a blend in the model, once there was one.
     var inModel: ModelSpaceBlend? = none
 
@@ -97,6 +102,9 @@ public final class AnimationLayer {
     /// where the layer is not seen; and where the two have `SyncMarker`s in
     /// common it begins at the old one's step, and keeps it until that is gone,
     /// unless told otherwise. With a `leader` it keeps that one's.
+    ///
+    /// Inertial, the new one takes over at once and how the layer moved dies away
+    /// over it; it is a cross-fade unless `keepsMomentum`.
     ///
     /// The one it plays already it goes on with. What the old one remembered of
     /// the character is forgotten once it is gone: each time a machine is given
@@ -124,13 +132,21 @@ public final class AnimationLayer {
     /// assert(!arms.isChanging)
     /// ```
     @discardable
-    public fn play(_ machine: AnimationStateMachine, fade: F32 = 0.2, keepsStep: Bool = true) -> StateMachineInstance {
+    public fn play(_ machine: AnimationStateMachine, fade: F32 = 0.2, keepsStep: Bool = true, style: TransitionStyle = .CrossFade) -> StateMachineInstance {
         if machine === states.machine {
             return states
         }
 
         changes += 1
         isChecked = false
+        if handover != none {
+            // The last one was not seen yet, and the one before it still is.
+            handover = none
+            remove(plays.count - 1)
+        }
+
+        let isInertial = style == .Inertial && inertia != none && wasSeen && fade > 0
+        handover = isInertial ? fade : none
         if fade <= 0 || !wasSeen {
             drop(plays.count)
         } else if plays.count == AnimationLayer.maxPlays {
@@ -142,7 +158,7 @@ public final class AnimationLayer {
         }!
 
         let isOver = !plays.isEmpty
-        plays.append(LayerPlay(states: StateMachineInstance(machine, parameters, scratch, voice: voice), voice: voice, user: scratch.newUser(), fade: isOver ? 0 : 1, duration: fade, keepsStep: keepsStep && isOver))
+        plays.append(LayerPlay(states: StateMachineInstance(machine, parameters, scratch, voice: voice), voice: voice, user: scratch.newUser(), fade: isOver && !isInertial ? 0 : 1, duration: fade, keepsStep: keepsStep && isOver))
         return states
     }
 
@@ -163,6 +179,20 @@ public final class AnimationLayer {
             return none
         }
     }
+
+    /// Whether it remembers how it moved, which a machine given to it inertially goes
+    /// on from. A game that gives it one so sets it before.
+    public var keepsMomentum: Bool {
+        get => inertia != none
+        set {
+            if newValue != keepsMomentum {
+                inertia = newValue ? PoseInertia(jointCount: scratch.jointCount) : none
+            }
+        }
+    }
+
+    /// Whether what it did before it was given another inertially has yet to die away.
+    public var isSettling: Bool => inertia?.isSettling ?? false
 
     /// Whether one that it played still fades out.
     public var isChanging: Bool => plays.count > 1
@@ -217,6 +247,20 @@ public final class AnimationLayer {
             loseStep()
         }
 
+        if !wasSeen || !wantsPose {
+            // What it went on from is long over, or nobody saw it.
+            inertia?.stop()
+        }
+
+        if let handover {
+            self.handover = none
+            takeOver(seconds, in: handover)
+        }
+
+        if let inertia, wantsPose {
+            inertia.mark(output.morphWeights, output.curves)
+        }
+
         for index in 1..<plays.count.max(other: 1) {
             plays[index].fade = saturate(plays[index].fade + seconds / plays[index].duration)
         }
@@ -239,7 +283,24 @@ public final class AnimationLayer {
         }
 
         wasSeen = true
-        return motion
+        return wantsPose ? inertia?.follow(&pose, motion, seconds: seconds) ?? motion : motion
+    }
+
+    // Leaves only the one that it was given last. What was below goes on once more,
+    // unseen, for that to begin at its step.
+    fn takeOver(_ seconds: F32, in duration: F32) {
+        inertia?.begin(over: duration)
+        let old = plays[plays.count - 2]
+        if plays[plays.count - 1].keepsStep {
+            var unseen = scratch.takePose()
+            scratch.user = old.user
+            _ = old.states.evaluate(seconds, into: &unseen, wantsPose: false)
+            scratch.user = 0
+            scratch.give(unseen)
+            plays[plays.count - 1].states.follow(old.states, atOnce: true)
+        }
+
+        drop(plays.count - 1)
     }
 
     fn evaluate(_ index: Int, _ seconds: F32, into pose: inout Transform[:], _ output: MotionOutput, _ number: Int, _ weight: F32, _ wantsRoot: Bool, _ wantsPose: Bool, _ joints: JointSet?) -> RootMotionDelta {
@@ -249,7 +310,11 @@ public final class AnimationLayer {
             guide = plays[index - 1].states
         }
 
-        play.states.follow(guide, atOnce: !wasSeen)
+        // With none it may have been told already, by the one that it took over from.
+        if let guide {
+            play.states.follow(guide, atOnce: !wasSeen)
+        }
+
         scratch.user = play.user
         defer {
             scratch.user = 0
