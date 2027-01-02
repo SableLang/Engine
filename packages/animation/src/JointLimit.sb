@@ -1,5 +1,6 @@
 module Animation
 
+import Models
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -14,9 +15,21 @@ import Sable.Math.Geometry
 /// assert((bent!.angle - 0.5236).abs() < 0.001)
 /// assert(neck.clamped(Quaternion(axis: .unitX, angle: 0.1), bind: .identity) == none)
 /// ```
+///
+/// A hinge, as a knee is, bends about one axis and from one angle to another:
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// let knee = JointLimit(hinge: .unitX, bends: 0...150)
+/// assert(knee.clamped(Quaternion(axis: .unitX, angle: 1), bind: .identity) == none)
+/// // Not the other way, and not to the side.
+/// assert(knee.clamped(Quaternion(axis: .unitX, angle: -1), bind: .identity)!.nearEqual(.identity, tolerance: 0.001))
+/// assert(knee.clamped(Quaternion(axis: .unitZ, angle: 1), bind: .identity)!.nearEqual(.identity, tolerance: 0.001))
+/// ```
 @derive(Equatable)
 public struct JointLimit: Sendable {
-    /// How far the bone leans.
+    /// How far the bone leans: of a hinge, to either side of the way it bends.
     public let swing: F32
 
     /// How far it turns about its length, either way.
@@ -25,18 +38,48 @@ public struct JointLimit: Sendable {
     /// Where the bone points, in the joint's space, of length 1.
     public let axis: Vector3
 
+    /// What it bends about, in the joint's space, of length 1 and square to the
+    /// bone: none for a joint that leans any way.
+    public let hinge: Vector3?
+
+    /// From where to where a hinge bends, in radians about that.
+    public let bends: ClosedRange<F32>
+
     /// A limit in degrees, as records have it. An axis of zero is `+y`.
     public init(swing: F32, twist: F32, axis: Vector3 = .zero) {
         self.swing = swing * .pi / 180
         self.twist = twist * .pi / 180
         self.axis = axis.isZero ? .unitY : axis.normalized()
+        hinge = none
+        bends = 0...0
+    }
+
+    /// A hinge, in degrees. What of its axis is along the bone does not count,
+    /// and one that is all along it is none.
+    public init(hinge: Vector3, bends: ClosedRange<F32>, swing: F32 = 0, twist: F32 = 0, axis: Vector3 = .zero) {
+        self.swing = swing * .pi / 180
+        self.twist = twist * .pi / 180
+        let bone = axis.isZero ? .unitY : axis.normalized()
+        let square = hinge - bone * hinge.dot(bone)
+        self.axis = bone
+        self.hinge = square.length > 0.001 * hinge.length ? square.normalized() : none
+        self.bends = bends.lowerBound * .pi / 180...bends.upperBound * .pi / 180
+    }
+
+    /// The limit of a joint of a record that has one.
+    init(_ joint: SkeletonJoint) {
+        if joint.hingeAxis.isZero {
+            self.init(swing: joint.swing, twist: joint.twist, axis: joint.twistAxis)
+        } else {
+            self.init(hinge: joint.hingeAxis, bends: joint.leastBend...joint.mostBend.maximum(joint.leastBend), swing: joint.swing, twist: joint.twist, axis: joint.twistAxis)
+        }
     }
 
     /// A joint that turns any way.
     public static let free: JointLimit = JointLimit(swing: 180, twist: 180)
 
     /// Whether there is nothing it stops.
-    public var isFree: Bool => swing >= .pi - 0.0001 && twist >= .pi - 0.0001
+    public var isFree: Bool => hinge == none && swing >= .pi - 0.0001 && twist >= .pi - 0.0001
 
     /// The rotation taken back to what the joint does, or none where it does it
     /// already. Both are relative to the parent. A twist that is allowed stays
@@ -50,6 +93,10 @@ public struct JointLimit: Sendable {
         // bind. (Vixen takes it after, in the parent's, where the bone of a joint
         // that is bound turned points elsewhere.)
         let turn = (rotation * bind.conjugate).normalized()
+        if let hinge {
+            return bent(turn, about: hinge).map { ($0 * bind).normalized() }
+        }
+
         // What turns about the axis, and then what is left once that is undone.
         let along = Quaternion(axis * turn.xyz.dot(axis), turn.w)
         // A half turn about something square to the axis has no twist.
@@ -62,6 +109,37 @@ public struct JointLimit: Sendable {
 
         return ((heldTwist ?? twisting) * (heldSwing ?? swinging) * bind).normalized()
     }
+
+    // A hinge's turn is one about the bone, then a lean to the side, and then the
+    // bend, which are in where the bone points: so what was held once stays.
+    fn bent(_ turn: Quaternion, about hinge: Vector3) -> Quaternion? {
+        let (way, ahead, aside) = (turn.transform(axis), hinge.cross(axis), axis.cross(hinge))
+        let lean = F32.asin(way.dot(hinge).maximum(-1).minimum(1))
+        let bend = F32.atan2(way.dot(ahead), way.dot(axis))
+        let about = (turn * (Quaternion(axis: aside, angle: lean) * Quaternion(axis: hinge, angle: bend)).conjugate).normalized()
+        let twisted = JointLimit.near(2 * F32.atan2(about.xyz.dot(axis), about.w))
+        let heldLean = lean.maximum(-swing).minimum(swing)
+        let heldTwist = twisted.maximum(-twist).minimum(twist)
+        // Past both ends it is at the nearer one.
+        let (low, high) = (bends.lowerBound, bends.upperBound)
+        var heldBend = bend
+        if bend < low || bend > high {
+            heldBend = JointLimit.near(bend - low).abs() < JointLimit.near(bend - high).abs() ? low : high
+        }
+
+        let most = JointLimit.slack
+        if (lean - heldLean).abs() <= most && (twisted - heldTwist).abs() <= most && JointLimit.near(bend - heldBend).abs() <= most {
+            return none
+        }
+
+        return Quaternion(axis: axis, angle: heldTwist) * Quaternion(axis: aside, angle: heldLean) * Quaternion(axis: hinge, angle: heldBend)
+    }
+
+    // What a hinge may be off by, in radians, as no turn is exactly about it.
+    static const slack: F32 = 0.002
+
+    // An angle the shorter way round.
+    static fn near(_ angle: F32) -> F32 => angle - (angle / (2 * .pi)).rounded() * 2 * .pi
 
     static fn held(_ rotation: Quaternion, _ most: F32) -> Quaternion? {
         if rotation.angle <= most + 0.0001 {
