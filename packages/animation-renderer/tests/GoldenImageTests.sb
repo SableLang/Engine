@@ -1,0 +1,154 @@
+module GoldenImageTests
+
+// Four of one body, its skin bent by its bones on the GPU: one in a walk, one whose body
+// goes down with a hand that reaches for the ground, one that a rig's controls hold, and
+// one in the same walk with a hand that was put elsewhere in it.
+
+import Animation
+import Animation.Constraints
+import Animation.InverseKinematics
+import Animation.Motions
+import Animation.Playback
+import Animation.Rigs
+import Animation.StateMachines
+import AnimationRendering
+import Content
+import Ecs
+import Engine
+import Models
+import Platform.Graphics
+import Rendering
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestGpu
+import TestMannequin
+import TestPictures
+import TestShaders
+import WorldRendering
+
+let side: Int = 320
+
+final class Bodies: MeshSource, MaterialSource {
+    static let skin: AssetReference = AssetReference(AssetId(UUID(high: 2, low: 1)))
+    static let look: AssetReference = AssetReference(AssetId(UUID(high: 2, low: 2)))
+
+    let mesh: MeshData = MannequinSkin.mesh(detail: 60)
+    let paint: Material = MaterialCompiler.compile(MaterialDescriptor([MetalRoughnessFeature(baseColor: Vector3(0.75, 0.45, 0.3), metalness: 0, roughness: 0.55)])).material!
+
+    fn mesh(for reference: AssetReference) -> MeshData? => mesh
+
+    fn release(_ reference: AssetReference) { }
+
+    fn material(for reference: AssetReference) -> Material? => paint
+}
+
+fn bending() -> Animator {
+    let skeleton = Mannequin().animator.skeleton
+    let body = BodyParts(of: skeleton)
+    let standing = Animator(skeleton)
+    let stack = ConstraintStack(skeleton)
+    stack.body = BodyIk.of(body)
+    // Before the left foot, a hand above the ground.
+    stack.add(ConstraintGoal(.Position(PositionGoal()), on: body.leftArm!.end, from: body.leftArm!.upper, to: JointFrame(0, Transform(translation: Vector3(-0.15, 0.1, -0.5))), GoalTerms(easeIn: 0)))
+    standing.processors.append(stack)
+    return standing
+}
+
+fn rig(_ skeleton: Skeleton) -> ControlRig => try! ControlRig(BodyRig.record(for: BodyParts(of: skeleton))!, for: skeleton)
+
+fn held() -> Animator {
+    let standing = Animator(Mannequin().animator.skeleton)
+    let player = RigPlayer(rig(standing.skeleton))
+    player.set("Hips", Transform(translation: Vector3(0, -0.25, 0)))
+    player.set("Chest", Transform(rotation: Quaternion(axis: .unitY, angle: 0.5)))
+    player.set("Head", Transform(rotation: Quaternion(axis: .unitY, angle: -0.5)))
+    player.move("LeftHand", to: Transform(translation: Vector3(-0.35, 1.5, -0.25)))
+    player.move("RightHand", to: Transform(translation: Vector3(0.3, 1.0, -0.4)))
+    standing.processors.append(player)
+    return standing
+}
+
+// Its walk read into the controls of a rig, a hand of it lifted, and that baked again.
+fn changed() -> Animator {
+    let walking = Mannequin().animator
+    let skeleton = walking.skeleton
+    let clip = require((walking.layers[0].states.machine.states[0].motion as? ClipMotion)?.clip)
+    var track = RigTrack(rig(skeleton), from: clip)
+    track.edit("RightHand") { place, _ in place.translation += Vector3(0.12, 0.6, -0.25) }
+    let other = Animator(skeleton)
+    other.addLayer("Base", try! AnimationStateMachine([AnimationState("Walk", ClipMotion(AnimationClip(track.baked("Carry", onto: clip), for: skeleton)))]))
+    return other
+}
+
+@test(tags: ["nightly"])
+fn bodiesAreBentAsTheirBonesAre() throws {
+    try GpuTestDevice.run { device in
+        let renderer = try WorldRenderer(device, EffectSystem(EffectLoader(device), sources: [ShaderSources()]), vertexCapacity: 1 << 17, indexCapacity: 1 << 19, threads: 1)
+        var loop = EngineLoop(threads: 1)
+        loop.add(TransformSystem())
+        loop.add(AnimationSystem(threads: 1))
+        renderer.register(in: &loop)
+        loop.add(SkinningSystem(renderer.deforms, renderer.extraction))
+        renderer.frameSize = Int2(repeating: I32(side))
+        let bodies = Bodies()
+        (renderer.extraction.meshSource, renderer.extraction.materialSource) = (bodies, bodies)
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: side, height: side, usage: TextureUsage.ColorTarget | .Sampled | .CopySource, name: "Window")
+        let texture = try device.createTexture(description)
+        renderer.imports["SceneColor"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .CopySource)
+        try renderer.load(try GraphicsCompositorAsset.parse("game: { kind: StandardFrame, name: Frame, quality: Medium }"))
+
+        for (number, animator) in [Mannequin().animator, bending(), held(), changed()].enumerated() {
+            let place = Vector3((F32(number) - 1.5) * 1.15, 0, 0)
+            let body = Hierarchy.createTransform(LocalTransform(position: place, rotation: Quaternion(axis: .unitY, angle: F32.pi - 0.7)), in: &loop.world)
+            loop.world.add(MeshRenderable(Bodies.skin, material: Bodies.look), to: body)
+            loop.world.add(AnimatorComponent(animator), to: body)
+        }
+
+        let floor = Hierarchy.createTransform(LocalTransform(position: Vector3(0, -0.5, 0), scale: Vector3(20, 1, 20)), in: &loop.world)
+        loop.world.add(PrimitiveShape(.Cube), to: floor)
+        let from = Vector3(0, 1.9, 4.3)
+        let eye = Hierarchy.createTransform(LocalTransform(position: from, rotation: Transforms.lookRotation(Vector3(0, 0.8, 0) - from)), in: &loop.world)
+        loop.world.add(Camera(), to: eye)
+        let sun = Hierarchy.createTransform(LocalTransform(rotation: Quaternion(axis: .unitY, angle: 0.7) * Quaternion(axis: .unitX, angle: -0.9)), in: &loop.world)
+        var light = Light(.Directional)
+        light.intensity = 3
+        loop.world.add(light, to: sun)
+
+        // The shaders first, and then a good part of a step.
+        var (settled, frames) = (0, 0)
+        while settled < 20 {
+            loop.frame(settled > 0 && settled <= 12 ? .milliseconds(16) : .zero)
+            device.beginFrame()
+            let commands = device.beginCommandList()
+            try renderer.draw(commands)
+            commands.finish()
+            device.graphicsQueue.submit([commands])
+            device.endFrame()
+            settled = renderer.isLoading && settled == 0 ? 0 : settled + 1
+            frames += 1
+        }
+
+        expect(renderer.compositor!.degradations.isEmpty && frames >= 20, "\(renderer.compositor!.degradations)")
+        expectPicture(picture(try read(texture, device), width: side), "bodies")
+        device.waitIdle()
+    }
+}
+
+fn read(_ texture: TextureHandle, _ device: any GraphicsDevice) throws -> Int3[] {
+    let buffer = try device.createBuffer(BufferDescription(size: side * side * 4, usage: .CopyDestination, access: .HostReadback, name: "Read"))
+    device.beginFrame()
+    let commands = device.beginCommandList()
+    commands.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(I32(side), I32(side), 1), to: buffer, destinationOffset: 0)
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    device.endFrame()
+    device.waitIdle()
+    var all = U8[](repeating: 0, count: side * side * 4)
+    try device.read(buffer, offset: 0, into: &all[0...])
+    device.destroy(buffer)
+    return (0..<side * side).map { Int3(I32(all[$0 * 4 + 2]), I32(all[$0 * 4 + 1]), I32(all[$0 * 4])) }
+}
