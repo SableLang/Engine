@@ -1,0 +1,299 @@
+module LayersInStepTests
+
+import Animation
+import Animation.Motions
+import Animation.Playback
+import Animation.StateMachines
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestRigs
+
+/// A walk of so many seconds with each foot down once, the left after a part of
+/// it, that moves a joint along X by how far through the stride it is.
+fn gait(_ seconds: F32, left: F32, joint: String = "Mid", right: F32 = 0.5, events: AnimationEvent[] = []) -> ClipMotion {
+    let after = left + right
+    let markers = [SyncMarker("Left", at: left * seconds), SyncMarker("Right", at: (after - after.rounded(.Down)) * seconds)]
+    let data = AnimationClipData(duration: seconds, channels: [AnimationChannel(target: joint, positionTimes: [0, seconds], positions: [.zero, .unitX])])
+    return ClipMotion(AnimationClip(data, for: chain(), events: events, markers: markers))
+}
+
+fn machine(_ states: AnimationState...) -> AnimationStateMachine => try! AnimationStateMachine(states.toArray())
+
+fn looping(_ name: String, _ motion: any Motion, _ transitions: AnimationTransition[] = []) -> AnimationState => AnimationState(name, motion, wrap: .Loop, transitions: transitions)
+
+/// Legs, and arms that keep step with them.
+struct Walker {
+    let animator: Animator = Animator(chain())
+    let legs: AnimationLayer
+    let arms: AnimationLayer
+
+    init(_ below: AnimationStateMachine, _ above: AnimationStateMachine) {
+        legs = animator.addLayer("Legs", below)
+        arms = animator.addLayer("Arms", above)
+        arms.leader = legs
+    }
+
+    /// How far the left foot of each is behind them, of a stride.
+    fn strides(_ left: F32, _ other: F32) -> (F32, F32) => (Walker.whole(legs.states.position - left), Walker.whole(arms.states.position - other))
+
+    static fn whole(_ place: F32) -> F32 => place - place.rounded(.Down)
+}
+
+/// How far two places of a stride are apart, the shorter way round.
+fn apart(_ one: F32, _ other: F32) -> F32 => (one - other - (one - other).rounded()).abs()
+
+@test
+fn armsSwingWithTheLegsWhateverTheirLength() {
+    let walker = Walker(machine(looping("Walk", gait(2, left: 0.2))), machine(looping("Swing", gait(0.7, left: 0.9))))
+    for frame in 0..<300 {
+        walker.animator.update(0.016)
+        let (legs, arms) = walker.strides(0.2, 0.9)
+        expect(apart(legs, arms) < 0.001, "\(frame): \(legs) \(arms)")
+    }
+
+    expect(apart(walker.legs.states.position, 300 * 0.016 / 2) < 0.001)
+    // Also after frames that took long.
+    for seconds in [0.5, 0.9, 1.7, 5.3] as F32[] {
+        walker.animator.update(seconds)
+        let (legs, arms) = walker.strides(0.2, 0.9)
+        expect(apart(legs, arms) < 0.001, "\(seconds)")
+    }
+}
+
+@test
+fn withNoLeaderOrNothingInCommonEachGoesByItself() {
+    let plain = ClipMotion(AnimationClip(AnimationClipData(duration: 0.7), for: chain()))
+    for (motion, leads) in [(gait(0.7, left: 0), false), (plain, true)] as (ClipMotion, Bool)[] {
+        let walker = Walker(machine(looping("Walk", gait(2, left: 0.2))), machine(looping("Swing", motion)))
+        if !leads {
+            walker.arms.leader = none
+        }
+
+        for _ in 0..<30 {
+            walker.animator.update(0.01)
+        }
+
+        expect(apart(walker.arms.states.position, 0.3 / 0.7) < 0.001)
+    }
+
+    // Nor does one that plays once, or with one that goes backwards.
+    let once = Walker(machine(looping("Walk", gait(2, left: 0.2))), machine(AnimationState("Swing", gait(1, left: 0), wrap: .Clamp)))
+    let back = Walker(machine(AnimationState("Walk", gait(2, left: 0.2), speed: -1, wrap: .Loop)), machine(looping("Swing", gait(1, left: 0))))
+    for walker in [once, back] {
+        for _ in 0..<30 {
+            walker.animator.update(0.01)
+        }
+
+        expect(apart(walker.arms.states.position, 0.3) < 0.001)
+    }
+}
+
+@test
+fn unevenStepsAreMet() {
+    // The right foot is down early in one and late in the other.
+    let walker = Walker(machine(looping("Limp", gait(1, left: 0, right: 0.3))), machine(looping("Swing", gait(1, left: 0, right: 0.6))))
+    for _ in 0..<150 {
+        walker.animator.update(0.01)
+        let (legs, arms) = walker.strides(0, 0)
+        expect(apart(arms, legs < 0.3 ? legs * 2 : 0.6 + (legs - 0.3) * 4 / 7) < 0.002, "\(legs) \(arms)")
+    }
+}
+
+@test
+fn whereTheLegsChangeTheArmsComeToItWithoutALeap() {
+    // Not in step: the run begins at its start, whatever the walk was at.
+    for (exit, side) in [(0.3, 0), (0.6, 0), (0.9, 0), (0.5, 0.4), (0.48, 0), (0.5, 0), (0.52, 0)] as (F32, F32)[] {
+        let run = AnimationTransition(to: "Run", duration: 0.2, exitTime: exit, offset: side, keepsStep: false)
+        let walker = Walker(machine(looping("Walk", gait(1, left: 0), [run]), looping("Run", gait(0.6, left: 0))), machine(looping("Swing", gait(1, left: 0))))
+        var last: F32 = 0
+        var (met, changed) = (-1, -1)
+        for frame in 0..<250 {
+            walker.animator.update(0.01)
+            let (legs, arms) = walker.strides(0, 0)
+            let step = arms - last - (arms - last).rounded()
+            if frame > 0 {
+                expect(step > 0.0049 && step < 0.0251, "\(exit) \(frame): \(step)")
+            }
+
+            if changed < 0 && walker.legs.states.stateName == "Run" {
+                changed = frame
+            }
+
+            let isMet = apart(legs, arms) < 0.001
+            if changed >= 0 && isMet && met < 0 {
+                met = frame
+            }
+
+            expect(changed >= 0 && met < 0 || isMet || frame == changed, "\(exit) \(frame): \(legs) \(arms)")
+            last = arms
+        }
+
+        expect(changed > 0 && met > changed && met - changed < 110, "\(exit): \(changed) \(met)")
+    }
+}
+
+@test
+fn aStateThatIsEnteredBeginsInStep() {
+    let wave = AnimationTransition(to: "Wave", duration: 0, exitTime: 0.55, keepsStep: false)
+    let walker = Walker(machine(looping("Walk", gait(1, left: 0.1))), machine(looping("Swing", gait(1, left: 0.4), [wave]), looping("Wave", gait(2, left: 0.7))))
+    var waves = 0
+    for _ in 0..<120 {
+        walker.animator.update(0.01)
+        let waving = walker.arms.states.stateName == "Wave"
+        let (legs, arms) = walker.strides(0.1, waving ? 0.7 : 0.4)
+        expect(apart(legs, arms) < 0.001)
+        waves += waving ? 1 : 0
+    }
+
+    expect(waves > 50)
+}
+
+@test
+fn oneThatWasNotSeenIsThereAtOnce() {
+    let walker = Walker(machine(looping("Walk", gait(1, left: 0))), machine(looping("Swing", gait(1, left: 0.5))))
+    walker.animator.update(0.1)
+    walker.arms.weight = 0
+    walker.animator.update(0.35)
+    walker.arms.weight = 1
+    walker.animator.update(0.01)
+    let (legs, arms) = walker.strides(0, 0.5)
+    expect(apart(legs, arms) < 0.001)
+    // And while the legs are not, it goes on from there by itself.
+    walker.legs.isEnabled = false
+    walker.animator.update(0.2)
+    expect(apart(walker.strides(0, 0.5).1, arms + 0.2) < 0.001)
+}
+
+@test(arguments: [0, 0.3, 0.8, 1] as F32[])
+fn treesLeadAndFollow(_ mix: F32) {
+    let animator = Animator(chain())
+    let speed = animator.parameters.declare("Speed", .Number)
+    animator.parameters.set(speed, mix)
+    let tree = BlendTree1D(speed, [BlendTree1DChild(gait(2, left: 0.3, right: 0.45), at: 0), BlendTree1DChild(gait(1.2, left: 0.6), at: 1)])
+    let flat = BlendTree2D(speed, speed, [BlendTree2DChild(gait(2, left: 0.3), at: .zero), BlendTree2DChild(gait(1.5, left: 0.6), at: .one)])
+    let legs = animator.addLayer("Legs", machine(looping("Move", tree)))
+    let arms = animator.addLayer("Arms", machine(looping("Swing", gait(0.9, left: 0.1))))
+    let head = animator.addLayer("Head", machine(looping("Nod", flat)))
+    let tail = animator.addLayer("Tail", machine(looping("Wag", gait(3, left: 0.1))))
+    arms.leader = legs
+    head.leader = arms
+    tail.leader = head
+    // One of two strides in a pass, by one of one.
+    let strides = AnimationClip(AnimationClipData(duration: 2), for: chain(), markers: [SyncMarker("Left", at: 0.2), SyncMarker("Right", at: 0.7), SyncMarker("Left", at: 1.2), SyncMarker("Right", at: 1.7)])
+    let twice = BlendTree1D(speed, [BlendTree1DChild(ClipMotion(strides), at: 0), BlendTree1DChild(gait(1.2, left: 0.6), at: 1)])
+    let back = animator.addLayer("Back", machine(looping("Bend", twice)))
+    let last = animator.addLayer("Last", machine(looping("Wag", gait(3, left: 0.1))))
+    back.leader = arms
+    last.leader = back
+    for frame in 0..<400 {
+        // What they are mixed of changes as they go.
+        animator.parameters.set(speed, saturate(mix + 0.2 * F32.sin(F32(frame) * 0.05)))
+        animator.update(0.01)
+        expect(apart(arms.states.position, tail.states.position) < 0.01, "\(frame): \(arms.states.position) \(tail.states.position)")
+        expect(apart(arms.states.position, last.states.position) < 0.01, "\(frame): \(arms.states.position) \(last.states.position)")
+    }
+
+    expect(legs.states.stateName == "Move")
+}
+
+@test
+fn aMachineInAStateLeads() {
+    let run = AnimationTransition(to: "Run", duration: 0.2, exitTime: 0.5, keepsStep: false)
+    let inner = StateMachineMotion(machine(looping("Walk", gait(1, left: 0), [run]), looping("Run", gait(0.6, left: 0))))
+    let walker = Walker(machine(AnimationState("OnFoot", inner)), machine(looping("Swing", gait(0.8, left: 0.25))))
+    var last: F32 = 0
+    for frame in 0..<300 {
+        walker.animator.update(0.01)
+        let legs = walker.animator.states(inner)!.position
+        let arms = walker.arms.states.position
+        let step = arms - last - (arms - last).rounded()
+        expect(frame == 0 || step > 0.0049 && step < 0.0251, "\(frame): \(step)")
+        last = arms
+        if frame < 50 || frame > 200 {
+            expect(apart(legs, walker.arms.states.position - 0.25) < 0.001, "\(frame)")
+        }
+    }
+
+    expect(walker.animator.states(inner)!.stateName == "Run")
+}
+
+@test
+fn eachEventComesOnce() {
+    let run = AnimationTransition(to: "Run", duration: 0.2, exitTime: 0.55, offset: 0.9, keepsStep: false)
+    let swing = gait(1, left: 0.5, events: [AnimationEvent("Swish", at: 0.3)])
+    let walker = Walker(machine(looping("Walk", gait(1, left: 0), [run]), looping("Run", gait(0.6, left: 0))), machine(looping("Swing", swing)))
+    var (swishes, passes, last) = (0, 0, walker.arms.states.position)
+    for frame in 0..<400 {
+        walker.animator.update(0.01)
+        swishes += walker.animator.output.events.count { $0.event.name == "Swish" }
+        let now = walker.arms.states.position
+        if frame > 0 && last < 0.3 && now >= 0.3 || frame > 0 && now < last - 0.5 && now >= 0.3 {
+            passes += 1
+        }
+
+        last = now
+    }
+
+    expect(swishes == passes && swishes >= 5, "\(swishes) \(passes)")
+}
+
+@test
+fn whatPassedWhileItWasNotSeenIsNotPlayed() {
+    let swing = gait(1, left: 0, events: [AnimationEvent("Swish", at: 0.3)])
+    let walker = Walker(machine(looping("Walk", gait(1, left: 0))), machine(looping("Swing", swing)))
+    walker.animator.update(0.1)
+    walker.arms.isEnabled = false
+    walker.animator.update(0.35)
+    walker.arms.isEnabled = true
+    walker.animator.update(0.01)
+    expect(walker.animator.output.events.isEmpty && apart(walker.arms.states.position, 0.46) < 0.001)
+}
+
+/// Goes on for a while, each time by so much of a stride and no leap.
+fn goesEvenly(_ animator: Animator, _ layer: AnimationLayer, _ least: F32, _ most: F32, frames: Int = 200) {
+    var last = layer.states.position
+    for frame in 0..<frames {
+        animator.update(0.01)
+        let now = layer.states.position
+        let step = now - last - (now - last).rounded()
+        expect(step > least && step < most, "\(frame): \(step)")
+        last = now
+    }
+}
+
+@test
+fn besideOneThatIsMuchSlowerItDoesNotStandStill() {
+    let creep = AnimationTransition(to: "Creep", duration: 0.2, exitTime: 0.3, keepsStep: false)
+    let walker = Walker(machine(looping("Walk", gait(1, left: 0), [creep]), looping("Creep", gait(3, left: 0))), machine(looping("Swing", gait(1, left: 0))))
+    goesEvenly(walker.animator, walker.arms, 0.0016, 0.0101, frames: 300)
+    let (legs, arms) = walker.strides(0, 0)
+    expect(apart(legs, arms) < 0.001)
+}
+
+@test
+fn anotherLeaderOrOneThatIsBackIsComeToWithoutALeap() {
+    let animator = Animator(chain())
+    let layers = ([0, 0.4, 0] as F32[]).map { animator.addLayer("Layer", machine(looping("Walk", gait(1, left: $0)))) }.toArray()
+    let follower = layers[2]
+    for (number, left) in [(0, 0), (1, 0.4), (0, 0)] as (Int, F32)[] {
+        follower.leader = layers[number]
+        goesEvenly(animator, follower, 0.0049, 0.0151)
+        expect(apart(follower.states.position, layers[number].states.position - left) < 0.001)
+    }
+
+    layers[0].isEnabled = false
+    goesEvenly(animator, follower, 0.0099, 0.0101, frames: 30)
+    layers[0].isEnabled = true
+    goesEvenly(animator, follower, 0.0049, 0.0151)
+    expect(apart(follower.states.position, layers[0].states.position) < 0.001)
+}
+
+@test
+fn whatIsAtTheBeginningIsPlayed() {
+    let swing = gait(1, left: 0, events: [AnimationEvent("Swish", at: 0)])
+    let walker = Walker(machine(looping("Walk", gait(1, left: 0))), machine(looping("Swing", swing)))
+    walker.animator.update(0.01)
+    expect(walker.animator.output.events.count == 1 && apart(walker.arms.states.position, 0.01) < 0.0001)
+}

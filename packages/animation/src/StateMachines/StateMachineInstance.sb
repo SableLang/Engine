@@ -35,6 +35,15 @@ public final class StateMachineInstance {
     var active: ActiveState[] = []
     var inertia: PoseInertia? = none
 
+    // How many states were entered, so that others know of each.
+    var entries: Int = 0
+
+    // Where another is that it keeps step with in the next update, and as of
+    // which state.
+    var guide: SyncPlace? = none
+    var guideEntry: Int = 0
+    var isThereAtOnce: Bool = false
+
     /// The graph.
     public let machine: AnimationStateMachine
 
@@ -107,7 +116,13 @@ public final class StateMachineInstance {
     /// the pose. How far the root moved, where that is wanted.
     public fn evaluate(_ seconds: F32, into pose: inout Transform[:], output: MotionOutput? = none, layer: Int = 0, weight: F32 = 1, wantsRootMotion: Bool = false, wantsPose: Bool = true, joints: JointSet? = none) -> RootMotionDelta {
         advance(seconds)
+        let before = entries
         takeTransition()
+        if let guide, entries != before {
+            // One that was entered now begins where the other is.
+            meet(guide, active.count - 1)
+        }
+
         if !wantsPose {
             // What it goes on from is not seen any more.
             inertia?.stop()
@@ -141,6 +156,90 @@ public final class StateMachineInstance {
     // Of a machine within one that is played twice, all that is in it is.
     fn voice(_ index: Int) -> Int => voice * StateMachineInstance.maxActiveStates + active[index].voice
 
+    // Has it keep step with another in the next update: with one that it did not
+    // see for a while at once, and else as soon as it can without a leap.
+    package fn follow(_ other: StateMachineInstance?, atOnce: Bool) {
+        isThereAtOnce = atOnce
+        guard let (place, entry) = other?.leading() else {
+            guide = none
+            return
+        }
+
+        if entry != guideEntry {
+            loseStep()
+        }
+
+        (guide, guideEntry) = (place, entry)
+    }
+
+    // What it follows from now on is elsewhere than it was.
+    package fn loseStep() {
+        for index in 0..<active.count {
+            active[index].isLed = false
+        }
+    }
+
+    // Where it is in what it plays, or in what the machine in its state does, and
+    // a number for the states that it is in.
+    fn leading() -> (place: SyncPlace, entry: Int)? {
+        let top = active[active.count - 1]
+        let state = &machine.states[top.state]
+        if let inner = (state.motion as? StateMachineMotion)?.instance(in: scratch) {
+            return inner.leading().map { (place: $0.place, entry: $0.entry + entries * 1_000_003) }
+        }
+
+        guard top.isPlayed && state.goesRound, let place = state.motion.place(at: top.step.position, parameters, scratch) else {
+            return none
+        }
+
+        return (place: place, entry: entries)
+    }
+
+    // Has a state be where another layer is, as if it had come there by so many
+    // passes. Whether it can.
+    @discardable
+    fn meet(_ place: SyncPlace, _ index: Int, by passes: F32 = 0) -> Bool {
+        let state = &machine.states[active[index].state]
+        guard state.goesRound, let found = state.motion.position(of: place, parameters, scratch) else {
+            return false
+        }
+
+        // What is right at its beginning is not to be missed by a rounding.
+        let before = found.position - passes
+        let start = (before - before.rounded()).abs() < 0.0001 ? before.rounded() : before
+        active[index].step = state.ending.step(from: start, by: found.position - start, isFirst: !active[index].isPlayed)
+        (active[index].isLed, active[index].lead) = (true, 0)
+        return true
+    }
+
+    // Goes on to where another layer is, or nearer to that. Whether it can.
+    fn follow(_ place: SyncPlace, _ index: Int, _ seconds: F32) -> Bool {
+        let state = &machine.states[active[index].state]
+        if !state.goesRound {
+            return false
+        }
+
+        // By itself it would go on by so much.
+        let own = seconds * state.speed / state.motion.length(parameters, scratch)
+        if isThereAtOnce || !active[index].isPlayed {
+            return meet(place, index, by: active[index].isPlayed ? 0 : own)
+        }
+
+        let (phase, lead) = (active[index].step.phase, active[index].isLed ? active[index].lead : 0)
+        guard let passes = state.motion.passes(to: place, from: phase, about: own - lead, parameters, scratch) else {
+            return false
+        }
+
+        // What it is ahead by is made up for at half the other's pace, so that it
+        // neither leaps nor stands still.
+        let half = 0.5 * (passes + lead).maximum(0)
+        let left = active[index].isLed ? lead - lead.clamped(to: -half...half) : own - passes
+        active[index].lead = left
+        active[index].isLed = true
+        active[index].step = state.ending.step(from: phase, by: (passes + left).maximum(0))
+        return true
+    }
+
     fn advance(_ seconds: F32) {
         for index in 1..<active.count.max(other: 1) {
             active[index].fade = saturate(active[index].fade + seconds / active[index].duration)
@@ -161,6 +260,11 @@ public final class StateMachineInstance {
                 (first, pace) = together(from: index)
             }
 
+            if let guide, follow(guide, index, seconds) {
+                continue
+            }
+
+            active[index].isLed = false
             let state = &machine.states[active[index].state]
             let isFirst = !active[index].isPlayed
             let (phase, passes) = (active[index].step.phase, pace > 0 ? seconds / (pace * active[index].rounds) : seconds * state.speed / state.motion.length(parameters, scratch))
@@ -256,6 +360,7 @@ public final class StateMachineInstance {
     }
 
     fn push(_ state: Int, fade asked: F32, offset: F32, _ interruption: TransitionInterruption, _ style: TransitionStyle, keepsStep: Bool = false) {
+        entries += 1
         let step = keepsStep ? inStep(state) : none
         var fade = asked
         if let inertia, style == .Inertial || fade <= 0 {
