@@ -1,0 +1,271 @@
+module Animation.Matching
+
+import Animation
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Every moment of some clips, by where the character goes from there and how
+/// its body is, and which of them goes on best from another to where it is to
+/// go.
+///
+/// ```sable
+/// import Animation
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Root")]))
+/// fn going(_ way: Vector3) -> MatchingClip {
+///     let channel = AnimationChannel(target: "Root", positionTimes: [0, 1], positions: [.zero, way])
+///     return MatchingClip(AnimationClip(AnimationClipData(duration: 1, channels: [channel]), for: skeleton), goesRound: true)
+/// }
+///
+/// let features = MatchingFeatures(joints: [])
+/// let database = MotionDatabase([going(Vector3(0, 0, -1)), going(Vector3(0, 0, -4))], features)
+/// let found = database.best(for: .straight(Vector3(0, 0, -3.5), at: features.times), from: 0)
+/// assert(database.frame(found.number).clip == 1)
+/// ```
+@immutable
+public final class MotionDatabase: Sendable {
+    // The features of each moment, one after another, `width` eights each.
+    let rows: SIMD<F32, 8>[]
+    let width: Int
+
+    // Whether each may be gone on from.
+    package let isOpen: Bool[]
+
+    // Of so many moments each, and of so many of those.
+    let small: MatchingBox[]
+    let large: MatchingBox[]
+
+    // What a feature is in a row: less its mean, by its scale.
+    let means: F32[]
+    let scales: F32[]
+
+    // The first moment of each clip, and one past the last.
+    let firsts: Int[]
+
+    /// The clips.
+    public let clips: MatchingClip[]
+
+    /// What makes moments alike.
+    public let features: MatchingFeatures
+
+    /// The moments of clips, which have to be for one skeleton that has the
+    /// features' joints.
+    public init(_ clips: MatchingClip[], _ features: MatchingFeatures) {
+        precondition(!clips.isEmpty, "a database of no clips")
+        precondition(!features.times.isEmpty && features.rate > 0, "features of no time ahead, or no moments")
+        let skeleton = clips[0].clip.skeleton
+        let joints = features.joints.map { name in
+            guard let joint = skeleton.joint(named: name) else {
+                preconditionFailure("the skeleton has no joint '\(name)' to match by")
+            }
+
+            return joint
+        }.toArray()
+
+        var (values, firsts, isOpen): (F32[], Int[], Bool[]) = ([], [0], [])
+        for one in clips {
+            precondition(one.clip.skeleton === skeleton, "'\(one.clip.name)' is for another skeleton than '\(clips[0].clip.name)'")
+            let taking = MomentTaker(one, joints, features.times)
+            let count = MotionDatabase.count(one, features.rate)
+            for number in 0..<count {
+                let time = F32(number) / features.rate
+                taking.take(at: time, into: &values)
+                isOpen.append(one.goesRound || time <= one.clip.duration - features.tail || number == 0)
+            }
+
+            firsts.append(firsts.last! + count)
+        }
+
+        let (means, scales) = MotionDatabase.measure(values, features)
+        let (count, width) = (isOpen.count, (features.count + 7) / 8)
+        var rows = SIMD<F32, 8>[](repeating: .zero, count: count * width)
+        for number in 0..<count {
+            for feature in 0..<features.count {
+                rows[number * width + feature / 8][feature % 8] = (values[number * features.count + feature] - means[feature]) * scales[feature]
+            }
+        }
+
+        var (small, large): (MatchingBox[], MatchingBox[]) = ([], [])
+        for first in stride(from: 0, to: count, by: MatchingBox.small) {
+            var box = MatchingBox(width: width)
+            for number in first..<(first + MatchingBox.small).min(other: count) where isOpen[number] {
+                let row = rows[number * width..<(number + 1) * width]
+                box.take(row, row)
+            }
+
+            small.append(box)
+        }
+
+        for first in stride(from: 0, to: small.count, by: MatchingBox.large) {
+            var box = MatchingBox(width: width)
+            for number in first..<(first + MatchingBox.large).min(other: small.count) {
+                box.take(small[number].low[0...], small[number].high[0...])
+            }
+
+            large.append(box)
+        }
+
+        self.clips = clips
+        self.features = features
+        self.rows = rows
+        self.width = width
+        self.isOpen = isOpen
+        self.small = small
+        self.large = large
+        self.means = means
+        self.scales = scales
+        self.firsts = firsts
+    }
+
+    /// How many moments there are.
+    public var count: Int => isOpen.count
+
+    /// A moment by its number.
+    public fn frame(_ number: Int) -> MatchingFrame {
+        let clip = firsts.lastIndex { $0 <= number }!
+        return MatchingFrame(clip: clip, time: F32(number - firsts[clip]) / features.rate)
+    }
+
+    /// The number of the moment that is nearest to one.
+    public fn number(of frame: MatchingFrame) -> Int {
+        let (first, next) = (firsts[frame.clip], firsts[frame.clip + 1])
+        let number = (frame.time * features.rate).rounded() as Int
+        // The end of one that goes round is its beginning.
+        return clips[frame.clip].goesRound ? first + number % (next - first) : (first + number).clamped(to: first...next - 1)
+    }
+
+    /// Where the character goes from a moment.
+    public fn path(from number: Int) -> MatchingPath {
+        let count = features.times.count
+        return MatchingPath((0..<count).map { Vector3(value(number, $0 * 2), 0, value(number, $0 * 2 + 1)) }.toArray(), headings: (0..<count).map { Vector3(value(number, count * 2 + $0 * 2), 0, value(number, count * 2 + $0 * 2 + 1)) }.toArray())
+    }
+
+    /// The moment to go on with from one, for a character that is to take a
+    /// path: the one itself, unless another costs less by more than so much, or its clip
+    /// is at its end. What
+    /// it costs is how unlike it is: the square of how far its features are off.
+    public fn best(for path: MatchingPath, from number: Int, worth: F32 = 0) -> (number: Int, cost: F32) {
+        let wanted = query(path, from: number)
+        // One near the end of its clip has to be left.
+        let staying = isOpen[number] ? cost(number, wanted[0...], below: .infinity) : .infinity
+        var (best, least) = (number, staying - worth.maximum(0))
+        for block in 0..<large.count {
+            if MotionDatabase.cost(of: large[block], wanted[0...], below: least) >= least {
+                continue
+            }
+
+            let first = block * MatchingBox.large
+            for part in first..<(first + MatchingBox.large).min(other: small.count) {
+                if MotionDatabase.cost(of: small[part], wanted[0...], below: least) >= least {
+                    continue
+                }
+
+                let start = part * MatchingBox.small
+                for other in start..<(start + MatchingBox.small).min(other: count) {
+                    let cost = self.cost(other, wanted[0...], below: least)
+                    if cost < least && isOpen[other] {
+                        (best, least) = (other, cost)
+                    }
+                }
+            }
+        }
+
+        return best == number ? (number, staying) : (best, least)
+    }
+
+    /// What a moment costs for a character that is at another and is to take a
+    /// path.
+    public fn cost(of other: Int, for path: MatchingPath, from number: Int) -> F32 => cost(other, query(path, from: number)[0...], below: .infinity)
+
+    // The body as it is at a moment, and another path.
+    fn query(_ path: MatchingPath, from number: Int) -> SIMD<F32, 8>[] {
+        let count = features.times.count
+        precondition(path.places.count == count && path.headings.count == count, "a path of \(path.places.count) places where the features have \(count) times")
+        var wanted = rows[number * width..<(number + 1) * width].toArray()
+        fn set(_ feature: Int, _ value: F32) {
+            wanted[feature / 8][feature % 8] = (value - means[feature]) * scales[feature]
+        }
+
+        for index in 0..<count {
+            set(index * 2, path.places[index].x)
+            set(index * 2 + 1, path.places[index].z)
+            set(count * 2 + index * 2, path.headings[index].x)
+            set(count * 2 + index * 2 + 1, path.headings[index].z)
+        }
+
+        return wanted
+    }
+
+    fn cost(_ number: Int, _ wanted: SIMD<F32, 8>[:], below most: F32) -> F32 {
+        var sum: F32 = 0
+        let first = number * width
+        for part in 0..<width {
+            let off = rows[first + part] - wanted[part]
+            sum += (off * off).reduceAdd()
+            if sum >= most {
+                return sum
+            }
+        }
+
+        return sum
+    }
+
+    static fn cost(of box: MatchingBox, _ wanted: SIMD<F32, 8>[:], below most: F32) -> F32 {
+        var sum: F32 = 0
+        for part in 0..<wanted.count {
+            let off = (box.low[part] - wanted[part]).max(wanted[part] - box.high[part]).max(0)
+            sum += (off * off).reduceAdd()
+            if sum >= most {
+                return sum
+            }
+        }
+
+        return sum
+    }
+
+    package fn value(_ number: Int, _ feature: Int) -> F32 {
+        let value = rows[number * width + feature / 8][feature % 8]
+        return means[feature] + (scales[feature] > 0 ? value / scales[feature] : 0)
+    }
+
+    // One that goes round has no moment at its end: that is its beginning.
+    static fn count(_ one: MatchingClip, _ rate: F32) -> Int {
+        let whole = one.clip.duration * rate
+        return one.goesRound ? (whole - 0.01).rounded(.Up).maximum(1) as Int : (whole + 0.01).rounded(.Down) as Int + 1
+    }
+
+    // The mean of each feature, and by how much it counts: what it weighs, by
+    // how much features of its kind differ.
+    static fn measure(_ values: F32[], _ features: MatchingFeatures) -> (means: F32[], scales: F32[]) {
+        let (width, count) = (features.count, values.count / features.count)
+        var means = F32[](repeating: 0, count: width)
+        for index in 0..<values.count {
+            means[index % width] += values[index] / F32(count)
+        }
+
+        var squares = F32[](repeating: 0, count: width)
+        for index in 0..<values.count {
+            let off = values[index] - means[index % width]
+            squares[index % width] += off * off / F32(count)
+        }
+
+        let (times, joints) = (features.times.count, features.joints.count)
+        var (scales, first): (F32[], Int) = ([], 0)
+        for (size, weight) in [(times * 2, features.placeWeight), (times * 2, features.headingWeight), (joints * 3, features.jointWeight), (joints * 3, features.jointSpeedWeight), (2, features.speedWeight)] as (Int, F32)[] {
+            var mean: F32 = 0
+            for index in first..<first + size {
+                mean += squares[index].squareRoot() / F32(size)
+            }
+
+            // What is the same everywhere tells nothing apart, but still counts
+            // as what it is.
+            let scale = weight / (mean > 0.0001 ? mean : 1)
+            scales.append(contentsOf: F32[](repeating: scale, count: size))
+            first += size
+        }
+
+        return (means, scales)
+    }
+}
