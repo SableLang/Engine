@@ -1,7 +1,9 @@
 module Animation.Retargeting
 
 import Animation
+import Animation.InverseKinematics
 import Models
+import Sable.Math
 import Sable.Math.Geometry
 
 /// Plays the animation of one skeleton on another, by a `RetargetMap`. For one
@@ -29,6 +31,9 @@ public final class SkeletonRetarget {
     let modes: RetargetMode[]
     let sourceBind: Transform[]
     let targetBind: Transform[]
+
+    // How long the target's chains are for the source's.
+    let chainScales: F32[]
     var sourceModel: Transform[]
     var targetModel: Transform[]
 
@@ -46,6 +51,12 @@ public final class SkeletonRetarget {
         sourceModel = sourceBind
         targetModel = targetBind
         modes = (0..<map.target.jointCount).map { map.mode(of: $0) }
+        let (from, to) = (sourceBind, targetBind)
+        chainScales = map.chains.map { chain in
+            let length = SkeletonRetarget.length(map.source, from, chain.sourceFirst, chain.sourceLast)
+            return length > 0.0001 ? SkeletonRetarget.length(map.target, to, chain.targetFirst, chain.targetLast) / length : 1
+        }.toArray()
+
         translationScale = 1
         if let joint = map.translationJoint {
             let height = sourceBind[map.sourceJoints[joint]].translation.y
@@ -53,6 +64,17 @@ public final class SkeletonRetarget {
                 translationScale = targetBind[joint].translation.y / height
             }
         }
+    }
+
+    static fn length(_ skeleton: Skeleton, _ model: Transform[], _ first: Int, _ last: Int) -> F32 {
+        var (length, joint): (F32, Int) = (0, last)
+        while joint != first {
+            let parent = skeleton.parents[joint]
+            length += model[joint].translation.distance(to: model[parent].translation)
+            joint = parent
+        }
+
+        return length
     }
 
     /// The pose of the target for one of the source.
@@ -71,7 +93,13 @@ public final class SkeletonRetarget {
             // What the animation does beyond how it was bound, about the
             // model's axes and not those of a joint only one of them has.
             let followed = map.sourceJoints[joint]
-            let turn = sourceBind[followed].rotation.conjugate * sourceModel[followed].rotation
+            var turn = turn(of: followed)
+            let share = map.shares[joint]
+            if share < 1 {
+                let other = map.others[joint]
+                turn = (other < 0 ? .identity : self.turn(of: other)).nlerp(to: turn, by: share)
+            }
+
             let rotation = targetBind[joint].rotation * turn
             if mode == .RotationAndTranslation {
                 let way = (sourceModel[followed].translation - sourceBind[followed].translation) * translationScale
@@ -84,6 +112,37 @@ public final class SkeletonRetarget {
             pose[joint] = Transform(translation: bound.translation, rotation: rotation * parent.rotation.conjugate, scale: bound.scale)
             targetModel[joint] = pose[joint] * parent
         }
+
+        for index in 0..<chainScales.count {
+            reach(index, &pose)
+        }
+    }
+
+    fn turn(of joint: Int) -> Quaternion => (sourceBind[joint].rotation.conjugate * sourceModel[joint].rotation).normalized()
+
+    // Takes the end of a chain to where it is to be, turned as it is.
+    fn reach(_ index: Int, _ pose: inout Transform[:]) {
+        let (chain, skeleton) = (map.chains[index], map.target)
+        let (first, last) = (chain.targetFirst, chain.targetLast)
+        if chain.reach == .None || first == last {
+            return
+        }
+
+        let (there, rotation) = (sourceModel[chain.sourceLast].translation, targetModel[last].rotation)
+        let goal = match chain.reach {
+            case .Limb => targetModel[first].translation + (there - sourceModel[chain.sourceFirst].translation) * chainScales[index]
+            case _     => targetBind[last].translation + (there - sourceBind[chain.sourceLast].translation) * translationScale
+        }
+
+        let middle = skeleton.parents[last]
+        if skeleton.parents[middle] == first {
+            TwoBoneIk.bend(skeleton, &pose, &targetModel, TwoBoneTarget(root: first, middle: middle, tip: last, position: goal, rotation: rotation, rotationWeight: 1))
+            return
+        }
+
+        ChainIk.bend(skeleton, &pose, &targetModel, ChainTarget(root: first, tip: last, position: goal))
+        pose[last].rotation = (rotation * targetModel[middle].rotation.conjugate).normalized()
+        skeleton.updateModelSpace(pose, from: last, into: &targetModel)
     }
 
     /// The clip for the target of one for the source, with its events and its
