@@ -1,0 +1,124 @@
+module Animation.Rigs
+
+import Animation
+import Animation.Motions
+import Animation.Playback
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+
+/// What the controls of a rig do over time: read from a clip, changed, and baked into
+/// a clip for the joints again.
+///
+/// ```sable
+/// import Animation
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Head")]))
+/// let rig = try! ControlRig(RigRecord("Lamp", controls: [RigControl("Head", at: "Head")], steps: [.Follow(RigFollow("Head", .Control("Head")))]), for: skeleton)
+/// var track = RigTrack(rig, duration: 1, keysPerSecond: 30)
+/// track.edit("Head") { place, time in place.translation.y += time }
+/// let clip = AnimationClip(track.baked("Nod", onto: none), for: skeleton)
+/// assert((clip.duration - 1).abs() < 0.001)
+/// ```
+public struct RigTrack {
+    let rig: ControlRig
+
+    /// When each of its keys is, in seconds.
+    public let times: F32[]
+
+    // By key, and then by control.
+    var values: Transform[][]
+
+    /// One whose controls rest.
+    public init(_ rig: ControlRig, duration: F32, keysPerSecond: F32 = 30) {
+        precondition(duration >= 0 && keysPerSecond > 0, "a track of \(duration) seconds, and \(keysPerSecond) keys in each")
+        self.rig = rig
+        let count = (Int((duration * keysPerSecond).rounded(.Up)) + 1).max(other: 2)
+        times = (0..<count).map { key in duration * F32(key) / F32(count - 1) }.toArray()
+        values = Transform[][](repeating: Transform[](repeating: .identity, count: rig.rests.count), count: count)
+    }
+
+    /// What they do in a clip, as near as the rig can do it: as `RigPlayer.match` has it.
+    public init(_ rig: ControlRig, from clip: AnimationClip, keysPerSecond: F32 = 30) {
+        precondition(clip.skeleton === rig.skeleton, "'\(clip.name)' is for the skeleton '\(clip.skeleton.name)', and the rig for '\(rig.skeleton.name)'")
+        self.init(rig, duration: clip.duration, keysPerSecond: keysPerSecond)
+        let player = RigPlayer(rig)
+        var pose = rig.skeleton.bindPose
+        for (key, time) in times.enumerated() {
+            clip.sample(at: time, into: &pose)
+            player.match(pose[0...])
+            values[key] = player.values
+            if key > 0 {
+                // The short way from one to the next.
+                for control in 0..<values[key].count where values[key][control].rotation.dot(values[key - 1][control].rotation) < 0 {
+                    values[key][control].rotation = -values[key][control].rotation
+                }
+            }
+        }
+    }
+
+    fn control(_ name: String) -> Int {
+        guard let control = rig.control(named: name) else {
+            preconditionFailure("'\(rig.record.name)' has no control '\(name)'")
+        }
+
+        return control
+    }
+
+    /// How far a control is from where it rests at a key.
+    public subscript(_ name: String, _ key: Int) -> Transform {
+        get => values[key][control(name)]
+        set {
+            values[key][control(name)] = newValue
+        }
+    }
+
+    /// Changes each key of a control, by how far it is from where it rests, and when.
+    public mutating fn edit(_ name: String, _ change: (inout Transform, F32) -> Void) {
+        let control = control(name)
+        for key in 0..<times.count {
+            change(&values[key][control], times[key])
+        }
+    }
+
+    /// Puts a character's controls as they are at a time.
+    public fn apply(to player: RigPlayer, at time: F32) {
+        let place = times.last! > 0 ? saturate(time / times.last!) * F32(times.count - 1) : 0
+        let first = Int(place).min(other: times.count - 2)
+        for control in 0..<rig.rests.count {
+            player.set(control, values[first][control].lerp(to: values[first + 1][control], by: place - F32(first)))
+        }
+    }
+
+    /// The clip it makes of the joints that the rig moves, and of a clip's for the
+    /// others, or of the pose they are bound in. Numbers are as the rig has them.
+    public fn baked(_ name: String, onto clip: AnimationClip?) -> AnimationClipData {
+        let (skeleton, player) = (rig.skeleton, RigPlayer(rig))
+        let moved = clip == none ? rig.joints : (0..<skeleton.jointCount).toArray()
+        var poses = PoseChannels(skeleton, times, moved)
+        var (pose, model) = (skeleton.bindPose, skeleton.bindPose)
+        let context = PoseContext(skeleton, AnimationParameters(), MotionOutput(), seconds: 0)
+        for (key, time) in times.enumerated() {
+            pose[0...].copy(from: skeleton.bindPose[0...])
+            if let clip {
+                clip.sample(at: time, into: &pose)
+            }
+
+            for control in 0..<rig.rests.count {
+                player.set(control, values[key][control])
+            }
+
+            player.process(context, &pose, &model)
+            poses.append(pose[0...])
+        }
+
+        var channels = poses.finished()
+        if let clip {
+            channels.append(contentsOf: clip.shapeChannels()[0...])
+        }
+
+        return AnimationClipData(name: name, duration: times.last!, channels: channels)
+    }
+}

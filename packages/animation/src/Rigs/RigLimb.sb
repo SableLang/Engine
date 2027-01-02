@@ -1,0 +1,178 @@
+module Animation.Rigs
+
+import Animation
+import Animation.InverseKinematics
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// A limb reaches for something with its end: an arm for the control of its hand.
+///
+/// ```sable
+/// let arm = RigLimb("LeftArm", "LeftHand", to: .Control("LeftHand"), pole: .Control("LeftElbow"))
+/// assert(arm.stretch == 1)
+/// ```
+@derive(Equatable, Serializable)
+public struct RigLimb: Sendable {
+    /// The joint it bends from, and the one that is to be there.
+    public var first: String
+    public var last: String
+
+    /// The joint at which it bends, an elbow. None is the one between, or all there are
+    /// where it is a longer chain.
+    @serialize(defaulted)
+    public var middle: String? = none
+
+    public var place: RigPlace
+
+    /// What the joint between points to.
+    @serialize(defaulted)
+    public var pole: RigPlace? = none
+
+    /// Whether its end is turned as the place is.
+    @serialize(defaulted)
+    public var turns: Bool = true
+
+    /// So many times as long it may become to reach.
+    @serialize(defaulted)
+    public var stretch: F32 = 1
+
+    @serialize(defaulted)
+    public var weight: RigWeight = .all
+
+    public init(_ first: String, _ last: String, over middle: String? = none, to place: RigPlace, pole: RigPlace? = none, stretch: F32 = 1, weight: RigWeight = .all) {
+        self.first = first
+        self.last = last
+        self.middle = middle
+        self.place = place
+        self.pole = pole
+        self.stretch = stretch
+        self.weight = weight
+    }
+
+    fn made(_ maker: RigMaker) throws(RigError) -> any RigWork {
+        let chain = try maker.chain(first, last)
+        guard chain.count > 2 else {
+            throw .NoChain(rig: maker.name, first: first, last: last)
+        }
+
+        let between = try middle.map { name throws(RigError) in try maker.joint(name) }
+        if let between, !chain[1..<chain.count - 1].contains(between) {
+            throw .NoChain(rig: maker.name, first: first, last: middle!)
+        }
+
+        let place = try maker.place(place)
+        let pole = try pole.map { spot throws(RigError) in try maker.place(spot) }
+        return LimbWork(chain, between ?? (chain.count == 3 ? chain[1] : none), place, maker.offset(chain.last!, place), pole, maker, turns, stretch.maximum(1), try maker.weight(weight))
+    }
+}
+
+@immutable
+final class LimbWork: RigWork {
+    let chain: Int[]
+    let middle: Int?
+    let place: RigSpot
+    let offset: Transform
+    let pole: RigSpot?
+
+    // Where the pole is bound, of the limb's first joint, and how far from the middle.
+    let poleOffset: Transform
+    let poleWay: F32
+    let turns: Bool
+    let stretch: F32
+    let weight: RigAmount
+
+    init(_ chain: Int[], _ middle: Int?, _ place: RigSpot, _ offset: Transform, _ pole: RigSpot?, _ maker: RigMaker, _ turns: Bool, _ stretch: F32, _ weight: RigAmount) {
+        self.chain = chain
+        self.middle = middle
+        self.place = place
+        self.offset = offset
+        self.pole = pole
+        let bound = pole.map { maker.bound(of: $0) } ?? .identity
+        poleOffset = bound * maker.bound[chain[0]].inverted()
+        poleWay = bound.translation.distance(to: maker.bound[middle ?? chain[chain.count / 2]].translation).maximum(0.01)
+        self.turns = turns
+        self.stretch = stretch
+        self.weight = weight
+    }
+
+    fn run(_ player: RigPlayer, _ pose: inout Transform[:], _ model: inout Transform[:]) {
+        let weight = player.amount(weight)
+        if weight <= 0 {
+            return
+        }
+
+        let (skeleton, first, last) = (player.rig.skeleton, chain[0], chain[chain.count - 1])
+        let there = offset * player.place(place, model)
+        let pole = pole.map { player.place($0, model).translation }
+        if stretch > 1 {
+            lengthen(skeleton, there.translation, weight, &pose, &model)
+        }
+
+        if let middle {
+            TwoBoneIk.bend(skeleton, &pose, &model, TwoBoneTarget(root: first, middle: middle, tip: last, position: there.translation, pole: pole, rotation: there.rotation, weight: weight, rotationWeight: turns ? weight : 0))
+            return
+        }
+
+        let held = model[last].rotation
+        ChainIk.bend(skeleton, &pose, &model, ChainTarget(root: first, tip: last, position: there.translation, pole: pole, weight: weight))
+        if turns {
+            player.put(last, Transform(rotation: held.nlerp(to: there.rotation, by: weight)), &pose, &model, (places: false, turns: true, grows: false))
+        }
+    }
+
+    // All its bones by as much, where it does not reach.
+    fn lengthen(_ skeleton: Skeleton, _ goal: Vector3, _ weight: F32, _ pose: inout Transform[:], _ model: inout Transform[:]) {
+        var length: F32 = 0
+        var last = model[chain[0]].translation
+        let bends = middle.map { [$0, chain.last!] } ?? chain[1...].toArray()
+        for joint in bends {
+            length += model[joint].translation.distance(to: last)
+            last = model[joint].translation
+        }
+
+        let share = (goal.distance(to: model[chain[0]].translation) / length.maximum(0.0001)).minimum(stretch)
+        if share <= 1 {
+            return
+        }
+
+        for joint in chain[1...] {
+            pose[joint].translation *= 1 + (share - 1) * weight
+        }
+
+        skeleton.updateModelSpace(pose, from: chain[0], into: &model)
+    }
+
+    fn match(_ player: RigPlayer, _ model: Transform[:]) {
+        let end = model[chain.last!]
+        if let control = place.control {
+            var there = offset.inverted() * end
+            if !turns {
+                let now = player.place(place, model)
+                there = Transform(translation: end.translation - now.rotation.transform(offset.translation * now.scale), rotation: now.rotation, scale: now.scale)
+            }
+
+            there.scale = player.place(place, model).scale
+            player.put(control, there, model)
+        }
+
+        guard let pole, let control = pole.control else {
+            return
+        }
+
+        // Out from the middle as that is out from the line, and as it was bound where
+        // it is straight.
+        let (start, middle) = (model[chain[0]].translation, model[middle ?? chain[chain.count / 2]].translation)
+        let line = end.translation - start
+        let aside = middle - start - line * ((middle - start).dot(line) / line.lengthSquared.maximum(0.000001))
+        var now = player.place(pole, model)
+        now.translation = aside.length > 0.002 * line.length ? middle + aside.normalized() * poleWay : (poleOffset * model[chain[0]]).translation
+        player.put(control, now, model)
+    }
+
+    fn touch(_ joints: inout Bool[]) {
+        for joint in chain {
+            joints[joint] = true
+        }
+    }
+}

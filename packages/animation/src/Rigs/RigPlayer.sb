@@ -1,0 +1,250 @@
+module Animation.Rigs
+
+import Animation
+import Animation.Playback
+import Sable.Math
+import Sable.Math.Geometry
+
+/// One character's rig: where its controls are, and a `PoseProcessor` that bends the
+/// pose by them. `ControlRig` shows one.
+public final class RigPlayer: PoseProcessor {
+    // How far each control is from where it rests, and what it hangs on now.
+    var values: Transform[]
+    var parents: RigSpot[]
+    var rests: Transform[]
+
+    // As the game has them, and as they are in this frame.
+    var given: F32[]
+    var numbers: F32[]
+    var parameters: AnimationParameter?[] = []
+    var seenParameters: AnimationParameters? = none
+
+    // Where the joints were last, and the pose before the rig.
+    var model: Transform[]
+    var before: Transform[] = []
+
+    public let rig: ControlRig
+
+    /// How much of it all there is, of 0...1.
+    public var weight: F32 = 1
+
+    public init(_ rig: ControlRig) {
+        self.rig = rig
+        values = Transform[](repeating: .identity, count: rig.rests.count)
+        parents = rig.parents
+        rests = rig.rests
+        given = rig.record.numbers.map { $0.value }.toArray()
+        numbers = given
+        model = rig.maker.bound
+    }
+
+    /// Puts all controls back where they rest, on what they hung on first.
+    public fn reset() {
+        for index in 0..<values.count {
+            values[index] = .identity
+        }
+
+        (parents, rests) = (rig.parents, rig.rests)
+    }
+
+    fn control(_ name: String) -> Int {
+        guard let control = rig.control(named: name) else {
+            preconditionFailure("'\(rig.record.name)' has no control '\(name)'")
+        }
+
+        return control
+    }
+
+    /// How far a control is from where it rests, as what it hangs on is turned.
+    public fn value(of control: String) -> Transform => values[self.control(control)]
+
+    /// Puts a control so far from where it rests, held to how far it goes.
+    public fn set(_ control: String, _ value: Transform) {
+        set(self.control(control), value)
+    }
+
+    fn set(_ control: Int, _ wanted: Transform) {
+        var value = wanted
+        let record = rig.record.controls[control]
+        if let least = record.least {
+            value.translation = value.translation.max(least)
+        }
+
+        if let most = record.most {
+            value.translation = value.translation.min(most)
+        }
+
+        values[control] = value
+    }
+
+    /// Where a control is in the model, of the pose that was last.
+    public fn place(of control: String) -> Transform => place(RigSpot(control: self.control(control)), model[0...])
+
+    /// Moves a control to somewhere in the model, beside what it hangs on in the pose
+    /// that was last.
+    public fn move(_ control: String, to place: Transform) {
+        put(self.control(control), place, model[0...])
+    }
+
+    /// Hangs a control on something else from now on: a hand on a wheel that was on the
+    /// body. It stays where it is, or, where it is not to, rests beside that as it is
+    /// bound.
+    public fn hang(_ name: String, on place: RigPlace, keepsPlace: Bool = true) throws(RigError) {
+        let control = self.control(name)
+        let spot = try rig.maker.place(place)
+        // On itself it would go round for ever.
+        var above = spot.control
+        while let one = above {
+            if one == control {
+                throw .NoControl(rig: rig.record.name, name: name)
+            }
+
+            above = parents[one].control
+        }
+
+        let now = self.place(RigSpot(control: control), model[0...])
+        parents[control] = spot
+        rests[control] = rig.maker.controls[control] * rig.maker.bound(of: spot).inverted()
+        if keepsPlace {
+            put(control, now, model[0...])
+        }
+    }
+
+    /// What a number of the rig was in the last frame.
+    public fn number(_ name: String) -> F32 => rig.number(named: name).map { numbers[$0] } ?? 0
+
+    /// Says what a number is from the next on. One the rig does not have is passed over.
+    public fn set(_ name: String, _ number: F32) {
+        if let index = rig.number(named: name) {
+            given[index] = number
+        }
+    }
+
+    public fn process(_ context: PoseContext, _ pose: inout Transform[:], _ model: inout Transform[:]) {
+        let weight = saturate(weight)
+        if weight <= 0 {
+            return
+        }
+
+        read(context)
+        if weight < 1 {
+            before.removeAll(keepingCapacity: true)
+            before.append(contentsOf: pose)
+        }
+
+        rig.skeleton.computeModelSpace(pose, into: &model)
+        for work in rig.works {
+            work.run(self, &pose, &model)
+        }
+
+        if weight < 1 {
+            PoseBlend.lerp(&pose, to: before[0...], by: 1 - weight)
+            rig.skeleton.computeModelSpace(pose, into: &model)
+        }
+
+        self.model[0...].copy(from: model[..<self.model.count])
+        write(context, weight)
+    }
+
+    /// Puts the controls where the rig would have the joints as a pose has them: what an
+    /// animator begins from who changes a clip, or the game that takes over from one. A
+    /// number stays as it is, and what a step does that has no control is not undone.
+    public fn match(_ pose: Transform[:]) {
+        rig.skeleton.computeModelSpace(pose, into: &model)
+        // In order, as a control is put beside what it hangs on, which is a step's before.
+        for work in rig.works {
+            work.match(self, model[0...])
+        }
+    }
+
+    fn read(_ context: PoseContext) {
+        let records = rig.record.numbers
+        if seenParameters !== context.parameters {
+            seenParameters = context.parameters
+            parameters = []
+        }
+
+        // It may be declared later.
+        if parameters.count != records.count {
+            parameters = records.map { $0.input == .Parameter ? context.parameters.parameter(named: $0.name) : none }.toArray()
+        }
+
+        for index in 0..<records.count {
+            numbers[index] = given[index]
+            match records[index].input {
+                case .Game => { }
+                case .Parameter => {
+                    if parameters[index] == none {
+                        parameters[index] = context.parameters.parameter(named: records[index].name)
+                    }
+
+                    if let parameter = parameters[index] {
+                        numbers[index] = context.parameters.number(parameter)
+                    }
+                }
+                case .Curve => numbers[index] = context.output.curves.value(of: records[index].name, otherwise: given[index])
+            }
+        }
+    }
+
+    fn write(_ context: PoseContext, _ weight: F32) {
+        for (index, record) in rig.record.numbers.enumerated() {
+            match record.output {
+                case .None  => { }
+                case .Shape => context.output.morphWeights.add(record.name, numbers[index] * weight)
+                case .Curve => context.output.curves.addOnTop(record.name, numbers[index] * weight)
+            }
+        }
+    }
+
+    fn amount(_ weight: RigAmount) -> F32 {
+        if weight.number < 0 {
+            return saturate(weight.value)
+        }
+
+        let number = numbers[weight.number]
+        return saturate(weight.value * (weight.isInverted ? 1 - number : number))
+    }
+
+    fn place(_ spot: RigSpot, _ model: Transform[:]) -> Transform {
+        guard var control = spot.control else {
+            return spot.joint < 0 ? .identity : model[spot.joint]
+        }
+
+        var place = Transform.identity
+        while true {
+            place = place * values[control] * rests[control]
+            let parent = parents[control]
+            guard let next = parent.control else {
+                return place * self.place(parent, model)
+            }
+
+            control = next
+        }
+    }
+
+    // A control to a place in the model.
+    fn put(_ control: Int, _ place: Transform, _ model: Transform[:]) {
+        let rest = rests[control] * self.place(parents[control], model)
+        set(control, place * rest.inverted())
+    }
+
+    // A joint likewise, or only so much of it.
+    fn put(_ joint: Int, _ place: Transform, _ pose: inout Transform[:], _ model: inout Transform[:], _ parts: (places: Bool, turns: Bool, grows: Bool)) {
+        let parent = rig.skeleton.parents[joint]
+        let local = parent < 0 ? place : place * model[parent].inverted()
+        if parts.places {
+            pose[joint].translation = local.translation
+        }
+
+        if parts.turns {
+            pose[joint].rotation = local.rotation.normalized()
+        }
+
+        if parts.grows {
+            pose[joint].scale = local.scale
+        }
+
+        rig.skeleton.updateModelSpace(pose, from: joint, into: &model)
+    }
+}
