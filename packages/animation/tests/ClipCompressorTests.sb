@@ -1,0 +1,191 @@
+module ClipCompressorTests
+
+import Animation
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Serialize.Json
+import Sable.Testing
+import TestRigs
+
+/// Every joint swings by itself, at a speed of its own.
+fn swinging(_ skeleton: Skeleton, seconds: F32 = 3, most: F32 = 0.5) -> AnimationClipData {
+    let times = (0...Int(seconds * 30)).map { F32($0) / 30 }.toArray()
+    let channels = (0..<skeleton.jointCount).map { joint in
+        let axis = Vector3(1, F32(joint), 2).normalized()
+        return AnimationChannel(target: skeleton.names[joint], positionTimes: times, positions: times.map { skeleton.bindPose[joint].translation + Vector3(0, F32.sin($0 * F32(joint + 1)) * 0.02, 0) }.toArray(), rotationTimes: times, rotations: times.map { Quaternion(axis: axis, angle: F32.sin($0 * 2 + F32(joint)) * most) }.toArray())
+    }.toArray()
+
+    return AnimationClipData(name: "Swing", duration: seconds, channels: channels)
+}
+
+/// The furthest that the skin of any joint is apart in two clips.
+fn apart(_ one: AnimationClip, _ other: AnimationClip, steps: Int, skin: F32 = 0.03) -> F32 {
+    let skeleton = one.skeleton
+    var (a, b) = (skeleton.bindPose, skeleton.bindPose)
+    var (here, there) = (a, b)
+    var most: F32 = 0
+    for step in 0...steps {
+        let time = F32(step) / F32(steps) * one.duration
+        one.sample(at: time, into: &a)
+        other.sample(at: time, into: &b)
+        skeleton.computeModelSpace(a[0...], into: &here)
+        skeleton.computeModelSpace(b[0...], into: &there)
+        for joint in 0..<skeleton.jointCount {
+            for point in [Vector3(skin, 0, 0), Vector3(0, skin, 0), Vector3(0, 0, skin)] {
+                most = most.maximum(here[joint].transformPosition(point).distance(to: there[joint].transformPosition(point)))
+            }
+        }
+    }
+
+    return most
+}
+
+@test(arguments: [0.5 as F32, 3, 6])
+fn theSkinIsAsNearAsIsAsked(_ most: F32) {
+    let data = swinging(branching(), most: most)
+    let whole = AnimationClip(data, for: branching())
+    var last = Int.max
+    for distance in [0.0001, 0.001, 0.01] as F32[] {
+        let (rest, channels, report) = ClipCompressor.compress(data, for: branching(), within: ClipTolerance(distance: distance))
+        let clip = AnimationClip(rest, for: branching(), compressed: channels)
+        // What it is compared with has its rotations in 8 bytes.
+        expect(rest.channels.isEmpty && apart(whole, clip, steps: 90) < distance * 1.01 + 0.0001, "\(apart(whole, clip, steps: 90))")
+        expect(report.error < distance * 1.2 + 0.0001 && report.bytesAfter == channels.byteCount && channels.byteCount < last)
+        expect(clip.trackCount == 6 && clip.duration == 3)
+        last = channels.byteCount
+    }
+}
+
+@test
+fn whatStandsStillTakesNoFrames() {
+    let times = (0...90).map { F32($0) / 30 }.toArray()
+    let turn = Quaternion(axis: .unitX, angle: 0.3)
+    let data = AnimationClipData(duration: 3, channels: [
+        AnimationChannel(target: "Mid", positionTimes: times, positions: times.map { _ in Vector3(1, 2, 3) }.toArray(), rotationTimes: times, rotations: times.map { _ in turn }.toArray(), scaleTimes: [0], scales: [Vector3(2, 2, 2)]),
+    ])
+    let (_, channels, report) = ClipCompressor.compress(data, for: chain())
+    var pose = chain().bindPose
+    AnimationClip(AnimationClipData(), for: chain(), compressed: channels).sample(at: 1.5, into: &pose)
+    expect(pose[1] == Transform(translation: Vector3(1, 2, 3), rotation: turn, scale: Vector3(2, 2, 2)))
+    expect(pose[0] == chain().bindPose[0] && pose[2] == chain().bindPose[2])
+    expect(channels.byteCount < 100 && channels.frameCount == 1 && report.error < 0.00001)
+}
+
+@test
+fn aScaleIsATrackToo() {
+    let times = (0...30).map { F32($0) / 30 }.toArray()
+    let data = AnimationClipData(duration: 1, channels: [AnimationChannel(target: "Root", scaleTimes: times, scales: times.map { Vector3(1 + $0 * $0, 1, 1 - $0 * 0.5) }.toArray())])
+    let (rest, channels, _) = ClipCompressor.compress(data, for: chain())
+    expect(apart(AnimationClip(data, for: chain()), AnimationClip(rest, for: chain(), compressed: channels), steps: 30) < 0.00011)
+}
+
+@test
+fn whatItCanNotCompressIsLeft() {
+    var data = face()
+    data.channels.append(AnimationChannel(target: "Tail", positionTimes: [0], positions: [.one]))
+    data.channels.append(AnimationChannel(target: "Tip", positionTimes: [0], positions: [.one], shape: "brow", weightTimes: [0], weights: [0.5]))
+    let (rest, channels, _) = ClipCompressor.compress(data, for: chain())
+    expect(rest.channels.map { $0.target }.toArray() == ["Head", "Tail", "Tip"] && rest.channels[2].positions.isEmpty && channels.targets == ["Mid", "Tip"])
+    let clip = AnimationClip(rest, for: chain(), compressed: channels)
+    expect(clip.shapes == ["jawOpen", "brow"] && clip.sampleWeight(0, at: 0.5) == 0.5 && clip.unresolvedChannels == 1)
+    // On a skeleton that has not all of the joints.
+    expect(AnimationClip(AnimationClipData(), for: branching(), compressed: channels).unresolvedChannels == 2)
+}
+
+@test
+fn aClipOfOneKeyOrNoneIsOne() {
+    let one = AnimationClipData(channels: [AnimationChannel(target: "Mid", positionTimes: [0], positions: [.unitX])])
+    for data in [one, AnimationClipData()] {
+        let (rest, channels, _) = ClipCompressor.compress(data, for: chain())
+        expect(apart(AnimationClip(data, for: chain()), AnimationClip(rest, for: chain(), compressed: channels), steps: 2) == 0)
+    }
+}
+
+@test
+fn itIsPlayedAsAnyClipIs() {
+    let skeleton = branching()
+    let data = swinging(skeleton)
+    let (rest, channels, _) = ClipCompressor.compress(data, for: skeleton)
+    let clip = AnimationClip(rest, for: skeleton, compressed: channels)
+    let mirror = PoseMirror(skeleton)
+    expect(apart(AnimationClip(data, for: skeleton).mirrored(by: mirror), clip.mirrored(by: mirror), steps: 90) < 0.0003)
+
+    var (all, few) = (skeleton.bindPose, skeleton.bindPose)
+    let set = JointSet(skeleton) { $0 < 2 }
+    for time in [-1, 0, 0.51, 1.07, 2.99, 3, 9] as F32[] {
+        clip.sample(at: time, into: &all)
+        clip.sample(at: time, into: &few, joints: set)
+        expect(clip.sampleRoot(at: time).translation == all[0].translation && clip.sampleRoot(at: time).rotation.sameRotation(as: all[0].rotation, tolerance: 0.00001))
+        for joint in 0..<6 {
+            expect(few[joint] == (set.contains(joint) ? all[joint] : skeleton.bindPose[joint]))
+        }
+    }
+}
+
+@test
+fn seenInAMirrorItHasTheJointsThatAreAskedFor() {
+    let skeleton = branching()
+    var data = swinging(skeleton)
+    // One that stands still, and one that moves.
+    data.channels[2] = AnimationChannel(target: "LeftArm", rotationTimes: [0], rotations: [Quaternion(axis: .unitZ, angle: 0.4)])
+    let (rest, channels, _) = ClipCompressor.compress(data, for: skeleton)
+    let clip = AnimationClip(rest, for: skeleton, compressed: channels).mirrored(by: PoseMirror(skeleton))
+    for side in ["Left", "Right"] {
+        let set = JointSet(skeleton) { skeleton.names[$0].hasPrefix(side) }
+        var (all, few) = (skeleton.bindPose, skeleton.bindPose)
+        clip.sample(at: 1, into: &all)
+        clip.sample(at: 1, into: &few, joints: set)
+        for joint in 0..<6 {
+            expect(!set.contains(joint) || few[joint] == all[joint] && few[joint] != skeleton.bindPose[joint], "\(side) \(joint)")
+        }
+    }
+}
+
+// How small depends on no joint having a bit more than it has to.
+@test
+fn noTrackHasABitToSpare() {
+    let (_, channels, _) = ClipCompressor.compress(swinging(branching(), seconds: 10), for: branching())
+    expect(channels.byteCount < 15250)
+}
+
+@test
+fn anAssetHasIt() throws {
+    let whole = AnimationClipContent(name: "Swing", data: swinging(branching()))
+    let (small, report) = whole.compressed(for: branching())
+    expect(report.ratio < 0.4)
+    expect(try Cbor.decode(AnimationClipContent.self, from: try Cbor.encode(small)) == small)
+    expect(try Json.decode(AnimationClipContent.self, from: try Json.encode(small)) == small)
+    expect(apart(whole.clip(for: branching()), small.clip(for: branching()), steps: 90) < 0.0003)
+    let (one, other) = (require(whole.sample("LeftHand", at: 1.01)), require(small.sample("LeftHand", at: 1.01)))
+    expect(one.translation.distance(to: other.translation) < 0.0002 && one.rotation.sameRotation(as: other.rotation, tolerance: 0.001))
+    expect(small.sample("Tail", at: 1) == none)
+}
+
+// 91 frames become 191, and so on.
+@test(arguments: [("\"frameCount\":", "1"), ("\"segment\":", "1"), ("\"segment\":", "-"), ("\"duration\":", "-")])
+fn aNumberThatRefersToWhatIsNotThereIsNotRead(_ field: String, _ before: String) throws {
+    let text = try Json.encode(ClipCompressor.compress(swinging(branching()), for: branching()).channels)
+    let other = text.replacing(field, with: field + before)
+    expect(other != text)
+    expectThrows(SerializeError.self) { _ = try Json.decode(CompressedChannels.self, from: other) }
+}
+
+@test(arguments: ["uses", "bounds", "bits", "lows", "extents", "starts", "words"])
+fn aFileThatLacksWhatItNeedsIsNotRead(_ field: String) throws {
+    let text = try Json.encode(ClipCompressor.compress(swinging(branching()), for: branching()).channels)
+    let (head, tail) = require(text.splitOnce("\"\(field)\":\""))
+    let (_, rest) = require(tail.splitOnce("\""))
+    expectThrows(SerializeError.self) { _ = try Json.decode(CompressedChannels.self, from: "\(head)\"\(field)\":\"\"\(rest)") }
+}
+
+// The first segment does not begin at the first bit.
+@test
+fn aSegmentThatIsElsewhereIsNotRead() throws {
+    let text = try Json.encode(ClipCompressor.compress(swinging(branching()), for: branching()).channels)
+    let other = text.replacing("\"starts\":\"AAAA", with: "\"starts\":\"AQAA")
+    expect(other != text)
+    expectThrows(SerializeError.self) { _ = try Json.decode(CompressedChannels.self, from: other) }
+}

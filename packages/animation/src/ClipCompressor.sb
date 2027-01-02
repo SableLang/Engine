@@ -1,0 +1,169 @@
+module Animation
+
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Makes the keys of a clip's joints several times smaller than `CurveReducer`
+/// does, and no further from where they were than a tolerance says, on the skin
+/// of the skeleton it is given. For a build, which has the time.
+///
+/// What is between two frames is lost: a joint that jumps takes a frame to.
+///
+/// ```sable
+/// import Models
+/// import Sable.Math
+/// import Sable.Math.Geometry
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips")]))
+/// let times = (0...60).map { F32($0) / 30 }.toArray()
+/// let nod = AnimationChannel(target: "Hips", rotationTimes: times, rotations: times.map { Quaternion(axis: .unitX, angle: F32.sin($0)) }.toArray())
+/// let (_, _, report) = ClipCompressor.compress(AnimationClipData(duration: 2, channels: [nod]), for: skeleton)
+/// assert(report.ratio < 0.5 && report.error < 0.0002)
+/// ```
+public enum ClipCompressor {
+    /// What is left of a clip's channels, which are those of blend shapes and of
+    /// joints the skeleton does not have; those of the joints it has, made
+    /// small; and how that went. `rate` is how many frames a second has: that of
+    /// the tool it was made in is best.
+    public static fn compress(_ data: AnimationClipData, for skeleton: Skeleton, within tolerance: ClipTolerance = .fine, rate: F32 = 30) -> (data: AnimationClipData, channels: CompressedChannels, report: ClipCompression) {
+        precondition(rate > 0, "a clip has frames, and not \(rate) in a second")
+        let source = Source(data, skeleton)
+        var rest = data
+        rest.channels = source.rest
+        // A hair more than a whole number of frames is that number.
+        let frames = Int((source.duration * rate - 0.01).rounded(.Up)).max(other: 1) + 1
+        let truth = source.sampled(frames)
+        var channels = CompressedChannels(targets: [], duration: source.duration, frameCount: 1, segment: 1, uses: [], constants: [], bounds: [], bits: [], lows: [], extents: [], starts: [0, 0], words: [0, 0])
+        var fitter = SegmentFitter(skeleton, source.used, truth, frames, tolerance)
+        for segment in [16, 32] {
+            let tried = fitter.channels(source.duration, segment)
+            if channels.targets.isEmpty || tried.byteCount < channels.byteCount {
+                channels = tried
+            }
+        }
+
+        let clip = AnimationClip(AnimationClipData(duration: source.duration), for: skeleton, compressed: channels)
+        let between = frames * 2 - 1
+        let fine = source.sampled(between)
+        var error: F32 = 0
+        var pose = skeleton.bindPose
+        var (here, there) = (skeleton.bindPose, skeleton.bindPose)
+        for frame in 0..<between {
+            clip.sample(at: source.time(frame, of: between), into: &pose)
+            let first = frame * skeleton.jointCount
+            skeleton.computeModelSpace(fine[first..<first + skeleton.jointCount], into: &here)
+            skeleton.computeModelSpace(pose[0...], into: &there)
+            for joint in 0..<skeleton.jointCount {
+                error = error.maximum(SegmentFitter.distance(here[joint], there[joint], tolerance.skin))
+            }
+        }
+
+        return (rest, channels, ClipCompression(bytesBefore: source.byteCount, bytesAfter: channels.byteCount, error: error))
+    }
+
+    // The channels of a record by the joints they move.
+    struct Source {
+        let skeleton: Skeleton
+        let duration: F32
+        var rest: AnimationChannel[] = []
+
+        // Of each joint the channels that have its translation, rotation and
+        // scale: of two the last, as in a clip.
+        var of: AnimationChannel?[][]
+
+        init(_ data: AnimationClipData, _ skeleton: Skeleton) {
+            self.skeleton = skeleton
+            of = (0..<skeleton.jointCount).map { _ in [none, none, none] as AnimationChannel?[] }.toArray()
+            var last: F32 = 0
+            for channel in data.channels {
+                for times in [channel.positionTimes, channel.rotationTimes, channel.scaleTimes, channel.weightTimes] {
+                    last = last.maximum(times.last ?? 0)
+                }
+
+                guard let joint = skeleton.joint(named: channel.target) else {
+                    rest.append(channel)
+                    continue
+                }
+
+                for (kind, isThere) in [!channel.positions.isEmpty, !channel.rotations.isEmpty, !channel.scales.isEmpty].enumerated() {
+                    if isThere {
+                        of[joint][kind] = channel
+                    }
+                }
+
+                if channel.movesShape {
+                    rest.append(AnimationChannel(target: channel.target, shape: channel.shape, weightTimes: channel.weightTimes, weights: channel.weights))
+                }
+            }
+
+            duration = data.duration > 0 ? data.duration : (last > 0 ? last : 1 / 60)
+        }
+
+        // Of each joint whether it has a channel for each of the three.
+        var used: Bool[][] => of.map { one in
+            one.map { $0 != none }.toArray()
+        }.toArray()
+
+        // The keys as an `AnimationClip` has them: twelve bytes, or eight of a
+        // rotation, a time, and a slice where there are more than a few.
+        var byteCount: Int {
+            get {
+                var bytes = 0
+                for one in of {
+                    for (kind, channel) in one.enumerated() {
+                        if let channel {
+                            let keys = kind == 0 ? channel.positions.count : kind == 1 ? channel.rotations.count : channel.scales.count
+                            bytes += keys * ((kind == 1 ? 12 : 16) + (keys > KeyTimes.searched ? 4 : 0))
+                        }
+                    }
+                }
+
+                return bytes
+            }
+        }
+
+        fn time(_ frame: Int, of frames: Int) -> F32 => duration * (F32(frame) / F32((frames - 1).max(other: 1)))
+
+        // All joints of each of so many frames.
+        fn sampled(_ frames: Int) -> Transform[] {
+            let count = skeleton.jointCount
+            var poses: Transform[] = []
+            for _ in 0..<frames {
+                poses.append(contentsOf: skeleton.bindPose[0...])
+            }
+
+            for (joint, one) in of.enumerated() {
+                if let channel = one[0] {
+                    each(frames, channel.positionTimes, channel.positions, { $0.lerp(to: $1, by: $2) }) { poses[$0 * count + joint].translation = $1 }
+                }
+
+                if let channel = one[1] {
+                    each(frames, channel.rotationTimes, channel.rotations, { $0.nlerp(to: $1, by: $2) }) { poses[$0 * count + joint].rotation = $1.normalized() }
+                }
+
+                if let channel = one[2] {
+                    each(frames, channel.scaleTimes, channel.scales, { $0.lerp(to: $1, by: $2) }) { poses[$0 * count + joint].scale = $1 }
+                }
+            }
+
+            return poses
+        }
+
+        fn each<T>(_ frames: Int, _ times: F32[], _ values: T[], _ blend: (T, T, F32) -> T, _ body: (Int, T) -> Void) {
+            var key = 0
+            for frame in 0..<frames {
+                let time = time(frame, of: frames)
+                while key + 1 < times.count && times[key + 1] <= time {
+                    key += 1
+                }
+
+                if key + 1 == times.count || time <= times[key] {
+                    body(frame, values[key])
+                } else {
+                    body(frame, blend(values[key], values[key + 1], (time - times[key]) / (times[key + 1] - times[key])))
+                }
+            }
+        }
+    }
+}

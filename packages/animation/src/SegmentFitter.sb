@@ -1,0 +1,384 @@
+module Animation
+
+import Sable.Math
+import Sable.Math.Geometry
+
+// Finds for each segment of a clip how few bits each track can have there.
+//
+// A track first has as many as bring what it carries near enough by itself.
+// What all of a chain are off adds up, so then those have one more that help
+// most, until each joint is near enough, and last those one less that can.
+struct SegmentFitter {
+    struct Track {
+        let joint: Int
+        let kind: Int
+        let low: Vector3
+        let extent: Vector3
+    }
+
+    let skeleton: Skeleton
+    let tolerance: ClipTolerance
+    let truth: Transform[]
+    let frames: Int
+    let joints: Int
+
+    // What `truth` is in the model, and how far from each joint the furthest is
+    // that it carries.
+    let model: Transform[]
+    let reach: F32[]
+
+    // Of each joint those it carries, with itself, and the tracks that carry it.
+    let below: Int[][]
+    let chains: Int[][]
+
+    // As in a `CompressedChannels`.
+    let targets: String[]
+    let uses: U8[]
+    let constants: F32[]
+    let tracks: Track[]
+
+    // The segment that is worked on: its frames as they are with the bits that
+    // the tracks have, by themselves and in the model, and the tracks' numbers.
+    var first: Int = 0
+    var count: Int = 0
+    var local: Transform[] = []
+    var placed: Transform[] = []
+    var ranges: PackedRange[] = []
+    var codes: (U16, U8)[] = []
+    var bits: Int[] = []
+    var numbers: U64[][] = []
+
+    init(_ skeleton: Skeleton, _ used: Bool[][], _ truth: Transform[], _ frames: Int, _ tolerance: ClipTolerance) {
+        let joints = skeleton.jointCount
+        var model = truth
+        for frame in 0..<frames {
+            skeleton.computeModelSpace(truth[frame * joints..<(frame + 1) * joints], into: &model[frame * joints..<(frame + 1) * joints])
+        }
+
+        let below = (0..<joints).map { joint in
+            (joint..<joints).filter { $0 == joint || skeleton.isJoint($0, within: joint) }.toArray()
+        }.toArray()
+
+        var reach: F32[] = []
+        for joint in 0..<joints {
+            var most: F32 = 0
+            for frame in 0..<frames {
+                let place = model[frame * joints + joint].translation
+                for one in below[joint] {
+                    most = most.maximum(place.distanceSquared(to: model[frame * joints + one].translation))
+                }
+            }
+
+            reach.append(most.squareRoot() + tolerance.skin)
+        }
+
+        var (targets, uses, constants, tracks): (String[], U8[], F32[], Track[]) = ([], [], [], [])
+        for joint in 0..<joints {
+            var use: U8 = 0
+            for kind in 0..<3 {
+                if !used[joint][kind] {
+                    continue
+                }
+
+                let start = truth[joint]
+                var (low, high) = (SegmentFitter.vector(start, kind), SegmentFitter.vector(start, kind))
+                var isStill = true
+                for frame in 1..<frames.max(other: 1) {
+                    let here = truth[frame * joints + joint]
+                    low = low.min(SegmentFitter.vector(here, kind))
+                    high = high.max(SegmentFitter.vector(here, kind))
+                    isStill = isStill && SegmentFitter.error(start, here, kind, reach[joint]) <= tolerance.distance * 0.1
+                }
+
+                use |= (isStill ? 1 : 2) << U8(kind * 2)
+                if !isStill {
+                    tracks.append(kind == 1 ? Track(joint: joint, kind: 1, low: -Vector3.one, extent: Vector3.one * 2) : Track(joint: joint, kind: kind, low: low, extent: high - low))
+                } else if kind == 1 {
+                    constants.append(contentsOf: [start.rotation.x, start.rotation.y, start.rotation.z, start.rotation.w])
+                } else {
+                    let value = SegmentFitter.vector(start, kind)
+                    constants.append(contentsOf: [value.x, value.y, value.z])
+                }
+            }
+
+            if use != 0 {
+                targets.append(skeleton.names[joint])
+                uses.append(use)
+            }
+        }
+
+        chains = (0..<joints).map { joint in
+            return tracks.enumerated().filter { $0.element.joint == joint || skeleton.isJoint(joint, within: $0.element.joint) }.map { $0.offset }.toArray()
+        }.toArray()
+
+        (self.skeleton, self.tolerance, self.truth, self.frames, self.joints) = (skeleton, tolerance, truth, frames, joints)
+        (self.model, self.reach, self.below) = (model, reach, below)
+        (self.targets, self.uses, self.constants, self.tracks) = (targets, uses, constants, tracks)
+    }
+
+    // The clip in segments of so many frames.
+    mutating fn channels(_ duration: F32, _ segment: Int) -> CompressedChannels {
+        var (bits, lows, extents, starts): (U8[], U16[], U8[], U32[]) = ([], [], [], [0])
+        var words: U64[] = [0, 0]
+        var place = 0
+        // With no track a frame has nothing in it.
+        let frames = tracks.isEmpty ? 1 : frames
+        for start in stride(from: 0, to: frames, by: segment) {
+            fit(start, segment.min(other: frames - start))
+            for (track, count) in self.bits.enumerated() {
+                bits.append(U8(count | ranges[track].dropped << 5))
+                for axis in 0..<3 {
+                    lows.append(codes[track * 3 + axis].0)
+                    extents.append(codes[track * 3 + axis].1)
+                }
+            }
+
+            for frame in 0..<count {
+                for (track, width) in self.bits.enumerated() {
+                    let (index, shift) = (place >> 6, U64(place & 63))
+                    words[index] |= numbers[track][frame] << shift
+                    words[index + 1] |= (numbers[track][frame] >> 1) >> (63 - shift)
+                    place += 3 * width
+                    while words.count < place / 64 + 2 {
+                        words.append(0)
+                    }
+                }
+            }
+
+            starts.append(U32(place))
+        }
+
+        let bounds = tracks.filter { $0.kind != 1 }.flatMap { [$0.low.x, $0.low.y, $0.low.z, $0.extent.x, $0.extent.y, $0.extent.z] }.toArray()
+        return CompressedChannels(targets: targets, duration: duration, frameCount: frames, segment: segment, uses: uses, constants: constants, bounds: bounds, bits: bits, lows: lows, extents: extents, starts: starts, words: words)
+    }
+
+    mutating fn fit(_ start: Int, _ count: Int) {
+        (first, self.count) = (start, count)
+        local = truth[start * joints..<(start + count) * joints].toArray()
+        placed = local
+        (ranges, codes, bits, numbers) = ([], [], [], [])
+        // What stands still does so at one place.
+        for joint in 0..<joints {
+            for frame in 0..<count {
+                let isMoved = (tracks.contains { $0.joint == joint && $0.kind == 0 }, tracks.contains { $0.joint == joint && $0.kind == 1 }, tracks.contains { $0.joint == joint && $0.kind == 2 })
+                let here = local[frame * joints + joint]
+                local[frame * joints + joint] = Transform(translation: isMoved.0 ? here.translation : truth[joint].translation, rotation: isMoved.1 ? here.rotation : truth[joint].rotation, scale: isMoved.2 ? here.scale : truth[joint].scale)
+            }
+        }
+
+        for index in 0..<tracks.count {
+            measure(index)
+            bits.append(0)
+            numbers.append([])
+            let track = tracks[index]
+            var width = 0
+            while true {
+                set(index, width)
+                var worst: F32 = 0
+                for frame in 0..<count {
+                    let at = frame * joints + track.joint
+                    worst = worst.maximum(SegmentFitter.error(truth[first * joints + at], local[at], track.kind, reach[track.joint]))
+                }
+
+                if worst <= tolerance.distance || width == PackedRange.mostBits {
+                    break
+                }
+
+                width += 1
+            }
+        }
+
+        place(below: 0, all: true)
+        // A bit more brings one joint nearer and may take another further, so
+        // it is over once all are near in one go.
+        var isOver = true
+        while isOver {
+            isOver = false
+            for joint in 0..<joints {
+                while error(joint) > tolerance.distance && widen(joint) {
+                    isOver = true
+                }
+            }
+        }
+
+        var errors = (0..<joints).map { error($0) }.toArray()
+        for index in stride(from: tracks.count - 1, through: 0, by: -1) {
+            let joint = tracks[index].joint
+            while bits[index] > 0 {
+                let width = bits[index]
+                set(index, width - 1)
+                place(below: joint)
+                let after = below[joint].map { error($0) }.toArray()
+                let isNear = !after.enumerated().contains { $0.element > tolerance.distance.maximum(errors[below[joint][$0.offset]]) }
+                if !isNear {
+                    set(index, width)
+                    place(below: joint)
+                    break
+                }
+
+                for (number, one) in below[joint].enumerated() {
+                    errors[one] = after[number]
+                }
+            }
+        }
+    }
+
+    // Gives one more bit to the track that brings a joint nearest by it. False
+    // where none has any left to have.
+    mutating fn widen(_ joint: Int) -> Bool {
+        var (best, least): (Int?, F32) = (none, .infinity)
+        for index in chains[joint] {
+            let width = bits[index]
+            if width == PackedRange.mostBits {
+                continue
+            }
+
+            set(index, width + 1)
+            place(from: tracks[index].joint, to: joint)
+            let after = error(joint)
+            if after < least {
+                (best, least) = (index, after)
+            }
+
+            set(index, width)
+            place(from: tracks[index].joint, to: joint)
+        }
+
+        guard let chosen = best else {
+            return false
+        }
+
+        set(chosen, bits[chosen] + 1)
+        place(below: tracks[chosen].joint)
+        return true
+    }
+
+    // Where the values of a track are in the segment.
+    mutating fn measure(_ index: Int) {
+        let track = tracks[index]
+        var dropped = 0
+        if track.kind == 1 {
+            // That which is never near 0, as little is lost of it.
+            var most: F32 = -1
+            for component in 0..<4 {
+                var least: F32 = 1
+                for frame in 0..<count {
+                    let rotation = truth[(first + frame) * joints + track.joint].rotation
+                    least = least.minimum([rotation.x, rotation.y, rotation.z, rotation.w][component].abs())
+                }
+
+                if least > most {
+                    (most, dropped) = (least, component)
+                }
+            }
+        }
+
+        var (low, high) = (value(track, 0, dropped), value(track, 0, dropped))
+        for frame in 1..<count.max(other: 1) {
+            low = low.min(value(track, frame, dropped))
+            high = high.max(value(track, frame, dropped))
+        }
+
+        var (from, wide) = (Vector3.zero, Vector3.zero)
+        for axis in 0..<3 {
+            let whole = track.extent[axis]
+            var code: U16 = 0
+            if whole > 0 {
+                code = U16(((low[axis] - track.low[axis]) / whole * 65535).rounded(.Down).maximum(0).minimum(65535))
+            }
+
+            from[axis] = track.low[axis] + whole * (F32(code) * PackedRange.step)
+            var extent = 0
+            while extent < 255 && PackedRange.extents[extent] * whole < high[axis] - from[axis] {
+                extent += 1
+            }
+
+            wide[axis] = PackedRange.extents[extent] * whole
+            codes.append((code, U8(extent)))
+        }
+
+        ranges.append(PackedRange(low: from, extent: wide, dropped: dropped))
+    }
+
+    fn value(_ track: Track, _ frame: Int, _ dropped: Int) -> Vector3 {
+        let here = truth[(first + frame) * joints + track.joint]
+        return track.kind == 1 ? PackedRange.kept(here.rotation, without: dropped) : SegmentFitter.vector(here, track.kind)
+    }
+
+    mutating fn set(_ index: Int, _ width: Int) {
+        let (track, range) = (tracks[index], ranges[index])
+        var words: U64[] = []
+        for frame in 0..<count {
+            let word = range.packed(value(track, frame, range.dropped), width)
+            words.append(word)
+            let at = frame * joints + track.joint
+            match track.kind {
+                case 0  => local[at].translation = range.vector(word, width)
+                case 1  => local[at].rotation = range.rotation(word, width)
+                default => local[at].scale = range.vector(word, width)
+            }
+        }
+
+        bits[index] = width
+        numbers[index] = words
+    }
+
+    // Where a joint is in the model with what carries it.
+    mutating fn place(_ joint: Int) {
+        let parent = skeleton.parents[joint]
+        for frame in 0..<count {
+            let at = frame * joints
+            placed[at + joint] = parent < 0 ? local[at + joint] : local[at + joint] * placed[at + parent]
+        }
+    }
+
+    mutating fn place(below joint: Int, all: Bool = false) {
+        if all {
+            for one in 0..<joints {
+                place(one)
+            }
+        } else {
+            for one in below[joint] {
+                place(one)
+            }
+        }
+    }
+
+    mutating fn place(from joint: Int, to last: Int) {
+        for one in below[joint] {
+            if one == last || skeleton.isJoint(last, within: one) {
+                place(one)
+            }
+        }
+    }
+
+    fn error(_ joint: Int) -> F32 {
+        var worst: F32 = 0
+        for frame in 0..<count {
+            worst = worst.maximum(SegmentFitter.distance(model[(first + frame) * joints + joint], placed[frame * joints + joint], tolerance.skin))
+        }
+
+        return worst
+    }
+
+    // How far the skin at a distance around a joint is apart in two places.
+    static fn distance(_ one: Transform, _ other: Transform, _ skin: F32) -> F32 {
+        var most: F32 = 0
+        for point in [Vector3(skin, 0, 0), Vector3(0, skin, 0), Vector3(0, 0, skin)] {
+            most = most.maximum(one.transformPosition(point).distanceSquared(to: other.transformPosition(point)))
+        }
+
+        return most.squareRoot()
+    }
+
+    // How far one of the three alone takes what is so far away.
+    static fn error(_ one: Transform, _ other: Transform, _ kind: Int, _ reach: F32) -> F32 {
+        return match kind {
+            case 0  => one.translation.distance(to: other.translation)
+            case 1  => CurveReducer.angle(one.rotation, other.rotation) * reach
+            default => one.scale.distance(to: other.scale) * reach
+        }
+    }
+
+    static fn vector(_ local: Transform, _ kind: Int) -> Vector3 => kind == 2 ? local.scale : local.translation
+}

@@ -1,0 +1,162 @@
+module Animation
+
+import Content
+import Sable.Serialize
+
+/// What a clip does to joints, in a fraction of the memory of its keys: so many
+/// frames a second, in segments of a few, where each track has as many bits in a
+/// segment as it takes to be near enough there. `ClipCompressor` makes it, and
+/// an `AnimationClip` plays it. It is by the names of joints, so any skeleton
+/// that has them will do, but how near it is was measured on one.
+///
+/// ```sable
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips")]))
+/// let rise = AnimationClipData(duration: 2, channels: [AnimationChannel(target: "Hips", positionTimes: [0, 2], positions: [.zero, .unitY])])
+/// let (data, channels, _) = ClipCompressor.compress(rise, for: skeleton)
+/// let clip = AnimationClip(data, for: skeleton, compressed: channels)
+/// assert(data.channels.isEmpty && clip.sampleRoot(at: 1).translation.nearEqual(Vector3(0, 0.5, 0), tolerance: 0.0001))
+/// ```
+@derive(Equatable)
+public struct CompressedChannels: Sendable {
+    /// The joints it moves, by name, each once.
+    public let targets: String[]
+
+    /// How long it is, in seconds.
+    public let duration: F32
+
+    /// How many frames it has, the last at its end.
+    public let frameCount: Int
+
+    // How many frames a segment has, but for the last.
+    let segment: Int
+
+    // What it has of each target, two bits for each `PackedKind`: 0 for
+    // nothing, 1 for one value, 2 for a track.
+    let uses: U8[]
+
+    // The values that stay as they are, in the order of the targets: three
+    // numbers each, and four of a rotation.
+    let constants: F32[]
+
+    // Of each track that is not of a rotation the least of each component in
+    // the whole clip, and how much more the most is.
+    let bounds: F32[]
+
+    // For each segment and in it each track: its bits, and above them the
+    // component that is left out; and three parts of the track's own range,
+    // where it begins and how wide it is.
+    let bits: U8[]
+    let lows: U16[]
+    let extents: U8[]
+
+    // The first bit of each segment, and of none after the last.
+    let starts: U32[]
+
+    // The frames, in each of which all the tracks are beside each other.
+    let words: U64[]
+
+    /// What it takes, in bytes, but for the names.
+    public var byteCount: Int {
+        get {
+            return uses.count + 4 * (constants.count + bounds.count + starts.count) + bits.count + 2 * lows.count + extents.count + 8 * words.count
+        }
+    }
+
+    // Whether all it refers to is there: a file may say anything.
+    var isWhole: Bool {
+        get {
+            if frameCount < 1 || segment < 1 || !(duration > 0) || !duration.isFinite || uses.count != targets.count {
+                return false
+            }
+
+            var (tracks, values, ranges) = (0, 0, 0)
+            for use in uses {
+                for kind in 0..<3 {
+                    match use >> U8(kind * 2) & 3 {
+                        case 0 => { }
+                        case 1 => values += kind == 1 ? 4 : 3
+                        case 2 => {
+                            tracks += 1
+                            ranges += kind == 1 ? 0 : 6
+                        }
+                        default => return false
+                    }
+                }
+            }
+
+            let segments = (frameCount - 1) / segment + 1
+            if constants.count != values || bounds.count != ranges || bits.count != segments * tracks || lows.count != 3 * bits.count || extents.count != 3 * bits.count || starts.count != segments + 1 {
+                return false
+            }
+
+            var place = 0
+            for one in 0..<segments {
+                if Int(starts[one]) != place {
+                    return false
+                }
+
+                var size = 0
+                for track in 0..<tracks {
+                    let count = Int(bits[one * tracks + track] & 31)
+                    if count > PackedRange.mostBits {
+                        return false
+                    }
+
+                    size += 3 * count
+                }
+
+                place += size * segment.min(other: frameCount - one * segment)
+            }
+
+            return Int(starts[segments]) == place && words.count >= place / 64 + 2
+        }
+    }
+}
+
+extension CompressedChannels: Serializable {
+    public fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.beginStruct("CompressedChannels", count: 12)
+        try encoder.encodeField("targets")
+        try targets.encode(to: encoder)
+        try encoder.encodeField("duration")
+        try duration.encode(to: encoder)
+        try encoder.encodeField("frameCount")
+        try frameCount.encode(to: encoder)
+        try encoder.encodeField("segment")
+        try segment.encode(to: encoder)
+        try PackedArray.encode(uses, "uses", to: encoder)
+        try PackedArray.encode(constants, "constants", to: encoder)
+        try PackedArray.encode(bounds, "bounds", to: encoder)
+        try PackedArray.encode(bits, "bits", to: encoder)
+        try PackedArray.encode(lows, "lows", to: encoder)
+        try PackedArray.encode(extents, "extents", to: encoder)
+        try PackedArray.encode(starts, "starts", to: encoder)
+        try PackedArray.encode(words, "words", to: encoder)
+        try encoder.endStruct()
+    }
+
+    public static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> CompressedChannels {
+        try decoder.beginStruct("CompressedChannels")
+        let channels = CompressedChannels(
+            targets: try String[].decode(from: decoder.field("targets")),
+            duration: try F32.decode(from: decoder.field("duration")),
+            frameCount: try Int.decode(from: decoder.field("frameCount")),
+            segment: try Int.decode(from: decoder.field("segment")),
+            uses: try PackedArray.decode(U8.self, "uses", from: decoder),
+            constants: try PackedArray.decode(F32.self, "constants", from: decoder),
+            bounds: try PackedArray.decode(F32.self, "bounds", from: decoder),
+            bits: try PackedArray.decode(U8.self, "bits", from: decoder),
+            lows: try PackedArray.decode(U16.self, "lows", from: decoder),
+            extents: try PackedArray.decode(U8.self, "extents", from: decoder),
+            starts: try PackedArray.decode(U32.self, "starts", from: decoder),
+            words: try PackedArray.decode(U64.self, "words", from: decoder))
+        if !channels.isWhole {
+            throw decoder.invalid("compressed channels of \(channels.targets.count) joints do not have all they refer to")
+        }
+
+        return channels
+    }
+}

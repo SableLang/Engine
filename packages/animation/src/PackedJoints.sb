@@ -1,0 +1,171 @@
+module Animation
+
+import Sable.Math
+import Sable.Math.Geometry
+
+// `CompressedChannels` whose joints were found, to be played.
+struct PackedJoints {
+    // Of a joint: 0 is its translation, 1 its rotation, 2 its scale.
+    struct Track {
+        let joint: I32
+        let kind: I32
+        let low: Vector3
+        let extent: Vector3
+    }
+
+    struct Still {
+        let joint: Int
+        let kind: Int
+        let value: Quaternion
+    }
+
+    let channels: CompressedChannels
+    let tracks: Track[]
+    let stills: Still[]
+
+    // The number of the joint of each target: -1 for one that is not there.
+    init(_ channels: CompressedChannels, _ joints: Int[]) {
+        var tracks: Track[] = []
+        var stills: Still[] = []
+        var (constant, bound) = (0, 0)
+        for (target, use) in channels.uses.enumerated() {
+            for kind in 0..<3 {
+                let what = use >> U8(kind * 2) & 3
+                if what == 1 {
+                    let at = constant
+                    let w = kind == 1 ? channels.constants[at + 3] : 0
+                    constant += kind == 1 ? 4 : 3
+                    if joints[target] >= 0 {
+                        stills.append(Still(joint: joints[target], kind: kind, value: Quaternion(Vector3(from: channels.constants[0...], at: at), w)))
+                    }
+                } else if what == 2 {
+                    var (low, extent) = (-Vector3.one, Vector3.one * 2)
+                    if kind != 1 {
+                        (low, extent) = (Vector3(from: channels.bounds[0...], at: bound), Vector3(from: channels.bounds[0...], at: bound + 3))
+                        bound += 6
+                    }
+
+                    tracks.append(Track(joint: I32(joints[target]), kind: I32(kind), low: low, extent: extent))
+                }
+            }
+        }
+
+        self.channels = channels
+        self.tracks = tracks
+        self.stills = stills
+    }
+
+    // Where it is at a time: the frame before, and how far to the next.
+    @inline(always)
+    fn place(_ time: F32) -> (frame: Int, fraction: F32) {
+        let place = (time / channels.duration).maximum(0).minimum(1) * F32(channels.frameCount - 1)
+        let frame = Int(place).min(other: (channels.frameCount - 2).max(other: 0))
+        return (frame, place - F32(frame))
+    }
+
+    // The first bit of a frame.
+    @inline(always)
+    fn start(_ frame: Int) -> Int {
+        let segment = frame / channels.segment
+        let (first, end) = (Int(channels.starts[segment]), Int(channels.starts[segment + 1]))
+        let count = channels.segment.min(other: channels.frameCount - segment * channels.segment)
+        return first + (end - first) / count * (frame - segment * channels.segment)
+    }
+
+    @inline(always)
+    fn word(_ place: Int) -> U64 {
+        let (index, shift) = (place >> 6, U64(place & 63))
+        return channels.words[index] >> shift | (channels.words[index + 1] << 1) << (63 - shift)
+    }
+
+    @inline(always)
+    fn range(_ track: Track, _ header: Int, _ extents: F32[:]) -> PackedRange {
+        let at = header * 3
+        let lows = Vector3(F32(channels.lows[at]), F32(channels.lows[at + 1]), F32(channels.lows[at + 2]))
+        let wide = Vector3(extents[Int(channels.extents[at])], extents[Int(channels.extents[at + 1])], extents[Int(channels.extents[at + 2])])
+        return PackedRange(low: track.low + track.extent * (lows * PackedRange.step), extent: track.extent * wide, dropped: Int(channels.bits[header] >> 5))
+    }
+
+    // The pose at a time of the joints that are asked for, where it moves them.
+    fn sample(at time: F32, into pose: inout Transform[:], joints: JointSet?, partners: Int[]?) {
+        for still in stills {
+            if joints == none || joints!.isIn[partners?[still.joint] ?? still.joint] {
+                PackedJoints.set(&pose[still.joint], still)
+            }
+        }
+
+        let (frame, fraction) = place(time)
+        let next = fraction > 0 ? frame + 1 : frame
+        var (from, to) = (start(frame), start(next))
+        var (header, other) = (frame / channels.segment * tracks.count, next / channels.segment * tracks.count)
+        let extents = PackedRange.extents[0...]
+        for index in 0..<tracks.count {
+            let track = &tracks[index]
+            let (bits, otherBits) = (Int(channels.bits[header] & 31), Int(channels.bits[other] & 31))
+            let joint = Int(track.joint)
+            if joint >= 0 && (joints == none || joints!.isIn[partners?[joint] ?? joint]) {
+                let range = range(tracks[index], header, extents)
+                let second = other == header ? range : self.range(tracks[index], other, extents)
+                if track.kind == 1 {
+                    let before = range.rotation(word(from), bits)
+                    pose[joint].rotation = fraction > 0 ? before.nlerp(to: second.rotation(word(to), otherBits), by: fraction) : before
+                } else {
+                    let before = range.vector(word(from), bits)
+                    let value = fraction > 0 ? before.lerp(to: second.vector(word(to), otherBits), by: fraction) : before
+                    if track.kind == 0 {
+                        pose[joint].translation = value
+                    } else {
+                        pose[joint].scale = value
+                    }
+                }
+            }
+
+            from += 3 * bits
+            to += 3 * otherBits
+            header += 1
+            other += 1
+        }
+    }
+
+    // One joint alone, which is soon done for one of the first.
+    fn sample(_ joint: Int, at time: F32, into local: inout Transform) {
+        for still in stills {
+            if still.joint == joint {
+                PackedJoints.set(&local, still)
+            }
+        }
+
+        let (frame, fraction) = place(time)
+        let next = fraction > 0 ? frame + 1 : frame
+        var (from, to) = (start(frame), start(next))
+        let (header, other) = (frame / channels.segment * tracks.count, next / channels.segment * tracks.count)
+        var isFound = false
+        for index in 0..<tracks.count {
+            let track = &tracks[index]
+            let (bits, otherBits) = (Int(channels.bits[header + index] & 31), Int(channels.bits[other + index] & 31))
+            if Int(track.joint) == joint {
+                isFound = true
+                let (range, second) = (range(tracks[index], header + index, PackedRange.extents[0...]), self.range(tracks[index], other + index, PackedRange.extents[0...]))
+                match track.kind {
+                    case 0  => local.translation = range.vector(word(from), bits).lerp(to: second.vector(word(to), otherBits), by: fraction)
+                    case 1  => local.rotation = range.rotation(word(from), bits).nlerp(to: second.rotation(word(to), otherBits), by: fraction)
+                    default => local.scale = range.vector(word(from), bits).lerp(to: second.vector(word(to), otherBits), by: fraction)
+                }
+            } else if isFound {
+                return
+            }
+
+            from += 3 * bits
+            to += 3 * otherBits
+        }
+    }
+
+    @inline(always)
+    static fn set(_ local: inout Transform, _ still: Still) {
+        match still.kind {
+            case 0  => local.translation = still.value.xyz
+            case 1  => local.rotation = still.value
+            default => local.scale = still.value.xyz
+        }
+    }
+}
