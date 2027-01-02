@@ -1,0 +1,148 @@
+module GroundRootTests
+
+import Animation
+import MirrorRigs
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+let joints: (String, Int, Vector3)[] = [("Hips", -1, Vector3(0, 1, 0)), ("Chest", 0, Vector3(0, 1.4, 0.1)), ("Prop", -1, Vector3(0.5, 0.2, 0))]
+
+/// Hips and what hangs on nothing beside them, each bound as it is at random.
+fn recorded() -> SkeletonData {
+    var random = SeededRandomNumberGenerator(seed: 21)
+    return SkeletonData(name: "Recorded", joints: joints.map { name, parent, place in
+        SkeletonJoint(name: name, parent: parent, inverseBindPose: Transform(translation: place, rotation: anyTurn(&random, 3)).matrix.inverted()!)
+    }.toArray())
+}
+
+/// The hips, by where they are and how they are turned from how they were bound.
+fn moving(_ seconds: F32, _ place: (F32) -> Transform) -> AnimationClipData {
+    let bound = (try! Skeleton(recorded())).bindPose[0].rotation
+    let times = (0...(seconds * 30).rounded() as Int).map { F32($0) / 30 }.toArray()
+    let places = times.map { place($0) }.toArray()
+    return AnimationClipData(duration: seconds, channels: [
+        AnimationChannel(target: "Hips", positionTimes: times, positions: places.map { $0.translation }.toArray(), rotationTimes: times, rotations: places.map { bound * $0.rotation }.toArray()),
+    ])
+}
+
+fn rooted(_ data: AnimationClipData, goesRound: Bool = false, smoothing: F32 = 0.35) -> AnimationClip {
+    let ground = try! GroundRoot(recorded(), smoothing: smoothing)
+    return AnimationClip(ground.clip(data, goesRound: goesRound), for: ground.skeleton)
+}
+
+fn left(_ angle: F32) -> Quaternion => Quaternion(axis: .up, angle: angle)
+
+/// How fast one goes at a time, in its own axes.
+fn pace(_ clip: AnimationClip, _ time: F32, _ wrap: WrapMode = .Clamp) -> RootMotionDelta {
+    return clip.rootMotion(over: wrap.step(from: time / clip.duration, by: 0.05 / clip.duration))
+}
+
+@test
+fn everyJointIsWhereItWas() {
+    let body = try! Skeleton(recorded())
+    var random = SeededRandomNumberGenerator(seed: 22)
+    fn any() -> F32 => .random(in: -1...1, using: &random)
+
+    let times = (0..<40).map { F32($0) / 30 }.toArray()
+    let data = AnimationClipData(duration: 1.3, channels: body.names.map { name in
+        AnimationChannel(target: name, positionTimes: times, positions: times.map { _ in Vector3(any(), 1 + any(), any()) }.toArray(), rotationTimes: times, rotations: times.map { _ in anyTurn(&random, 3) }.toArray(), scaleTimes: [0], scales: [Vector3(repeating: 1.5)])
+    }.toArray())
+
+    let (one, other) = (AnimationClip(data, for: body), rooted(data))
+    var (pose, rootedPose) = (body.bindPose, other.skeleton.bindPose)
+    for time in times {
+        one.sample(at: time, into: &pose)
+        other.sample(at: time, into: &rootedPose)
+        let (here, there) = (modelSpace(body, pose), modelSpace(other.skeleton, rootedPose))
+        for joint in 0..<3 {
+            expect(here[joint].matrix.nearEqual(there[joint + 1].matrix, tolerance: 0.0005), "\(joint) at \(time)")
+        }
+    }
+}
+
+@test
+fn theSkeletonIsTheSameBelowIt() {
+    let (body, ground) = (try! Skeleton(recorded()), try! GroundRoot(recorded(), named: "Ground"))
+    expect(ground.skeleton.names == ["Ground", "Hips", "Chest", "Prop"] && ground.skeleton.parents == [-1, 0, 1, 0])
+    expect(ground.skeleton.bindPose[0] == .identity && ground.skeleton.bindPose[2].matrix.nearEqual(body.bindPose[1].matrix, tolerance: 0.0001))
+}
+
+@test
+fn itGoesEvenlyWhereTheHipsSwayAndTilt() {
+    let clip = rooted(moving(4) { time in
+        let sway = F32.sin(time * 2 * .pi)
+        return Transform(translation: Vector3(0.05 * sway, 1 + 0.03 * sway, -1.5 * time), rotation: Quaternion(axis: .unitX, angle: 0.3) * left(0.2 * sway))
+    })
+
+    for time in [0, 0.5, 1, 1.7, 2.3, 3, 3.9] as F32[] {
+        let (root, moved) = (clip.sampleRoot(at: time), pace(clip, time))
+        expect(root.translation.y == 0 && root.rotation.transform(.up).nearEqual(.up, tolerance: 0.0001))
+        // A tenth and less of what the hips do is left away from the ends.
+        let most: F32 = time > 0.9 && time < 3.1 ? 0.1 : 0.8
+        expect(moved.translation.x.abs() < 0.05 * 0.05 * 2 * .pi * most + 0.002 && (moved.translation.z + 0.075).abs() < 0.003, "\(time): \(moved.translation)")
+        expect(root.rotation.transform(.forward).x.abs() < 0.2 * most, "\(time): \(root.rotation)")
+    }
+}
+
+@test
+fn atItsEndsItDoesNotLagBehind() {
+    let clip = rooted(moving(1) { time in Transform(translation: Vector3(0, 1, -3 * time), rotation: left(2 * time)) })
+    for time in [0, 0.1, 1] as F32[] {
+        let root = clip.sampleRoot(at: time)
+        expect(root.translation.nearEqual(Vector3(0, 0, -3 * time), tolerance: 0.001) && root.rotation.sameRotation(as: left(2 * time), tolerance: 0.00001), "\(time): \(root)")
+    }
+}
+
+@test(arguments: [7, -7] as F32[])
+fn itTurnsRoundAndRound(_ speed: F32) {
+    let clip = rooted(moving(3) { time in Transform(translation: .unitY, rotation: left(speed * time)) })
+    for step in 0...30 {
+        let time = F32(step) / 10
+        expect(clip.sampleRoot(at: time).rotation.sameRotation(as: left(speed * time), tolerance: 0.00001), "\(time)")
+    }
+}
+
+@test(arguments: [1.2, 0.4] as F32[])
+fn oneThatGoesRoundHasNoSeam(_ seconds: F32) {
+    // A part of a circle, with a sway that is done in a pass.
+    let turn: F32 = 0.9 / seconds
+    let data = moving(seconds) { time in
+        let (angle, sway) = (turn * time, F32.sin(time / seconds * 2 * .pi))
+        return Transform(translation: Vector3(F32.cos(angle) * (2 + 0.05 * sway), 1, -F32.sin(angle) * (2 + 0.05 * sway)), rotation: left(angle + 0.1 * sway))
+    }
+
+    // So much smoothed cuts the corner, but everywhere alike.
+    let clip = rooted(data, goesRound: true, smoothing: seconds)
+    let usual = pace(clip, seconds * 0.5, .Loop)
+    expect(usual.rotation.sameRotation(as: left(0.05 * turn), tolerance: 0.000001))
+    for step in 0..<12 {
+        let moved = pace(clip, seconds * F32(step) / 12, .Loop)
+        expect(moved.translation.nearEqual(usual.translation, tolerance: 0.0005) && moved.rotation.sameRotation(as: usual.rotation, tolerance: 0.000001), "\(step): \(moved.translation) for \(usual.translation)")
+    }
+}
+
+@test
+fn oneThatLiesOnItsFaceLooksWhereItLooked() {
+    let clip = rooted(moving(3) { time in
+        // Down at once, and it rolls a little there.
+        Transform(translation: .unitY, rotation: time < 1 ? left(1) : Quaternion(axis: .unitX, angle: -F32.pi / 2) * left(1 + 0.05 * F32.sin(time * 40)))
+    })
+
+    expect(clip.sampleRoot(at: 2.5).rotation.sameRotation(as: left(1), tolerance: 0.0001))
+}
+
+@test
+fn theOtherChannelsStay() {
+    var data = moving(1) { _ in .identity }
+    data.name = "Smile"
+    data.channels.append(AnimationChannel(target: "Hips", shape: "smile", weightTimes: [0, 1], weights: [0, 1]))
+    data.channels.append(AnimationChannel(target: "Chest", positionTimes: [0.3], positions: [.unitY]))
+    let made = (try! GroundRoot(recorded())).clip(data, keysPerSecond: 10)
+    expect(made.name == "Smile" && made.duration == 1 && made.channels.map { $0.target }.toArray() == ["Root", "Hips", "Chest", "Hips", "Prop"])
+    expect(made.channels[1].weights == [0, 1] && made.channels[2] == data.channels[2] && made.channels[3].positionTimes.count == 11 && made.channels[3].positionTimes.last! == 1)
+    // And one that is over at once is a pose.
+    let still = (try! GroundRoot(recorded())).clip(moving(0) { _ in Transform(translation: Vector3(1, 1, 0)) })
+    expect(still.channels[0].positions.allSatisfy { $0.nearEqual(.unitX, tolerance: 0.0001) })
+}

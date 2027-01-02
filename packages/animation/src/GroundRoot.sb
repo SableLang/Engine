@@ -1,0 +1,172 @@
+module Animation
+
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Gives a skeleton whose hips are its uppermost joint a root on the ground below
+/// them, and its clips the way that one goes: a recorded body has only hips, which
+/// sway and tilt at each step, and a character that went as they do would do so as
+/// a whole. The root goes evenly, and what is left stays with the hips, so that
+/// every joint is where it was. For a build, which has the time.
+///
+/// ```sable
+/// import Animation
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// let hips = SkeletonJoint(name: "Hips", inverseBindPose: Matrix4x4(translation: Vector3(0, -1, 0)))
+/// let ground = try! GroundRoot(SkeletonData(joints: [hips]))
+/// let walk = AnimationClipData(duration: 1, channels: [
+///     AnimationChannel(target: "Hips", positionTimes: [0, 1], positions: [Vector3(0, 1, 0), Vector3(0, 1, -2)]),
+/// ])
+/// let clip = AnimationClip(ground.clip(walk), for: ground.skeleton)
+/// assert(clip.sampleRoot(at: 0.5).translation.nearEqual(Vector3(0, 0, -1), tolerance: 0.001))
+/// ```
+///
+/// The body has to be bound upright, looking along -Z, and the ground at 0.
+@immutable
+public final class GroundRoot: Sendable {
+    let source: Skeleton
+
+    /// How many seconds to each side of a moment count for where the root is, most
+    /// of them less than so many: half a step or more, for a sway to both sides to
+    /// come to nothing.
+    public let smoothing: F32
+
+    /// The skeleton with its new root, which is the first joint. The others have
+    /// their names and their order.
+    public let skeleton: Skeleton
+
+    /// What hung on nothing hangs on the root, and the first of those is the hips.
+    public init(_ data: SkeletonData, named name: String = "Root", smoothing: F32 = 0.25) throws {
+        precondition(smoothing > 0, "a root that is smoothed over \(smoothing) seconds")
+        precondition(!data.joints.contains { $0.name == name }, "there is a joint '\(name)' already")
+        source = try Skeleton(data)
+        var rooted = data
+        rooted.joints = [SkeletonJoint(name: name)]
+        for joint in data.joints {
+            var moved = joint
+            moved.parent = joint.parent < 0 ? 0 : joint.parent + 1
+            rooted.joints.append(moved)
+        }
+
+        skeleton = try Skeleton(rooted)
+        self.smoothing = smoothing
+    }
+
+    /// A clip of the skeleton as it was, for the one with the root. The joints that
+    /// hung on nothing get so many keys each second, and the others keep theirs. Of
+    /// one that goes round, the root goes round as evenly as it goes on.
+    public fn clip(_ data: AnimationClipData, goesRound: Bool = false, keysPerSecond: F32 = 30) -> AnimationClipData {
+        precondition(keysPerSecond > 0, "a clip of \(keysPerSecond) keys each second")
+        let clip = AnimationClip(data, for: source)
+        let count = (clip.duration * keysPerSecond - 0.01).rounded(.Up).maximum(1) as Int + 1
+        let times = (0..<count).map { clip.duration * F32($0) / F32(count - 1) }.toArray()
+        let loose = (0..<source.parents.count).filter { source.parents[$0] < 0 }.toArray()
+        var poses = loose.map { _ in Transform[]() }.toArray()
+        var pose = source.bindPose
+        for time in times {
+            clip.sample(at: time, into: &pose)
+            for (index, joint) in loose.enumerated() {
+                poses[index].append(pose[joint])
+            }
+        }
+
+        let root = way(of: poses[0], bound: source.bindPose[loose[0]].rotation, times[1], goesRound)
+        var made = data
+        let names = loose.map { source.names[$0] }.toArray()
+        made.duration = clip.duration
+        // Blend shapes may have the name of a joint, and stay.
+        made.channels = [channel(skeleton.names[0], times, root)]
+        for one in data.channels {
+            if !names.contains(one.target) || !one.weights.isEmpty {
+                made.channels.append(one)
+            }
+        }
+
+        for (index, name) in names.enumerated() {
+            let left = (0..<count).map { poses[index][$0] * root[$0].inverted() }.toArray()
+            made.channels.append(channel(name, times, left, scales: true))
+        }
+
+        return made
+    }
+
+    fn channel(_ name: String, _ times: F32[], _ places: Transform[], scales: Bool = false) -> AnimationChannel {
+        var channel = AnimationChannel(target: name, positionTimes: times, positions: places.map { $0.translation }.toArray(), rotationTimes: times, rotations: places.map { $0.rotation }.toArray())
+        if scales {
+            channel.scaleTimes = times
+            channel.scales = places.map { $0.scale }.toArray()
+        }
+
+        return channel
+    }
+
+    // Where the root is at each key, so many seconds apart.
+    fn way(of hips: Transform[], bound: Quaternion, _ step: F32, _ goesRound: Bool) -> Transform[] {
+        // Over the ground, and how far to the left it looks: on and on, as it turns.
+        var points: Vector3[] = []
+        for (index, place) in hips.enumerated() {
+            let ahead = (bound.conjugate * place.rotation).transform(.forward)
+            let before = index == 0 ? 0 : points[index - 1].y
+            var angle = before
+            // Of one that lies on its face nothing is ahead.
+            if ahead.x * ahead.x + ahead.z * ahead.z > 0.01 {
+                let turned = F32.atan2(-ahead.x, -ahead.z) - before
+                angle += turned - (turned / (2 * .pi)).rounded() * 2 * .pi
+            }
+
+            points.append(Vector3(place.translation.x, angle, place.translation.z))
+        }
+
+        let reach = (smoothing * 3 / step).rounded(.Up) as Int
+        return points.indices.map { index in
+            let point = smooth(points, index, reach, step, goesRound)
+            return Transform(translation: Vector3(point.x, 0, point.z), rotation: Quaternion(axis: .up, angle: point.y))
+        }.toArray()
+    }
+
+    // Where a straight line is at a moment that is laid through those about it, of
+    // which the nearer count more: at an end it goes on as it went, where a mean
+    // would lag behind.
+    fn smooth(_ points: Vector3[], _ index: Int, _ reach: Int, _ step: F32, _ goesRound: Bool) -> Vector3 {
+        let passes = points.count - 1
+        var (whole, first, second): (F32, F32, F32) = (0, 0, 0)
+        var (sum, lean): (Vector3, Vector3) = (.zero, .zero)
+        for other in index - reach...index + reach {
+            if !goesRound && !points.indices.contains(other) {
+                continue
+            }
+
+            let off = F32(other - index) * step
+            let weight = F32.exp(-off * off / (2 * smoothing * smoothing))
+            let point = goesRound ? GroundRoot.around(points, other, passes) : points[other]
+            whole += weight
+            first += weight * off
+            second += weight * off * off
+            sum += point * weight
+            lean += point * (weight * off)
+        }
+
+        let spread = whole * second - first * first
+        return spread > 0.000001 * whole * whole * step * step ? (sum * second - lean * first) / spread : sum / whole
+    }
+
+    // A place before the beginning or after the end: as far on as whole passes go.
+    static fn around(_ points: Vector3[], _ index: Int, _ passes: Int) -> Vector3 {
+        var (point, left) = (points[((index % passes) + passes) % passes], (index - (((index % passes) + passes) % passes)) / passes)
+        let (head, tail) = (points[0], points[passes])
+        let turn = Quaternion(axis: .up, angle: tail.y - head.y)
+        fn flat(_ point: Vector3) -> Vector3 => Vector3(point.x, 0, point.z)
+
+        while left != 0 {
+            let isOn = left > 0
+            let way = isOn ? flat(tail) + turn.transform(flat(point) - flat(head)) : flat(head) + turn.conjugate.transform(flat(point) - flat(tail))
+            point = Vector3(way.x, point.y + (isOn ? tail.y - head.y : head.y - tail.y), way.z)
+            left -= isOn ? 1 : -1
+        }
+
+        return point
+    }
+}
