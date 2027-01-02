@@ -1,6 +1,8 @@
 module Animation.Retargeting
 
 import Animation
+import Sable.Math
+import Sable.Math.Geometry
 
 /// Which joint of one skeleton follows which of another.
 ///
@@ -37,6 +39,14 @@ public struct RetargetMap {
     var shares: F32[]
     var others: Int[]
 
+    // And how much it turns before that, about the model's axes: to where the
+    // other's bone was bound to point.
+    var leads: Quaternion[]
+
+    // Of the last of a limb, by its number, where the other's would have been bound
+    // had its bones pointed as those of the target do.
+    var stances: [Int: Vector3] = [:]
+
     /// The chains that follow each other.
     public private(set) var chains: RetargetChain[] = []
 
@@ -57,6 +67,7 @@ public struct RetargetMap {
         modes = RetargetMode[](repeating: .Rotation, count: target.jointCount)
         shares = F32[](repeating: 1, count: target.jointCount)
         others = sourceJoints
+        leads = Quaternion[](repeating: .identity, count: target.jointCount)
     }
 
     /// Has each joint that follows none yet follow the one of its name, if
@@ -73,9 +84,7 @@ public struct RetargetMap {
     /// there is passed over: a map may be for several skeletons.
     public mutating fn map(_ sourceJoint: String, to targetJoint: String, _ mode: RetargetMode = .Rotation) {
         if let from = source.joint(named: sourceJoint), let to = target.joint(named: targetJoint) {
-            sourceJoints[to] = from
-            shares[to] = 1
-            modes[to] = mode
+            follow(from, to, mode)
         }
     }
 
@@ -100,10 +109,108 @@ public struct RetargetMap {
             others[joint] = next > 1 ? from[next - 2] : self.source.parents[from[0]]
             shares[joint] = place - F32(next - 1)
             modes[joint] = .Rotation
+            leads[joint] = .identity
         }
 
+        stances[to.last!] = none
         chains.removeAll { $0.targetLast == to.last! }
         chains.append(RetargetChain(from: from[0], from.last!, to: to[0], to.last!, reach: reach))
+    }
+
+    /// Has the hips, the spine, the head, the arms, the legs and the fingers of one
+    /// body follow those of the other, as `BodyParts` finds them: whatever they are
+    /// called, and however many joints a spine has. A hand goes as far from its
+    /// shoulder as the other's for its length, and a foot stands where that does,
+    /// unless told otherwise; of a limb whose twist joints are between the others
+    /// only the turns are taken. What one of the two has not is passed over, and
+    /// what follows something already and is none of these stays so.
+    ///
+    /// The two need not be bound alike: where one holds its arms out and the other
+    /// down, or stands with its legs apart, the bones of arms and legs still point
+    /// as the other's do. Bodies have to be upright, and their feet flat.
+    ///
+    /// ```sable
+    /// import Animation
+    /// import Models
+    ///
+    /// fn leg(_ names: String[]) -> Skeleton => try! Skeleton(SkeletonData(joints: names.enumerated().map { place, name in SkeletonJoint(name: name, parent: place - 1) }.toArray()))
+    /// var map = RetargetMap(from: leg(["Hips", "LeftUpLeg", "LeftLeg", "LeftFoot"]), to: leg(["pelvis", "thigh_l", "calf_l", "foot_l"]))
+    /// map.mapBody()
+    /// assert(map.sourceJoints == [0, 1, 2, 3] && map.chains.count == 1)
+    /// ```
+    public mutating fn mapBody(hands: RetargetReach = .Limb, feet: RetargetReach = .Ground) {
+        let (from, to) = (BodyParts(of: source), BodyParts(of: target))
+        if let hips = from.hips, let others = to.hips {
+            follow(hips, others, .RotationAndTranslation)
+            // A root on the ground, where both have one.
+            if let root = source.rootJoint, let other = target.rootJoint, root != hips, other != others {
+                follow(root, other, .RotationAndTranslation)
+            }
+        }
+
+        for (one, other) in [(from.spine, to.spine), (from.neck, to.neck)] {
+            if let first = one.first, let second = other.first {
+                mapChain((source.names[first], source.names[one.last!]), to: (target.names[second], target.names[other.last!]))
+            }
+        }
+
+        follow(from.head, to.head)
+        for (one, other, isArm) in [(from.leftArm, to.leftArm, true), (from.rightArm, to.rightArm, true), (from.leftLeg, to.leftLeg, false), (from.rightLeg, to.rightLeg, false)] {
+            guard let one, let other else {
+                continue
+            }
+
+            follow(one.root, other.root)
+            follow(one.upper, other.upper)
+            follow(one.lower, other.lower)
+            follow(one.end, other.end)
+            follow(one.toe, other.toe)
+            for digit in 0..<one.digits.count.min(other: other.digits.count) {
+                for place in 0..<one.digits[digit].count.min(other: other.digits[digit].count) {
+                    follow(one.digits[digit][place], other.digits[digit][place])
+                }
+            }
+
+            lead(one, other, isArm: isArm)
+            chains.removeAll { $0.targetLast == other.end }
+            if target.parents[other.end] == other.lower && target.parents[other.lower] == other.upper {
+                chains.append(RetargetChain(from: one.upper, one.end, to: other.upper, other.end, reach: isArm ? hands : feet))
+            }
+        }
+    }
+
+    // Has the bones of a limb point as the other's, however both were bound. A hand
+    // is bound straight on from its arm, and a foot flat on the ground.
+    mutating fn lead(_ one: BodyLimb, _ other: BodyLimb, isArm: Bool) {
+        let (from, to) = (SkeletonPose(source).modelSpace(), SkeletonPose(target).modelSpace())
+        var stance = from[one.upper].translation
+        for (joint, next, follower, last) in [(one.upper, one.lower, other.upper, other.lower), (one.lower, one.end, other.lower, other.end)] {
+            let (way, wanted) = (from[next].translation - from[joint].translation, to[last].translation - to[follower].translation)
+            if way.isZero || wanted.isZero {
+                stance += way
+                continue
+            }
+
+            leads[follower] = Quaternion(from: wanted.normalized(), to: way.normalized())
+            stance += wanted.normalized() * way.length
+        }
+
+        stances[other.end] = stance
+        if isArm {
+            leads[other.end] = leads[other.lower]
+            for joint in other.digits.flatMap({ $0 }) {
+                leads[joint] = leads[other.lower]
+            }
+        }
+    }
+
+    mutating fn follow(_ joint: Int?, _ follower: Int?, _ mode: RetargetMode = .Rotation) {
+        if let joint, let follower {
+            sourceJoints[follower] = joint
+            shares[follower] = 1
+            modes[follower] = mode
+            leads[follower] = .identity
+        }
     }
 
     // From the one down to the other.
