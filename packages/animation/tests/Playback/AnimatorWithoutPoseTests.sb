@@ -1,0 +1,148 @@
+module AnimatorWithoutPoseTests
+
+import Animation
+import Animation.InverseKinematics
+import Animation.Motions
+import Animation.Playback
+import Animation.StateMachines
+import Models
+import Sable.Math.Geometry
+import Sable.Testing
+import TestRigs
+
+let frame: F32 = 1.0 / 64
+
+/// Counts what it is asked for.
+final class Counter: PoseProcessor {
+    var poses: Int = 0
+    var rests: Int = 0
+
+    fn process(_ context: PoseContext, _ pose: inout Transform[:], _ model: inout Transform[:]) {
+        poses += 1
+    }
+
+    fn rest(_ context: PoseContext) {
+        rests += 1
+    }
+}
+
+fn going(_ name: String, _ meters: F32) -> AnimationClip {
+    let steps = ([0.1, 0.35, 0.6, 0.85] as F32[]).map { AnimationEvent("\(name)\($0)", at: $0) }.toArray()
+    return AnimationClip(AnimationClipData(duration: 1, channels: [AnimationChannel(target: "Root", positionTimes: [0, 1], positions: [.zero, Vector3(0, 0, -meters)])]), for: chain(), events: steps, curves: [AnimationCurve("lift", [CurveKey(at: 0, 0), CurveKey(at: 1, meters)])])
+}
+
+/// Walks and runs by turns, by every way there is to mix, with an arm that
+/// does something else, and goes by its root.
+fn character(_ style: TransitionStyle, wantsPose: Bool) -> Animator {
+    let parameters = AnimationParameters()
+    let speed = parameters.declare("Speed", .Number)
+    parameters.set(speed, 0.3)
+    let pace = BlendTree1D(speed, [BlendTree1DChild(ClipMotion(going("Walk", 2)), at: 0), BlendTree1DChild(ClipMotion(going("Run", 5)), at: 1)])
+    let machine = try! AnimationStateMachine([
+        AnimationState("Go", pace, wrap: .Loop, transitions: [AnimationTransition(to: "Hop", duration: 0.3, exitTime: 0.7, style: style)]),
+        AnimationState("Hop", ClipMotion(going("Hop", 1)), wrap: .Loop, transitions: [AnimationTransition(to: "Go", duration: 0.2, exitTime: 0.5, style: style)]),
+    ])
+    let animator = Animator(chain(), parameters)
+    animator.addLayer("Base", machine)
+    animator.addLayer("Arm", try! AnimationStateMachine([AnimationState("Wave", ClipMotion(going("Wave", 0)), wrap: .Loop)])).weight = 0.5
+    animator.rootMotion = .Extract
+    animator.wantsPose = wantsPose
+    return animator
+}
+
+@test
+fn allButThePoseGoesOnAsWithOne() {
+    let (seen, unseen) = (character(.CrossFade, wantsPose: true), character(.CrossFade, wantsPose: false))
+    let bound = unseen.pose.joints
+    var names: String[] = []
+    for index in 0..<200 {
+        seen.update(frame)
+        unseen.update(frame)
+        expect(seen.layers[0].states.stateName == unseen.layers[0].states.stateName && seen.layers[0].states.position == unseen.layers[0].states.position, "\(index)")
+        expect(seen.output.events.map { $0.event.name }.toArray() == unseen.output.events.map { $0.event.name }.toArray() && seen.output.curves.value(of: "lift") == unseen.output.curves.value(of: "lift"), "\(index)")
+        expect(seen.rootDelta == unseen.rootDelta, "\(index): \(seen.rootDelta) \(unseen.rootDelta)")
+        names.append(contentsOf: unseen.output.events.map { $0.event.name })
+    }
+
+    expect(names.contains("Hop0.1") && names.contains("Run0.6") && names.contains("Wave0.85"))
+    expect(unseen.pose.joints == bound)
+}
+
+@test(arguments: [TransitionStyle.CrossFade, .Inertial])
+fn thePoseIsAsItIsOnceItIsWantedAgain(_ style: TransitionStyle) {
+    let (seen, unseen) = (character(.CrossFade, wantsPose: true), character(style, wantsPose: true))
+    for animator in [seen, unseen] {
+        animator.rootMotion = .Disabled
+        for _ in 0..<32 {
+            animator.update(frame)
+        }
+    }
+
+    unseen.wantsPose = false
+    // To where both have gone over, and nothing of it is left.
+    for _ in 0..<40 {
+        seen.update(frame)
+        unseen.update(frame)
+    }
+
+    expect(seen.layers[0].states.stateName == unseen.layers[0].states.stateName && !seen.layers[0].states.isInTransition && seen.pose.joints != unseen.pose.joints)
+    unseen.wantsPose = true
+    seen.update(frame)
+    unseen.update(frame)
+    expect(zip(seen.pose.joints, unseen.pose.joints).allSatisfy { $0.0.nearEqual($0.1, tolerance: 0.0001) })
+}
+
+@test
+fn whatBendsItRestsOnceAndBeginsAnew() {
+    let (animator, counter) = (character(.CrossFade, wantsPose: true), Counter())
+    animator.processors = [counter]
+    for wants in [true, true, false, false, false, true, false] {
+        animator.wantsPose = wants
+        animator.update(frame)
+    }
+
+    expect(counter.poses == 3 && counter.rests == 2, "\(counter.poses) \(counter.rests)")
+}
+
+@test(arguments: [1, 2, 3, 4, 5, 6, 7, 8])
+fn atAnIntervalTheRootLosesNoWay(_ gap: Int) {
+    let animator = character(.CrossFade, wantsPose: false)
+    animator.parameters.set(animator.parameters.parameter(named: "Speed")!, 0)
+    animator.interval = 4
+    var (gone, wanted): (F32, F32) = (0, 0)
+    let straight = character(.CrossFade, wantsPose: true)
+    straight.parameters.set(straight.parameters.parameter(named: "Speed")!, 0)
+    for _ in 0..<20 + gap {
+        animator.update(frame)
+        gone += animator.rootDelta.translation.z
+        straight.update(frame)
+        wanted += straight.rootDelta.translation.z
+    }
+
+    // At once where it is, wherever in its interval it was.
+    animator.wantsPose = true
+    animator.interval = 1
+    expect(animator.isDue)
+    animator.update(frame)
+    gone += animator.rootDelta.translation.z
+    straight.update(frame)
+    wanted += straight.rootDelta.translation.z
+    expect((gone - wanted).abs() < 0.0005, "\(gone) \(wanted)")
+}
+
+@test
+fn oneThatStandsAsksForNoTurnWhileItRests() {
+    let parameters = AnimationParameters()
+    let asked = parameters.declare("Turn", .Number)
+    let animator = Animator(chain(), parameters)
+    let turn = StandingTurn(HeadingWarp(pelvis: 0, spine: [1]))
+    turn.asked = asked
+    animator.processors = [turn]
+    animator.update(frame)
+    turn.facing = 1.5
+    animator.update(frame)
+    expect(parameters.number(asked) > 1)
+    animator.wantsPose = false
+    animator.update(frame)
+    expect(parameters.number(asked) == 0 && turn.offset == 0 && !turn.isTurning)
+}

@@ -50,6 +50,9 @@ public final class Animator {
     var span: Int = 1
     var isUnsettled: Bool = false
 
+    // Whether its last update worked a pose out.
+    var hasPose: Bool = true
+
     /// Whose joints it moves.
     public let skeleton: Skeleton
 
@@ -77,6 +80,13 @@ public final class Animator {
     /// that many updates late. One that is set is come to step by step. Its events all come, in the one it is worked out in.
     /// `AnimationPaceSystem` sets it by what cameras see.
     public var interval: Int = 1
+
+    /// Whether its pose is worked out. Without it time goes on, with the states,
+    /// the events, the curves and the movement of the root, at a fraction of the
+    /// cost: for a server, or one that nothing draws. `pose` stays what it was,
+    /// there are no blend shapes, and nothing bends it; the first update that it
+    /// is wanted again has it as it is then.
+    public var wantsPose: Bool = true
 
     /// What becomes of the movement of the root.
     public var rootMotion: RootMotionMode = .Disabled
@@ -115,7 +125,10 @@ public final class Animator {
 
     /// Whether the next update works its pose out, and does not only go on to
     /// the last.
-    public var isDue: Bool => left == 0
+    public var isDue: Bool => left == 0 || isBack
+
+    // Whether its pose is wanted again, and is an old one.
+    var isBack: Bool => wantsPose && !hasPose
 
     /// Goes on by so many seconds. Triggers that nothing acted on are set back.
     public fn update(_ seconds: F32) {
@@ -124,7 +137,15 @@ public final class Animator {
             tick += 1
         }
 
-        if left > 0 {
+        // How far the root has yet to go by what was worked out.
+        var owed = RootMotionDelta.zero
+        if isBack {
+            for _ in 0..<left {
+                owed = owed.followed(by: rootDelta)
+            }
+        }
+
+        if !isDue {
             output.events.removeAll(keepingCapacity: true)
             approach()
             return
@@ -135,9 +156,10 @@ public final class Animator {
         // but not at its turn comes to that by a shorter one now and then.
         let full = interval.max(other: 1)
         let next = span == full && tick % full != 0 ? full - 1 : full
-        span = next.clamped(to: (span - 1).max(other: 1)...span + 1)
+        span = isBack ? 1 : next.clamped(to: (span - 1).max(other: 1)...span + 1)
         isUnsettled = span > 1
-        if isUnsettled {
+        left = 0
+        if isUnsettled && wantsPose {
             // What is seen now is kept beside what is to be.
             if target.isEmpty {
                 target = pose.joints
@@ -148,6 +170,10 @@ public final class Animator {
 
         (elapsed, pending) = (pending, 0)
         workOut(elapsed)
+        if !owed.isZero {
+            rootDelta = owed.followed(by: rootDelta)
+        }
+
         if isUnsettled && !processors.contains(where: { ($0 as? ConstraintStack)?.isScheduled ?? false }) {
             settle()
         }
@@ -160,7 +186,10 @@ public final class Animator {
             return
         }
 
-        (pose.joints, target) = (target, pose.joints)
+        if hasPose {
+            (pose.joints, target) = (target, pose.joints)
+        }
+
         rootDelta = rootDelta.scaled(by: 1 / F32(span))
         left = span
         isUnsettled = false
@@ -168,7 +197,10 @@ public final class Animator {
     }
 
     fn approach() {
-        PoseBlend.lerp(&pose.joints, to: target[0...], by: 1 / F32(left))
+        if hasPose && wantsPose {
+            PoseBlend.lerp(&pose.joints, to: target[0...], by: 1 / F32(left))
+        }
+
         left -= 1
     }
 
@@ -185,45 +217,62 @@ public final class Animator {
 
             let wantsLayersRoot = wantsRoot && layer.movesRoot
             if !isWritten && layer.coversAll {
-                motion = layer.states.evaluate(step, into: &pose.joints, output: output, layer: number, wantsRootMotion: wantsLayersRoot)
+                motion = layer.states.evaluate(step, into: &pose.joints, output: output, layer: number, wantsRootMotion: wantsLayersRoot, wantsPose: wantsPose)
                 isWritten = true
                 continue
             }
 
             // What the first does not cover is as it was bound, and not as the
             // last frame left it.
-            if !isWritten {
+            if !isWritten && wantsPose {
                 pose.reset()
-                isWritten = true
             }
 
+            isWritten = true
+
             var other = scratch.takePose()
-            let delta = layer.states.evaluate(step, into: &other, output: output, layer: number, weight: layer.weight.minimum(1), wantsRootMotion: wantsLayersRoot)
-            layer.apply(other[0...], onto: &pose.joints, of: skeleton)
+            let delta = layer.states.evaluate(step, into: &other, output: output, layer: number, weight: layer.weight.minimum(1), wantsRootMotion: wantsLayersRoot, wantsPose: wantsPose)
+            if wantsPose {
+                layer.apply(other[0...], onto: &pose.joints, of: skeleton)
+            }
+
             scratch.give(other)
             if wantsLayersRoot {
                 motion = layer.apply(delta, onto: motion)
             }
         }
 
+        rootDelta = motion
+        if wantsPose {
+            finish(motion, step, isWritten)
+        } else if hasPose {
+            let context = PoseContext(skeleton, parameters, output, seconds: step, rootMotion: motion)
+            for processor in processors {
+                processor.rest(context)
+            }
+        }
+
+        hasPose = wantsPose
+        parameters.clearTriggers()
+    }
+
+    // The mixed pose without the root's way, and bent.
+    fn finish(_ motion: RootMotionDelta, _ step: F32, _ isWritten: Bool) {
         if !isWritten {
             pose.reset()
         }
 
         // In both the pose and the entity, it would move the mesh twice.
-        if wantsRoot, let rootJoint {
+        if rootMotion != .Disabled, let rootJoint {
             pose[rootJoint] = skeleton.bindPose[rootJoint]
         }
 
-        rootDelta = motion
         if !processors.isEmpty {
             let context = PoseContext(skeleton, parameters, output, seconds: step, rootMotion: motion)
             for processor in processors {
                 processor.process(context, &pose.joints, &model)
             }
         }
-
-        parameters.clearTriggers()
     }
 
     fn solve(_ stack: ConstraintStack, group: ConstraintMember[]) {
