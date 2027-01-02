@@ -1,0 +1,150 @@
+module StatesInStepTests
+
+import Animation
+import Animation.Motions
+import Animation.StateMachines
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestRigs
+
+/// So many strides in so many seconds, the left foot down first after a part
+/// of one and the right half a stride later. How far through a stride it is,
+/// from the left foot on, is where the second joint is along X.
+fn gait(_ seconds: F32, left: F32, strides: Int = 1, hasMarkers: Bool = true) -> ClipMotion {
+    let stride = seconds / F32(strides)
+    var (times, places): (F32[], Vector3[]) = ([0], [Vector3(left > 0 ? 1 - left : 0, 0, 0)])
+    var markers: SyncMarker[] = []
+    for number in 0..<strides {
+        let down = (F32(number) + left) * stride
+        if down > 0 {
+            times.append(contentsOf: [down - 0.0001, down])
+            places.append(contentsOf: [Vector3(1, 0, 0), .zero])
+        }
+
+        markers.append(SyncMarker("Left", at: down))
+        markers.append(SyncMarker("Right", at: down + (left < 0.5 ? 0.5 : -0.5) * stride))
+    }
+
+    times.append(seconds)
+    places.append(Vector3(left > 0 ? 1 - left : 1, 0, 0))
+    let data = AnimationClipData(duration: seconds, channels: [AnimationChannel(target: "Mid", positionTimes: times, positions: places)])
+    return ClipMotion(AnimationClip(data, for: chain(), markers: hasMarkers ? markers : []))
+}
+
+final class Player {
+    let states: StateMachineInstance
+
+    init(_ states: AnimationState[], _ parameters: AnimationParameters = AnimationParameters()) {
+        self.states = StateMachineInstance(try! AnimationStateMachine(states), parameters, PoseScratch(jointCount: 3))
+    }
+
+    /// Goes on, and is so far through a stride.
+    fn play(_ seconds: F32) -> F32 {
+        var pose = chain().bindPose
+        _ = states.evaluate(seconds, into: &pose)
+        return pose[1].translation.x
+    }
+}
+
+fn going(_ motion: any Motion, _ name: String, to other: String, at exit: F32, _ style: TransitionStyle = .CrossFade) -> AnimationState {
+    return AnimationState(name, motion, wrap: .Loop, transitions: [AnimationTransition(to: other, duration: 0.3, exitTime: exit, style: style)])
+}
+
+/// Goes from one to another and back, and is in every frame as far through a
+/// stride as both are: were they not, the mean of two would be elsewhere.
+fn goesOver(_ one: any Motion, _ other: any Motion, _ parameters: AnimationParameters = AnimationParameters()) {
+    let player = Player([going(one, "One", to: "Other", at: 0.66), going(other, "Other", to: "One", at: 0.97)], parameters)
+    var last = player.play(0)
+    var fades = 0
+    for frame in 0..<400 {
+        let now = player.play(0.01)
+        let step = now - last - (now - last).rounded()
+        // Neither back nor faster than the faster of them. Beside the left
+        // marker the mean of 0 and 1 is neither.
+        if now > 0.03 && now < 0.97 && last > 0.03 && last < 0.97 {
+            expect(step > 0.0045 && step < 0.0105, "\(frame): \(last) \(now) \(player.states.fade)")
+        }
+
+        fades += player.states.isInTransition ? 1 : 0
+        last = now
+    }
+
+    expect(fades > 50, "\(fades)")
+}
+
+@test
+fn bothStatesAreAtTheSameFootWhileTheyFade() {
+    goesOver(gait(2, left: 0), gait(1, left: 0.5))
+    goesOver(gait(2, left: 0.3), gait(1.2, left: 0.8))
+    // One has two strides in a pass.
+    goesOver(gait(2, left: 0.2), gait(2, left: 0.5, strides: 2))
+    goesOver(gait(3, left: 0.5, strides: 2), gait(1, left: 0))
+}
+
+@test(arguments: [0.4, 0.7] as F32[])
+fn treesToo(_ second: F32) {
+    let parameters = AnimationParameters()
+    let speed = parameters.declare("Speed", .Number)
+    parameters.set(speed, second)
+    let tree = BlendTree1D(speed, [BlendTree1DChild(gait(2, left: 0.3), at: 0), BlendTree1DChild(gait(2.4, left: 0.6, strides: 2), at: 1)])
+    goesOver(tree, gait(1, left: 0.5), parameters)
+    let flat = BlendTree2D(speed, speed, [BlendTree2DChild(gait(2, left: 0.3), at: .zero), BlendTree2DChild(gait(1.5, left: 0.6), at: .one)])
+    goesOver(gait(1, left: 0.5), flat, parameters)
+    goesOver(flat, tree, parameters)
+}
+
+@test
+fn theNewOneBeginsWhereTheOldOneIsWithACutToo() {
+    for (duration, style) in [(0, .CrossFade), (0.3, .Inertial)] as (F32, TransitionStyle)[] {
+        let transition = AnimationTransition(to: "Run", duration: duration, exitTime: 0.66, style: style)
+        let player = Player([AnimationState("Walk", gait(2, left: 0.3), wrap: .Loop, transitions: [transition]), AnimationState("Run", gait(1, left: 0), wrap: .Loop)])
+        for _ in 0..<68 {
+            _ = player.play(0.02)
+        }
+
+        // 0.66 and a little of the walk, whose left foot was at 0.3.
+        expect(player.states.stateName == "Run" && player.states.position > 0.36 && player.states.position < 0.42, "\(player.states.position)")
+    }
+}
+
+@test
+fn thePaceGoesFromTheOldOnesToTheNewOnes() {
+    let player = Player([going(gait(2, left: 0), "Walk", to: "Run", at: 0.5), AnimationState("Run", gait(1, left: 0), wrap: .Loop)])
+    _ = player.play(1)
+    expect(player.states.stateName == "Run" && player.states.position == 0.5)
+    var last: F32 = 0.5
+    for step in 1...4 {
+        _ = player.play(0.05)
+        let pace = 2 - F32(step) / 6
+        expect((player.states.position - last - 0.05 / pace).abs() < 0.0001, "\(step)")
+        last = player.states.position
+    }
+}
+
+@test
+fn elseItBeginsAtItsOffset() {
+    fn position(_ from: AnimationState, _ to: AnimationState, keepsStep: Bool = true) -> F32 {
+        var first = from
+        first.transitions = [AnimationTransition(to: to.name, duration: 0.3, exitTime: 0.66, offset: 0.25, restarts: true, keepsStep: keepsStep)]
+        let player = Player(from.name == to.name ? [first] : [first, to])
+        for _ in 0..<100 {
+            _ = player.play(0.02)
+            if player.states.isInTransition {
+                return player.states.position
+            }
+        }
+
+        return -1
+    }
+
+    let (walk, run) = (AnimationState("Walk", gait(2, left: 0), wrap: .Loop), AnimationState("Run", gait(1, left: 0.5), wrap: .Loop))
+    expect(position(walk, run) > 0.6 || position(walk, run) < 0.2)
+    expect(position(walk, run, keepsStep: false) == 0.25)
+    expect(position(walk, AnimationState("Run", gait(1, left: 0.5, hasMarkers: false), wrap: .Loop)) == 0.25)
+    expect(position(walk, AnimationState("Run", gait(1, left: 0.5), wrap: .Clamp)) == 0.25)
+    expect(position(walk, AnimationState("Run", gait(1, left: 0.5), speed: -1, wrap: .Loop)) == 0.25)
+    // Anew is anew.
+    expect(position(walk, walk) == 0.25)
+}
