@@ -1,6 +1,7 @@
 module Animation.Swinging
 
 import Animation
+import Animation.InverseKinematics
 import Animation.Playback
 import Animation.Shapes
 import Sable.Math
@@ -40,6 +41,9 @@ public final class SwingBones: PoseProcessor {
     // How often it is held to its length and out of the shapes in a step.
     static const passes = 3
 
+    // What a bone meets nearer to where it hangs than this share of it does not turn it.
+    static const leastLever: F32 = 0.15
+
     var swinging: SwingBone[][]
     var wasSeen: Bool = false
     var lastPlace: Transform = .identity
@@ -69,6 +73,14 @@ public final class SwingBones: PoseProcessor {
     /// The numbers of those in the shapes' active set that they stay out of.
     /// Not the one a chain hangs from: it begins within that.
     public var solidShapes: Int[] = []
+
+    /// What there is of the world near the end of a bone, as a wall behind a cape or
+    /// the ground under a tail; none where there is nothing. A game asks physics, with a
+    /// ray or for what is nearest. It is asked on the thread that updates the character.
+    public var surface: ((Vector3) -> GroundContact?)? = none
+
+    /// Whether chains stay out of each other: each of those before it.
+    public var meetsChains: Bool = false
 
     /// Faster than so many meters a second it was not moved but put elsewhere,
     /// and nothing swings for it.
@@ -117,27 +129,32 @@ public final class SwingBones: PoseProcessor {
                 continue
             }
 
+            // Taken out, as the others are looked at while it moves.
+            var bones = SwingBone[]()
+            Memory.swap(&bones, &swinging[index])
             let anchor = SwingBones.parent(of: chains[index].root, skeleton, pose[..<pose.count]) * place
             if !wasSeen {
-                hang(&swinging[index], chains[index], anchor, pose[..<pose.count])
+                hang(&bones, chains[index], anchor, pose[..<pose.count])
             } else if steps == 0 {
-                carry(&swinging[index], chains[index], anchor, pose[..<pose.count], none, place)
+                carry(&bones, chains[index], anchor, pose[..<pose.count], none, index, place)
             } else {
                 let chain = chains[index]
                 let step = SwingStep(frequency: chain.frequency, damping: chain.damping, drag: chain.drag, seconds: seconds / steps)
-                for number in 1...(steps as Int) {
-                    let share = F32(number) / steps
-                    carry(&swinging[index], chain, anchors[index].lerp(to: anchor, by: share), pose[..<pose.count], step, lastPlace.lerp(to: place, by: share))
+                for done in 1...(steps as Int) {
+                    let share = F32(done) / steps
+                    carry(&bones, chain, anchors[index].lerp(to: anchor, by: share), pose[..<pose.count], step, index, lastPlace.lerp(to: place, by: share))
                 }
             }
 
             anchors[index] = anchor
             var above = anchor.rotation
-            for bone in swinging[index] {
+            for bone in bones {
                 let turned = (bone.rotation * above.conjugate).normalized()
                 pose[bone.joint].rotation = weight < 1 ? pose[bone.joint].rotation.slerp(to: turned, by: weight) : turned
                 above = bone.rotation
             }
+
+            Memory.swap(&bones, &swinging[index])
         }
 
         lastPlace = place
@@ -212,7 +229,7 @@ public final class SwingBones: PoseProcessor {
     }
 
     // One step from the root outwards. Without one each bone keeps its way.
-    fn carry(_ bones: inout SwingBone[], _ chain: SwingChain, _ anchor: Transform, _ pose: Transform[:], _ step: SwingStep?, _ place: Transform) {
+    fn carry(_ bones: inout SwingBone[], _ chain: SwingChain, _ anchor: Transform, _ pose: Transform[:], _ step: SwingStep?, _ number: Int, _ place: Transform) {
         var above = anchor
         for index in 0..<bones.count {
             var bone = bones[index]
@@ -239,9 +256,9 @@ public final class SwingBones: PoseProcessor {
                 var next = step.speed(off, speed, push) + aimSpeed
                 way = held(end - head, ahead, chain.maxAngle)
                 end = head + way * length
-                if !solids.isEmpty {
+                if !solids.isEmpty || surface != none || (meetsChains && number > 0) {
                     for _ in 0..<SwingBones.passes {
-                        guard let normal = pushed(&end, place, chain.radius) else {
+                        guard let normal = pushed(&end, head, number, place, chain.radius) else {
                             break
                         }
 
@@ -277,8 +294,9 @@ public final class SwingBones: PoseProcessor {
         return Quaternion(axis: turn.axis, angle: most.maximum(0)).transform(ahead).normalized()
     }
 
-    // Out of the solids. The way out of the last it was within, if of any.
-    fn pushed(_ point: inout Vector3, _ place: Transform, _ radius: F32) -> Vector3? {
+    // Takes the end of a bone to where all of the bone is out of everything. The way
+    // out of the last it was within, if of any.
+    fn pushed(_ end: inout Vector3, _ head: Vector3, _ number: Int, _ place: Transform, _ radius: F32) -> Vector3? {
         var found: Vector3? = none
         for solid in solids {
             var there = solid
@@ -286,19 +304,92 @@ public final class SwingBones: PoseProcessor {
             let scale = there.transform.scale
             // Far from it, as most are.
             let reach = (solid.size.reach(solid.kind) * scale).length + radius
-            if (point - there.transform.translation).lengthSquared > reach * reach {
+            let nearest = head + (end - head) * SwingBones.share(of: there.transform.translation, head, end)
+            if (nearest - there.transform.translation).lengthSquared > reach * reach {
                 continue
             }
 
-            let sample = there.sample(there.project(point).point)
-            let normal = there.transform.rotation.transform(ShapeGeometry.divided(sample.normal, scale)).normalized()
-            let depth = radius - (point - there.toModel(sample.position)).dot(normal)
+            // Where on the bone it is nearest to what is round: back and forth.
+            var share = SwingBones.share(of: there.transform.translation, head, end)
+            for _ in 0..<SwingBones.passes {
+                let near = there.sample(there.project(head + (end - head) * share).point).position
+                share = SwingBones.share(of: there.toModel(near), head, end)
+            }
+
+            let (along, tip) = (wayOut(of: there, head + (end - head) * share, radius), wayOut(of: there, end, radius))
+            if let along, share >= SwingBones.leastLever, tip == none || along.depth / share > tip!.depth {
+                end = head + SwingBones.lifted(end - head, by: along.depth / share, along: along.normal)
+                found = along.normal
+            } else if let tip {
+                end = head + SwingBones.lifted(end - head, by: tip.depth, along: tip.normal)
+                found = tip.normal
+            }
+        }
+
+        if meetsChains {
+            for other in 0..<number {
+                for bone in swinging[other] {
+                    let (share, way) = SwingBones.apart(head, end, bone.head, bone.end)
+                    let (gap, least) = (way.length, radius + chains[other].radius)
+                    if gap < least - 0.00001 && gap > 0.00001 && share >= SwingBones.leastLever {
+                        let normal = way * (1 / gap)
+                        end = head + SwingBones.lifted(end - head, by: (least - gap) / share, along: normal)
+                        found = normal
+                    }
+                }
+            }
+        }
+
+        if let surface, let contact = surface(end) {
+            let depth = radius - (end - contact.position).dot(contact.normal)
             if depth > 0.00001 {
-                point += normal * depth
-                found = normal
+                end = head + SwingBones.lifted(end - head, by: depth, along: contact.normal)
+                found = contact.normal
             }
         }
 
         return found
+    }
+
+    // How deep a point is in a solid, and the way out.
+    fn wayOut(of solid: ProxyShapePose, _ point: Vector3, _ radius: F32) -> (normal: Vector3, depth: F32)? {
+        let sample = solid.sample(solid.project(point).point)
+        let normal = solid.transform.rotation.transform(ShapeGeometry.divided(sample.normal, solid.transform.scale)).normalized()
+        let depth = radius - (point - solid.toModel(sample.position)).dot(normal)
+        return depth > 0.00001 ? (normal: normal, depth: depth) : none
+    }
+
+    // Turns a bone until its end is so much further along a way: no bone gets longer. One
+    // that stands straight on what it meets falls to some side, always that one.
+    static fn lifted(_ bone: Vector3, by depth: F32, along normal: Vector3) -> Vector3 {
+        let length = bone.length
+        let height = bone.dot(normal)
+        let wanted = (height + depth).minimum(length)
+        var side = bone - normal * height
+        if side.lengthSquared < 0.0000001 * length * length {
+            side = normal.cross(normal.x.abs() < 0.9 ? .unitX : .unitZ)
+        }
+
+        return normal * wanted + side.normalized() * (length * length - wanted * wanted).maximum(0).squareRoot()
+    }
+
+    // How far along a bone is nearest to a point, of 0...1.
+    static fn share(of point: Vector3, _ head: Vector3, _ end: Vector3) -> F32 {
+        let way = end - head
+        return saturate((point - head).dot(way) / way.lengthSquared.maximum(0.0000001))
+    }
+
+    // Where two bones are nearest to each other: how far along the first that is, and
+    // the way there from the other.
+    static fn apart(_ head: Vector3, _ end: Vector3, _ other: Vector3, _ otherEnd: Vector3) -> (share: F32, way: Vector3) {
+        let (one, two, between) = (end - head, otherEnd - other, head - other)
+        let (a, b, c) = (one.lengthSquared, one.dot(two), two.lengthSquared)
+        let (d, e) = (one.dot(between), two.dot(between))
+        let square = a * c - b * b
+        var share = square > 0.0000001 * a * c ? saturate((b * e - c * d) / square) : 1
+        let along = c > 0.0000001 ? saturate((b * share + e) / c) : 0
+        // Once more from there, as it may have been past an end.
+        share = a > 0.0000001 ? saturate((b * along - d) / a) : 1
+        return (share: share, way: head + one * share - (other + two * along))
     }
 }
