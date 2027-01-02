@@ -1,0 +1,463 @@
+module Animation.InverseKinematics
+
+import Animation
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Bends a whole body for several places at once: a hand that reaches for the ground
+/// takes the back along and has the knees bend, and the feet stay where they are. All
+/// joints that are above a target move together, each as little as it takes, and those
+/// that are stiff less than others (`stiffness`), so that an arm goes alone as far as it
+/// reaches. Joints keep their limits, and a knee with a hinge bends one way.
+///
+/// ```sable
+/// import Animation
+/// import Models
+/// import Sable.Math.Geometry
+///
+/// fn joint(_ name: String, _ parent: Int, _ y: F32) -> SkeletonJoint => SkeletonJoint(name: name, parent: parent, inverseBindPose: Matrix4x4(translation: Vector3(0, -y, 0)))
+/// let skeleton = try! Skeleton(SkeletonData(joints: [joint("Hips", -1, 1), joint("Spine", 0, 1.2), joint("Chest", 1, 1.5), joint("Head", 2, 1.8)]))
+/// let body = BodyIk(skeleton, root: 0)
+/// var pose = SkeletonPose(skeleton)
+/// var model = pose.modelSpace()
+/// let miss = body.solve(&pose.joints, &model, [BodyTarget(3, Vector3(0.3, 1.6, 0.1))])
+/// assert(miss < 0.002 && model[3].translation.nearEqual(Vector3(0.3, 1.6, 0.1), tolerance: 0.002))
+/// ```
+///
+/// It has room for its work and is one character's: two threads may not use one.
+public final class BodyIk {
+    // How far a joint turns in one pass at most, in radians, and a target is gone
+    // after, in meters.
+    static const mostTurn: F32 = 0.7
+    static const mostWay: F32 = 0.25
+    static const mostBodyWay: F32 = 0.1
+    static const leastDamping: F32 = 0.0005
+    static const mostDamping: F32 = 0.2
+
+    // What there is to meet: the places, those of `pins` with them.
+    var ends: BodyTarget[] = []
+
+    // The joints that turn for them, and for which of them: a bit for each.
+    var movers: (joint: Int, ends: U64)[] = []
+
+    // The equations of a pass: for each axis of each place a row.
+    var matrix: F32[] = []
+    var wanted: F32[] = []
+
+    // Whether what is stiff waits.
+    var isFreeOnly: Bool = false
+
+    // How much less than it takes is done of what takes much: more where that went wrong.
+    var damping: F32 = 0
+
+    // The pose before a pass.
+    var kept: Transform[] = []
+
+    // How what is steady was turned.
+    var turns: Quaternion[] = []
+
+    /// Whose joints they are.
+    public let skeleton: Skeleton
+
+    /// The uppermost joint that moves, which goes from its place too: the hips.
+    public let root: Int
+
+    /// How little each joint turns for what is wanted, of 0...1: one of 1 does not.
+    public var stiffness: F32[]
+
+    /// How little the root goes from its place, likewise.
+    public var rootStiffness: F32 = 0.6
+
+    /// What stays where it is while others are taken elsewhere, unless it has a target
+    /// of its own: feet.
+    public var pins: Int[] = []
+
+    /// What stays turned as it is: feet, hands and the head.
+    public var steady: Int[] = []
+
+    /// Which way knees and elbows bend that are straight: of each its number, and what it
+    /// turns about, in its own space. A joint with a hinge needs none.
+    public var bends: (joint: Int, axis: Vector3)[] = []
+
+    /// How near is near enough, in meters.
+    public var tolerance: F32 = 0.001
+
+    /// How often it goes over the body at most.
+    public var passes: Int = 48
+
+    public init(_ skeleton: Skeleton, root: Int) {
+        precondition(root >= 0 && root < skeleton.jointCount, "'\(skeleton.name)' has no joint \(root)")
+        self.skeleton = skeleton
+        self.root = root
+        stiffness = F32[](repeating: 0, count: skeleton.jointCount)
+    }
+
+    /// One for a body, as `BodyParts` finds it: none where it has no hips. Its arms and
+    /// legs are free, its back and its collarbones stiff, its feet stay where they are, and
+    /// feet, hands and head are steady.
+    public static fn of(_ body: BodyParts) -> BodyIk? {
+        guard let hips = body.hips else {
+            return none
+        }
+
+        let made = BodyIk(body.skeleton, root: hips)
+        made.stiffness[hips] = 0.85
+        for joint in body.spine {
+            made.stiffness[joint] = 0.8
+        }
+
+        for joint in body.neck {
+            made.stiffness[joint] = 0.5
+        }
+
+        // What of a body is where the twist joints are does not bend.
+        for joint in 0..<body.skeleton.jointCount where NameWords(body.skeleton.names[joint]).isTwist {
+            made.stiffness[joint] = 1
+        }
+
+        let bound = SkeletonPose(body.skeleton).modelSpace()
+        let legs = [body.leftLeg, body.rightLeg].compactMap { $0 }.toArray()
+        let arms = [body.leftArm, body.rightArm].compactMap { $0 }.toArray()
+        // Which way it looks: as its toes point.
+        let ahead = legs.compactMap { leg in
+            leg.toe.map { bound[$0].translation - bound[leg.end].translation }
+        }.first.map { Vector3($0.x, 0, $0.z) } ?? .zero
+
+        for (limbs, isArm) in [(legs, false), (arms, true)] {
+            for limb in limbs {
+                if let collarbone = limb.root {
+                    made.stiffness[collarbone] = 0.7
+                }
+
+                made.steady.append(limb.end)
+                if !isArm {
+                    made.pins.append(limb.end)
+                }
+
+                let (upper, lower) = (bound[limb.lower].translation - bound[limb.upper].translation, bound[limb.end].translation - bound[limb.lower].translation)
+                // As it is bound, or a knee ahead and an elbow back.
+                var axis = upper.cross(lower)
+                if axis.length < 0.02 * upper.length * lower.length {
+                    axis = lower.cross(isArm ? ahead : -ahead)
+                }
+
+                if axis.length > 0.000001 {
+                    made.bends.append((joint: limb.lower, axis: bound[limb.lower].rotation.conjugate.transform(axis.normalized())))
+                }
+            }
+        }
+
+        if let head = body.head {
+            made.steady.append(head)
+        }
+
+        return made
+    }
+
+    /// Bends the body. Says how far the worst of the targets is off, in meters, those of
+    /// `pins` among them. `model` has where the joints are, and has it again afterwards.
+    @discardable
+    public fn solve(_ pose: inout Transform[:], _ model: inout Transform[:], _ targets: BodyTarget[]) -> F32 {
+        gather(model, targets)
+        if movers.isEmpty {
+            return 0
+        }
+
+        turns.removeAll(keepingCapacity: true)
+        for joint in steady {
+            turns.append(model[joint].rotation)
+        }
+
+        buckle(&pose, &model)
+        var miss = worst(model)
+        // What is not stiff goes as far as it gets, and then the rest from there on: so
+        // the back is still for what an arm reaches, and begins to bend slowly past it.
+        isFreeOnly = true
+        damping = BodyIk.leastDamping
+        var score = score(model)
+        for _ in 0..<passes {
+            if miss <= tolerance {
+                break
+            }
+
+            kept.removeAll(keepingCapacity: true)
+            kept.append(contentsOf: pose)
+            if prepare(model) {
+                turn(&pose, model)
+                skeleton.updateModelSpace(pose, from: root, into: &model)
+            }
+
+            let now = self.score(model)
+            let (isLittle, isMuch, isStill) = (now > 0.8 * score, now < 0.4 * score, now > 0.98 * score)
+            if now < score {
+                (score, miss) = (now, worst(model))
+            } else {
+                pose[0...].copy(from: kept[0...])
+                skeleton.updateModelSpace(pose, from: root, into: &model)
+            }
+
+            // Joints go in circles: too far at once goes past, or to and fro.
+            damping = isLittle ? damping * 6 : isMuch ? (damping / 6).maximum(BodyIk.leastDamping) : damping
+            if damping <= BodyIk.mostDamping {
+                continue
+            }
+
+            if !isFreeOnly {
+                break
+            }
+
+            // Only once it gets no further: let go of earlier, the body would be
+            // elsewhere for a place that is hardly another.
+            damping = BodyIk.mostDamping
+            if isStill {
+                (isFreeOnly, damping) = (false, BodyIk.leastDamping)
+            }
+        }
+
+        for (index, joint) in steady.enumerated() {
+            if !skeleton.isJoint(joint, within: root) {
+                continue
+            }
+
+            let parent = skeleton.parents[joint]
+            let local = (parent < 0 ? turns[index] : turns[index] * model[parent].rotation.conjugate).normalized()
+            pose[joint].rotation = skeleton.limit(of: joint).clamped(local, bind: skeleton.bindPose[joint].rotation) ?? local
+            skeleton.updateModelSpace(pose, from: joint, into: &model)
+        }
+
+        return worst(model)
+    }
+
+    // Which places there are, and what moves for them.
+    fn gather(_ model: Transform[:], _ targets: BodyTarget[]) {
+        ends.removeAll(keepingCapacity: true)
+        movers.removeAll(keepingCapacity: true)
+        for target in targets {
+            if target.strength > 0 && target.joint != root && skeleton.isJoint(target.joint, within: root) && ends.count < 64 {
+                ends.append(target)
+            }
+        }
+
+        if ends.isEmpty {
+            return
+        }
+
+        for pin in pins {
+            if pin != root && skeleton.isJoint(pin, within: root) && !targets.contains(where: { $0.joint == pin }) && ends.count < 64 {
+                ends.append(BodyTarget(pin, model[pin].translation))
+            }
+        }
+
+        for (index, end) in ends.enumerated() {
+            var joint = end.joint
+            while joint != root {
+                joint = skeleton.parents[joint]
+                if let known = movers.firstIndex(where: { $0.joint == joint }) {
+                    movers[known].ends |= 1 << U64(index)
+                } else {
+                    movers.append((joint: joint, ends: 1 << U64(index)))
+                }
+            }
+        }
+    }
+
+    fn worst(_ model: Transform[:]) -> F32 => ends.reduce(0 as F32) { $0.maximum($1.position.distance(to: model[$1.joint].translation)) }
+
+    fn score(_ model: Transform[:]) -> F32 => ends.reduce(0 as F32) { $0 + $1.strength * $1.position.distanceSquared(to: model[$1.joint].translation) }
+
+    // What of what is wanted a joint does.
+    fn ease(_ stiffness: F32) -> F32 {
+        let free = isFreeOnly && stiffness > 0 ? 0 : 1 - saturate(stiffness)
+        return free * free
+    }
+
+    // A straight limb whose end is to come nearer does not know which way to bend, and
+    // would rather have all else move.
+    fn buckle(_ pose: inout Transform[:], _ model: inout Transform[:]) {
+        for (joint, axis) in bends {
+            guard let mover = movers.first(where: { $0.joint == joint }), joint != root else {
+                continue
+            }
+
+            let upper = skeleton.parents[joint]
+            for (index, end) in ends.enumerated() where (mover.ends & (1 << U64(index))) != 0 {
+                let (start, middle, tip) = (model[upper].translation, model[joint].translation, model[end.joint].translation)
+                let (one, two) = (middle - start, tip - middle)
+                if one.cross(two).length > 0.05 * one.length * two.length {
+                    break
+                }
+
+                let turned = Quaternion(axis: axis.normalized(), angle: 0.1) * pose[joint].rotation
+                pose[joint].rotation = (skeleton.limit(of: joint).clamped(turned, bind: skeleton.bindPose[joint].rotation) ?? turned).normalized()
+                skeleton.updateModelSpace(pose, from: joint, into: &model)
+                break
+            }
+        }
+    }
+
+    // How each place is moved by what the joints do for it and for the others, and how
+    // far it has to go: J W Jᵀ y = e. Whether there is an answer.
+    fn prepare(_ model: Transform[:]) -> Bool {
+        let size = ends.count * 3
+        matrix.removeAll(keepingCapacity: true)
+        matrix.append(contentsOf: F32[](repeating: 0, count: size * size))
+        wanted.removeAll(keepingCapacity: true)
+        for end in ends {
+            let way = end.position - model[end.joint].translation
+            let most = isFreeOnly ? BodyIk.mostWay : BodyIk.mostBodyWay
+            let held = way * (most / way.length.maximum(most))
+            wanted.append(held.x)
+            wanted.append(held.y)
+            wanted.append(held.z)
+        }
+
+        let moved = ease(rootStiffness)
+        for one in 0..<ends.count {
+            for other in 0...one {
+                for axis in 0..<3 {
+                    matrix[(one * 3 + axis) * size + other * 3 + axis] = moved
+                }
+            }
+        }
+
+        for (joint, which) in movers {
+            let ease = self.ease(stiffness[joint])
+            if ease <= 0 {
+                continue
+            }
+
+            let center = model[joint].translation
+            let hinge = skeleton.limit(of: joint).hinge.map { model[joint].rotation.transform($0) }
+            for one in 0..<ends.count where (which & (1 << U64(one))) != 0 {
+                let r = model[ends[one].joint].translation - center
+                for other in 0...one where (which & (1 << U64(other))) != 0 {
+                    let s = model[ends[other].joint].translation - center
+                    if let hinge {
+                        let (a, b) = (hinge.cross(r) * ease, hinge.cross(s))
+                        add(one, other, size, b * a.x, b * a.y, b * a.z)
+                    } else {
+                        // (r·s) - s rᵀ
+                        let along = r.dot(s) * ease
+                        let (x, y, z) = (r * (-s.x * ease), r * (-s.y * ease), r * (-s.z * ease))
+                        add(one, other, size, Vector3(along + x.x, x.y, x.z), Vector3(y.x, along + y.y, y.z), Vector3(z.x, z.y, along + z.z))
+                    }
+                }
+            }
+        }
+
+        // A little more than there is, as a straight limb gives nothing along itself;
+        // and for one that matters less, more.
+        var sum: F32 = 0
+        for row in 0..<size {
+            sum += matrix[row * size + row]
+        }
+
+        let mean = sum / F32(size)
+        for row in 0..<size {
+            matrix[row * size + row] += mean * (damping + (1 / ends[row / 3].strength - 1)) + 0.0000001
+        }
+
+        return BodyIk.solve(&matrix, &wanted, size)
+    }
+
+    fn add(_ one: Int, _ other: Int, _ size: Int, _ x: Vector3, _ y: Vector3, _ z: Vector3) {
+        for (axis, row) in [x, y, z].enumerated() {
+            let start = (one * 3 + axis) * size + other * 3
+            matrix[start] += row.x
+            matrix[start + 1] += row.y
+            matrix[start + 2] += row.z
+        }
+    }
+
+    // By the square root of the matrix, of which the lower half is there.
+    static fn solve(_ matrix: inout F32[], _ values: inout F32[], _ size: Int) -> Bool {
+        for column in 0..<size {
+            for row in column..<size {
+                var sum = matrix[row * size + column]
+                for before in 0..<column {
+                    sum -= matrix[row * size + before] * matrix[column * size + before]
+                }
+
+                if row == column {
+                    if sum <= 0 {
+                        return false
+                    }
+
+                    matrix[row * size + column] = sum.squareRoot()
+                } else {
+                    matrix[row * size + column] = sum / matrix[column * size + column]
+                }
+            }
+        }
+
+        for row in 0..<size {
+            for before in 0..<row {
+                values[row] -= matrix[row * size + before] * values[before]
+            }
+
+            values[row] /= matrix[row * size + row]
+        }
+
+        for row in (0..<size).reversed() {
+            for after in row + 1..<size {
+                values[row] -= matrix[after * size + row] * values[after]
+            }
+
+            values[row] /= matrix[row * size + row]
+        }
+
+        return true
+    }
+
+    // Turns each joint by its part of it.
+    fn turn(_ pose: inout Transform[:], _ model: Transform[:]) {
+        // All by as much less where one would turn too far.
+        var most: F32 = 0
+        for index in 0..<movers.count {
+            most = most.maximum(about(index, model).length)
+        }
+
+        let share = most > BodyIk.mostTurn ? BodyIk.mostTurn / most : 1
+        for index in 0..<movers.count {
+            let joint = movers[index].joint
+            let about = about(index, model) * share
+            let angle = about.length
+            if angle < 0.0000001 {
+                continue
+            }
+
+            let parent = skeleton.parents[joint]
+            let turned = model[joint].rotation * Quaternion(axis: about / angle, angle: angle)
+            let local = (parent < 0 ? turned : turned * model[parent].rotation.conjugate).normalized()
+            pose[joint].rotation = skeleton.limit(of: joint).clamped(local, bind: skeleton.bindPose[joint].rotation) ?? local
+        }
+
+        var way = Vector3.zero
+        for end in 0..<ends.count {
+            way += pull(end)
+        }
+
+        way = way * (ease(rootStiffness) * share)
+        let parent = skeleton.parents[root]
+        pose[root].translation += parent < 0 ? way : model[parent].inverted().transformPosition(model[parent].translation + way)
+    }
+
+    fn pull(_ end: Int) -> Vector3 => Vector3(wanted[end * 3], wanted[end * 3 + 1], wanted[end * 3 + 2])
+
+    // What a joint turns about, as long as how far.
+    fn about(_ mover: Int, _ model: Transform[:]) -> Vector3 {
+        let (joint, which) = movers[mover]
+        var about = Vector3.zero
+        for end in 0..<ends.count where (which & (1 << U64(end))) != 0 {
+            about += (model[ends[end].joint].translation - model[joint].translation).cross(pull(end))
+        }
+
+        about = about * ease(stiffness[joint])
+        guard let hinge = skeleton.limit(of: joint).hinge else {
+            return about
+        }
+
+        let axis = model[joint].rotation.transform(hinge)
+        return axis * about.dot(axis)
+    }
+}
