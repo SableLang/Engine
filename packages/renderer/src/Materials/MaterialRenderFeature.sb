@@ -78,7 +78,16 @@ public final class MaterialRenderFeature: SubRenderFeature {
     /// Whether anything is drawn worse than it was meant to be, and why.
     public private(set) var degraded: String? = none
 
+    // The permutations by which a shader finds its material by the instance, and the table it
+    // reads: the record of each object, for the stages that draw with the material's own shader,
+    // and then for each that does otherwise. By stage, which part is its own, or -1.
+    var instanceKeys: String[] = []
+    var tables: Int[] = []
+    var tableLength: Int = 0
+    package let numbersByObject: PersistentUploadBuffer<U32>
+
     public init(_ resources: RenderResources) {
+        numbersByObject = PersistentUploadBuffer(resources.device, "Material.RecordsByObject")
         self.resources = resources
         super.init("Material")
         for name in ["SplitOutputs", "LampsApart", "LampsInAir", "SeenThrough", "InMedium", "BeyondMedium", "UseIrradianceField", "Fades"] {
@@ -133,6 +142,33 @@ public final class MaterialRenderFeature: SubRenderFeature {
         let can = BindlessTable.isSupported(by: resources.device)
         setPermutation(key, can)
         return can
+    }
+
+    /// Has a shader that finds its material in one buffer pick the record by the instance, so that
+    /// one draw has objects of many materials: the number of each object's is in a table
+    /// (`Scene.materialRecords`) from the number on that is pushed otherwise, which a stage has to
+    /// itself where it draws with other permutations. Its objects are to be found by their first
+    /// instance, as where they stand is (`TransformRenderFeature.enableRecords`).
+    ///
+    /// The key is that of the shader's permutation, and `enableRecords` was called for the shader.
+    /// One feature of a scene may have such a shader, as there is one table.
+    /// False where a device cannot read how many to draw, for nothing is merged there.
+    @discardable
+    public fn enableRecordsByInstance(_ key: PermutationKey<Bool>) -> Bool {
+        let can = BindlessTable.isSupported(by: resources.device) && resources.device.features.hasDrawIndirectCount
+        setPermutation(key, can)
+        if can && !instanceKeys.contains(key.name) {
+            instanceKeys.append(key.name)
+        }
+
+        return can
+    }
+
+    /// What is pushed for a stage whose materials are found by the instance: where its part of the
+    /// table begins.
+    package fn tableStart(of stage: RenderStage) -> Int {
+        let table = stage.index < tables.count ? tables[stage.index].max(other: 0) : 0
+        return numbersByObject.offset / 4 + table * tableLength
     }
 
     // How a shader that gets no objects is compiled for a material: with what
@@ -277,7 +313,74 @@ public final class MaterialRenderFeature: SubRenderFeature {
 
         choose(system, contributors, parent.index)
         try bind()
+        try number(system, parent.index)
         parent.degraded = degraded
+    }
+
+    // Puts the record of each object that is seen where its shader looks for it.
+    fn number(_ system: RenderSystem, _ feature: Int) throws(GraphicsError) {
+        let name = "\(SceneConstants.shader).materialRecords"
+        let isNeeded = variants.contains(where: { $0?.frame == frame && $0?.isByInstance == true })
+        if !isNeeded {
+            // A shader is given one where it reads none too; but not in place of another feature's.
+            if !resources.scene.resources.has(ParameterKey<BufferHandle>(name).any) {
+                numbersByObject.begin(1)
+                try numbersByObject.upload()
+                resources.scene.resources.set(ParameterKey(name), numbersByObject.buffer)
+            }
+
+            return
+        }
+
+        let stages = system.stages.count
+        tables = Int[](repeating: -1, count: stages)
+        var used: (stage: Int, table: Int)[] = []
+        for stage in system.stages where stage.isParticular {
+            let isByInstance = (1..<variants.count.max(other: 1)).contains(where: { own in
+                let slot = own * basis.stages.count + stage.index
+                return slot < overrides.count && overrides[slot] > 0 && variants[Int(overrides[slot])]!.isByInstance
+            })
+
+            if isByInstance {
+                used.append((stage: stage.index, table: used.count + 1))
+                tables[stage.index] = used.count
+            }
+        }
+
+        let all = system.objects.all
+        tableLength = all.count
+        numbersByObject.begin(all.count * (used.count + 1))
+        let drawn = column(drawn).values
+        let seen = system.views.map { system.visibility.words(of: $0.index) }
+        for w in 0..<(all.count + 63) >> 6 {
+            var rest: U64 = 0
+            for words in seen where w < words.count {
+                rest |= words[w]
+            }
+
+            while rest != 0 {
+                let index = (w << 6) + rest.trailingZeroCount
+                rest &= rest &- 1
+                let own = Int(drawn[index])
+                if own == 0 || all[index].featureIndex != feature {
+                    continue
+                }
+
+                if let one = variants[own], one.isByInstance && one.record >= 0 {
+                    numbersByObject.set(index, U32(one.record))
+                }
+
+                for (stage, table) in used where all[index].stages.contains(stage) {
+                    let slot = own * basis.stages.count + stage
+                    if overrides[slot] > 0, let one = variants[Int(overrides[slot])], one.isByInstance && one.record >= 0 {
+                        numbersByObject.set(table * tableLength + index, U32(one.record))
+                    }
+                }
+            }
+        }
+
+        try numbersByObject.upload()
+        resources.scene.resources.set(ParameterKey(name), numbersByObject.buffer)
     }
 
     // Forgets what was chosen when it would be chosen otherwise now.
@@ -435,6 +538,7 @@ public final class MaterialRenderFeature: SubRenderFeature {
         }
 
         let made = MaterialVariant(key, material, passing != none ? stage : none, composes: composes, group: group)
+        made.isByInstance = key.values.contains(where: { value in instanceKeys.contains(value.name) && Bool.of(permutationText: value.value) == true })
         variants.append(made)
         numbered[slot] = I32(variants.count - 1)
         return I32(variants.count - 1)
