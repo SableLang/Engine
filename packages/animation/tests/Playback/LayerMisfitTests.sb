@@ -1,0 +1,136 @@
+module LayerMisfitTests
+
+import Animation
+import Animation.Matching
+import Animation.Motions
+import Animation.Moves
+import Animation.Playback
+import Animation.StateMachines
+import Ecs
+import Engine
+import Engine.Diagnostics
+import Models
+import Sable.Diagnostics
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import TestRigs
+
+let body: Skeleton = chain()
+
+fn clip(_ name: String) -> AnimationClip => AnimationClip(AnimationClipData(name: name, duration: 1), for: body)
+
+fn motion(_ kind: PoseKind) -> ClipMotion => match kind {
+    case .Whole           => ClipMotion(clip("Whole"))
+    case .Additive        => ClipMotion(additive: clip("Additive"))
+    case .AdditiveInModel => ClipMotion(additive: clip("InModel"), inModel: true)
+}
+
+fn machine(_ motions: any Motion...) -> AnimationStateMachine => try! AnimationStateMachine(motions.enumerated().map { number, motion in AnimationState("State \(number)", motion) }.toArray())
+
+fn layer(_ blend: LayerBlend, _ machine: AnimationStateMachine) -> AnimationLayer {
+    let layer = Animator(body).addLayer("Arms", machine)
+    layer.blend = blend
+    return layer
+}
+
+let blends: LayerBlend[] = [.Override, .OverrideInModel, .Additive, .AdditiveInModel]
+
+@test
+fn eachKindIsForItsOwnBlends() {
+    for blend in blends {
+        for kind in [.Whole, .Additive, .AdditiveInModel] as PoseKind[] {
+            let misfit = layer(blend, machine(motion(kind))).misfit
+            let isFor = match kind {
+                case .Whole           => blend == .Override || blend == .OverrideInModel
+                case .Additive        => blend == .Additive
+                case .AdditiveInModel => blend == .AdditiveInModel
+            }
+
+            expect((misfit == none) == isFor, "\(kind) on \(blend)")
+            if let misfit {
+                expect(misfit == LayerMisfit(layer: "Arms", state: "State 0", motion: kind == .AdditiveInModel ? "InModel" : "\(kind)", kind: kind, blend: blend))
+            }
+        }
+    }
+}
+
+@test
+fn itIsFoundWhereverItIsPlayed() {
+    let (fits, parameters) = (motion(.Whole), AnimationParameters())
+    let (x, y, lean) = (parameters.declare("X", .Number), parameters.declare("Y", .Number), motion(.Additive))
+    let holders: (any Motion)[] = [
+        BlendTree1D(x, [BlendTree1DChild(fits, at: 0), BlendTree1DChild(lean, at: 1)]),
+        BlendTree2D(x, y, [BlendTree2DChild(fits, at: .zero), BlendTree2DChild(lean, at: .unitX)]),
+        StateMachineMotion(machine(fits, lean)),
+        MoveSetMotion(try! MoveSet("Moves", [MoveEntry("Stand", fits), MoveEntry("Lean", lean)]), for: body),
+        BlendTree1D(x, [BlendTree1DChild(StateMachineMotion(machine(lean)), at: 0)]),
+    ]
+    for (number, holder) in holders.enumerated() {
+        let misfit = layer(.Override, machine(fits, holder)).misfit
+        expect(misfit?.motion == "Additive" && misfit?.state == "State 1" && misfit?.kind == .Additive, "\(number)")
+    }
+
+    let matching = MatchingMotion(MotionDatabase([MatchingClip(clip("Whole"))], MatchingFeatures(joints: [])))
+    expect(layer(.Override, machine(matching)).misfit == none && layer(.Additive, machine(matching)).misfit?.motion == "Whole")
+    // One that says nothing of itself is for any.
+    expect(blends.allSatisfy { layer($0, machine(UnresolvedMotion.shared)).misfit == none })
+}
+
+@test
+fn itSaysWhatToDo() {
+    fn said(_ blend: LayerBlend, _ kind: PoseKind, _ motion: String = "Up") -> String => "\(LayerMisfit(layer: "Aim", state: "Look", motion: motion, kind: kind, blend: blend))"
+
+    expect(said(.AdditiveInModel, .Additive) == "layer 'Aim' has a blend of AdditiveInModel, and its state 'Look' plays 'Up' of the kind Additive: that is for a blend of Additive")
+    expect(said(.Additive, .Whole, "").hasSuffix("plays a motion of the kind Whole: that is for a blend of Override or OverrideInModel"))
+}
+
+@test(arguments: [1, 0])
+fn theSystemTellsOfEachOnce(_ threads: Int) {
+    let log = RecentLogSink()
+    var loop = EngineLoop()
+    loop.add(AnimationSystem(threads: threads, logger: Logger("animation", sinks: [log])))
+    let (fits, lean) = (machine(motion(.Whole)), machine(motion(.Additive)))
+    let animators = (0..<40).map { _ in
+        let animator = Animator(body)
+        animator.addLayer("Base", fits)
+        animator.addLayer("Lean", lean).blend = .Additive
+        _ = loop.world.create(AnimatorComponent(animator))
+        return animator
+    }.toArray()
+
+    fn frame() => loop.frame(.milliseconds(20))
+
+    frame()
+    expect(log.count == 0)
+    // All of them have it, and it is one mistake.
+    for animator in animators {
+        animator.layers[1].blend = .AdditiveInModel
+    }
+
+    frame()
+    frame()
+    expect(log.count == 1 && log.records[0].level == .Warning && log.records[0].message == "\(animators[0].layers[1].misfit!)")
+    // What is not seen does no harm yet.
+    animators[3].layers[0].weight = 0
+    animators[3].layers[0].play(lean)
+    frame()
+    expect(log.count == 1)
+    animators[3].layers[0].weight = 1
+    frame()
+    expect(log.count == 2 && log.records[1].message.hasPrefix("layer 'Base'"))
+    // And one that is given another while it plays.
+    animators[4].layers[1].blend = .Additive
+    frame()
+    animators[4].layers[1].play(machine(motion(.Whole)))
+    frame()
+    expect(log.count == 3)
+    // One below another that is as it is to be.
+    let late = Animator(body)
+    late.addLayer("Late", lean)
+    late.addLayer("Over", fits)
+    _ = loop.world.create(AnimatorComponent(late))
+    frame()
+    expect(log.count == 4 && log.records[3].message.hasPrefix("layer 'Late'"))
+}
