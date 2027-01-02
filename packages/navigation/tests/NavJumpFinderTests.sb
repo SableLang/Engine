@@ -1,0 +1,210 @@
+module NavJumpFinderTests
+
+import Geometry.Navigation
+import Navigation
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Boxes, each from one corner to the other.
+struct Yard {
+    var vertices: Vector3[] = []
+    var indices: Int[] = []
+
+    init(_ boxes: (Vector3, Vector3)[]) {
+        for (low, high) in boxes {
+            let (a, b, c, d) = ((low.x, low.z), (low.x, high.z), (high.x, high.z), (high.x, low.z))
+            quad([a, b, c, d].map { Vector3($0.0, high.y, $0.1) }.toArray())
+            quad([d, c, b, a].map { Vector3($0.0, low.y, $0.1) }.toArray())
+            for (one, other) in [(a, b), (b, c), (c, d), (d, a)] {
+                quad([Vector3(one.0, low.y, one.1), Vector3(other.0, low.y, other.1), Vector3(other.0, high.y, other.1), Vector3(one.0, high.y, one.1)])
+            }
+        }
+    }
+
+    mutating fn quad(_ corners: Vector3[]) {
+        let first = vertices.count
+        vertices.append(contentsOf: corners[0...])
+        for corner in [0, 1, 2, 0, 2, 3] {
+            indices.append(first + corner)
+        }
+    }
+
+    var grid: NavTriangleGrid => NavTriangleGrid(vertices: vertices[0...], indices: indices[0...])
+
+    fn mesh(_ jumps: NavJumpSettings? = NavJumpSettings()) -> NavMesh {
+        let baked = try! NavMeshBaker.bakeTiles(vertices: vertices[0...], indices: indices[0...], settings: NavMeshBuildSettings())
+        return try! NavMesh(jumps.map { NavJumpFinder(NavMeshBuildSettings(), $0).adding(to: baked, over: grid) } ?? baked)
+    }
+}
+
+struct Exact: NavGround {
+    let yard: Yard
+
+    fn gather(in bounds: BoundingBox, _ vertices: inout Vector3[], _ indices: inout Int[]) {
+        for triangle in 0..<yard.indices.count / 3 {
+            let corners = (0..<3).map { yard.vertices[yard.indices[triangle * 3 + $0]] }.toArray()
+            let box = BoundingBox(containing: corners)
+            if box.minimum.y <= bounds.maximum.y && box.maximum.y >= bounds.minimum.y {
+                for corner in corners {
+                    indices.append(vertices.count)
+                    vertices.append(corner)
+                }
+            }
+        }
+    }
+}
+
+fn floor(_ x0: F32, _ x1: F32, top: F32 = 0) -> (Vector3, Vector3) => (Vector3(x0, top - 0.5, 0), Vector3(x1, top, 10))
+
+fn leaps(_ mesh: NavMesh) -> NavOffMeshConnectionData[] => mesh.tiles.flatMap { $0.data.offMeshConnections }.toArray()
+
+fn goes(_ mesh: NavMesh, _ from: Vector3, _ to: Vector3) -> Bool {
+    let reach = Vector3(1, 0.5, 1)
+    guard let start = mesh.nearest(to: from, within: reach), let end = mesh.nearest(to: to, within: reach) else {
+        return false
+    }
+
+    var path: NavPolyRef[] = []
+    return NavMeshQuery(mesh).findPath(from: start, to: end, NavQueryFilter(), into: &path) == .Complete
+}
+
+@test(arguments: [(0.5 as F32, true), (1.5, true), (2.5, false), (6, false)])
+fn aGapIsLeapedOverIfItIsNotTooWide(_ gap: F32, _ isLeaped: Bool) {
+    let yard = Yard([floor(0, 10), floor(10 + gap, 20 + gap)])
+    let (here, there) = (Vector3(3, 0, 5), Vector3(17 + gap, 0, 5))
+    expect(!goes(yard.mesh(none), here, there))
+    let mesh = yard.mesh()
+    expect(goes(mesh, here, there) == isLeaped && goes(mesh, there, here) == isLeaped)
+    for leap in leaps(mesh) {
+        let length = (leap.end - leap.start).length
+        expect(length <= 3 && length >= gap + 1, "\(length)")
+        // Straight over it.
+        expect((leap.end.z - leap.start.z).abs() < 0.3 && leap.flags == .Jump && !leap.bidirectional)
+    }
+
+    // Every two meters of ten, from either side.
+    expect(!isLeaped || (leaps(mesh).count >= 6 && leaps(mesh).count <= 12), "\(leaps(mesh).count)")
+}
+
+@test
+fn fromALedgeOneDropsAndDoesNotGetBackUp() {
+    let yard = Yard([floor(0, 10, top: 3), floor(0, 25)])
+    var jumps = NavJumpSettings()
+    (jumps.leapId, jumps.dropId) = (1, 2)
+    let mesh = yard.mesh(jumps)
+    let (up, down) = (Vector3(3, 3, 5), Vector3(18, 0, 5))
+    expect(goes(mesh, up, down) && !goes(mesh, down, up))
+    expect(!leaps(mesh).isEmpty)
+    for drop in leaps(mesh) {
+        expect(drop.userId == 2 && (drop.start.y - 3).abs() < 0.01 && drop.end.y.abs() < 0.01)
+        // Not into the wall below.
+        expect(drop.end.x >= 10.5)
+    }
+
+    // Where the floor below is in another tile, it is the same.
+    let apart = Yard([floor(0, 19, top: 3), floor(19.5, 36)])
+    expect(goes(apart.mesh(jumps), up, Vector3(30, 0, 5)))
+    // So it is over a ground that gives no more than what is in the box.
+    let baked = try! NavMeshBaker.bakeTiles(vertices: apart.vertices[0...], indices: apart.indices[0...], settings: NavMeshBuildSettings())
+    expect(!NavJumpFinder(NavMeshBuildSettings(), jumps).connections(of: baked.tiles[0], over: Exact(yard: apart)).isEmpty)
+    // From higher than that nobody does.
+    jumps.drop = 2
+    expect(leaps(yard.mesh(jumps)).isEmpty)
+}
+
+@test
+fn oneGetsUpOnWhatIsLowAndOverIt() {
+    // A platform of a meter, and a wall half a meter thick.
+    let yard = Yard([floor(0, 12), (Vector3(5, -0.2, 0), Vector3(12, 1, 10))])
+    let (low, high) = (Vector3(2, 0, 5), Vector3(9, 1, 5))
+    // So high that no step leads there.
+    var settings = NavJumpSettings()
+    settings.up = 1.2
+    expect(!goes(yard.mesh(none), low, high))
+    expect(goes(yard.mesh(settings), low, high))
+    settings.up = 0.5
+    expect(!goes(yard.mesh(settings), low, high))
+    for (height, isOver) in [(1 as F32, true), (3, false)] {
+        let wall = Yard([floor(0, 12), (Vector3(5, -0.2, 0), Vector3(5.4, height, 10))])
+        settings.up = 1.2
+        expect(goes(wall.mesh(settings), low, Vector3(9, 0, 5)) == isOver, "\(height)")
+    }
+}
+
+@test
+fn whatIsInTheWayIsNotLeapedInto() {
+    // A beam over the gap at the height of a chest, a fence on the far side, and a ceiling that is too low there.
+    let gap = [floor(0, 10), floor(11, 21)]
+    let (here, there) = (Vector3(3, 0, 5), Vector3(18, 0, 5))
+    for thing in [(Vector3(10.4, 1, 0), Vector3(10.6, 1.6, 10)), (Vector3(11, 0, 0), Vector3(11.1, 4, 10)), (Vector3(10.2, 1.5, 0), Vector3(14, 1.8, 10))] {
+        let mesh = Yard([gap[0], gap[1], thing]).mesh()
+        expect(!goes(mesh, here, there) && !goes(mesh, there, here), "\(thing)")
+    }
+
+    // Under a low ceiling one leaps flat.
+    expect(goes(Yard([gap[0], gap[1], (Vector3(0, 2.6, 0), Vector3(21, 2.8, 10))]).mesh(), here, there))
+}
+
+@test
+fn whereOneWalksNothingIsFound() {
+    // Over many tiles, with a post, a slope and steps.
+    var boxes = [(Vector3(0, -0.5, 0), Vector3(50, 0, 50)), (Vector3(20, 0, 20), Vector3(22, 5, 22))]
+    for step in 0..<8 {
+        boxes.append((Vector3(30 + F32(step), 0, 10), Vector3(31 + F32(step), 0.4 * F32(step + 1), 16)))
+    }
+
+    let mesh = Yard(boxes).mesh()
+    expect(goes(mesh, Vector3(28, 0, 13), Vector3(37.5, 3.2, 13)))
+    for leap in leaps(mesh) {
+        // Off the stairs at their side alone.
+        expect(leap.start.x > 30 && leap.start.x < 39.5 && leap.start.z > 9 && leap.start.z < 17 && leap.start.y - leap.end.y > 0.9, "\(leap)")
+    }
+}
+
+@test
+fn tilesThatAreBuiltLaterHaveThemToo() {
+    // A gap at the side of a tile, of 14.4 m. It is of planks, to know of no more than what was asked for.
+    var planks: (Vector3, Vector3)[] = []
+    for x in 0..<30 {
+        planks.append((Vector3(F32(x) - 1.5, -0.5, 0), Vector3(F32(x) - 0.5, 0, 10)))
+        planks.append((Vector3(F32(x) + 29.8, -0.5, 0), Vector3(F32(x) + 30.8, 0, 10)))
+    }
+
+    let yard = Yard(planks)
+    let bounds = BoundingBox(Vector3(0, -1, 0), Vector3(60, 1, 10))
+    let tiles = try! NavLocalTiles(yard.grid, bounds: bounds, jumps: NavJumpSettings())
+    let mesh = NavMesh(tiles.params)
+    fn build() {
+        while tiles.pendingTiles > 0 {
+            for tile in tiles.update(maxTiles: 1) {
+                try! mesh.apply(tile)
+            }
+        }
+    }
+
+    // What stands at the edge as the tile is built.
+    var crates: NavObstacleHandle[] = []
+    for z in 0..<5 {
+        crates.append(try! tiles.addObstacle(.cylinder(center: Vector3(28, 0, F32(z) * 2 + 1), radius: 1.5, height: 2, area: NavArea.null))!)
+    }
+
+    tiles.want(around: [NavInvocation(Vector3(30, 0, 5), radius: 100)])
+    build()
+    let (here, there) = (Vector3(20, 0, 5), Vector3(40, 0, 5))
+    expect(!goes(mesh, here, there))
+    for crate in crates {
+        _ = tiles.removeObstacle(crate)
+    }
+
+    build()
+    expect(goes(mesh, here, there) && goes(mesh, there, here))
+    expect(leaps(mesh).count >= 6)
+}
+
+@test
+fn fromTheSideOfATileNobodyLeapsOverALedgeFurtherOn() {
+    // A tile ends at 19.2 m, and the floor two meters after it.
+    let found = leaps(Yard([floor(0, 21.2), floor(22, 40)]).mesh())
+    expect(found.count >= 6 && found.allSatisfy { $0.start.x > 20 && $0.start.x < 24 }, "\(found.map { $0.start.x }.toArray())")
+}

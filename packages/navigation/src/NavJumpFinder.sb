@@ -1,0 +1,238 @@
+module Navigation
+
+import Geometry.Navigation
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Finds where one can leap over a gap or something low, up on something, or drop from a
+/// ledge, so that nobody has to put connections there by hand. From the edges of a tile it
+/// looks ahead over the ground for a place to stand, and whether a body gets there.
+/// Each is one way: back from the other side is found there, if it is possible.
+///
+/// ```sable
+/// import Geometry.Navigation
+/// import Navigation
+/// import Sable.Math.Geometry
+///
+/// // Two floors with a gap of a meter.
+/// var (vertices, indices): (Vector3[], Int[]) = ([], [])
+/// for (x0, x1) in [(0 as F32, 8 as F32), (9, 17)] {
+///     for corner in [0, 1, 2, 0, 2, 3] {
+///         indices.append(vertices.count + corner)
+///     }
+///
+///     vertices.append(contentsOf: [Vector3(x0, 0, 0), Vector3(x0, 0, 8), Vector3(x1, 0, 8), Vector3(x1, 0, 0)])
+/// }
+///
+/// let settings = NavMeshBuildSettings()
+/// let baked = try! NavMeshBaker.bakeTiles(vertices: vertices, indices: indices, settings: settings)
+/// let finder = NavJumpFinder(settings)
+/// let mesh = try! NavMesh(finder.adding(to: baked, over: NavTriangleGrid(vertices: vertices, indices: indices)))
+/// let reach = Vector3(1, 1, 1)
+/// let (here, there) = (mesh.nearest(to: Vector3(2, 0, 4), within: reach)!, mesh.nearest(to: Vector3(15, 0, 4), within: reach)!)
+/// var path: NavPolyRef[] = []
+/// assert(NavMeshQuery(mesh).findPath(from: here, to: there, NavQueryFilter(), into: &path) == .Complete)
+/// ```
+public struct NavJumpFinder: Sendable {
+    /// How far it goes at a time, in meters.
+    static const stride: F32 = 0.25
+
+    public let jumps: NavJumpSettings
+
+    // Who leaps.
+    let radius: F32
+    let height: F32
+    let climb: F32
+    let flattest: F32
+
+    // How far the ground goes on at most beyond an edge that is a ledge.
+    let strip: F32
+
+    /// One for those that a mesh is built for.
+    public init(_ settings: NavMeshBuildSettings, _ jumps: NavJumpSettings = NavJumpSettings()) {
+        precondition(jumps.distance > 0 && jumps.up >= 0 && jumps.drop >= 0 && jumps.spacing > 0 && jumps.radius > 0, "a leap goes somewhere")
+        self.jumps = jumps
+        (radius, height, climb) = (settings.agentRadius, settings.agentHeight, settings.agentMaxClimb)
+        strip = settings.agentRadius + settings.cellSize * 2
+        flattest = .cos(settings.agentMaxSlope * F32.pi / 180)
+    }
+
+    /// How far outside of a tile the ground matters.
+    public var reach: F32 => jumps.distance + radius * 2
+
+    /// All of a bake, with what is found in it.
+    public fn adding(to baked: NavMeshBakeResult, over ground: any NavGround) -> NavMeshBakeResult {
+        return NavMeshBakeResult(params: baked.params, tiles: baked.tiles.map { $0.adding(connections(of: $0, over: ground)) }.toArray(), droppedConnections: baked.droppedConnections)
+    }
+
+    /// Those that begin in a tile. Where one ends need not be on the mesh, as in a room that
+    /// is shut: nobody takes it then.
+    public fn connections(of tile: NavMeshTileData, over ground: any NavGround) -> NavOffMeshConnectionData[] {
+        if tile.vertices.isEmpty {
+            return []
+        }
+
+        let box = BoundingBox(containing: tile.vertices)
+        let (low, high) = (Vector3(reach, jumps.drop + 1, reach), Vector3(reach, jumps.up + height * 2, reach))
+        var (vertices, indices): (Vector3[], Int[]) = ([], [])
+        ground.gather(in: BoundingBox(box.minimum - low, box.maximum + high), &vertices, &indices)
+        return connections(of: tile, NavTriangleGrid(vertices: vertices[0...], indices: indices[0...], cellSize: 1))
+    }
+
+    fn connections(of tile: NavMeshTileData, _ ground: NavTriangleGrid) -> NavOffMeshConnectionData[] {
+        var found: NavOffMeshConnectionData[] = []
+        for poly in tile.polys {
+            let corners = (0..<Int(poly.vertexCount)).map { tile.vertices[Int(tile.polyVertices[Int(poly.firstVertex) + $0])] }.toArray()
+            let middle = corners.reduce(Vector3.zero) { $0 + $1 } / F32(corners.count)
+            for index in 0..<corners.count where tile.polyNeighbors[Int(poly.firstVertex) + index] < 0 {
+                let (from, to) = (corners[index], corners[(index + 1) % corners.count])
+                let along = Vector3(to.x - from.x, 0, to.z - from.z)
+                let length = along.length
+                if length < 0.01 {
+                    continue
+                }
+
+                // Away from the polygon.
+                var ahead = Vector3(along.z, 0, -along.x) / length
+                if ahead.x * (middle.x - from.x) + ahead.z * (middle.z - from.z) > 0 {
+                    ahead = -ahead
+                }
+
+                let count = (length / jumps.spacing).rounded(.ToNearestOrEven).maximum(1)
+                for number in 0..<Int(count) {
+                    look(from: from + (to - from) * ((F32(number) + 0.5) / count), ahead, ground, &found)
+                }
+            }
+        }
+
+        return found
+    }
+
+    // Goes straight ahead from an edge, and adds the first leap and the first drop there is.
+    fn look(from edge: Vector3, _ ahead: Vector3, _ ground: NavTriangleGrid, _ found: inout NavOffMeshConnectionData[]) {
+        guard let own = ground.surface(below: edge + Vector3(0, climb, 0), within: climb * 2 + 0.5) else {
+            return
+        }
+
+        let start = Vector3(edge.x, own.height, edge.z)
+        // On a corner that two edges share it is the same one.
+        fn isNew(isDrop: Bool) -> Bool {
+            return !found.contains { other in
+                (other.end.y < other.start.y - climb) == isDrop && (other.start - start).length < jumps.spacing / 2
+            }
+        }
+
+        var (level, hasLeft) = (start.y, false)
+        var (drops, leaps) = (isNew(isDrop: true), isNew(isDrop: false))
+        var way = NavJumpFinder.stride
+        while way <= jumps.distance && (drops || leaps) {
+            let place = start + ahead * way
+            way += NavJumpFinder.stride
+            guard let below = ground.surface(below: Vector3(place.x, start.y + jumps.up + 0.05, place.z), within: jumps.up + jumps.drop + 0.1) else {
+                hasLeft = true
+                continue
+            }
+
+            if (below.height - level).abs() > climb {
+                hasLeft = true
+            }
+
+            level = below.height
+            let end = Vector3(place.x, below.height, place.z)
+            if !(below.slope >= flattest) || !hasRoom(at: end, ground) {
+                continue
+            }
+
+            let rise = end.y - start.y
+            if rise < -climb {
+                if drops && isFree(from: start, to: Vector3(end.x, start.y, end.z), low: climb, ground) && isFallFree(from: Vector3(end.x, start.y, end.z), to: end, ground) {
+                    found.append(connection(start, end, jumps.dropId))
+                    drops = false
+                }
+
+                continue
+            }
+
+            if !hasLeft && isFree(from: start, to: end, low: climb, ground) {
+                // One just walks there. A ledge is a little further than the mesh goes.
+                if (place - start).length > strip {
+                    return
+                }
+
+                continue
+            }
+
+            if leaps && isLeapFree(from: start, to: end, ground) {
+                found.append(connection(start, end, jumps.leapId))
+                // Nobody drops into a gap that they get over by less.
+                return
+            }
+        }
+    }
+
+    fn connection(_ start: Vector3, _ end: Vector3, _ id: U32) -> NavOffMeshConnectionData {
+        return NavOffMeshConnectionData(start: start, end: end, radius: jumps.radius, bidirectional: false, area: jumps.area, flags: jumps.flags, userId: id)
+    }
+
+    // Whether one can stand there: with ground all round, and nothing in the way.
+    fn hasRoom(at place: Vector3, _ ground: NavTriangleGrid) -> Bool {
+        if ground.isBetween(place + Vector3(0, 0.05, 0), place + Vector3(0, height, 0)) {
+            return false
+        }
+
+        for index in 0..<8 {
+            let angle = F32(index) * F32.pi / 4
+            let side = Vector3(.cos(angle), 0, .sin(angle)) * radius
+            for up in [climb, height] where ground.isBetween(place + Vector3(0, up, 0), place + side + Vector3(0, up, 0)) {
+                return false
+            }
+
+            if ground.surface(below: place + side + Vector3(0, climb, 0), within: climb * 2) == none {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Whether a body gets straight from one place to another, by what is higher than `low`.
+    fn isFree(from: Vector3, to: Vector3, low: F32, _ ground: NavTriangleGrid) -> Bool {
+        let way = Vector3(to.x - from.x, 0, to.z - from.z).normalized()
+        let side = Vector3(way.z, 0, -way.x) * radius * 0.9
+        for up in [low, (low + height) / 2, height] {
+            for aside in [-side, Vector3.zero, side] where ground.isBetween(from + aside + Vector3(0, up, 0), to + aside + Vector3(0, up, 0)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn isFallFree(from: Vector3, to: Vector3, _ ground: NavTriangleGrid) -> Bool {
+        for side in [Vector3.zero, Vector3(radius, 0, 0), Vector3(-radius, 0, 0), Vector3(0, 0, radius), Vector3(0, 0, -radius)] where ground.isBetween(from + side * 0.9, to + side * 0.9 + Vector3(0, climb, 0)) {
+            return false
+        }
+
+        return true
+    }
+
+    // In a bow, as high as it has to be over what is as high as one can get up.
+    fn isLeapFree(from: Vector3, to: Vector3, _ ground: NavTriangleGrid) -> Bool {
+        for peak in [0.25, jumps.up + 0.1] {
+            let steps = 8
+            var (last, isOpen) = (from, true)
+            for step in 1...steps where isOpen {
+                let part = F32(step) / F32(steps)
+                let next = from + (to - from) * part + Vector3(0, peak * 4 * part * (1 - part), 0)
+                isOpen = isFree(from: last, to: next, low: 0.1, ground)
+                last = next
+            }
+
+            if isOpen {
+                return true
+            }
+        }
+
+        return false
+    }
+}
