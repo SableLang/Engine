@@ -1,0 +1,173 @@
+module ClipBuilderTests
+
+import Animation
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize.Json
+import Sable.Testing
+
+/// A body as it is recorded: hips, and an arm with its hand.
+let body: SkeletonData = SkeletonData(name: "Recorded", joints: [
+    SkeletonJoint(name: "Hips", inverseBindPose: Matrix4x4(translation: Vector3(0, -1, 0))),
+    SkeletonJoint(name: "Arm", parent: 0, inverseBindPose: Matrix4x4(translation: Vector3(0, -1.5, 0))),
+    SkeletonJoint(name: "Hand", parent: 1, inverseBindPose: Matrix4x4(translation: Vector3(0.6, -1.5, 0))),
+])
+
+/// Two steps, at 1.5 meters each second, with a sway and a swing of the arm.
+fn steps(_ wrap: WrapMode = .Loop) -> AnimationClipContent {
+    let times = (0...60).map { F32($0) / 30 }.toArray()
+    return AnimationClipContent(name: "Steps", wrap: wrap, data: AnimationClipData(name: "Steps", duration: 2, channels: [
+        AnimationChannel(target: "Hips", positionTimes: times, positions: times.map { Vector3(0.04 * F32.sin($0 * .pi), 1, -1.5 * $0) }.toArray()),
+        AnimationChannel(target: "Arm", rotationTimes: times, rotations: times.map { Quaternion(axis: .unitX, angle: 0.5 * F32.sin($0 * .pi)) }.toArray()),
+        AnimationChannel(target: "Hand", rotationTimes: times, rotations: times.map { Quaternion(axis: .unitZ, angle: 0.3 * F32.sin($0 * .pi)) }.toArray()),
+        AnimationChannel(target: "Face", shape: "jawOpen", weightTimes: [0], weights: [1]),
+    ]), events: [AnimationEvent("Step", at: 0.5)])
+}
+
+/// How far a point that a joint carries is at most from where it was.
+fn off(_ built: AnimationClipContent, _ skeleton: SkeletonData, from source: AnimationClipContent, _ joint: String, _ point: Vector3) -> F32 {
+    let (one, other) = (source.clip(for: try! Skeleton(body)), built.clip(for: try! Skeleton(skeleton)))
+    var (a, b) = (one.skeleton.bindPose, other.skeleton.bindPose)
+    var (here, there) = (a, b)
+    var most: F32 = 0
+    for frame in 0...60 {
+        one.sample(at: F32(frame) / 30, into: &a)
+        other.sample(at: F32(frame) / 30, into: &b)
+        one.skeleton.computeModelSpace(a[0...], into: &here)
+        other.skeleton.computeModelSpace(b[0...], into: &there)
+        most = most.maximum(here[one.skeleton.joint(named: joint)!].transformPosition(point).distance(to: there[other.skeleton.joint(named: joint)!].transformPosition(point)))
+    }
+
+    return most
+}
+
+@test
+fn aRecordingGetsARootAndIsCompressed() {
+    let builder = try! ClipBuilder(for: body, ClipBuildSettings(root: "Ground"))
+    expect(builder.skeleton.name == "Recorded" && builder.skeleton.joints.map { $0.name }.toArray() == ["Ground", "Hips", "Arm", "Hand"])
+    let (content, report) = builder.build(steps())
+    let compression = require(report.compression)
+    expect(report.unknown.isEmpty && compression.ratio < 0.5 && compression.error < 0.0003)
+    // The rest of it is as it was.
+    expect(content.events == steps().events && content.name == "Steps" && content.wrap == .Loop)
+    expect(content.data.channels.map { $0.target }.toArray() == ["Face"] && require(content.compressed).targets.contains("Ground"))
+    expect(off(content, builder.skeleton, from: steps(), "Hand", Vector3(0, 0.03, 0)) < 0.0005)
+
+    let root = content.clip(for: try! Skeleton(builder.skeleton)).sampleRoot(at: 1)
+    expect(root.translation.nearEqual(Vector3(0, 0, -1.5), tolerance: 0.005), "\(root.translation)")
+}
+
+@test
+fn onlyOneThatLoopsGoesRound() {
+    let builder = try! ClipBuilder(for: body, ClipBuildSettings(root: "Root", tolerance: none))
+    let ground = try! GroundRoot(body, named: "Root")
+    for wrap in [WrapMode.Loop, .Clamp, .PingPong] {
+        let (content, report) = builder.build(steps(wrap))
+        expect(report.compression == none && content.compressed == none)
+        expect(content.data == ground.clip(steps().data, goesRound: wrap == .Loop), "\(wrap)")
+    }
+}
+
+@test
+fn settingsSayHowTheRootIsMade() {
+    let settings = ClipBuildSettings(root: "Root", smoothing: 0.5, rate: 15, tolerance: none)
+    let content = (try! ClipBuilder(for: body, settings)).build(steps()).content
+    expect(content.data == (try! GroundRoot(body, smoothing: 0.5)).clip(steps().data, goesRound: true, keysPerSecond: 15))
+    expect(require(content.data.channels.first).positions.count == 31)
+}
+
+@test
+fn oneWithARootIsOnlyCompressed() {
+    let builder = try! ClipBuilder(for: body, ClipBuildSettings(rate: 15, tolerance: .coarse))
+    let (content, report) = builder.build(steps())
+    let (same, compression) = steps().compressed(for: try! Skeleton(body), within: .coarse, rate: 15)
+    expect(builder.skeleton == body && content == same && report.compression == compression)
+    expect(require(content.compressed).frameCount == 31)
+    let (left, none_) = (try! ClipBuilder(for: body, ClipBuildSettings(tolerance: none))).build(steps())
+    expect(left == steps() && none_.compression == none)
+}
+
+@test
+fn whatTheSkeletonHasNotIsTold() {
+    var content = steps()
+    for name in ["Tail", "Ear", "Tail"] {
+        content.data.channels.append(AnimationChannel(target: name, rotationTimes: [0], rotations: [.identity]))
+    }
+
+    // One with no key moves nothing.
+    content.data.channels.append(AnimationChannel(target: "Wing"))
+    expect((try! ClipBuilder(for: body)).build(content).report.unknown == ["Tail", "Ear"])
+    expect((try! ClipBuilder(for: body, ClipBuildSettings(root: "Root", tolerance: none))).build(content).report.unknown == ["Tail", "Ear"])
+}
+
+@test
+fn whatAHandHoldsIsNearToo() {
+    let tip = Vector3(0, 1.2, 0)
+    fn built(_ joints: [String: F32]) -> AnimationClipContent => (try! ClipBuilder(for: body, ClipBuildSettings(tolerance: ClipTolerance(distance: 0.001, joints: joints)))).build(steps()).content
+
+    let (bare, held) = (built([:]), built(["Hand": 1.2]))
+    let (loose, near) = (off(bare, body, from: steps(), "Hand", tip), off(held, body, from: steps(), "Hand", tip))
+    expect(loose > 0.0015 && near < 0.0012, "\(loose), \(near)")
+    expect(require(held.compressed).byteCount > require(bare.compressed).byteCount)
+}
+
+/// The hand alone turns, so far.
+fn turning(_ most: F32) -> AnimationClipContent {
+    let times = (0...60).map { F32($0) / 30 }.toArray()
+    return AnimationClipContent(data: AnimationClipData(duration: 2, channels: [
+        AnimationChannel(target: "Hand", rotationTimes: times, rotations: times.map { Quaternion(axis: .unitZ, angle: most * F32.sin($0 * .pi)) }.toArray()),
+    ]))
+}
+
+@test
+fn theReportMeasuresWhatIsHeld() {
+    let held = ClipTolerance(distance: 0.001, joints: ["Hand": 1.2])
+    let (content, report) = turning(0.3).compressed(for: try! Skeleton(body), within: held)
+    let tip = off(content, body, from: turning(0.3), "Hand", Vector3(0, 1.2, 0))
+    expect(tip > 0.0002 && report.error > tip - 0.00005 && report.error < 0.0013, "\(report.error), \(tip)")
+}
+
+@test
+fn aTurnThatIsNothingAtTheHandIsMuchAtTheTip() {
+    let held = ClipTolerance(distance: 0.001, joints: ["Hand": 1.2])
+    let skeleton = try! Skeleton(body)
+    let (bare, near) = (turning(0.003).compressed(for: skeleton, within: ClipTolerance(distance: 0.001)).content, turning(0.003).compressed(for: skeleton, within: held).content)
+    let tip = Vector3(0, 1.2, 0)
+    expect(off(bare, body, from: turning(0.003), "Hand", tip) > 0.003 && off(near, body, from: turning(0.003), "Hand", tip) < 0.0012)
+}
+
+@test
+fn settingsAreReadAsTheyWereWritten() throws {
+    let all = ClipBuildSettings(root: "Root", smoothing: 0.3, rate: 60, tolerance: ClipTolerance(distance: 0.002, skin: 0.05, joints: ["Hand": 1.2]))
+    for settings in [all, ClipBuildSettings(tolerance: none)] {
+        expect(try Json.decode(ClipBuildSettings.self, from: try Json.encode(settings)) == settings)
+    }
+
+    // What a file does not say is as it is by itself.
+    expect(try Json.decode(ClipBuildSettings.self, from: "{}") == ClipBuildSettings())
+    expect(try Json.decode(ClipBuildSettings.self, from: "{\"tolerance\":{\"distance\":0.01}}").tolerance == ClipTolerance(distance: 0.01))
+}
+
+fn refusal(_ settings: ClipBuildSettings, _ skeleton: SkeletonData = body) -> ClipBuildError? {
+    do {
+        _ = try ClipBuilder(for: skeleton, settings)
+        return none
+    } catch {
+        return error as? ClipBuildError
+    }
+}
+
+@test
+fn settingsThatMakeNoSenseAreRefused() {
+    expect(refusal(ClipBuildSettings(root: "Arm")) == .HasJoint(name: "Arm"))
+    expect(refusal(ClipBuildSettings(root: "Root"), SkeletonData()) == .NoJoints && refusal(ClipBuildSettings(), SkeletonData()) == none)
+    expect(refusal(ClipBuildSettings(rate: 0)) == .NotPositive(setting: "rate", value: 0))
+    expect(refusal(ClipBuildSettings(rate: .infinity)) == .NotPositive(setting: "rate", value: .infinity))
+    expect(refusal(ClipBuildSettings(root: "Root", smoothing: -1)) == .NotPositive(setting: "smoothing", value: -1))
+    expect(refusal(ClipBuildSettings(smoothing: 0)) == none, "nothing is smoothed where there is no root to make")
+    expect(refusal(ClipBuildSettings(tolerance: ClipTolerance(distance: 0))) == .NotPositive(setting: "tolerance.distance", value: 0))
+    expect(refusal(ClipBuildSettings(tolerance: ClipTolerance(skin: 0))) == .NotPositive(setting: "tolerance.skin", value: 0))
+    expect(refusal(ClipBuildSettings(tolerance: ClipTolerance(joints: ["Hand": -1]))) == .NotPositive(setting: "tolerance.joints.Hand", value: -1))
+    expect(ClipBuildError.NotPositive(setting: "rate", value: 0).description() == "'rate' is 0.0, and has to be more than 0" && ClipBuildError.NoJoints.description().contains("no joint"))
+}
