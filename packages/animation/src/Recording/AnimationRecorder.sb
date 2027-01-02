@@ -1,0 +1,195 @@
+module Animation.Recording
+
+import Animation
+import Animation.Playback
+import Ecs
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Keeps the last seconds of what characters did, and where in them somebody looks.
+///
+/// ```sable
+/// import Animation
+/// import Animation.Playback
+/// import Ecs
+/// import Models
+///
+/// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips")]))
+/// let (recorder, animator, guard) = (AnimationRecorder(), Animator(skeleton), Entity(id: 1, version: 1, worldId: 0))
+/// recorder.isRecording = true
+/// for _ in 0..<5 {
+///     recorder.advance(by: 0.1)
+///     recorder.record(guard, animator, at: .identity)
+/// }
+///
+/// assert(recorder.recording(of: guard)!.moments.count == 5)
+/// recorder.look(back: 0.2)
+/// assert((recorder.moment(of: guard)!.time - 0.3).abs() < 0.001)
+/// ```
+public final class AnimationRecorder {
+    var characters: RecordedCharacter[] = []
+    var numbers: [Entity: Int] = [:]
+
+    /// Whether it keeps anything. Turned off it keeps what it has until it is cleared.
+    public var isRecording: Bool = false {
+        didSet {
+            if !isRecording {
+                for character in characters {
+                    character.animator.output.wantsPlays = false
+                }
+            }
+        }
+    }
+
+    /// How many seconds of each character it keeps.
+    public var seconds: F64 = 20
+
+    /// Of whom: none for all. A pose of 64 joints is 2.5 KB, and so a minute of one
+    /// character about 10 MB.
+    public var only: Entity? = none {
+        didSet {
+            if let only, only != oldValue {
+                selected = only
+            }
+        }
+    }
+
+    /// Whom the panel and the drawings are about. None is the first there is.
+    public var selected: Entity? = none
+
+    /// How many seconds it has been on: no time goes by while somebody looks back.
+    public private(set) var time: F64 = 0
+
+    /// The time that is looked at, or none for now.
+    public private(set) var shown: F64? = none
+
+    public init() { }
+
+    /// Goes on by so many seconds.
+    public fn advance(by seconds: F64) {
+        if shown == none {
+            time += seconds
+        }
+    }
+
+    /// Looks at so many seconds ago, as far as there is any: the characters are as they
+    /// were then. At 0 they stand as they did last, and `goOn` has them go on.
+    public fn look(back seconds: F64) {
+        hold()
+        let wanted = time - seconds.clamped(to: 0...(time - oldest).maximum(0))
+        shown = wanted
+        // The frame that is closest to that.
+        if let character = character(), let index = character.index(at: wanted), index + 1 < character.recording.moments.count {
+            let (before, after) = (character.recording.moments[index].time, character.recording.moments[index + 1].time)
+            shown = after - wanted < wanted - before ? after : before
+        }
+    }
+
+    /// Looks at so many frames later, or earlier for less than 0.
+    public fn step(_ frames: Int) {
+        guard let character = character(), let index = character.index(at: shown ?? time) else {
+            return
+        }
+
+        hold()
+        shown = character.recording.moments[(index + frames).clamped(to: character.old...character.recording.moments.count - 1)].time
+    }
+
+    /// Has the characters go on from where they were.
+    public fn goOn() {
+        shown = none
+        for character in characters where character.live == none {
+            character.animator.isHeld = false
+        }
+    }
+
+    // From now on none goes on by itself.
+    fn hold() {
+        for character in characters {
+            character.animator.isHeld = true
+        }
+    }
+
+    /// When the oldest moment is that is kept.
+    public var oldest: F64 => characters.reduce(time) { $0.minimum($1.recording.moments[$1.old].time) }
+
+    /// Forgets all. Those that are shown as they were are put back first, in the next frame.
+    public fn clear() {
+        goOn()
+        for character in characters {
+            character.animator.output.wantsPlays = false
+            character.isForgotten = true
+        }
+
+        characters = characters.filter { $0.live != none }.toArray()
+        number()
+    }
+
+    fn number() {
+        numbers.removeAll()
+        for (number, character) in characters.enumerated() {
+            numbers[character.entity] = number
+        }
+    }
+
+    /// Who is known.
+    public var entities: Entity[] => characters.filter { !$0.isForgotten }.map { $0.entity }.toArray()
+
+    /// What is kept of a character, or of the one that is selected.
+    public fn recording(of entity: Entity? = none) -> AnimationRecording? => character(entity)?.kept
+
+    /// The moment of a character that is looked at, or its last.
+    public fn moment(of entity: Entity? = none) -> RecordedMoment? {
+        guard let character = character(entity), let index = character.index(at: shown ?? time) else {
+            return none
+        }
+
+        return character.recording.moments[index]
+    }
+
+    fn character(_ entity: Entity? = none) -> RecordedCharacter? {
+        guard let wanted = entity ?? selected else {
+            return characters.first { !$0.isForgotten }
+        }
+
+        return numbers[wanted].map { characters[$0] }.flatMap { $0.isForgotten ? none : $0 }
+    }
+
+    /// Keeps a character as it is now, beside what it hangs on at a place. What clips it
+    /// plays is known from the next update of its animator on.
+    public fn record(_ entity: Entity, _ animator: Animator, at place: Transform, named name: String = "") {
+        if !isRecording || shown != none || (only != none && only! != entity) {
+            return
+        }
+
+        var character = numbers[entity].map { characters[$0] }
+        if character == none || character!.animator !== animator || character!.isForgotten {
+            let made = RecordedCharacter(entity, animator, name.isEmpty ? animator.skeleton.name : name)
+            if let number = numbers[entity] {
+                characters[number] = made
+            } else {
+                numbers[entity] = characters.count
+                characters.append(made)
+            }
+
+            character = made
+        }
+
+        animator.output.wantsPlays = true
+        character!.record(AnimationRecorder.moment(of: animator, at: place, time), keeping: seconds)
+    }
+
+    static fn moment(of animator: Animator, at place: Transform, _ time: F64) -> RecordedMoment {
+        var moment = RecordedMoment(at: time)
+        let output = animator.output
+        moment.place = place
+        moment.joints = animator.pose.joints
+        moment.layers = animator.layers.filter { $0.isEnabled && $0.weight > 0 }.map { RecordedLayer($0.name, weight: $0.weight, $0.states.seen.map { RecordedState($0.name, at: $0.position, fade: $0.fade) }.toArray()) }.toArray()
+        moment.clips = output.plays.map { RecordedClip($0.clip.name, at: $0.time, of: $0.clip.duration, weight: $0.weight, layer: $0.layer) }.toArray()
+        animator.parameters.forEach { name, value in moment.parameters.append(RecordedNumber(name, value)) }
+        output.curves.forEach { name, value in moment.curves.append(RecordedNumber(name, value)) }
+        output.morphWeights.forEach { name, value in moment.shapes.append(RecordedNumber(name, value)) }
+        moment.events = output.events.map { $0.event.name }.toArray()
+        return moment
+    }
+}
