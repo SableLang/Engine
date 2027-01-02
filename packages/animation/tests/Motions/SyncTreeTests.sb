@@ -1,0 +1,296 @@
+module SyncTreeTests
+
+import Animation
+import Animation.Motions
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestRigs
+
+/// A tree with trees in it, each clip of which moves a joint of its own evenly
+/// by 1 along X, so that the mix still says how far through each is.
+final class Player {
+    let parameters: AnimationParameters
+    let scratch: PoseScratch = PoseScratch(jointCount: 4)
+    let output: MotionOutput = MotionOutput()
+    let tree: any Motion
+    var phase: F32 = 0
+    var isFirst: Bool = true
+
+    init(_ tree: any Motion, _ parameters: AnimationParameters) {
+        self.tree = tree
+        self.parameters = parameters
+    }
+
+    /// Where the joints are after so many seconds, each as far as its clip for
+    /// what there is of that.
+    fn go(_ seconds: F32, wrap: WrapMode = .Loop) -> F32[] {
+        let step = wrap.step(from: phase, by: seconds / tree.length(parameters, scratch), isFirst: isFirst)
+        (phase, isFirst) = (step.phase, false)
+        var pose = four().bindPose
+        _ = tree.evaluate(MotionContext(parameters, scratch, step, output: output), into: &pose)
+        return pose.map { $0.translation.x }.toArray()
+    }
+}
+
+let skeleton: Skeleton = rig("Four", ["Walk", "Jog", "Run", "Sprint"].enumerated().map { Joint($0.element, $0.offset - 1, .zero) }.toArray())
+
+fn four() -> Skeleton => skeleton
+
+/// A clip for a joint, with the left foot down after a part of a stride and the
+/// right one after another.
+fn gait(_ joint: String, _ seconds: F32, _ left: F32, _ right: F32, strides: Int = 1, names: (String, String) = ("Left", "Right")) -> ClipMotion {
+    var markers: SyncMarker[] = []
+    for stride in 0..<strides {
+        markers.append(SyncMarker(names.0, at: (F32(stride) + left) * seconds / F32(strides)))
+        markers.append(SyncMarker(names.1, at: (F32(stride) + right) * seconds / F32(strides)))
+    }
+
+    let events = markers.map { AnimationEvent(joint, at: $0.time, text: $0.name) }.toArray()
+    return ClipMotion(AnimationClip(slide(joint, .zero, .unitX, duration: seconds), for: four(), events: events, markers: markers))
+}
+
+/// From the left foot, 0, over the right, 1, to the left again.
+fn beat(_ place: F32, _ left: F32, _ right: F32, strides: Int = 1) -> F32 {
+    let stride = place * F32(strides)
+    let (past, stretch) = (wrapped(stride - left), wrapped(right - left))
+    return past < stretch ? past / stretch : 1 + (past - stretch) / (1 - stretch)
+}
+
+fn wrapped(_ place: F32) -> F32 => place - place.rounded(.Down)
+
+fn apart(_ one: F32, _ other: F32, round: F32 = 2) -> F32 => (one - other - ((one - other) / round).rounded() * round).abs()
+
+fn between(_ parameter: AnimationParameter, _ one: any Motion, _ other: any Motion) -> BlendTree1D {
+    return BlendTree1D(parameter, [BlendTree1DChild(one, at: 0), BlendTree1DChild(other, at: 1)])
+}
+
+@test(arguments: [false, true])
+fn clipsOfATreeInATreeAreAtTheSameFoot(_ isSecond: Bool) {
+    let parameters = AnimationParameters()
+    let (inner, outer) = (parameters.declare("Inner", .Number), parameters.declare("Outer", .Number))
+    // Their feet are down at other times, and one begins with the other foot
+    // and has two strides.
+    let gaits = between(inner, gait("Walk", 2, 0.1, 0.7), gait("Jog", 1.6, 0.8, 0.2, strides: 2))
+    let run = gait("Run", 0.7, 0.5, 0.75)
+    let tree = isSecond ? between(outer, run, gaits) : between(outer, gaits, run)
+    expect(tree.synced == [0, 1])
+    let player = Player(tree, parameters)
+    for frame in 0..<400 {
+        let (jog, share) = (0.1 + 0.8 * F32(frame % 13) / 12, 0.1 + 0.8 * F32(frame % 7) / 6)
+        parameters.set(inner, jog)
+        parameters.set(outer, share)
+        let (within, beside) = isSecond ? (share, 1 - share) : (1 - share, share)
+        let places = player.go(0.01)
+        let foot = beat(places[2] / beside, 0.5, 0.75)
+        expect(apart(beat(places[0] / (within * (1 - jog)), 0.1, 0.7), foot) < 0.02, "\(frame): \(places)")
+        expect(apart(beat(places[1] / (within * jog), 0.8, 0.2, strides: 2), foot) < 0.02, "\(frame): \(places)")
+    }
+
+    // And each foot lands once.
+    for joint in ["Walk", "Jog", "Run"] {
+        let feet = player.output.events.filter { $0.event.name == joint }.map { $0.event.text }.toArray()
+        expect(feet.count > 6 && (1..<feet.count).allSatisfy { feet[$0] != feet[$0 - 1] }, "\(joint): \(feet)")
+    }
+}
+
+@test
+fn howeverDeepTheyAre() {
+    let parameters = AnimationParameters()
+    let (x, y) = (parameters.declare("X", .Number), parameters.declare("Y", .Number))
+    let pair = between(x, gait("Walk", 2, 0.1, 0.7), gait("Jog", 1, 0.3, 0.6))
+    let flat = BlendTree2D(x, y, [BlendTree2DChild(gait("Run", 0.7, 0.5, 0.75), at: .zero), BlendTree2DChild(pair, at: .one)])
+    let player = Player(between(y, gait("Sprint", 0.5, 0.9, 0.3), flat), parameters)
+    for (valueX, valueY) in [(0.5, 0.5), (0.3, 0.6), (0.7, 0.4)] as (F32, F32)[] {
+        parameters.set(x, valueX)
+        parameters.set(y, valueY)
+        for frame in 0..<150 {
+            let places = player.go(0.01)
+            let run = beat(places[2] / (valueY * flat.weights(parameters)[0]), 0.5, 0.75)
+            let within = valueY * flat.weights(parameters)[1]
+            expect(apart(beat(places[3] / (1 - valueY), 0.9, 0.3), run) < 0.02, "\(frame)")
+            expect(apart(beat(places[0] / (within * (1 - valueX)), 0.1, 0.7), run) < 0.02, "\(frame)")
+            expect(apart(beat(places[1] / (within * valueX), 0.3, 0.6), run) < 0.02, "\(frame)")
+        }
+    }
+}
+
+@test
+fn oneThatPlaysAlonePlaysAsItWasAuthored() {
+    let parameters = AnimationParameters()
+    let (inner, outer) = (parameters.declare("Inner", .Number), parameters.declare("Outer", .Number))
+    let tree = between(outer, between(inner, gait("Walk", 2, 0.1, 0.7), gait("Jog", 1.6, 0.8, 0.2, strides: 2)), gait("Run", 0.7, 0.5, 0.75))
+    // A pass is one stride.
+    for (jog, run, joint, seconds, length) in [(0, 0, 0, 2, 2), (1, 0, 1, 1.6, 0.8), (0, 1, 2, 0.7, 0.7)] as (F32, F32, Int, F32, F32)[] {
+        parameters.set(inner, jog)
+        parameters.set(outer, run)
+        let player = Player(tree, parameters)
+        expect((tree.length(parameters, player.scratch) - length).abs() < 0.0001)
+        let start = player.go(0)[joint]
+        for frame in 1..<100 {
+            expect(apart(player.go(0.03)[joint], start + 0.03 * F32(frame) / seconds, round: 1) < 0.001, "\(joint) \(frame)")
+        }
+    }
+
+    parameters.set(inner, 0.5)
+    parameters.set(outer, 0.5)
+    expect((tree.length(parameters, PoseScratch(jointCount: 4)) - (0.25 * 2 + 0.25 * 0.8 + 0.5 * 0.7)).abs() < 0.0001)
+}
+
+@test
+fn aTreeOfOneWithMarkersAndOneWithoutIsHeldByIts() {
+    let parameters = AnimationParameters()
+    let (inner, outer) = (parameters.declare("Inner", .Number), parameters.declare("Outer", .Number))
+    let plain = ClipMotion(AnimationClip(slide("Jog", .zero, .unitX, duration: 1), for: four()))
+    let within = between(inner, gait("Walk", 3, 0.1, 0.7, strides: 2), plain)
+    expect(within.synced == [])
+    let tree = between(outer, within, gait("Run", 0.7, 0.5, 0.75))
+    parameters.set(inner, 0.5)
+    parameters.set(outer, 0.5)
+    let player = Player(tree, parameters)
+    expect((tree.length(parameters, player.scratch) - (0.25 * 1.5 + 0.25 * 1 + 0.5 * 0.7)).abs() < 0.0001)
+    for frame in 0..<200 {
+        let places = player.go(0.01)
+        expect(apart(beat(places[0] * 4, 0.1, 0.7, strides: 2), beat(places[2] * 2, 0.5, 0.75)) < 0.02, "\(frame)")
+        expect(apart(places[1] * 4, player.phase, round: 1) < 0.001)
+    }
+}
+
+@test
+fn oneWithOtherMarkersKeepsItsOwnStep() {
+    let parameters = AnimationParameters()
+    let (inner, outer) = (parameters.declare("Inner", .Number), parameters.declare("Outer", .Number))
+    let wings = between(inner, gait("Walk", 2, 0.1, 0.7, names: ("Up", "Down")), gait("Jog", 3, 0.3, 0.4, strides: 2, names: ("Up", "Down")))
+    let legs = between(inner, gait("Run", 0.7, 0.5, 0.75), gait("Sprint", 0.5, 0.9, 0.3))
+    for (tree, held) in [(between(outer, legs, wings), 0), (between(outer, wings, legs), 1)] {
+        // Two of the first that is held, and none of the other.
+        expect(tree.synced == [0])
+        parameters.set(inner, 0.5)
+        parameters.set(outer, 0.5)
+        let player = Player(tree, parameters)
+        expect((tree.length(parameters, player.scratch) - 0.25 * (2 + 1.5 + 0.7 + 0.5)).abs() < 0.0001, "\(held)")
+        for frame in 0..<200 {
+            let places = player.go(0.01)
+            expect(apart(beat(places[0] * 4, 0.1, 0.7), beat(places[1] * 4, 0.3, 0.4, strides: 2)) < 0.02, "\(held) \(frame)")
+            expect(apart(beat(places[2] * 4, 0.5, 0.75), beat(places[3] * 4, 0.9, 0.3)) < 0.02, "\(held) \(frame)")
+        }
+    }
+}
+
+@test
+fn whatDoesNotLoopIsNotHeld() {
+    let parameters = AnimationParameters()
+    let half = parameters.declare("Half", .Number)
+    parameters.set(half, 0.5)
+    let player = Player(between(half, between(half, gait("Walk", 1, 0.1, 0.7), gait("Jog", 1, 0.3, 0.6)), gait("Run", 1, 0.5, 0.75)), parameters)
+    let places = player.go(0.3, wrap: .Clamp)
+    expect((places[0] * 4 - 0.3).abs() < 0.001 && (places[1] * 4 - 0.3).abs() < 0.001 && (places[2] * 2 - 0.3).abs() < 0.001)
+}
+
+@test
+fn aTreeOfTreesSaysWhereItIs() {
+    let parameters = AnimationParameters()
+    let (inner, outer) = (parameters.declare("Inner", .Number), parameters.declare("Outer", .Number))
+    let tree = between(outer, between(inner, gait("Walk", 2, 0.1, 0.7), gait("Jog", 1, 0.3, 0.6)), gait("Run", 0.7, 0.5, 0.75))
+    // Most of it is the jog.
+    parameters.set(inner, 0.9)
+    parameters.set(outer, 0.2)
+    let scratch = PoseScratch(jointCount: 4)
+    let place = tree.place(at: 0.45, parameters, scratch)!
+    expect(place.marker == "Left" && place.next == "Right" && (place.fraction - 0.5).abs() < 0.001)
+    let found = tree.position(of: place, parameters, scratch)!
+    expect((found.position - 0.45).abs() < 0.001 && found.rounds == 1)
+    expect((tree.passes(to: place, from: 0.3, about: 0, parameters, scratch)! - 0.15).abs() < 0.001)
+}
+
+@test
+fn eachCountsByWhatThereIsOfItInAll() {
+    let parameters = AnimationParameters()
+    let (x, y) = (parameters.declare("X", .Number), parameters.declare("Y", .Number))
+    let pair = between(x, gait("Walk", 2, 0.1, 0.7, strides: 2), gait("Jog", 1.1, 0.3, 0.6))
+    let run = gait("Run", 0.7, 0.5, 0.75)
+    let flat = BlendTree2D(x, y, [BlendTree2DChild(run, at: .zero), BlendTree2DChild(pair, at: .one)])
+    let tree = between(y, gait("Sprint", 0.9, 0.9, 0.3, strides: 2), flat)
+    parameters.set(x, 0.3)
+    parameters.set(y, 0.6)
+    let (ran, paired) = (flat.weights(parameters)[0], flat.weights(parameters)[1])
+    let length: F32 = 0.4 * 0.45 + 0.6 * (ran * 0.7 + paired * (0.7 * 1 + 0.3 * 1.1))
+    let scratch = PoseScratch(jointCount: 4)
+    expect((tree.length(parameters, scratch) - length).abs() < 0.0001)
+    // And the one there is most of says where it begins: here the sprint, 0.1
+    // after its left foot, though within the others there is more of each.
+    expect(ran * 0.6 < 0.4 && paired * 0.7 * 0.6 < 0.4 && paired > 0.4)
+    let place = tree.place(at: 0.1, parameters, scratch)!
+    expect(place.marker == "Left" && (place.fraction - 0.5).abs() < 0.001, "\(place)")
+    // And here the jog, two trees down.
+    parameters.set(x, 0.9)
+    parameters.set(y, 0.9)
+    let jogging = tree.place(at: 0.45, parameters, PoseScratch(jointCount: 4))!
+    expect(jogging.marker == "Left" && (jogging.fraction - 0.5).abs() < 0.001, "\(jogging)")
+}
+
+@test
+fn ofATreeWithinTheShareIsThatOfBoth() {
+    let parameters = AnimationParameters()
+    let (x, y) = (parameters.declare("X", .Number), parameters.declare("Y", .Number))
+    let (walk, jog, run) = (gait("Walk", 2, 0.1, 0.7), gait("Jog", 1, 0.3, 0.6), gait("Run", 0.7, 0.5, 0.75))
+    let flat = BlendTree2D(x, x, [BlendTree2DChild(walk, at: .zero), BlendTree2DChild(jog, at: .one)])
+    for (inner, most) in [(0.1, 0.9), (0.9, 0.9)] as (F32, F32)[] {
+        for within in [between(x, walk, jog), flat] as (any Motion)[] {
+            parameters.set(x, inner)
+            parameters.set(y, 0.6)
+            expect(most > 0.6)
+            let place = between(y, within, run).place(at: 0.625, parameters, PoseScratch(jointCount: 4))!
+            expect(place.marker == "Left" && (place.fraction - 0.5).abs() < 0.001, "\(inner): \(place)")
+        }
+    }
+}
+
+@test
+fn amongThoseThatAreHeldOneWithOtherMarkersIsNot() {
+    let parameters = AnimationParameters()
+    let half = parameters.declare("Half", .Number)
+    parameters.set(half, 0.5)
+    let wings = between(half, gait("Walk", 2, 0.1, 0.7, names: ("Up", "Down")), gait("Jog", 3, 0.3, 0.4, strides: 2, names: ("Up", "Down")))
+    for middle in [between(half, wings, gait("Sprint", 0.5, 0.9, 0.3)), between(half, gait("Sprint", 0.5, 0.9, 0.3), wings)] {
+        let player = Player(between(half, gait("Run", 0.7, 0.5, 0.75), middle), parameters)
+        expect((player.tree.length(parameters, player.scratch) - (0.5 * 0.7 + 0.25 * 0.5 + 0.125 * (2 + 1.5))).abs() < 0.0001)
+        for frame in 0..<200 {
+            let places = player.go(0.01)
+            expect(apart(beat(places[0] * 8, 0.1, 0.7), beat(places[1] * 8, 0.3, 0.4, strides: 2)) < 0.03, "\(frame)")
+            expect(apart(beat(places[2] * 2, 0.5, 0.75), beat(places[3] * 4, 0.9, 0.3)) < 0.02, "\(frame)")
+        }
+    }
+}
+
+/// A motion of a game's own that plays a tree, which the trees around it can
+/// not see.
+@immutable
+final class Wrapped: Motion {
+    let inner: BlendTree1D
+    let sync: SyncTrack?
+
+    init(_ inner: BlendTree1D, _ sync: SyncTrack?) {
+        self.inner = inner
+        self.sync = sync
+    }
+
+    fn length(_ parameters: AnimationParameters, _ scratch: PoseScratch) -> F32 => inner.length(parameters, scratch)
+
+    fn evaluate(_ context: MotionContext, into pose: inout Transform[:]) -> RootMotionDelta => inner.evaluate(context, into: &pose)
+}
+
+@test(arguments: [false, true])
+fn aTreeThatAnotherMotionPlaysKeepsItsOwnStep(_ hasMarkers: Bool) {
+    let parameters = AnimationParameters()
+    let half = parameters.declare("Half", .Number)
+    parameters.set(half, 0.5)
+    let walk = gait("Walk", 2, 0.1, 0.7)
+    let wrapped = Wrapped(between(half, walk, gait("Jog", 1, 0.3, 0.6)), hasMarkers ? walk.sync : none)
+    let player = Player(between(half, gait("Run", 0.7, 0.5, 0.75), between(half, gait("Sprint", 0.5, 0.9, 0.3), wrapped)), parameters)
+    for frame in 0..<200 {
+        let places = player.go(0.01)
+        expect(apart(beat(places[0] * 8, 0.1, 0.7), beat(places[1] * 8, 0.3, 0.6)) < 0.03, "\(frame)")
+        expect(apart(beat(places[2] * 2, 0.5, 0.75), beat(places[3] * 4, 0.9, 0.3)) < 0.02, "\(frame)")
+    }
+}
