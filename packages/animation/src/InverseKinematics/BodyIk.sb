@@ -28,7 +28,7 @@ import Sable.Math.Geometry
 public final class BodyIk {
     // How far a joint turns in one pass at most, in radians, and a target is gone
     // after, in meters.
-    static const mostTurn: F32 = 0.7
+    static const mostTurn: F32 = 0.25
     static const mostWay: F32 = 0.25
     static const mostBodyWay: F32 = 0.1
     static const leastDamping: F32 = 0.0005
@@ -50,11 +50,17 @@ public final class BodyIk {
     // How much less than it takes is done of what takes much: more where that went wrong.
     var damping: F32 = 0
 
+    // What the score is after a pass that does all it is to.
+    var left: F32 = 0
+
     // The pose before a pass.
     var kept: Transform[] = []
 
     // How what is steady was turned.
     var turns: Quaternion[] = []
+
+    // The knees: of which limb, and to which side they were.
+    var knees: (upper: Int, middle: Int, end: Int, side: Vector3)[] = []
 
     /// Whose joints they are.
     public let skeleton: Skeleton
@@ -65,8 +71,11 @@ public final class BodyIk {
     /// How little each joint turns for what is wanted, of 0...1: one of 1 does not.
     public var stiffness: F32[]
 
-    /// How little the root goes from its place, likewise.
+    /// How little the root goes up and down, likewise.
     public var rootStiffness: F32 = 0.6
+
+    /// How little it goes ahead and aside, so that the body stays over its feet.
+    public var swayStiffness: F32 = 0.9
 
     /// What stays where it is while others are taken elsewhere, unless it has a target
     /// of its own: feet.
@@ -101,7 +110,7 @@ public final class BodyIk {
         }
 
         let made = BodyIk(body.skeleton, root: hips)
-        made.stiffness[hips] = 0.85
+        made.stiffness[hips] = 0.6
         for joint in body.spine {
             made.stiffness[joint] = 0.8
         }
@@ -169,6 +178,7 @@ public final class BodyIk {
         }
 
         buckle(&pose, &model)
+        note(model)
         var miss = worst(model)
         // What is not stiff goes as far as it gets, and then the rest from there on: so
         // the back is still for what an arm reaches, and begins to bend slowly past it.
@@ -188,7 +198,9 @@ public final class BodyIk {
             }
 
             let now = self.score(model)
-            let (isLittle, isMuch, isStill) = (now > 0.8 * score, now < 0.4 * score, now > 0.98 * score)
+            // Of what there was to gain, as it goes only so far in one pass.
+            let (gain, hoped) = (score - now, score - left)
+            let (isLittle, isMuch, isStill) = (gain < 0.2 * hoped, gain > 0.6 * hoped, gain < 0.02 * hoped)
             if now < score {
                 (score, miss) = (now, worst(model))
             } else {
@@ -214,6 +226,7 @@ public final class BodyIk {
             }
         }
 
+        swing(&pose, &model)
         for (index, joint) in steady.enumerated() {
             if !skeleton.isJoint(joint, within: root) {
                 continue
@@ -271,6 +284,13 @@ public final class BodyIk {
         return free * free
     }
 
+    var rootEase: Vector3 {
+        get {
+            let (sway, height) = (ease(swayStiffness), ease(rootStiffness))
+            return Vector3(sway, height, sway)
+        }
+    }
+
     // A straight limb whose end is to come nearer does not know which way to bend, and
     // would rather have all else move.
     fn buckle(_ pose: inout Transform[:], _ model: inout Transform[:]) {
@@ -295,6 +315,45 @@ public final class BodyIk {
         }
     }
 
+    // To which side of its leg each knee is whose foot stays where it is.
+    fn note(_ model: Transform[:]) {
+        knees.removeAll(keepingCapacity: true)
+        for (joint, _) in bends where joint != root {
+            if let end = pins.first(where: { $0 != joint && skeleton.isJoint($0, within: joint) }) {
+                let upper = skeleton.parents[joint]
+                knees.append((upper: upper, middle: joint, end: end, side: BodyIk.aside(model, upper, joint, end)))
+            }
+        }
+    }
+
+    static fn aside(_ model: Transform[:], _ upper: Int, _ middle: Int, _ end: Int) -> Vector3 {
+        let line = (model[end].translation - model[upper].translation).normalized()
+        let way = model[middle].translation - model[upper].translation
+        return way - line * way.dot(line)
+    }
+
+    // Has the knees over their feet as they were: hips that turn would take them along.
+    fn swing(_ pose: inout Transform[:], _ model: inout Transform[:]) {
+        for (upper, middle, end, side) in knees where upper != root {
+            let line = (model[end].translation - model[upper].translation).normalized()
+            let wanted = side.normalized() - line * side.normalized().dot(line)
+            let now = BodyIk.aside(model, upper, middle, end).normalized()
+            // Along the leg it says nothing, and close to that little.
+            let share = saturate(wanted.length * 3)
+            if now.isZero || share <= 0 {
+                continue
+            }
+
+            let angle = F32.atan2(now.cross(wanted).dot(line), now.dot(wanted)) * share
+            let turned = model[upper].rotation * Quaternion(axis: line, angle: angle)
+            let local = (turned * model[skeleton.parents[upper]].rotation.conjugate).normalized()
+            if skeleton.limit(of: upper).clamped(local, bind: skeleton.bindPose[upper].rotation) == none {
+                pose[upper].rotation = local
+                skeleton.updateModelSpace(pose, from: upper, into: &model)
+            }
+        }
+    }
+
     // How each place is moved by what the joints do for it and for the others, and how
     // far it has to go: J W Jᵀ y = e. Whether there is an answer.
     fn prepare(_ model: Transform[:]) -> Bool {
@@ -302,20 +361,22 @@ public final class BodyIk {
         matrix.removeAll(keepingCapacity: true)
         matrix.append(contentsOf: F32[](repeating: 0, count: size * size))
         wanted.removeAll(keepingCapacity: true)
+        left = 0
         for end in ends {
             let way = end.position - model[end.joint].translation
             let most = isFreeOnly ? BodyIk.mostWay : BodyIk.mostBodyWay
             let held = way * (most / way.length.maximum(most))
+            left += end.strength * (way - held).lengthSquared
             wanted.append(held.x)
             wanted.append(held.y)
             wanted.append(held.z)
         }
 
-        let moved = ease(rootStiffness)
+        let moved = rootEase
         for one in 0..<ends.count {
             for other in 0...one {
                 for axis in 0..<3 {
-                    matrix[(one * 3 + axis) * size + other * 3 + axis] = moved
+                    matrix[(one * 3 + axis) * size + other * 3 + axis] = axis == 1 ? moved.y : moved.x
                 }
             }
         }
@@ -437,7 +498,7 @@ public final class BodyIk {
             way += pull(end)
         }
 
-        way = way * (ease(rootStiffness) * share)
+        way = way * rootEase * share
         let parent = skeleton.parents[root]
         pose[root].translation += parent < 0 ? way : model[parent].inverted().transformPosition(model[parent].translation + way)
     }
