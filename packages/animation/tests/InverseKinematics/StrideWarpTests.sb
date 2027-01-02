@@ -1,0 +1,170 @@
+module StrideWarpTests
+
+import Animation
+import Animation.InverseKinematics
+import Animation.Motions
+import Animation.Playback
+import Animation.StateMachines
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestRigs
+
+/// Hips two meters up, on legs of two bones, the ground turned under them.
+fn body(_ ground: Quaternion = .identity) -> Skeleton {
+    return rig("Legs", [
+        Joint("Ground", -1, .zero, ground),
+        Joint("Pelvis", 0, ground.conjugate.transform(Vector3(0, 2, 0)), ground.conjugate),
+        Joint("LeftHip", 1, Vector3(-0.2, 0, 0)), Joint("LeftKnee", 2, Vector3(0, -1, -0.15)), Joint("LeftAnkle", 3, Vector3(0, -1, 0.15)),
+        Joint("RightHip", 1, Vector3(0.2, 0, 0)), Joint("RightKnee", 5, Vector3(0, -1, -0.15)), Joint("RightAnkle", 6, Vector3(0, -1, 0.15)),
+    ])
+}
+
+let pole: Vector3 = Vector3(0, 1, -10)
+let stride: StrideWarp = StrideWarp(pelvis: 1, [FootChain(hip: 2, knee: 3, ankle: 4, pole: pole), FootChain(hip: 5, knee: 6, ankle: 7, pole: pole)])
+
+/// In mid-step: the left foot so far ahead, the right one as far behind.
+fn stepping(_ skeleton: Skeleton, _ far: F32, height: F32 = 0.1) -> SkeletonPose {
+    var (pose, model) = (SkeletonPose(skeleton), skeleton.bindPose)
+    for (foot, sign) in zip(stride.feet, [-1, 1] as F32[]) {
+        let hip = skeleton.bindPose[foot.hip].translation
+        let target = TwoBoneTarget(root: foot.hip, middle: foot.knee, tip: foot.ankle, position: Vector3(hip.x, height, sign * far), pole: pole)
+        precondition(TwoBoneIk.solve(skeleton, &pose.joints, &model, target))
+    }
+
+    return pose
+}
+
+fn warped(_ start: SkeletonPose, _ scale: F32, _ warp: StrideWarp = stride, along way: Vector3 = .forward) -> (drop: F32, model: Transform[]) {
+    var (pose, model) = (start, start.joints)
+    let drop = warp.solve(pose.skeleton, &pose.joints, &model, by: scale, along: way)
+    expect(model == pose.modelSpace() || scale == 1 || way == .up)
+    return (drop, pose.modelSpace())
+}
+
+@test(arguments: [0.5, 0.8, 1.2, 1.4] as F32[])
+fn stepsAreSoManyTimesAsLong(_ scale: F32) {
+    for turned in [0, 1.2] as F32[] {
+        let pose = stepping(body(Quaternion(axis: .unitZ, angle: turned)), 0.4)
+        let (before, after) = (pose.modelSpace(), warped(pose, scale).model)
+        for (foot, sign) in zip(stride.feet, [-1, 1] as F32[]) {
+            let (was, now) = (before[foot.ankle], after[foot.ankle])
+            expect(now.translation.nearEqual(Vector3(was.translation.x, was.translation.y, sign * 0.4 * scale), tolerance: 0.001), "\(now)")
+            expect(now.rotation.sameRotation(as: was.rotation, tolerance: 0.0001))
+        }
+    }
+}
+
+@test
+fn theHipsGoDownForALongStepOnly() {
+    let pose = stepping(body(), 0.35, height: 0.05)
+    expect(warped(pose, 0.7).drop == 0)
+    let (drop, model) = warped(pose, 1.5)
+    expect(drop < -0.03 && drop > -0.15 && (model[1].translation.y - 2 - drop).abs() < 0.0001, "\(drop)")
+    // As far as a leg has to, and no further.
+    let leg = model[4].translation.distance(to: model[2].translation) / (2 * Vector2(1, 0.15).length)
+    expect((leg - 0.98).abs() < 0.001, "\(leg)")
+}
+
+// Under a joint that is turned, and at a slant.
+@test(arguments: [(1.2, Vector3.forward), (0, Vector3(1, 0, -1))] as (F32, Vector3)[])
+fn theyGoStraightDownAsFarAsALegHasTo(_ turned: F32, _ way: Vector3) {
+    let pose = stepping(body(Quaternion(axis: .unitZ, angle: turned)), 0.35, height: 0.05)
+    let (drop, model) = warped(pose, 1.7, along: way)
+    // So that the steps are as long as asked for.
+    let before = pose.modelSpace()
+    for foot in stride.feet {
+        let ahead = (before[foot.ankle].translation - before[foot.hip].translation).dot(way.normalized())
+        expect(((model[foot.ankle].translation - before[foot.ankle].translation).dot(way.normalized()) - ahead * 0.7).abs() < 0.001)
+    }
+
+    expect(drop < -0.01 && model[1].translation.nearEqual(Vector3(0, 2 + drop, 0), tolerance: 0.0001), "\(drop) \(model[1].translation)")
+    let longest = stride.feet.map { model[$0.ankle].translation.distance(to: model[$0.hip].translation) }.max()! / (2 * Vector2(1, 0.15).length)
+    expect((longest - 0.98).abs() < 0.001, "\(longest)")
+}
+
+@test
+fn oneWhoStandsWithStraightLegsStaysUp() {
+    let pose = stepping(body(), 0.01, height: -0.015)
+    let (drop, model) = warped(pose, 1.4)
+    expect(drop > -0.0005 && model[4].translation.nearEqual(Vector3(-0.2, -0.015, -0.014), tolerance: 0.001), "\(drop) \(model[4].translation)")
+    // Also where the hips may not go down at all: a step is no shorter than it was.
+    var stiff = stride
+    stiff.maxDrop = 0
+    let long = stepping(body(), 0.3, height: 0)
+    let there = warped(long, 1.4, stiff).model[4].translation
+    expect(there.nearEqual(long.modelSpace()[4].translation, tolerance: 0.001), "\(there)")
+}
+
+@test
+fn withTheHipsAsLowAsTheyGoStepsAreShorterThanAskedFor() {
+    var held = stride
+    held.maxDrop = 0.02
+    let (drop, model) = warped(stepping(body(), 0.45, height: 0.05), 2, held)
+    let far = -model[4].translation.z
+    expect(drop == -0.02 && far > 0.45 && far < 0.9 && (model[4].translation.y - 0.05).abs() < 0.001, "\(drop) \(far)")
+    expect((model[7].translation.z - far).abs() < 0.001)
+}
+
+@test
+fn aStepIsLongerTheWayItGoes() {
+    let pose = stepping(body(), 0.3)
+    let (before, after) = (pose.modelSpace(), warped(pose, 1.5, along: Vector3(3, 1, 0)).model)
+    // Right below the hips to the side, they stay there.
+    expect(after[4].translation.nearEqual(before[4].translation, tolerance: 0.001))
+    // At a slant, by half of what of it goes that way.
+    let slanted = warped(pose, 1.5, along: Vector3(1, 0, -1)).model
+    expect(slanted[4].translation.nearEqual(before[4].translation + Vector3(0.075, 0, -0.075), tolerance: 0.001), "\(slanted[4].translation)")
+    // And none goes anywhere for no way at all.
+    expect(warped(pose, 1.5, along: .up).model == before && warped(pose, 1).model == before)
+}
+
+@test
+fn aCharacterStepsAsFastAsItGoes() {
+    let skeleton = body()
+    let step = stepping(skeleton, 0.3)
+    let warping = StrideWarping(stride)
+    warping.time = 0
+    fn far(_ seconds: F32 = 0.02, moving: F32 = 0) -> F32 {
+        var (pose, model) = (step, step.joints)
+        warping.process(PoseContext(skeleton, AnimationParameters(), MotionOutput(), seconds: seconds, rootMotion: RootMotionDelta(translation: Vector3(0, 0, -moving * seconds))), &pose.joints, &model)
+        return -pose.modelSpace()[4].translation.z / 0.3
+    }
+
+    expect((far(moving: 1.5) - 1).abs() < 0.001)
+    warping.speed = 1.8
+    // By its root, by what it is said to be, and where neither is known.
+    expect((far(moving: 1.5) - 1.2).abs() < 0.001 && warping.scale > 1.19)
+    expect((far() - 1).abs() < 0.001)
+    warping.authoredSpeed = 2
+    expect((far() - 0.9).abs() < 0.001)
+    warping.speed = 9
+    expect((far() - 1.4).abs() < 0.001)
+    warping.speed = 0
+    expect((far() - 0.6).abs() < 0.001)
+    // In its time; none has passed in a pause.
+    warping.time = 0.1
+    warping.speed = 2
+    expect((far(0) - 0.6).abs() < 0.001 && (far(0.1) - (1 - 0.4 * F32.exp(-1))).abs() < 0.001)
+}
+
+@test
+fn anAnimatorSaysHowItsRootMoves() {
+    final class Listening: PoseProcessor {
+        var moved: RootMotionDelta = .zero
+
+        fn process(_ context: PoseContext, _ pose: inout Transform[:], _ model: inout Transform[:]) {
+            moved = context.rootMotion
+        }
+    }
+
+    let (skeleton, listening) = (chain(), Listening())
+    let animator = Animator(skeleton)
+    animator.addLayer("Base", try! AnimationStateMachine([AnimationState("Walk", ClipMotion(walk(skeleton)))]))
+    animator.processors = [listening]
+    animator.update(0.1)
+    expect(listening.moved.isZero)
+    animator.rootMotion = .Extract
+    animator.update(0.1)
+    expect(listening.moved.translation.nearEqual(Vector3(0, 0, -0.4), tolerance: 0.0001))
+}
