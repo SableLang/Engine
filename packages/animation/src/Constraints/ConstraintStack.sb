@@ -39,9 +39,14 @@ public final class ConstraintStack: PoseProcessor {
     var residuals: ConstraintResidual[] = []
     var sources: Int[] = []
 
-    // For each of them the joint it is measured from, or -1, while they are put
-    // in order.
-    var measured: Int[] = []
+    // For each of them what it is measured from, while they are put in order; and
+    // whether some wait for each other.
+    var measured: (FrameAnchor?)[] = []
+    var isCircular: Bool = false
+
+    // The pose before such were solved, and the best there was since.
+    var before: Transform[] = []
+    var best: Transform[] = []
 
     // The pose as it was animated, and what the last solve did to it.
     var animated: Transform[] = []
@@ -52,6 +57,9 @@ public final class ConstraintStack: PoseProcessor {
 
     // Room for `publish`.
     var ahead: Transform[] = []
+
+    // How often goals that wait for each other are solved again at most.
+    static const rounds = 12
 
     /// Whose joints they are.
     public let skeleton: Skeleton
@@ -272,10 +280,85 @@ public final class ConstraintStack: PoseProcessor {
         gather(&context, model, seconds, isRoot: false, isAhead)
         if !resolved.isEmpty {
             order(context, model)
-            arbiter.solve(&resolved[0...], ConstraintSolve(skeleton, solver, group: group, seconds: seconds), &pose, &model, &residuals)
+            let solve = ConstraintSolve(skeleton, solver, group: group, seconds: seconds)
+            if isCircular {
+                before.removeAll(keepingCapacity: true)
+                before.append(contentsOf: pose)
+            }
+
+            arbiter.solve(&resolved[0...], solve, &pose, &model, &residuals)
+            if isCircular {
+                meet(solve, &pose, &model)
+            }
+
             report()
         }
     }
+
+    // Goals that wait for each other: each chain once more from how it was animated,
+    // with the others where they have come, until those stay there. Where each goes on
+    // running from the other they cannot all be met, and once it was.
+    fn meet(_ solve: ConstraintSolve, _ pose: inout Transform[:], _ model: inout Transform[:]) {
+        var off = drifted()
+        for _ in 0..<ConstraintStack.rounds {
+            if off < 0.0005 {
+                return
+            }
+
+            best.removeAll(keepingCapacity: true)
+            best.append(contentsOf: pose)
+            var start = 0
+            while start < resolved.count {
+                let (end, chain) = (endOfChain(start), resolved[start].goal.chain)
+                if restore(chain, &pose, &model) {
+                    arbiter.solve(&resolved[start..<end], solve, &pose, &model, &residuals[start..<end])
+                }
+
+                start = end
+            }
+
+            measure(model)
+            let now = drifted()
+            if now > off * 0.95 {
+                pose.copy(from: best[0...])
+                skeleton.computeModelSpace(pose, into: &model)
+                measure(model)
+                return
+            }
+
+            off = now
+        }
+    }
+
+    // Has a chain as it was before any was solved. Whether there is such a chain.
+    fn restore(_ chain: ChainSpec, _ pose: inout Transform[:], _ model: inout Transform[:]) -> Bool {
+        if chain.effector < 0 || chain.effector >= pose.count {
+            return false
+        }
+
+        var (joint, highest) = (chain.effector, chain.effector)
+        while joint >= chain.first && joint >= 0 {
+            pose[joint] = before[joint]
+            highest = joint
+            joint = skeleton.parents[joint]
+        }
+
+        skeleton.updateModelSpace(pose, from: highest, into: &model)
+        return true
+    }
+
+    fn measure(_ model: Transform[:]) {
+        for index in 0..<resolved.count {
+            resolved[index].follow(model)
+            let joint = resolved[index].goal.chain.effector
+            if joint >= 0 && joint < model.count {
+                GoalBlend.measure(resolved[index], model[joint], model, &residuals[index])
+            }
+        }
+    }
+
+    // How far all are together from where they were when they were solved.
+    fn drifted() -> F32 => resolved.reduce(0 as F32) { $0 + $1.drift }
 
     var hasRootGoals: Bool {
         get {
@@ -372,6 +455,7 @@ public final class ConstraintStack: PoseProcessor {
     // Fixes what is measured from a joint that another chain moves to it, and has
     // it come after that chain.
     fn order(_ context: ConstraintContext, _ model: Transform[:]) {
+        isCircular = false
         // Those of a chain are together, so with one of them there is no other.
         if resolved[0].goal.chain == resolved[resolved.count - 1].goal.chain {
             return
@@ -381,30 +465,38 @@ public final class ConstraintStack: PoseProcessor {
         var isLate = false
         for index in 0..<resolved.count {
             let goal = resolved[index].goal
-            var joint = goal.source?.joint(context, model) ?? -1
+            var anchor = goal.source?.anchor(context, model)
             var isFrame = true
             if case .Distance(let distance) = goal.demand {
-                joint = distance.other
+                anchor = distance.other < 0 || distance.other >= model.count ? none : FrameAnchor(distance.other)
                 isFrame = false
             }
 
             // What its own chain moves would run away from it.
-            if joint < 0 || joint >= model.count || skeleton.isJoint(joint, within: goal.chain.first) {
-                measured.append(-1)
+            if let both = anchor, both.other >= 0 {
+                if skeleton.isJoint(both.joint, within: goal.chain.first) {
+                    anchor = FrameAnchor(both.other)
+                } else if skeleton.isJoint(both.other, within: goal.chain.first) {
+                    anchor = FrameAnchor(both.joint)
+                }
+            }
+
+            guard let fixed = anchor, !skeleton.isJoint(fixed.joint, within: goal.chain.first) else {
+                measured.append(none)
                 continue
             }
 
-            measured.append(joint)
+            measured.append(fixed)
             var isMoved = false
             for other in 0..<resolved.count {
-                if moves(other, joint) {
+                if moves(other, fixed) {
                     isMoved = true
                     isLate = isLate || other > index
                 }
             }
 
             if isMoved && isFrame {
-                resolved[index].fix(to: joint, model)
+                resolved[index].fix(to: fixed, model)
             }
         }
 
@@ -415,6 +507,8 @@ public final class ConstraintStack: PoseProcessor {
 
     // Whether the chain of a goal takes a joint along.
     fn moves(_ goal: Int, _ joint: Int) -> Bool => skeleton.isJoint(joint, within: resolved[goal].goal.chain.first)
+
+    fn moves(_ goal: Int, _ anchor: FrameAnchor) -> Bool => moves(goal, anchor.joint) || (anchor.other >= 0 && moves(goal, anchor.other))
 
     // Takes a chain at a time that waits for none of those that are left: the
     // first, where each waits for another.
@@ -428,6 +522,7 @@ public final class ConstraintStack: PoseProcessor {
             }
 
             if start == resolved.count {
+                isCircular = true
                 (start, end) = (at, endOfChain(at))
             }
 
@@ -465,7 +560,7 @@ public final class ConstraintStack: PoseProcessor {
             }
 
             for index in start..<end {
-                if measured[index] >= 0 && moves(other, measured[index]) {
+                if let anchor = measured[index], moves(other, anchor) {
                     return true
                 }
             }
