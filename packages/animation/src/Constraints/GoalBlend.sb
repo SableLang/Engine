@@ -63,7 +63,7 @@ enum GoalBlend {
 
     // What the goals of higher priorities leave for one, each tier taking of
     // what the one before it left.
-    static fn left(_ goals: ResolvedGoal[:], _ residuals: ConstraintResidual[:], _ index: Int) -> F32 {
+    static fn left(_ goals: ResolvedGoal[:], _ residuals: ConstraintResidual[:], _ index: Int, isAnyTurn: Bool = false) -> F32 {
         let mine = goals[index].goal
         var left: F32 = 1
         var below = Int.max
@@ -74,7 +74,7 @@ enum GoalBlend {
                 let goal = goals[other].goal
                 // What is added takes nothing from what is there.
                 let priority = goal.terms.priority
-                if priority <= mine.terms.priority || priority >= below || priority < tier || residuals[other].share <= 0 || goal.terms.mode == .Additive || !compete(goal.kind, mine.kind) {
+                if priority <= mine.terms.priority || priority >= below || priority < tier || residuals[other].share <= 0 || goal.terms.mode == .Additive || !(compete(goal.kind, mine.kind) || isAnyTurn && isTurn(goal.kind)) {
                     continue
                 }
 
@@ -102,6 +102,8 @@ enum GoalBlend {
         let (isPlace, isOther) = (one == .Position || one == .Distance, other == .Position || other == .Distance)
         return isPlace && isOther || one == other
     }
+
+    static fn isTurn(_ kind: GoalKind) -> Bool => kind == .Orientation || kind == .Aim
 
     static fn isPossible(_ goal: ConstraintGoal, _ model: Transform[:]) -> Bool {
         if case .Distance(let distance) = goal.demand {
@@ -267,6 +269,11 @@ enum GoalBlend {
     // How the body is wanted, of where it is and how it is turned now.
     static fn turn(_ goals: ResolvedGoal[:], _ residuals: ConstraintResidual[:], _ body: Transform) -> Quaternion? {
         var isTurned = false
+        var hasBounds = false
+        for index in 0..<goals.count {
+            hasBounds = hasBounds || isTurnBound(goals[index], residuals[index])
+        }
+
         var (total, wanted) = (0 as F32, body.rotation)
         for index in 0..<goals.count {
             if let goal = orientation(goals[index], residuals[index], .Absolute) {
@@ -278,6 +285,12 @@ enum GoalBlend {
         }
 
         var rotation = total > small ? body.rotation.nlerp(to: wanted, by: saturate(total)) : body.rotation
+        if hasBounds && total > small {
+            rotation = bounded(rotation, goals, residuals, body)
+        }
+
+        // What is added is on top, and no goal holds it back.
+        let held = rotation
         for index in 0..<goals.count {
             if let goal = orientation(goals[index], residuals[index], .Additive) {
                 rotation = rotation * added(goal.rotation, goals[index].frame, residuals[index].share)
@@ -287,6 +300,7 @@ enum GoalBlend {
 
         // What aims has what those that turn it leave: all of it where they
         // matter less.
+        let addition = held.conjugate * rotation
         var turned = Transform(translation: body.translation, rotation: rotation, scale: body.scale)
         var (aimed, target) = (0 as F32, rotation)
         for index in 0..<goals.count {
@@ -309,6 +323,9 @@ enum GoalBlend {
 
         if aimed > small {
             turned.rotation = rotation.slerp(to: target, by: saturate(aimed))
+            if hasBounds {
+                turned.rotation = bounded(turned.rotation * addition.conjugate, goals, residuals, body) * addition
+            }
         }
 
         for index in 0..<goals.count {
@@ -319,6 +336,61 @@ enum GoalBlend {
         }
 
         return isTurned ? turned.rotation.normalized() : none
+    }
+
+    // Whether a goal of a turn is one that has nothing to ask for as it is, and
+    // still says how far others may turn it.
+    static fn isTurnBound(_ resolved: ResolvedGoal, _ residual: ConstraintResidual) -> Bool {
+        return residual.share <= 0 && residual.applied > 0 && isTurn(resolved.goal.kind)
+    }
+
+    // A turn that goals want, held to what others allow that matter as much or
+    // more, as a place is: a head looks around no further than a hat stays on.
+    static fn bounded(_ wanted: Quaternion, _ goals: ResolvedGoal[:], _ residuals: ConstraintResidual[:], _ body: Transform) -> Quaternion {
+        var turned = Transform(translation: body.translation, rotation: wanted, scale: body.scale)
+        var below = Int.min
+        while true {
+            // Those that matter most have the last word.
+            var lowest: Int? = none
+            for index in 0..<goals.count {
+                let priority = goals[index].goal.terms.priority
+                if priority > below && (lowest == none || priority < lowest!) && isTurnBound(goals[index], residuals[index]) {
+                    lowest = priority
+                }
+            }
+
+            guard let tier = lowest else {
+                return turned.rotation.normalized()
+            }
+
+            // One that matters as much has half of it.
+            var beside: F32 = 0
+            for index in 0..<goals.count {
+                let goal = goals[index].goal
+                if goal.terms.priority == tier && goal.terms.mode == .Absolute && isTurn(goal.kind) {
+                    beside += residuals[index].share
+                }
+            }
+
+            for index in 0..<goals.count {
+                if goals[index].goal.terms.priority != tier || !isTurnBound(goals[index], residuals[index]) {
+                    continue
+                }
+
+                let weight = residuals[index].applied
+                let share = weight * left(goals, residuals, index, isAnyTurn: true) / (weight + beside).maximum(1)
+                match goals[index].goal.demand {
+                    case .Orientation(let goal) => {
+                        let back = held(turned.rotation, goal.rotation * goals[index].frame.rotation, by: goal.tolerance)
+                        turned.rotation = turned.rotation.slerp(to: back, by: share)
+                    }
+                    case .Aim(let goal) => turned.rotation = turned.rotation.slerp(to: aimedRotation(goal, goals[index].frame, turned), by: share)
+                    default             => { }
+                }
+            }
+
+            below = tier
+        }
     }
 
     static fn orientation(_ resolved: ResolvedGoal, _ residual: ConstraintResidual, _ mode: GoalMode) -> OrientationGoal? {
