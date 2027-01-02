@@ -1,4 +1,4 @@
-module NavigationObstacleSystemTests
+module NavigationTileSystemTests
 
 import Ecs
 import Engine
@@ -16,7 +16,7 @@ import Sable.Testing
 struct Rooms {
     var world: World = World()
     let mesh: NavMesh
-    let system: NavigationObstacleSystem
+    let system: NavigationTileSystem
 
     init(tilesPerFrame: Int = 100, isInBackground: Bool = false) {
         var vertices: Vector3[] = []
@@ -29,7 +29,7 @@ struct Rooms {
         let indices = (0..<3).flatMap { [0, 1, 2, 0, 2, 3].map { corner in $0 * 4 + corner } }
         let cache = try! NavTileCache(vertices: vertices[0...], indices: indices[0...], settings: NavMeshBuildSettings(), tileSize: 32)
         mesh = try! NavMesh(cache.bakeAll())
-        system = NavigationObstacleSystem(cache, mesh)
+        system = NavigationTileSystem(cache, mesh)
         system.tilesPerFrame = tilesPerFrame
         system.isInBackground = isInBackground
     }
@@ -260,7 +260,94 @@ fn whoAsksForTheCacheHasTheTilesBuilt() {
     _ = rooms.put(crate, 15, 15)
     rooms.step()
     expect(rooms.isOpen && rooms.system.pendingTiles > 0)
-    expect(rooms.system.cache.pendingTiles == 0 && rooms.system.pendingTiles == 0 && !rooms.isOpen)
+    expect(rooms.system.source.pendingTiles == 0 && rooms.system.pendingTiles == 0 && !rooms.isOpen)
     rooms.system.finish()
     expect(!rooms.isOpen)
+}
+
+// A plain of 900 by 900 meters with a wall across it, that is open at one place.
+struct Plain {
+    var world: World = World()
+    let crowd: Crowd
+    let walking: NavigationSystem
+    let tiles: NavigationTileSystem
+
+    init(tilesPerFrame: Int = 1) {
+        var vertices: Vector3[] = []
+        var indices: Int[] = []
+        for (x0, z0, x1, z1) in [(0 as F32, 0 as F32, 900 as F32, 450 as F32), (0, 451, 900, 900), (430, 450, 436, 451)] {
+            for corner in [0, 1, 2, 0, 2, 3] {
+                indices.append(vertices.count + corner)
+            }
+
+            vertices.append(contentsOf: [Vector3(x0, 0, z0), Vector3(x0, 0, z1), Vector3(x1, 0, z1), Vector3(x1, 0, z0)])
+        }
+
+        let grid = NavTriangleGrid(vertices: vertices[0...], indices: indices[0...])
+        let source = try! NavLocalTiles(grid, bounds: BoundingBox(Vector3(0, -1, 0), Vector3(900, 1, 900)))
+        let mesh = NavMesh(source.params)
+        crowd = Crowd(mesh, threads: 1)
+        crowd.goesTowardUnbuilt = true
+        walking = NavigationSystem(crowd)
+        tiles = NavigationTileSystem(source, mesh)
+        tiles.tilesPerFrame = tilesPerFrame
+    }
+
+    mutating fn walk(_ entity: Entity) {
+        tiles.apply(in: &world, 1.0 / 20)
+        walking.apply(in: &world, 1.0 / 20)
+        let position = world.read(LocalTransform.self, of: entity).position
+        world.set(WorldTransform(Matrix4x4(translation: position)), on: entity)
+    }
+}
+
+@test
+fn oneWalksFarWithTilesAroundThemAlone() {
+    var plain = Plain()
+    let start = Vector3(430, 0, 300)
+    var agent = NavigationAgent()
+    agent.settings.maxSpeed = 10
+    let entity = plain.world.create(agent, LocalTransform(position: start), WorldTransform(Matrix4x4(translation: start)), NavigationInvoker(radius: 40))
+    plain.world.add(NavigationDestination(Vector3(434, 0, 640)), to: entity)
+    var (most, slow, frames) = (0, 0, 0)
+    while frames < 1200 {
+        plain.walk(entity)
+        frames += 1
+        most = most.max(other: plain.crowd.mesh.tileCount)
+        if plain.world.has(NavigationState.self, on: entity) {
+            let state = plain.world.read(NavigationState.self, of: entity)
+            expect(state.state != .Failed, "\(frames)")
+            if state.state == .Arrived {
+                break
+            }
+
+            slow += frames > 60 && state.velocity.length < 5 ? 1 : 0
+        }
+    }
+
+    let position = plain.world.read(LocalTransform.self, of: entity).position
+    expect((position - Vector3(434, 0, 640)).length < 1, "\(position) after \(frames)")
+    // 34 seconds of walking, and hardly any of waiting; some 50 tiles of the 4,000.
+    expect(frames < 900 && slow < 60 && most < 70, "\(frames) frames, \(slow) of them slow, \(most) tiles")
+}
+
+@test
+fn tilesForOthersKeepNobodyFromTheirWay() {
+    var plain = Plain()
+    let start = Vector3(430, 0, 300)
+    let entity = plain.world.create(NavigationAgent(), LocalTransform(position: start), WorldTransform(Matrix4x4(translation: start)), NavigationInvoker(radius: 40))
+    for _ in 0..<60 {
+        plain.walk(entity)
+    }
+
+    // Somebody else needs hundreds.
+    _ = plain.world.create(NavigationInvoker(radius: 300), WorldTransform(Matrix4x4(translation: Vector3(200, 0, 700))))
+    plain.world.add(NavigationDestination(Vector3(430, 0, 330)), to: entity)
+    var frames = 0
+    while frames < 400 && plain.world.read(NavigationState.self, of: entity).state != .Arrived {
+        plain.walk(entity)
+        frames += 1
+    }
+
+    expect(frames < 300 && plain.tiles.pendingTiles > 0, "\(frames) \(plain.tiles.pendingTiles)")
 }

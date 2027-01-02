@@ -27,9 +27,16 @@ struct Vanishing {
     let state: NavigationObstacleState
 }
 
-/// Has the entities with a `NavigationObstacle` be in the way on a mesh: it builds
-/// the tiles under them again, a few in each frame. The mesh is one that the cache
-/// baked, which keeps the voxels of the level for this. They are built on another
+@query
+struct Inviting {
+    let invoker: NavigationInvoker
+    let transform: WorldTransform
+}
+
+/// Builds tiles of a mesh as the game goes on, a few in each frame. Entities with a
+/// `NavigationObstacle` are in the way: the tiles under them are built again, from the
+/// voxels that a `NavTileCache` keeps of a level. With `NavLocalTiles` there are only the
+/// tiles near entities with a `NavigationInvoker`. They are built on another
 /// thread and come into the mesh in the next frame, however long that takes, so that
 /// a game goes the same way each time. Obstacles are where their
 /// `WorldTransform` says.
@@ -44,7 +51,7 @@ struct Vanishing {
 /// let floor = [Vector3(0, 0, 0), Vector3(0, 0, 20), Vector3(20, 0, 20), Vector3(20, 0, 0)]
 /// let cache = try! NavTileCache(vertices: floor, indices: [0, 1, 2, 0, 2, 3], settings: NavMeshBuildSettings())
 /// let mesh = try! NavMesh(cache.bakeAll())
-/// let system = NavigationObstacleSystem(cache, mesh)
+/// let system = NavigationTileSystem(cache, mesh)
 /// var world = World()
 /// let place = Vector3(7, 0, 7)
 /// let crate = world.create(NavigationObstacle(.Box(Vector3(1, 1, 1))), WorldTransform(Matrix4x4(translation: place)))
@@ -57,9 +64,9 @@ struct Vanishing {
 /// assert(mesh.nearest(to: place, within: Vector3(0.5, 1, 0.5)) != none)
 /// ```
 @system(.Update, before: [NavigationSystem.self])
-public final class NavigationObstacleSystem {
+public final class NavigationTileSystem {
     /// What builds the tiles. To ask for it waits for those that are being built.
-    public var cache: NavTileCache {
+    public var source: any NavTileSource {
         get {
             finish()
             return tiles
@@ -83,15 +90,16 @@ public final class NavigationObstacleSystem {
     /// How many obstacles had a shape that is none, or an area that is none.
     public private(set) var refused: Int = 0
 
-    let tiles: NavTileCache
+    let tiles: any NavTileSource
+    var invocations: NavInvocation[] = []
     var work: NavigationTileWork? = none
     var entries: NavigationObstacleEntry[] = []
     var free: I32[] = []
     var frame: U32 = 0
 
-    public init(_ cache: NavTileCache, _ mesh: NavMesh, clearance: F32 = NavMeshBuildSettings().agentHeight) {
-        precondition(cache.params == mesh.params, "the mesh is not of this cache")
-        tiles = cache
+    public init(_ source: any NavTileSource, _ mesh: NavMesh, clearance: F32 = NavMeshBuildSettings().agentHeight) {
+        precondition(source.params == mesh.params, "the mesh is not of this source")
+        tiles = source
         self.mesh = mesh
         self.clearance = clearance
     }
@@ -110,16 +118,16 @@ public final class NavigationObstacleSystem {
     /// Does what it does in a frame, outside of a loop.
     public fn apply(in world: inout World, _ seconds: F32) {
         var commands = CommandBuffer()
-        step(world.query(Appearing.self), world.query(Standing.self), world.query(Vanishing.self), &commands, seconds)
+        step(world.query(Appearing.self), world.query(Standing.self), world.query(Vanishing.self), world.query(Inviting.self), &commands, seconds)
         commands.playback(into: &world)
         _ = world.advanceVersion()
     }
 
-    fn update(_ appearing: Query<Appearing>, _ standing: Query<Standing>, _ vanishing: Query<Vanishing>, _ commands: inout CommandBuffer, _ time: GameTime) {
-        step(appearing, standing, vanishing, &commands, time.deltaSeconds)
+    fn update(_ appearing: Query<Appearing>, _ standing: Query<Standing>, _ vanishing: Query<Vanishing>, _ inviting: Query<Inviting>, _ commands: inout CommandBuffer, _ time: GameTime) {
+        step(appearing, standing, vanishing, inviting, &commands, time.deltaSeconds)
     }
 
-    fn step(_ appearing: Query<Appearing>, _ standing: Query<Standing>, _ vanishing: Query<Vanishing>, _ commands: inout CommandBuffer, _ seconds: F32) {
+    fn step(_ appearing: Query<Appearing>, _ standing: Query<Standing>, _ vanishing: Query<Vanishing>, _ inviting: Query<Inviting>, _ commands: inout CommandBuffer, _ seconds: F32) {
         finish()
         frame = frame &+ 1
         var copies = 0
@@ -183,6 +191,12 @@ public final class NavigationObstacleSystem {
             }
         }
 
+        invocations.removeAll(keepingCapacity: true)
+        inviting.forEach { invoker, transform in
+            invocations.append(NavInvocation(transform.position, radius: invoker.radius, keeps: invoker.keeps))
+        }
+
+        tiles.want(around: invocations)
         pendingTiles = tiles.pendingTiles
         if pendingTiles == 0 || tilesPerFrame <= 0 {
             return
@@ -199,7 +213,7 @@ public final class NavigationObstacleSystem {
 
     fn put(_ updates: NavTileUpdate[]) {
         for tile in updates {
-            // The cache makes none that do not fit together.
+            // The source makes none that do not fit together.
             try! mesh.apply(tile)
         }
 

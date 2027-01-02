@@ -87,6 +87,11 @@ public final class Crowd {
     /// How far from the mesh a place may be that is meant to be on it.
     public var reach: Vector3 = Vector3(2, 4, 2)
 
+    /// Whether one that is sent to where no tiles are goes as far towards it as there are any, and
+    /// on as more are built, as with `NavLocalTiles`. Until it is there, or has to wait, it is
+    /// `.Following` or `.Blocked`. Without it, it fails.
+    public var goesTowardUnbuilt: Bool = false
+
     /// Where they are seen from: the players' eyes. Who is further than `nearness` from all of them
     /// walks on only in every second update, past twice as far in every fourth, and past four times
     /// in every eighth, as much further each time. With none here all walk on in every update.
@@ -349,6 +354,7 @@ public final class Crowd {
     fn send(_ slot: Int, _ target: Vector3, _ goal: NavLocation) {
         members[slot].target = target
         members[slot].goal = goal
+        members[slot].isShort = false
         members[slot].state = .Requested
     }
 
@@ -392,7 +398,10 @@ public final class Crowd {
     // The mesh has changed: whose way is not there any more needs another, and
     // who had none may have one now.
     fn recheck() {
-        places.removeAll(keepingCapacity: true)
+        // What is being looked for goes on, or nobody would get anywhere where tiles come in each
+        // frame. What is found is held to the mesh as it is then.
+        places = places.filter { place, ways in ways.field?.status == .Searching && mesh.contains(place.poly) }
+
         for slot in 0..<members.count where members[slot].isThere {
             match members[slot].state {
                 case .Blocked, .Failed => members[slot].state = .Requested
@@ -404,8 +413,7 @@ public final class Crowd {
                 case _ => { }
             }
 
-            // What is being found goes over the mesh as it was.
-            if members[slot].request != none {
+            if members[slot].request != none && !(mesh.contains(members[slot].requestStart.poly) && mesh.contains(members[slot].requestGoal.poly)) {
                 cancel(slot)
                 members[slot].state = .Requested
             }
@@ -444,13 +452,14 @@ public final class Crowd {
                 members[slot].corridor.reset(place)
             }
 
-            if !mesh.contains(members[slot].goal.poly, filter) {
-                guard let goal = mesh.nearest(to: members[slot].target, within: reach, filter) else {
+            if members[slot].isShort || !mesh.contains(members[slot].goal.poly, filter) {
+                let goal = mesh.nearest(to: members[slot].target, within: reach, filter)
+                guard let near = goal ?? last(to: members[slot].target, from: members[slot].corridor.position, filter) else {
                     members[slot].state = .Failed
                     continue
                 }
 
-                members[slot].goal = goal
+                (members[slot].goal, members[slot].isShort) = (near, goal == none)
             }
 
             asking.append(slot as I32)
@@ -462,9 +471,35 @@ public final class Crowd {
             ask(Int(slot))
         }
 
+        for (place, ways) in places where ways.field != none && ways.version != mesh.version && ways.field!.status != .Searching {
+            places[place] = none
+        }
+
         if updates % 64 == 0 {
             forget()
         }
+    }
+
+    // The last ground there is on the straight line to a place without a tile.
+    fn last(to target: Vector3, from position: Vector3, _ filter: NavQueryFilter) -> NavLocation? {
+        let (width, place) = (mesh.params.tileWidth.minimum(mesh.params.tileDepth), mesh.place(of: target))
+        let way = Vector3(position.x - target.x, 0, position.z - target.z)
+        if !goesTowardUnbuilt || mesh.tile(place.x, place.z) != none || !way.isFinite {
+            return none
+        }
+
+        // It is as high there as it happens to be.
+        let steps = (way.length / width).ceiling()
+        let around = Vector3(width / 2, 100_000, width / 2)
+        for step in 1...Int(steps.clamped(to: 1...100_000)) {
+            let at = target + way * (F32(step) / steps.maximum(1)).minimum(1)
+            let own = mesh.place(of: at)
+            if mesh.tile(own.x, own.z) != none, let found = mesh.nearest(to: Vector3(at.x, position.y, at.z), within: around, filter) {
+                return found
+            }
+        }
+
+        return none
     }
 
     // Has the place one goes to know of it.
@@ -493,11 +528,13 @@ public final class Crowd {
     // Has one take the way that is known, or wait for it, or search for its own.
     fn ask(_ slot: Int) {
         let start = members[slot].corridor.location
-        members[slot].requestStart = start.position
-        members[slot].requestGoal = members[slot].goal.position
+        members[slot].requestStart = start
+        members[slot].requestGoal = members[slot].goal
+        members[slot].requestVersion = mesh.version
         if sharedFrom < .max, let field = field(to: slot) {
             match field.path(from: start, lane: places[members[slot].asked!]!.lane(from: start.position, to: field.goal.position), into: &found) {
                 case .Complete => {
+                    members[slot].requestVersion = places[members[slot].asked!]!.version
                     begin(slot, .Complete)
                     return
                 }
@@ -531,6 +568,7 @@ public final class Crowd {
         let filter = filter(members[slot].settings)
         field.begin(to: members[slot].goal, filter, by: paths.overview(for: filter))
         places[place]!.field = field
+        places[place]!.version = mesh.version
         return field
     }
 
@@ -559,11 +597,13 @@ public final class Crowd {
     fn begin(_ slot: Int, _ status: NavPathStatus) {
         members[slot].request = none
         // It was sent elsewhere since, and asks again in the next update.
-        let goal = members[slot].requestGoal
+        let goal = members[slot].requestGoal.position
         let isOld = goal != members[slot].goal.position
+        // Nor is there no way because there was none when it asked.
+        let hasChanged = members[slot].requestVersion != mesh.version
         if status == .Failed {
             if !isOld {
-                members[slot].state = .Failed
+                members[slot].state = hasChanged ? .Requested : .Failed
             }
 
             return
@@ -573,11 +613,12 @@ public final class Crowd {
         let end = status == .Complete ? goal : mesh.nearest(on: found[found.count - 1], to: goal) ?? goal
         // It has gone on since it asked.
         let position = members[slot].corridor.position
-        members[slot].corridor.follow(found, from: members[slot].requestStart, to: end)
+        members[slot].corridor.follow(found, from: members[slot].requestStart.position, to: end)
         members[slot].corridor.move(to: position, mesh, filter(members[slot].settings))
-        members[slot].isPartial = status != .Complete
+        members[slot].isPartial = status != .Complete || members[slot].isShort
         members[slot].leadsTo = goal
-        members[slot].state = isOld ? .Requested : .Following
+        let isGood = !hasChanged || (status == .Complete && members[slot].corridor.isOpen(mesh, filter(members[slot].settings)))
+        members[slot].state = isOld || !isGood ? .Requested : .Following
     }
 
     // Sorts all that are on the ground by where they are.

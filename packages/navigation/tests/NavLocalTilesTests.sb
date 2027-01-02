@@ -1,0 +1,261 @@
+module NavLocalTilesTests
+
+import Geometry.Navigation
+import Navigation
+import Sable.Concurrency
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A plain of 120 by 90 meters with hills, blocks and a bridge over nothing.
+struct Land {
+    var vertices: Vector3[] = []
+    var indices: Int[] = []
+    let bounds: BoundingBox = BoundingBox(Vector3(-20, -5, -30), Vector3(100, 20, 60))
+
+    init() {
+        fn height(_ x: Int, _ z: Int) -> F32 => F32((x * 7 + z * 13) % 5) * 0.25
+        for z in 0..<18 {
+            for x in 0..<24 {
+                // A gap that is bridged.
+                if x == 12 && z != 9 {
+                    continue
+                }
+
+                let (low, high) = (Vector3(-20 + F32(x) * 5, 0, -30 + F32(z) * 5), Vector3(-15 + F32(x) * 5, 0, -25 + F32(z) * 5))
+                quad([Vector3(low.x, height(x, z), low.z), Vector3(low.x, height(x, z + 1), high.z), Vector3(high.x, height(x + 1, z + 1), high.z), Vector3(high.x, height(x + 1, z), low.z)])
+            }
+        }
+
+        for (x, z) in [(0 as F32, 0 as F32), (21, -12), (60, 30), (77.5, 14.2)] {
+            block(Vector3(x, -1, z), Vector3(x + 6, 5, z + 4))
+        }
+    }
+
+    mutating fn quad(_ corners: Vector3[]) {
+        let first = vertices.count
+        vertices.append(contentsOf: corners[0...])
+        for corner in [0, 1, 2, 0, 2, 3] {
+            indices.append(first + corner)
+        }
+    }
+
+    mutating fn block(_ low: Vector3, _ high: Vector3) {
+        let (a, b, c, d) = ((low.x, low.z), (low.x, high.z), (high.x, high.z), (high.x, low.z))
+        quad([a, b, c, d].map { Vector3($0.0, high.y, $0.1) }.toArray())
+        for (one, other) in [(a, b), (b, c), (c, d), (d, a)] {
+            quad([Vector3(one.0, low.y, one.1), Vector3(other.0, low.y, other.1), Vector3(other.0, high.y, other.1), Vector3(one.0, high.y, one.1)])
+        }
+    }
+
+    var grid: NavTriangleGrid => NavTriangleGrid(vertices: vertices[0...], indices: indices[0...], cellSize: 9)
+
+    fn cache(_ volumes: NavAreaVolume[] = [], _ connections: NavOffMeshConnectionData[] = []) -> NavTileCache {
+        return try! NavTileCache(vertices: vertices[0...], indices: indices[0...], bounds: bounds, settings: NavMeshBuildSettings(), volumes: volumes, connections: connections)
+    }
+
+    fn local(_ volumes: NavAreaVolume[] = [], _ connections: NavOffMeshConnectionData[] = []) -> NavLocalTiles {
+        return try! NavLocalTiles(grid, bounds: bounds, volumes: volumes, connections: connections)
+    }
+}
+
+let land: Land = Land()
+
+fn crate(_ x: F32, _ z: F32, area: U8 = NavArea.null) -> NavAreaVolume => try! .cylinder(center: Vector3(x, -1, z), radius: 2, height: 4, area: area)
+
+fn all(_ tiles: NavLocalTiles) -> NavTileUpdate[] {
+    var updates: NavTileUpdate[] = []
+    while tiles.pendingTiles > 0 {
+        updates.append(contentsOf: tiles.update(maxTiles: 3)[0...])
+    }
+
+    return updates
+}
+
+fn sorted(_ updates: NavTileUpdate[]) -> NavMeshTileData[] => updates.compactMap { $0.tile }.sorted { ($0.z, $0.x).0 != ($1.z, $1.x).0 ? $0.z < $1.z : $0.x < $1.x }
+
+let everywhere: NavInvocation = NavInvocation(Vector3(40, 0, 15), radius: 500)
+
+@test
+fn eachTileIsAsABakeOfAllHasIt() {
+    let volumes = [crate(30, 20, area: 9), crate(-5, -20)]
+    let connections = [NavOffMeshConnectionData(start: Vector3(36, 0, 0), end: Vector3(48, 0, 0), radius: 1, bidirectional: true, area: NavArea.walkable, flags: .Jump, userId: 7)]
+    let cache = land.cache(volumes, connections)
+    let local = land.local(volumes, connections)
+    expect(local.params == cache.params && local.columns == cache.columns && local.rows == cache.rows)
+    local.want(around: [everywhere])
+    expect(local.pendingTiles == cache.columns * cache.rows)
+    let (made, baked) = (sorted(all(local)), cache.bakeAll().tiles)
+    expect(made == baked && baked.count > 50 && made.contains { !$0.offMeshConnections.isEmpty })
+    expect(local.residentBytes == cache.residentBytes)
+}
+
+@test
+fn onlyWhatIsNearIsBuiltTheNearestFirst() {
+    let local = land.local()
+    let here = Vector3(10, 0, 10)
+    local.want(around: [NavInvocation(here, radius: 20, keeps: 30)])
+    let updates = all(local)
+    let width = local.params.tileWidth
+    fn distance(_ update: NavTileUpdate, _ from: Vector3) -> F32 {
+        let low = Vector3(-20 + F32(update.x) * width, 0, -30 + F32(update.z) * width)
+        let (x, z) = ((low.x - from.x).maximum(from.x - low.x - width).maximum(0), (low.z - from.z).maximum(from.z - low.z - width).maximum(0))
+        return (x * x + z * z).squareRoot()
+    }
+
+    expect(updates.count == local.tileCount && updates.count >= 9 && updates.count < 16)
+    for index in 1..<updates.count {
+        expect(distance(updates[index], here) >= distance(updates[index - 1], here) && distance(updates[index], here) <= 20)
+    }
+
+    // One who goes on has those ahead built, and those behind go.
+    let there = Vector3(45, 0, 10)
+    local.want(around: [NavInvocation(there, radius: 20, keeps: 30)])
+    let changes = all(local)
+    expect(changes.contains { $0.tile == none } && changes.contains { $0.tile != none })
+    for change in changes {
+        let distance = distance(change, there)
+        expect(change.tile != none ? distance <= 20 : distance > 30 || distance <= 20)
+    }
+
+    // Two have those of both, and nobody none.
+    local.want(around: [NavInvocation(here, radius: 20, keeps: 30), NavInvocation(there, radius: 20, keeps: 30)])
+    expect(all(local).allSatisfy { $0.tile != none } && local.tileCount > updates.count)
+    let count = local.tileCount
+    local.want(around: [])
+    expect(local.pendingTiles == count && all(local).count == count && local.tileCount == 0)
+}
+
+@test
+fn whoStandsAboutHasNothingBuilt() {
+    let local = land.local()
+    local.want(around: [NavInvocation(Vector3(10, 0, 10), radius: 20)])
+    _ = all(local)
+    let count = local.tileCount
+    // To and fro over the edge of a tile.
+    for x in [12 as F32, 9, 11, 8.5, 12] {
+        local.want(around: [NavInvocation(Vector3(x, 0, 10), radius: 20)])
+        expect(!all(local).contains { $0.tile == none })
+    }
+
+    expect(local.tileCount <= count + 4)
+    // And one outside of the world, or nowhere, none.
+    local.want(around: [NavInvocation(Vector3(1000, 0, 0), radius: 20), NavInvocation(Vector3(.nan, 0, 0), radius: 20)])
+    _ = all(local)
+    expect(local.tileCount == 0)
+}
+
+@test
+fn anObstacleIsInTheWayOfTilesThereAndOfThoseToCome() {
+    let local = land.local()
+    local.want(around: [NavInvocation(Vector3(0, 0, 20), radius: 15, keeps: 20)])
+    _ = all(local)
+    // One where there are tiles, one where there are none yet, and one that is nowhere.
+    let near = try! local.addObstacle(crate(1, 21))!
+    let changed = all(local)
+    expect(!changed.isEmpty && changed.count <= 4)
+    let far = try! local.addObstacle(crate(70, 2))!
+    expect(local.pendingTiles == 0 && (try! local.addObstacle(crate(500, 2))) == none)
+    local.want(around: [everywhere])
+    _ = all(local)
+    let cache = land.cache()
+    _ = try! cache.addObstacle(crate(1, 21))
+    _ = try! cache.addObstacle(crate(70, 2))
+    local.invalidate(land.bounds)
+    expect(sorted(all(local)) == cache.bakeAll().tiles)
+    // Taken away the ground is as it was, and a handle is good for once.
+    expect(local.removeObstacle(near) && local.removeObstacle(far) && !local.removeObstacle(near))
+    expect(local.pendingTiles > 0)
+    let plain = land.cache().bakeAll().tiles
+    for tile in sorted(all(local)) {
+        expect(plain.contains(tile))
+    }
+
+    let other = try! local.addObstacle(crate(1, 21))!
+    expect(other != near && !local.removeObstacle(near) && local.removeObstacle(other))
+}
+
+// A plain that the game takes pieces out of.
+@immutable
+final class Broken: NavGround {
+    let holes: Mutex<BoundingBox?> = Mutex(none)
+
+    fn gather(in bounds: BoundingBox, _ vertices: inout Vector3[], _ indices: inout Int[]) {
+        let hole = holes.withLock { $0 }
+        for x in 0..<20 {
+            for z in 0..<20 {
+                let low = Vector3(F32(x) * 5, 0, F32(z) * 5)
+                if let hole, hole.contains(low + Vector3(2.5, 0, 2.5)) {
+                    continue
+                }
+
+                let first = vertices.count
+                vertices.append(contentsOf: [low, low + Vector3(0, 0, 5), low + Vector3(5, 0, 5), low + Vector3(5, 0, 0)])
+                indices.append(contentsOf: [first, first + 1, first + 2, first, first + 2, first + 3])
+            }
+        }
+    }
+}
+
+@test
+fn groundThatHasBecomeAnotherIsBuiltAgain() {
+    let ground = Broken()
+    let local = try! NavLocalTiles(ground, bounds: BoundingBox(Vector3(0, -1, 0), Vector3(100, 1, 100)))
+    let mesh = NavMesh(local.params)
+    fn build() -> Int {
+        let updates = all(local)
+        for update in updates {
+            try! mesh.apply(update)
+        }
+
+        return updates.count
+    }
+
+    fn isOpen() -> Bool => mesh.nearest(to: Vector3(42.5, 0, 42.5), within: Vector3(0.5, 1, 0.5)) != none
+    local.want(around: [NavInvocation(Vector3(50, 0, 50), radius: 200)])
+    _ = build()
+    expect(isOpen())
+    _ = try! local.addObstacle(crate(60, 42))
+    _ = build()
+    let hole = BoundingBox(Vector3(40, -1, 40), Vector3(45, 1, 45))
+    ground.holes.withLock { $0 = hole }
+    local.invalidate(hole)
+    local.invalidate(hole)
+    expect(isOpen())
+    let count = build()
+    expect(count >= 1 && count <= 4 && !isOpen())
+    // What stood there still does.
+    expect(mesh.nearest(to: Vector3(60, 0, 42), within: Vector3(0.5, 1, 0.5)) == none)
+}
+
+@test
+fn newTilesAndChangedOnesTakeTurns() {
+    let local = land.local()
+    local.want(around: [NavInvocation(Vector3(0, 0, 20), radius: 15, keeps: 1000)])
+    _ = all(local)
+    let count = local.tileCount
+    for x in 0..<3 {
+        _ = try! local.addObstacle(crate(F32(x) * 8 - 8, 22))
+    }
+
+    local.want(around: [everywhere])
+    _ = local.update(maxTiles: 4)
+    expect(local.tileCount == count + 2)
+    expect(local.update(maxTiles: 0).isEmpty)
+}
+
+@test
+fn aWorldThatMakesNoSenseIsRefused() {
+    fn refuses(_ bounds: BoundingBox, _ settings: NavMeshBuildSettings = NavMeshBuildSettings(), tileSize: Int = 48) -> Bool {
+        do {
+            _ = try NavLocalTiles(land.grid, bounds: bounds, settings: settings, tileSize: tileSize)
+            return false
+        } catch {
+            return true
+        }
+    }
+
+    expect(!refuses(land.bounds))
+    expect(refuses(land.bounds, tileSize: 4) && refuses(land.bounds, NavMeshBuildSettings(cellSize: -1)))
+    expect(refuses(BoundingBox(Vector3(0, -50000, 0), Vector3(10, 50000, 10))) && refuses(BoundingBox(Vector3(0, 0, 0), Vector3(1e9, 10, 10))))
+    expect(refuses(BoundingBox(Vector3(0, 0, 0), Vector3(.nan, 10, 10))))
+}

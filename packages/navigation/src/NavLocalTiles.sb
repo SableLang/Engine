@@ -1,0 +1,361 @@
+module Navigation
+
+import Geometry.Navigation
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Tiles of a world that is too large to be baked, or not known before the game runs:
+/// they are built near those who walk, and go when nobody is near. Each is the one that
+/// a bake of the whole world has there. For one thread at a time.
+///
+/// The voxels of those that are there are kept, as `NavTileCache` does, so that
+/// obstacles are in the way of them. One of 48 cells takes some 60 KB, and a millisecond to build.
+///
+/// ```sable
+/// import Navigation
+/// import Sable.Math.Geometry
+///
+/// let floor = [Vector3(0, 0, 0), Vector3(0, 0, 900), Vector3(900, 0, 900), Vector3(900, 0, 0)]
+/// let ground = NavTriangleGrid(vertices: floor, indices: [0, 1, 2, 0, 2, 3])
+/// let tiles = try! NavLocalTiles(ground, bounds: BoundingBox(Vector3(0, -1, 0), Vector3(900, 1, 900)))
+/// let mesh = NavMesh(tiles.params)
+/// tiles.want(around: [NavInvocation(Vector3(100, 0, 100), radius: 10)])
+/// while tiles.pendingTiles > 0 {
+///     for tile in tiles.update(maxTiles: 1) {
+///         try! mesh.apply(tile)
+///     }
+/// }
+///
+/// assert(mesh.nearest(to: Vector3(100, 0, 100), within: Vector3(1, 1, 1)) != none)
+/// assert(mesh.nearest(to: Vector3(500, 0, 100), within: Vector3(1, 1, 1)) == none)
+/// ```
+public final class NavLocalTiles: NavTileSource {
+    /// Where its tiles are.
+    public let params: NavMeshParams
+
+    /// How many tiles the world has from west to east, and from north to south.
+    public let columns: Int
+    public let rows: Int
+
+    /// How the tiles are built.
+    public let settings: NavMeshBuildSettings
+
+    let ground: any NavGround
+    let bounds: BoundingBox
+    let tileSize: Int
+    let volumes: NavAreaVolume[]
+    let connections: [NavTilePlace: NavOffMeshConnectionData[]]
+
+    // Those that are there, also where there is nothing to walk on.
+    var kept: [NavTilePlace: NavLocalTile] = [:]
+    var obstacles: NavLocalObstacle[] = []
+
+    // Who asked last, and what came of it: what is to be built, the nearest last, and
+    // what is to go.
+    var asked: NavInvocation[] = []
+    var missing: NavTilePlace[] = []
+    var leaving: NavTilePlace[] = []
+
+    // Those under an obstacle, first come first served.
+    var changed: NavTilePlace[] = []
+    var wasChanged: Bool = false
+
+    /// Of a ground within `bounds`, in tiles of `tileSize` cells. The bounds are the
+    /// world's for good, also where nothing is yet: tiles are counted from their corner.
+    /// Throws for settings that make no sense, and for a world that is too high.
+    public init(_ ground: any NavGround, bounds: BoundingBox, settings: NavMeshBuildSettings = NavMeshBuildSettings(), tileSize: Int = 48, volumes: NavAreaVolume[] = [], connections: NavOffMeshConnectionData[] = []) throws(NavMeshBuildError) {
+        try settings.validate()
+        for volume in volumes {
+            try volume.validate()
+        }
+
+        // It knows what it takes, and has no ground to look at.
+        let first = NavLocalTiles.corner(of: bounds, settings, tileSize)
+        params = (try NavTileCache(vertices: [], indices: [], bounds: first, settings: settings, tileSize: tileSize)).params
+        let size = bounds.maximum - bounds.minimum
+        if !(size.y / settings.cellHeight <= 65535) {
+            throw .InvalidBounds(reason: "the world is \(size.y) m high, and can be 65535 cells of \(settings.cellHeight) m")
+        }
+
+        // By a reference's number a mesh has no more at a time, which is more than anybody walks.
+        let (across, deep) = ((size.x / params.tileWidth).ceiling().maximum(1), (size.z / params.tileDepth).ceiling().maximum(1))
+        if !(across <= 1e6 && deep <= 1e6) {
+            throw .InvalidBounds(reason: "the world is \(across) by \(deep) tiles, and can be a million each way")
+        }
+
+        (columns, rows) = (Int(across), Int(deep))
+        (self.ground, self.bounds, self.settings, self.tileSize, self.volumes) = (ground, bounds, settings, tileSize, volumes)
+        var owned: [NavTilePlace: NavOffMeshConnectionData[]] = [:]
+        for connection in connections {
+            let place = params.tileCoordinates(of: connection.start)
+            owned[NavTilePlace(x: place.x, z: place.z), default: []].append(connection)
+        }
+
+        self.connections = owned
+    }
+
+    /// How many tiles are there, those without a place to walk on too.
+    public var tileCount: Int => kept.count
+
+    /// How much memory the voxels of them take, in bytes.
+    public var residentBytes: Int => kept.values.reduce(0) { $0 + $1.cache.residentBytes }
+
+    public var pendingTiles: Int => missing.count + leaving.count + changed.count
+
+    /// Has the tiles near these be built, the nearest first, and those go that are near
+    /// none. It costs next to nothing where nobody went far since the last time.
+    public fn want(around these: NavInvocation[]) {
+        if isAsBefore(these) {
+            return
+        }
+
+        asked = these
+        var near: [NavTilePlace: F32] = [:]
+        for one in these {
+            visit(one.position, within: one.radius) { place, distance in
+                if kept[place] == none {
+                    near[place] = distance.minimum(near[place] ?? .infinity)
+                }
+            }
+        }
+
+        // Where two are as near the order is the same each time.
+        missing = near.keys.sorted { one, other in
+            let (first, second) = (near[one]!, near[other]!)
+            return first != second ? first > second : other < one
+        }
+
+        leaving = kept.keys.filter { place in
+            !these.contains { distance(from: $0.position, to: place) <= $0.keeps }
+        }.sorted()
+    }
+
+    /// Forgets the tiles that reach into a box, where the ground has become another: a
+    /// wall fell, a house was built. They are built again like those that were not there.
+    /// Until then the mesh has the old ones.
+    public fn invalidate(_ box: BoundingBox) {
+        for place in kept(near: box, border) {
+            kept[place]!.isOld = true
+            note(place)
+        }
+    }
+
+    /// Has an obstacle be in the way, also of tiles that are built later; none if it is
+    /// outside of the world.
+    public fn addObstacle(_ shape: NavAreaVolume) throws(NavMeshBuildError) -> NavObstacleHandle? {
+        try shape.validate()
+        let box = shape.bounds
+        let reach = settings.agentRadius + settings.cellSize
+        if box.maximum.x + reach < bounds.minimum.x || box.maximum.z + reach < bounds.minimum.z || box.minimum.x - reach > bounds.maximum.x || box.minimum.z - reach > bounds.maximum.z {
+            return none
+        }
+
+        let slot = obstacles.firstIndex { $0.shape == none } ?? obstacles.count
+        if slot == obstacles.count {
+            obstacles.append(NavLocalObstacle())
+        }
+
+        obstacles[slot].shape = shape
+        obstacles[slot].generation += 1
+        for place in kept(near: box, reach) {
+            try put(slot, shape, place)
+        }
+
+        return NavObstacleHandle(index: slot, generation: obstacles[slot].generation)
+    }
+
+    public fn removeObstacle(_ handle: NavObstacleHandle) -> Bool {
+        guard handle.index >= 0 && handle.index < obstacles.count && obstacles[handle.index].generation == handle.generation, let shape = obstacles[handle.index].shape else {
+            return false
+        }
+
+        for place in kept(near: shape.bounds, settings.agentRadius + settings.cellSize) {
+            if let own = kept[place]!.handles.remove(handle.index) {
+                _ = kept[place]!.cache.removeObstacle(own)
+                note(place)
+            }
+        }
+
+        obstacles[handle.index].shape = none
+        return true
+    }
+
+    /// Takes away all that are to go, and builds so many, at most: in turn one that is new
+    /// and one that has another obstacle.
+    public fn update(maxTiles: Int) -> NavTileUpdate[] {
+        var updates: NavTileUpdate[] = []
+        for place in leaving {
+            drop(place)
+            updates.append(NavTileUpdate(x: place.x, z: place.z, tile: none))
+        }
+
+        leaving.removeAll(keepingCapacity: true)
+        for _ in 0..<maxTiles {
+            wasChanged = !changed.isEmpty && (missing.isEmpty || !wasChanged)
+            if wasChanged {
+                updates.append(again(changed.remove(at: 0)))
+            } else if let place = missing.popLast() {
+                updates.append(build(place))
+            } else {
+                break
+            }
+        }
+
+        return updates
+    }
+
+    // How far from a tile the ground still matters to it, as `NavMeshBaker` has it.
+    var border: F32 => F32(settings.walkableRadiusInCells + 3) * settings.cellSize
+
+    fn corner(_ place: NavTilePlace) -> Vector3 {
+        return Vector3(bounds.minimum.x + F32(place.x) * params.tileWidth, bounds.minimum.y, bounds.minimum.z + F32(place.z) * params.tileDepth)
+    }
+
+    // A box that one tile covers: half as wide, so that no rounding makes it two.
+    static fn corner(of bounds: BoundingBox, _ settings: NavMeshBuildSettings, _ tileSize: Int) -> BoundingBox {
+        let half = F32(tileSize) * settings.cellSize * 0.5
+        return BoundingBox(bounds.minimum, Vector3(bounds.minimum.x + half, bounds.maximum.y, bounds.minimum.z + half))
+    }
+
+    // Whether all of them are about where they were.
+    fn isAsBefore(_ these: NavInvocation[]) -> Bool {
+        if these.count != asked.count {
+            return false
+        }
+
+        let slack = params.tileWidth / 8
+        for (index, one) in these.enumerated() {
+            let last = asked[index]
+            if one.radius != last.radius || one.keeps != last.keeps || !(NavGeometry.distanceSquared(one.position, last.position) <= slack * slack) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn distance(from position: Vector3, to place: NavTilePlace) -> F32 {
+        let low = corner(place)
+        let x = (low.x - position.x).maximum(position.x - low.x - params.tileWidth).maximum(0)
+        let z = (low.z - position.z).maximum(position.z - low.z - params.tileDepth).maximum(0)
+        return (x * x + z * z).squareRoot()
+    }
+
+    fn visit(_ position: Vector3, within radius: F32, _ body: (NavTilePlace, F32) -> Void) {
+        let (left, right) = ((position.x - radius - bounds.minimum.x) / params.tileWidth, (position.x + radius - bounds.minimum.x) / params.tileWidth)
+        let (near, far) = ((position.z - radius - bounds.minimum.z) / params.tileDepth, (position.z + radius - bounds.minimum.z) / params.tileDepth)
+        // Nor for a place that is none.
+        if !(radius >= 0 && right >= 0 && far >= 0 && left < F32(columns) && near < F32(rows)) {
+            return
+        }
+
+        for z in Int(near.floor().maximum(0))...Int(far.floor().minimum(F32(rows - 1))) {
+            for x in Int(left.floor().maximum(0))...Int(right.floor().minimum(F32(columns - 1))) {
+                let place = NavTilePlace(x: x, z: z)
+                let distance = distance(from: position, to: place)
+                if distance <= radius {
+                    body(place, distance)
+                }
+            }
+        }
+    }
+
+    fn reaches(_ box: BoundingBox, _ reach: F32, _ place: NavTilePlace) -> Bool {
+        let low = corner(place)
+        return box.maximum.x + reach >= low.x && box.minimum.x - reach <= low.x + params.tileWidth && box.maximum.z + reach >= low.z && box.minimum.z - reach <= low.z + params.tileDepth
+    }
+
+    // Those that are there that a box reaches, widened by so much.
+    fn kept(near box: BoundingBox, _ reach: F32) -> NavTilePlace[] {
+        let (low, high) = (box.minimum - bounds.minimum - Vector3(repeating: reach), box.maximum - bounds.minimum + Vector3(repeating: reach))
+        let (left, right) = ((low.x / params.tileWidth).floor().maximum(0), (high.x / params.tileWidth).floor().minimum(F32(columns - 1)))
+        let (near, far) = ((low.z / params.tileDepth).floor().maximum(0), (high.z / params.tileDepth).floor().minimum(F32(rows - 1)))
+        if !(left <= right && near <= far) {
+            return []
+        }
+
+        // A box as large as the world has more places than there are tiles.
+        if (right - left + 1) * (far - near + 1) > F32(kept.count) {
+            return kept.keys.filter { F32($0.x) >= left && F32($0.x) <= right && F32($0.z) >= near && F32($0.z) <= far }.sorted()
+        }
+
+        var found: NavTilePlace[] = []
+        for z in Int(near)...Int(far) {
+            for x in Int(left)...Int(right) where kept[NavTilePlace(x: x, z: z)] != none {
+                found.append(NavTilePlace(x: x, z: z))
+            }
+        }
+
+        return found
+    }
+
+    fn note(_ place: NavTilePlace) {
+        if !changed.contains(place) {
+            changed.append(place)
+        }
+    }
+
+    // Has a tile know of an obstacle.
+    fn put(_ slot: Int, _ shape: NavAreaVolume, _ place: NavTilePlace) throws(NavMeshBuildError) {
+        if let handle = try kept[place]!.cache.addObstacle(shape) {
+            kept[place]!.handles[slot] = handle
+            note(place)
+        }
+    }
+
+    // A tile from its ground on, and what is in the way there.
+    fn build(_ place: NavTilePlace) -> NavTileUpdate {
+        let low = corner(place)
+        let box = BoundingBox(low, Vector3(low.x + params.tileWidth, bounds.maximum.y, low.z + params.tileDepth))
+        let wide = Vector3(border, 0, border)
+        var (vertices, indices): (Vector3[], Int[]) = ([], [])
+        ground.gather(in: BoundingBox(box.minimum - wide, box.maximum + wide), &vertices, &indices)
+        let near = volumes.filter { reaches($0.bounds, border, place) }.toArray()
+        // What could be wrong was looked at as this was made.
+        let cache = try! NavTileCache(vertices: vertices[0...], indices: indices[0...], bounds: NavLocalTiles.corner(of: box, settings, tileSize), settings: settings, tileSize: tileSize, volumes: near, connections: connections[place] ?? [])
+        kept[place] = NavLocalTile(cache)
+        let reach = settings.agentRadius + settings.cellSize
+        for slot in 0..<obstacles.count {
+            if let shape = obstacles[slot].shape, reaches(shape.bounds, reach, place), let handle = try! cache.addObstacle(shape) {
+                kept[place]!.handles[slot] = handle
+            }
+        }
+
+        return moved(cache.bakeAll().tiles.first, to: place)
+    }
+
+    // One with other obstacles than it had, or another ground.
+    fn again(_ place: NavTilePlace) -> NavTileUpdate {
+        if kept[place]!.isOld {
+            drop(place)
+            return build(place)
+        }
+
+        return moved(kept[place]!.cache.update(maxTiles: 1).first?.tile, to: place)
+    }
+
+    fn drop(_ place: NavTilePlace) {
+        kept.remove(place)
+        changed.removeAll { $0 == place }
+    }
+
+    // To its cache it is the first of all.
+    fn moved(_ tile: NavMeshTileData?, to place: NavTilePlace) -> NavTileUpdate {
+        let data = tile.map { tile in
+            NavMeshTileData(
+                x: place.x as I32,
+                z: place.z as I32,
+                vertices: tile.vertices,
+                polys: tile.polys,
+                polyVertices: tile.polyVertices,
+                polyNeighbors: tile.polyNeighbors,
+                detail: tile.detail,
+                detailVertices: tile.detailVertices,
+                detailTriangles: tile.detailTriangles,
+                offMeshConnections: tile.offMeshConnections,
+            )
+        }
+
+        return NavTileUpdate(x: place.x, z: place.z, tile: data)
+    }
+}
