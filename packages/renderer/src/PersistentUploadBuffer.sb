@@ -1,6 +1,7 @@
 module Rendering
 
 import Platform.Graphics
+import Sable.Concurrency
 
 /// A buffer of records that mostly stay as they are, of which only what
 /// changed is written: of a hundred thousand objects where one moves, one.
@@ -113,6 +114,42 @@ public final class PersistentUploadBuffer<T: PlainData> {
     }
 
     /// Writes what this frame's region has missed.
+    /// As `set` of several runs, each from its first record on, for many that are others
+    /// than they were: they are copied without a look at them, by several threads where
+    /// that pays. No two may share a record.
+    ///
+    /// ```sable
+    /// import Platform.Graphics.Null
+    /// import Rendering
+    ///
+    /// let buffer = PersistentUploadBuffer<F32>(NullDevice(), "Weights")
+    /// buffer.begin(8)
+    /// buffer.replace([(first: 4, values: [1, 2]), (first: 0, values: [3])])
+    /// assert(buffer.items[5] == 2 && buffer.items[0] == 3)
+    /// ```
+    public fn replace(_ runs: (first: Int, values: T[])[]) {
+        var bytes = 0
+        for (first, values) in runs {
+            precondition(first >= 0 && first + values.count <= count, "there is no record \(first < 0 ? first : first + values.count - 1) of \(count)")
+            markDirty(first, first + values.count)
+            bytes += values.count * MemoryLayout<T>.stride
+        }
+
+        records.withMutablePointer { start in
+            unsafe {
+                // Each run is somewhere else.
+                parallelForChunks(0..<runs.count, degree: bytes < 1 << 18 ? 1 : 0, grain: 32) { range in
+                    for index in range {
+                        let (first, values) = runs[index]
+                        values.withPointer { from in
+                            NativeMemory.copy(from: from, to: start + first, byteCount: values.count * MemoryLayout<T>.stride)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     public fn upload() throws(GraphicsError) {
         lastUploadBytes = 0
         lastUploadRegions = 0
@@ -133,6 +170,11 @@ public final class PersistentUploadBuffer<T: PlainData> {
             next = nextDirty(from: end, to: count)
             while let near = next, near - end <= PersistentUploadBuffer.mergeGap {
                 end = near + 1
+                // Of a whole word at a time, where many follow each other.
+                while (end & 63) == 0 && end + 64 <= count && dirty[ring.slot * wordsPerSlot + (end >> 6)] == .max {
+                    end += 64
+                }
+
                 next = nextDirty(from: end, to: count)
             }
 
@@ -150,6 +192,28 @@ public final class PersistentUploadBuffer<T: PlainData> {
         while word < dirty.count {
             dirty[word] |= bit
             word += wordsPerSlot
+        }
+    }
+
+    fn markDirty(_ start: Int, _ end: Int) {
+        each(start, end) { word, mask in
+            var word = word
+            while word < dirty.count {
+                dirty[word] |= mask
+                word += wordsPerSlot
+            }
+        }
+    }
+
+    // The words that some records have their bits in, and which bits those are.
+    fn each(_ start: Int, _ end: Int, _ body: (Int, U64) -> Void) {
+        var index = start
+        while index < end {
+            let word = index >> 6
+            let last = end.min(other: (word + 1) << 6)
+            let run = last - index
+            body(word, run == 64 ? U64.max : ((1 << U64(run)) - 1) << U64(index & 63))
+            index = last
         }
     }
 
@@ -177,14 +241,8 @@ public final class PersistentUploadBuffer<T: PlainData> {
 
     fn clear(_ start: Int, _ end: Int) {
         let base = ring.slot * wordsPerSlot
-        var index = start
-        while index < end {
-            let word = index >> 6
-            let last = end.min(other: (word + 1) << 6)
-            let run = last - index
-            let mask = run == 64 ? U64.max : ((1 << U64(run)) - 1) << U64(index & 63)
+        each(start, end) { word, mask in
             dirty[base + word] &= ~mask
-            index = last
         }
     }
 
