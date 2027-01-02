@@ -2,6 +2,7 @@ module BestMoveSelectorTests
 
 import Animation.Moves
 import MoveRigs
+import Sable.Concurrency
 import Sable.Testing
 
 fn choose(_ set: MoveSet, _ query: MoveQuery) -> String? => BestMoveSelector().choose(set, query, DefaultMoveScorer()).map { set[$0.index].name }
@@ -53,4 +54,81 @@ fn aTurnCountsToo() {
         MoveEntry("right", UnresolvedMotion.shared, FacetSet(), MoveTraits(turnRate: -2)),
     ])
     expect(choose(set, MoveQuery(MoveTargets(turnRate: -1))) == "right")
+}
+
+/// As the choice is meant: each move looked at, in the order of their keys.
+fn slowly(_ set: MoveSet, _ query: MoveQuery, _ scorer: any MoveScorer) -> MoveSelection? {
+    var best: MoveSelection? = none
+    for index in 0..<set.count {
+        let score = scorer.score(set, index, query)
+        if set[index].facets.containsAll(query.required) && (best == none || score > best!.score) {
+            best = MoveSelection(index: index, score: score, playbackRate: set[index].traits.rate(for: query.targets.speed))
+        }
+    }
+
+    return best
+}
+
+/// By speed alone, the more the better, and no word of the most there is.
+struct Fastest: MoveScorer {
+    fn score(_ moves: MoveSet, _ index: Int, _ query: MoveQuery) -> F32 => moves[index].traits.speed
+}
+
+@test
+fn itIsTheOneThatLookingAtEachFinds() {
+    var random = SeededRandomNumberGenerator(seed: 5)
+    fn upTo(_ count: Int) -> Int => .random(in: 0..<count, using: &random)
+    fn facet() -> Facet => Facet("key\(upTo(3))", "value\(upTo(4))")
+
+    var (found, missed) = (0, 0)
+    for _ in 0..<40 {
+        // Of few numbers, so that many are as good as others.
+        let entries = (0..<upTo(60)).map { number in
+            MoveEntry("move\(number)", UnresolvedMotion.shared, FacetSet((0..<upTo(4)).map { _ in facet() }.toArray()), MoveTraits(speed: F32(upTo(4)), turnRate: F32(upTo(2))))
+        }.toArray()
+
+        let set = try! MoveSet("any", entries)
+        for _ in 0..<50 {
+            let preferred = (0..<upTo(4)).map { _ in WeightedFacet(facet(), weight: F32(upTo(5) - 1)) }.toArray()
+            var targets = MoveTargets(speed: F32(upTo(4)), turnRate: F32(upTo(2)))
+            targets.speedWeight = F32(upTo(4) - 1)
+            targets.turnWeight = F32(upTo(4) - 1)
+            let previous = set.count > 0 && upTo(2) == 0 ? set[upTo(set.count)].key : none
+            let query = MoveQuery(required: FacetSet((0..<upTo(3)).map { _ in facet() }.toArray()), preferred: preferred, targets, previous: previous, repeatPenalty: F32(upTo(4) * 2 - 2))
+            for scorer in [DefaultMoveScorer(), Fastest()] as (any MoveScorer)[] {
+                let chosen = BestMoveSelector().choose(set, query, scorer)
+                expect(chosen == slowly(set, query, scorer), "\(query)")
+                found += chosen == none ? 0 : 1
+                missed += chosen == none ? 1 : 0
+            }
+        }
+    }
+
+    expect(found > 1000 && missed > 100, "\(found) \(missed)")
+}
+
+/// Counts how often it is asked.
+@immutable
+final class Counting: MoveScorer {
+    let asked: Atomic<Int> = Atomic(0)
+
+    fn score(_ moves: MoveSet, _ index: Int, _ query: MoveQuery) -> F32 {
+        asked.add(1, ordering: .Relaxed)
+        return DefaultMoveScorer().score(moves, index, query)
+    }
+
+    fn most(_ moves: MoveSet, _ index: Int, _ query: MoveQuery) -> F32 => DefaultMoveScorer().most(moves, index, query)
+}
+
+@test
+fn whatCanNotBeTheBestIsNotLookedAt() {
+    let gaits = ["walk", "jog", "run", "sprint"]
+    let set = try! MoveSet("s", (0..<100).map { entry("move\($0)", speed: F32($0 / 4), [("gait", gaits[$0 % 4])]) }.toArray())
+    let scorer = Counting()
+    let chosen = BestMoveSelector().choose(set, MoveQuery(required: FacetSet([("gait", "jog")]), MoveTargets(speed: 3)), scorer)!
+    expect(set[chosen.index].name == "move13" && scorer.asked.load(ordering: .Relaxed) == 25)
+    scorer.asked.store(0, ordering: .Relaxed)
+    // Once one that is preferred was seen, those of the others have no chance.
+    let preferring = MoveQuery(preferred: [WeightedFacet(Facet("gait", "jog"), weight: 50)], MoveTargets(speed: 3))
+    expect(set[BestMoveSelector().choose(set, preferring, scorer)!.index].name == "move13" && scorer.asked.load(ordering: .Relaxed) < 100)
 }
