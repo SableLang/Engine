@@ -1,0 +1,132 @@
+module SceneBench
+
+// What a frame costs the host where the device culls, a step at a time, with
+// 1,000 and 100,000 objects of 64 materials and 200 meshes that stand still. The
+// camera sees about a tenth of them.
+//
+// Medians on one thread of an M1 Max with a great deal else going on:
+//
+//   whole frame   125 µs    2.43 ms
+//   cull          9.04 µs   876 µs
+//   prepare       6.30 µs   372 µs
+//   sort          4.34 µs   307 µs
+//   plan          4.79 µs   191 µs
+//
+// Before the objects of a material were next to each other (`SortKey.frontToBack`),
+// the whole was 169 µs and 17.5 ms, as almost each was a call of its own.
+
+import GpuCulling
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+import Rendering
+import Rendering.Lights
+import Rendering.Materials
+import Rendering.Meshes
+import Sable.Math.Geometry
+import Sable.Testing
+import Shaders
+import TestShaders
+
+final class Scene {
+    let device: NullDevice = NullDevice()
+    let resources: RenderResources
+    let setup: RenderSetup
+    let visibility: GpuVisibilityGroup = GpuVisibilityGroup()
+    let compositor: GraphicsCompositor
+    let graph: RenderGraph
+    let view: RenderView = RenderView("Camera")
+
+    var system: RenderSystem => setup.system
+
+    init(_ count: Int) throws {
+        resources = RenderResources(device, EffectSystem(EffectLoader(device)))
+        resources.effects.add(ShaderSources())
+        setup = try RenderSetup(device, [LightsPackage(SceneLighting()), GpuCullingPackage(visibility)], threads: 1)
+        graph = RenderGraph(device)
+        let builder = CompositorBuilder(setup, resources)
+        view.camera = RenderCamera(position: .zero, forward: Vector3(0, 0, 1), aspectRatio: 1.6)
+        builder.views["Camera"] = view
+        let system = setup.system
+        let meshes = system.add(MeshRenderFeature(resources))
+        let materials = MaterialRenderFeature(resources)
+        let transforms = TransformRenderFeature(resources)
+        meshes.add(materials)
+        meshes.add(transforms)
+        transforms.enableRecords(PermutationKey("ForwardPlus.UseTransformRecords", default: false), materials)
+        compositor = try builder.build(GraphicsCompositorAsset(game: try SceneRendererAsset("Frame", "StandardFrame", StandardFrameAsset(quality: .Epic))))
+        compositor.frameSize = Int2(128, 128)
+        let description = TextureDescription(format: .Bgra8UNormSrgb, width: 128, height: 128, usage: TextureUsage.ColorTarget | .Sampled, name: "SceneColor")
+        let texture = try device.createTexture(description)
+        compositor.imports["SceneColor"] = ImportedTexture(texture: texture, view: try device.createTextureView(texture), description: description, exit: .ShaderRead)
+
+        let vertices = try device.createBuffer(BufferDescription(size: 1 << 16, usage: .Vertex, name: "Vertices"))
+        let indices = try device.createBuffer(BufferDescription(size: 1 << 16, usage: .Index, name: "Indices"))
+        let paints = (0..<64).map { _ in MaterialCompiler.compile(MaterialDescriptor(), indexesTextures: false).material! }.toArray()
+        let opaque = system.stages(for: .Opaque)
+        var random = SeededRandomNumberGenerator(seed: 1)
+        for i in 0..<count {
+            let center = Vector3(.random(in: -500...500, using: &random), .random(in: -500...500, using: &random), .random(in: -500...500, using: &random))
+            let id = system.objects.add(RenderObject(BoundingSphere(center, 1), stages: opaque, featureIndex: meshes.index))
+            meshes.draws[id.index] = MeshDraw(vertexBuffer: vertices, indexBuffer: indices, indexFormat: .UInt16, count: 36, firstIndex: i % 200 * 36)
+            transforms.world[id.index] = Matrix4x4(translation: center)
+            materials.assign(id, paints[Int.random(in: 0..<64, using: &random)])
+        }
+
+        for _ in 0..<4 {
+            try frame()
+            resources.effects.pump()
+        }
+
+        try frame()
+        precondition(visibility.isCulledOnDevice && visibility.arguments.commandCount > count / 100, "nothing is drawn with the device's commands")
+    }
+
+    fn frame() throws {
+        device.beginFrame()
+        try resources.beginFrame()
+        let commands = device.beginCommandList()
+        graph.reset()
+        try compositor.build(graph).execute(commands)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+    }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn wholeFrame(_ b: Bencher, _ count: Int) {
+    let scene = try! Scene(count)
+    b.iterate { try! scene.frame() }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn extract(_ b: Bencher, _ count: Int) {
+    let scene = try! Scene(count)
+    b.iterate { try! scene.system.extract() }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn cull(_ b: Bencher, _ count: Int) {
+    let scene = try! Scene(count)
+    b.iterate { scene.system.cull() }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn prepare(_ b: Bencher, _ count: Int) {
+    let scene = try! Scene(count)
+    b.iterate { try! scene.system.prepare() }
+}
+
+@bench(arguments: [1_000, 100_000])
+fn sort(_ b: Bencher, _ count: Int) {
+    let scene = try! Scene(count)
+    b.iterate { scene.system.sort() }
+}
+
+// An entry for each object of a list, and the runs they make.
+@bench(arguments: [1_000, 100_000])
+fn plan(_ b: Bencher, _ count: Int) {
+    let scene = try! Scene(count)
+    b.iterate { scene.visibility.arguments.plan(scene.system, scene.view) }
+}
