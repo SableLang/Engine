@@ -1,5 +1,6 @@
 module Animation.Constraints
 
+import Animation
 import Animation.Shapes
 import Sable.Math
 import Sable.Math.Geometry
@@ -28,6 +29,10 @@ public struct SurfaceFrame: ConstraintFrame {
     /// What scales it, and the gap: with `Model` the gap is in meters.
     public var scale: ScaleSource
 
+    // Of one that is mirrored: the rest is as it was authored, on the side that it
+    // was authored on.
+    var mirror: SurfaceMirror? = none
+
     public init(_ origin: SurfaceOrigin, gap: Vector3 = .zero, orientation: OrientationSource = .Surface, scale: ScaleSource = .Shape) {
         self.origin = origin
         self.gap = gap
@@ -55,13 +60,41 @@ public struct SurfaceFrame: ConstraintFrame {
         }
     }
 
+    /// The same place on the other side of the body.
+    public fn mirrored(by mirror: PoseMirror) -> any ConstraintFrame {
+        var other = self
+        other.mirror = self.mirror == none ? SurfaceMirror(mirror, shape) : none
+        return other
+    }
+
+    // Another place on the same shape.
+    fn at(_ shape: ShapeReference, _ point: SurfacePoint) -> SurfaceFrame {
+        var other = self
+        other.origin = .Point(shape, point)
+        return other
+    }
+
+    // Where the shape is that it is on.
+    fn touched(_ shapes: ProxyShapes, _ model: Transform[:]) -> ProxyShapePose? {
+        guard let shape else {
+            return none
+        }
+
+        guard let (_, other) = mirror?.find(shape, shapes.active) else {
+            return shape.pose(shapes, model)
+        }
+
+        return shapes.pose(at: other, model)
+    }
+
     /// Of a limb the joint it begins at.
     public fn joint(_ context: ConstraintContext, _ model: Transform[:]) -> Int? {
         if case .Limb(let from, _, _) = origin {
-            return from < 0 || from >= model.count ? none : from
+            let first = mirror?.mirror.partner(of: from) ?? from
+            return first < 0 || first >= model.count ? none : first
         }
 
-        guard let shapes = context.shapes, let pose = shape?.pose(shapes, model) else {
+        guard let shapes = context.shapes, let pose = touched(shapes, model) else {
             return none
         }
 
@@ -69,7 +102,15 @@ public struct SurfaceFrame: ConstraintFrame {
     }
 
     fn onShape(_ shape: ShapeReference, _ context: ConstraintContext, _ model: Transform[:], _ place: (ProxyShapePose) -> SurfaceSample) -> Transform? {
-        guard let shapes = context.shapes, let pose = shape.pose(shapes, model) else {
+        guard let shapes = context.shapes else {
+            return none
+        }
+
+        if let mirror, let (one, other) = mirror.find(shape, shapes.active) {
+            return inMirror(mirror, shapes.active[one], shapes.active[other], shapes.pose(at: other, model), model, place)
+        }
+
+        guard let pose = shape.pose(shapes, model) else {
             return none
         }
 
@@ -83,7 +124,29 @@ public struct SurfaceFrame: ConstraintFrame {
             scale: scale == .Shape ? pose.transform.scale * pose.size.extents : scale == .Joint ? model[pose.joint].scale : .one)
     }
 
-    fn onLimb(_ from: Int, _ to: Int, _ along: F32, _ model: Transform[:]) -> Transform? {
+    // The place on one shape as it is seen in the mirror, on the other that is there.
+    fn inMirror(_ mirror: SurfaceMirror, _ one: ProxyShape, _ other: ProxyShape, _ posed: ProxyShapePose?, _ model: Transform[:], _ place: (ProxyShapePose) -> SurfaceSample) -> Transform? {
+        guard let pose = posed else {
+            return none
+        }
+
+        let turn = mirror.turn(one, other)
+        let sample = place(ProxyShapePose(one.kind, one.size, .identity, joint: one.joint))
+        let surface = PoseMirror.seen(sample.rotation) * turn * pose.transform.rotation
+        let stretched = PoseMirror.seen(gap) * (scale == .Model ? .one : pose.transform.scale)
+        let joint = model[pose.joint]
+        return Transform(
+            translation: pose.toModel(SurfaceMirror.place(sample.position, one, pose, turn)) + surface.transform(stretched),
+            rotation: orientation == .Surface ? surface : orientation == .Joint ? (mirror.mirror.back(one.joint) ?? .identity) * joint.rotation : .identity,
+            scale: scale == .Shape ? PoseMirror.along(turn, pose.transform.scale * pose.size.extents) : scale == .Joint ? joint.scale : .one)
+    }
+
+    fn onLimb(_ first: Int, _ last: Int, _ along: F32, _ model: Transform[:]) -> Transform? {
+        var (from, to, gap, turn) = (first, last, gap, Quaternion.identity)
+        if let mirror = mirror?.mirror, let back = mirror.back(first) {
+            (from, to, gap, turn) = (mirror.partner(of: first), mirror.partner(of: last), PoseMirror.seen(gap), back)
+        }
+
         if from < 0 || to < 0 || from >= model.count || to >= model.count {
             return none
         }
@@ -91,7 +154,7 @@ public struct SurfaceFrame: ConstraintFrame {
         let start = model[from]
         let way = model[to].translation - start.translation
         // Its `y` along the limb, as it is out of a surface.
-        var rotation = start.rotation
+        var rotation = turn * start.rotation
         if orientation == .Model {
             rotation = .identity
         } else if orientation == .Surface && way.lengthSquared > 0.00000001 {
