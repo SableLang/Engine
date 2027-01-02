@@ -1,6 +1,7 @@
 module Animation.Playback
 
 import Animation
+import Animation.Motions
 import Animation.StateMachines
 import Sable.Math
 import Sable.Math.Geometry
@@ -24,8 +25,23 @@ public final class AnimationLayer {
     /// Its name.
     public let name: String
 
-    /// Where it is in its state machine.
-    public let states: StateMachineInstance
+    /// How many state machines are mixed at once: of more, the one that
+    /// there is least of is dropped.
+    public static const maxPlays = 4
+
+    let parameters: AnimationParameters
+    let scratch: PoseScratch
+
+    // The one it plays, over those that still fade out.
+    var plays: LayerPlay[] = []
+
+    // How often it was given another, and how often its leader was when it last
+    // followed that.
+    var changes: Int = 0
+    var leadersChanges: Int = 0
+
+    /// Where it is in its state machine: in the one it was given last.
+    public var states: StateMachineInstance => plays[plays.count - 1].states
 
     /// How much of it there is, of 0...1. At 0 its time stands still.
     public var weight: F32 = 1
@@ -47,7 +63,7 @@ public final class AnimationLayer {
     /// it is not played this goes by itself.
     public var leader: AnimationLayer? = none {
         didSet {
-            states.loseStep()
+            loseStep()
         }
     }
 
@@ -60,16 +76,160 @@ public final class AnimationLayer {
     // Room for a blend in the model, once there was one.
     var inModel: ModelSpaceBlend? = none
 
-    init(_ name: String, _ states: StateMachineInstance, movesRoot: Bool) {
+    init(_ name: String, _ machine: AnimationStateMachine, _ parameters: AnimationParameters, _ scratch: PoseScratch, movesRoot: Bool) {
         self.name = name
-        self.states = states
+        self.parameters = parameters
+        self.scratch = scratch
         self.movesRoot = movesRoot
+        plays = [LayerPlay(states: StateMachineInstance(machine, parameters, scratch), voice: 0, user: scratch.newUser())]
     }
 
-    // Before it is played: whom it is to keep step with.
-    fn follow() {
-        states.follow(leader.flatMap { $0.isSeen ? $0.states : none }, atOnce: !wasSeen)
+    /// Gives it another state machine to play while the game runs, as a
+    /// character that takes a rifle up holds its arms by what the rifle came
+    /// with. It fades in over the old one in so many seconds, or is there at once
+    /// where the layer is not seen; and where the two have `SyncMarker`s in
+    /// common it begins at the old one's step, and keeps it until that is gone,
+    /// unless told otherwise. With a `leader` it keeps that one's.
+    ///
+    /// The one it plays already it goes on with. What the old one remembered of
+    /// the character is forgotten once it is gone: each time a machine is given
+    /// it begins anew. Its parameters have to be the animator's:
+    /// `AnimationParameters.declare(all:)` has it know of more.
+    ///
+    /// ```sable
+    /// import Animation
+    /// import Animation.Motions
+    /// import Animation.StateMachines
+    /// import Models
+    ///
+    /// let skeleton = try! Skeleton(SkeletonData(joints: [SkeletonJoint(name: "Hips")]))
+    /// fn holding(_ name: String) -> AnimationStateMachine {
+    ///     return try! AnimationStateMachine([AnimationState(name, ClipMotion(AnimationClip(AnimationClipData(duration: 1), for: skeleton)))])
+    /// }
+    ///
+    /// let animator = Animator(skeleton)
+    /// let arms = animator.addLayer("Arms", holding("Nothing"))
+    /// animator.update(0.1)
+    /// arms.play(holding("Rifle"), fade: 0.2)
+    /// animator.update(0.1)
+    /// assert(arms.states.stateName == "Rifle" && arms.isChanging)
+    /// animator.update(0.1)
+    /// assert(!arms.isChanging)
+    /// ```
+    @discardable
+    public fn play(_ machine: AnimationStateMachine, fade: F32 = 0.2, keepsStep: Bool = true) -> StateMachineInstance {
+        if machine === states.machine {
+            return states
+        }
+
+        changes += 1
+        if fade <= 0 || !wasSeen {
+            drop(plays.count)
+        } else if plays.count == AnimationLayer.maxPlays {
+            dropLeast()
+        }
+
+        let voice = (0..<AnimationLayer.maxPlays).first { voice in
+            !plays.contains { $0.voice == voice }
+        }!
+
+        let isOver = !plays.isEmpty
+        plays.append(LayerPlay(states: StateMachineInstance(machine, parameters, scratch, voice: voice), voice: voice, user: scratch.newUser(), fade: isOver ? 0 : 1, duration: fade, keepsStep: keepsStep && isOver))
+        return states
+    }
+
+    /// Whether one that it played still fades out.
+    public var isChanging: Bool => plays.count > 1
+
+    // Forgets so many of the lowest.
+    fn drop(_ count: Int) {
+        for _ in 0..<count {
+            remove(0)
+        }
+    }
+
+    // Forgets the one that is seen least, as that is missed least.
+    fn dropLeast() {
+        var least = 0
+        for index in 1..<plays.count {
+            if share(index) < share(least) {
+                least = index
+            }
+        }
+
+        remove(least)
+    }
+
+    fn remove(_ index: Int) {
+        scratch.forget(plays.remove(at: index).user)
+        if !plays.isEmpty {
+            // Below the lowest there is nothing that it could fade in over.
+            plays[0].fade = 1
+        }
+    }
+
+    // What it is of the whole: what those above leave of its fade.
+    fn share(_ index: Int) -> F32 {
+        var share = plays[index].fade
+        for above in index + 1..<plays.count.max(other: index + 1) {
+            share *= 1 - plays[above].fade
+        }
+
+        return share
+    }
+
+    fn loseStep() {
+        for play in plays {
+            play.states.loseStep()
+        }
+    }
+
+    // Goes on by so many seconds: what it plays, over what fades out.
+    fn evaluate(_ seconds: F32, into pose: inout Transform[:], _ output: MotionOutput, _ number: Int, weight: F32, wantsRoot: Bool, wantsPose: Bool, _ joints: JointSet?) -> RootMotionDelta {
+        if let leader, leader.changes != leadersChanges {
+            leadersChanges = leader.changes
+            loseStep()
+        }
+
+        for index in 1..<plays.count.max(other: 1) {
+            plays[index].fade = saturate(plays[index].fade + seconds / plays[index].duration)
+        }
+
+        if plays[plays.count - 1].fade >= 1 && plays.count > 1 {
+            drop(plays.count - 1)
+        }
+
+        var motion = evaluate(0, seconds, into: &pose, output, number, weight, wantsRoot, wantsPose, joints)
+        for index in 1..<plays.count.max(other: 1) {
+            var other = scratch.takePose()
+            let fade = plays[index].fade
+            let delta = evaluate(index, seconds, into: &other, output, number, weight, wantsRoot, wantsPose, joints)
+            if wantsPose {
+                PoseBlend.lerp(&pose, to: other[0...], by: fade, joints: joints)
+            }
+
+            scratch.give(other)
+            motion = motion.lerp(to: delta, by: fade)
+        }
+
         wasSeen = true
+        return motion
+    }
+
+    fn evaluate(_ index: Int, _ seconds: F32, into pose: inout Transform[:], _ output: MotionOutput, _ number: Int, _ weight: F32, _ wantsRoot: Bool, _ wantsPose: Bool, _ joints: JointSet?) -> RootMotionDelta {
+        let play = plays[index]
+        var guide = leader.flatMap { $0.isSeen ? $0.states : none }
+        if guide == none && play.keepsStep && index > 0 {
+            guide = plays[index - 1].states
+        }
+
+        play.states.follow(guide, atOnce: !wasSeen)
+        scratch.user = play.user
+        defer {
+            scratch.user = 0
+        }
+
+        return play.states.evaluate(seconds, into: &pose, output: output, layer: number, weight: weight * share(index), wantsRootMotion: wantsRoot, wantsPose: wantsPose, joints: joints)
     }
 
     // Less than this is not seen.

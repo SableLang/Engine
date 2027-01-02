@@ -1,0 +1,272 @@
+module LayerPlayTests
+
+import Animation
+import Animation.Motions
+import Animation.Playback
+import Animation.StateMachines
+import Models
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestRigs
+
+fn machine(_ states: AnimationState...) -> AnimationStateMachine => try! AnimationStateMachine(states.toArray())
+
+/// A machine of one state, which holds the middle joint at so much of x.
+fn holding(_ x: F32, events: AnimationEvent[] = []) -> AnimationStateMachine => machine(AnimationState("At \(x)", held(chain(), x, events: events)))
+
+/// A stride of so many seconds that begins with the left foot after a part.
+fn gait(_ seconds: F32, left: F32) -> AnimationStateMachine {
+    let data = AnimationClipData(duration: seconds, channels: [AnimationChannel(target: "Mid", positionTimes: [0, seconds], positions: [.zero, .unitX])])
+    let markers = [SyncMarker("Left", at: left * seconds), SyncMarker("Right", at: (left + 0.5) % 1 * seconds)]
+    return machine(AnimationState("Walk", ClipMotion(AnimationClip(data, for: chain(), markers: markers)), wrap: .Loop))
+}
+
+struct Man {
+    let animator: Animator = Animator(chain())
+    let layer: AnimationLayer
+
+    init(_ machine: AnimationStateMachine) {
+        layer = animator.addLayer("Base", machine)
+    }
+
+    var x: F32 => animator.pose[1].translation.x
+
+    fn go(_ seconds: F32) -> F32 {
+        animator.update(seconds)
+        return x
+    }
+}
+
+fn near(_ one: F32, _ other: F32) -> Bool => (one - other).abs() < 0.001
+
+/// How far two places of a stride are apart, the shorter way round.
+fn apart(_ one: F32, _ other: F32) -> F32 => (one - other - (one - other).rounded()).abs()
+
+@test
+fn anotherMachineFadesIn() {
+    let man = Man(holding(1))
+    expect(man.go(0.1) == 1)
+    let given = man.layer.play(holding(3), fade: 0.4)
+    expect(given === man.layer.states && man.layer.isChanging && given.stateName == "At 3.0")
+    expect(near(man.go(0.1), 1.5) && near(man.go(0.1), 2) && near(man.go(0.1), 2.5) && man.layer.isChanging)
+    expect(near(man.go(0.1), 3) && !man.layer.isChanging)
+}
+
+@test
+fn itIsThereAtOnceWhereNobodySeesIt() {
+    let man = Man(holding(1))
+    man.layer.play(holding(2))
+    expect(!man.layer.isChanging && man.go(0.01) == 2)
+    man.layer.play(holding(3), fade: 0)
+    expect(!man.layer.isChanging && man.go(0.01) == 3)
+    man.layer.weight = 0
+    man.animator.update(0.01)
+    man.layer.play(holding(4), fade: 1)
+    man.layer.weight = 1
+    expect(!man.layer.isChanging && man.go(0.01) == 4)
+}
+
+@test
+fn theOneItPlaysGoesOn() {
+    let (one, other) = (gait(1, left: 0), holding(0))
+    let man = Man(one)
+    man.animator.update(0.3)
+    let states = man.layer.states
+    expect(man.layer.play(one) === states && !man.layer.isChanging && near(states.position, 0.3))
+    // And back before the other was all there.
+    man.layer.play(other, fade: 1)
+    man.animator.update(0.1)
+    expect(man.layer.play(one, fade: 1) !== states && man.layer.isChanging)
+}
+
+@test
+fn oneThatIsCutShortFadesOutBelowTheNext() {
+    let man = Man(holding(0))
+    man.animator.update(0.1)
+    man.layer.play(holding(1), fade: 1)
+    expect(near(man.go(0.5), 0.5))
+    man.layer.play(holding(10), fade: 1)
+    // The second is at 0.75 of all, below a quarter of the third.
+    expect(near(man.go(0.25), 0.75 * 0.75 + 10 * 0.25))
+    for x in [20, 30, 40, 50] as F32[] {
+        man.layer.play(holding(x), fade: 1)
+        let before = man.x
+        expect((man.go(0.001) - before).abs() < 0.2)
+    }
+
+    expect(near(man.go(1), 50) && !man.layer.isChanging)
+}
+
+@test
+fn eventsAndTheRootAreOfBothByHowMuchThereIsOfThem() {
+    fn going(_ way: F32, _ event: String) -> AnimationStateMachine {
+        return machine(AnimationState("Go", ClipMotion(AnimationClip(slide("Root", .zero, Vector3(way, 0, 0)), for: chain(), events: [AnimationEvent(event, at: 0.5)])), wrap: .Loop))
+    }
+
+    let man = Man(going(1, "Slow"))
+    man.animator.rootMotion = .Extract
+    man.animator.update(0.25)
+    expect(near(man.animator.rootDelta.translation.x, 0.25))
+    man.layer.play(going(3, "Fast"), fade: 1)
+    man.animator.update(0.25)
+    expect(near(man.animator.rootDelta.translation.x, 0.25 * 0.75 + 0.75 * 0.25))
+    let slow = man.animator.output.events
+    expect(slow.count == 1 && slow[0].event.name == "Slow" && near(slow[0].weight, 0.75))
+    man.animator.update(0.25)
+    let fast = man.animator.output.events
+    expect(fast.count == 1 && fast[0].event.name == "Fast" && near(fast[0].weight, 0.5))
+}
+
+@test
+fn allThereAreAreOneTogether() {
+    // Each has its event once in every update. When the fifth comes the first is
+    // the least, and the second not all there.
+    fn ticking(_ x: F32) -> AnimationStateMachine {
+        return machine(AnimationState("Tick", held(chain(), x, duration: 0.1, events: [AnimationEvent("\(x)", at: 0.05)]), wrap: .Loop))
+    }
+
+    let man = Man(ticking(0))
+    man.animator.update(0.1)
+    for (x, fade) in [(1, 0.35), (2, 0.5), (3, 0.4), (4, 1), (5, 1), (6, 0.3)] as (F32, F32)[] {
+        man.layer.play(ticking(x), fade: fade)
+        for _ in 0..<(x == 6 ? 4 : 1) {
+            man.animator.update(0.1)
+            let (events, whole) = (man.animator.output.events, man.animator.output.events.reduce(0 as F32) { $0 + $1.weight })
+            expect(near(whole, 1) && events.count <= AnimationLayer.maxPlays, "\(x): \(whole)")
+        }
+    }
+
+    expect(man.animator.output.events.count == 1 && man.x == 6)
+}
+
+@test
+fn withALeaderItIsThatOnesStepItKeeps() {
+    let man = Man(gait(2, left: 0.2))
+    // With no marker in common with either.
+    let arms = man.animator.addLayer("Arms", holding(0))
+    arms.leader = man.layer
+    man.animator.update(0.7)
+    arms.play(gait(3, left: 0.4), fade: 0.5)
+    for _ in 0..<5 {
+        man.animator.update(0.05)
+        expect(arms.isChanging && apart(arms.states.position - 0.4, man.layer.states.position - 0.2) < 0.001)
+    }
+}
+
+@test
+fn itBeginsAtTheStepOfTheOldOne() {
+    for keepsStep in [true, false] {
+        let man = Man(gait(2, left: 0.2))
+        man.animator.update(0.7)
+        let old = man.layer.states
+        man.layer.play(gait(0.8, left: 0.6), fade: 0.5, keepsStep: keepsStep)
+        for _ in 0..<9 {
+            man.animator.update(0.05)
+            let off = apart(old.position - 0.2, man.layer.states.position - 0.6)
+            expect(!keepsStep || off < 0.001, "\(off)")
+        }
+
+        expect(man.layer.isChanging && (keepsStep || near(man.layer.states.position, 0.45 / 0.8)))
+        // Then it goes on by itself.
+        let before = man.layer.states.position
+        man.animator.update(0.08)
+        expect(!man.layer.isChanging && apart(man.layer.states.position, before + 0.1) < 0.001)
+    }
+}
+
+@test
+fn whoFollowsComesToTheStepOfTheNewOne() {
+    let man = Man(gait(2, left: 0.2))
+    let arms = man.animator.addLayer("Arms", gait(1, left: 0))
+    arms.leader = man.layer
+    man.animator.update(0.7)
+    expect(apart(arms.states.position, man.layer.states.position - 0.2) < 0.001)
+    man.layer.play(gait(1, left: 0.7), fade: 0.1, keepsStep: false)
+    for _ in 0..<60 {
+        let before = arms.states.position
+        man.animator.update(0.02)
+        expect(apart(arms.states.position, before) < 0.05)
+    }
+
+    expect(apart(arms.states.position, man.layer.states.position - 0.7) < 0.001)
+    // And what is given to one that follows is where its leader is.
+    arms.play(gait(3, left: 0.4), fade: 0.5)
+    man.animator.update(0.02)
+    expect(arms.isChanging && apart(arms.states.position - 0.4, man.layer.states.position - 0.7) < 0.001)
+}
+
+@test
+fn whatAnOldOneRememberedIsForgotten() {
+    let shared = StateMachineMotion(holding(5))
+    fn nesting(_ name: String) -> AnimationStateMachine => machine(AnimationState(name, shared), AnimationState("Other", StateMachineMotion(holding(6))))
+
+    let (one, other) = (nesting("One"), nesting("Two"))
+    let man = Man(one)
+    man.animator.update(0.1)
+    let first = require(man.animator.states(shared))
+    man.layer.play(other, fade: 0.2)
+    man.animator.update(0.1)
+    // What both play is not.
+    expect(man.animator.states(shared) != none && man.animator.states(shared)! !== first)
+    man.animator.update(0.2)
+    expect(man.animator.states(shared) != none && man.x == 5)
+    for x in 0..<20 {
+        let own = StateMachineMotion(holding(F32(x)))
+        man.layer.play(machine(AnimationState("Own", own)), fade: 0.1)
+        man.animator.update(0.05)
+        expect(man.animator.states(own) != none)
+        man.animator.update(0.06)
+        expect(man.x == F32(x) && man.animator.scratch.stateCount == 1)
+    }
+}
+
+@test
+fn aMachineGivenAgainBeginsAnew() {
+    let inner = StateMachineMotion(machine(AnimationState("First", held(chain(), 1), transitions: [AnimationTransition(to: "Second", duration: 0, exitTime: 0.5)]), AnimationState("Second", held(chain(), 2))), remembers: true)
+    let outer = machine(AnimationState("In", inner))
+    let man = Man(outer)
+    man.animator.update(0.6)
+    expect(man.x == 2)
+    man.layer.play(holding(0), fade: 0)
+    man.animator.update(0.1)
+    man.layer.play(outer, fade: 0)
+    expect(man.go(0.1) == 1)
+}
+
+@test
+fn aLayerIsTakenAway() {
+    let man = Man(holding(1))
+    let own = StateMachineMotion(gait(1, left: 0))
+    let (above, arms) = (man.animator.addLayer("Above", machine(AnimationState("In", own))), man.animator.addLayer("Arms", gait(1, left: 0)))
+    (above.weight, arms.weight) = (0.5, 0.001)
+    arms.leader = above
+    man.animator.update(0.5)
+    expect(!near(man.x, 1) && man.animator.scratch.stateCount == 1)
+    expect(man.animator.removeLayer(above) && !man.animator.removeLayer(above))
+    expect(man.animator.layers.count == 2 && man.animator.layer(named: "Above") == none && arms.leader == none && man.animator.scratch.stateCount == 0)
+    man.animator.update(0.1)
+    expect((man.x - 1).abs() < 0.002)
+}
+
+@test
+fn aCharacterComesToKnowOfMoreParameters() {
+    let all = AnimationParameters()
+    let speed = all.declare("Speed", .Number)
+    let animator = Animator(chain(), all.copy())
+    animator.parameters.set(speed, 4)
+    let layer = animator.addLayer("Base", holding(1))
+    animator.update(0.1)
+    let aims = all.declare("Aims", .Flag)
+    all.set(all.declare("Sway", .Number), 0.5)
+    animator.parameters.declare(all: all)
+    layer.play(machine(AnimationState("Down", held(chain(), 2), transitions: [AnimationTransition(to: "Up", duration: 0, when: [.IsSet(aims)])]), AnimationState("Up", held(chain(), 3))), fade: 0)
+    animator.update(0.1)
+    expect(layer.states.stateName == "Down" && animator.parameters.number(speed) == 4 && animator.parameters.number("Sway") == 0.5)
+    animator.parameters.set(aims, true)
+    animator.update(0.1)
+    expect(layer.states.stateName == "Up" && animator.parameters.count == 3)
+    // Once more changes nothing.
+    animator.parameters.declare(all: all)
+    expect(animator.parameters.flag(aims) && animator.parameters.count == 3)
+}
